@@ -1,5 +1,5 @@
-# Shows how Nonion reads a page: `nonion page.html` prints its tree, and `nonion --styles page.html` the values of CSS for each
-# element. With `--time` in front, it says how long that takes instead.
+# Shows how Nonion reads a page: `nonion page.html` prints its tree, `nonion --styles page.html` the values of CSS for each element,
+# and `nonion --places page.html` where each one is. With `--time` in front, it says how long that takes instead.
 use nonion
 
 fn main()
@@ -10,15 +10,21 @@ fn main()
   let styled = length(words) > 0 and words[0] == "--styles"
   if styled
     remove(words, 0)
+  let placed = length(words) > 0 and words[0] == "--places"
+  if placed
+    remove(words, 0)
   if length(words) != 1
-    print_error("usage: nonion [--time] [--styles] PAGE.html")
+    print_error("usage: nonion [--time] [--styles | --places] PAGE.html")
     exit(2)
   let source = read_file(words[0]) else problem
     print_error(problem.message)
     exit(1)
   if not timed
     let page = nonion.parse(source, false)
-    if styled
+    if placed
+      let looks = dressed(page, words[0])
+      write(nonion.outline_places(page, looks, planned(page, looks)))
+    else if styled
       write(nonion.outline_styles(page, dressed(page, words[0])))
     else
       write(nonion.outline(page))
@@ -58,3 +64,15 @@ fn dressed(page: nonion.Document, path: text) -> nonion.Looks
     for name in looks.missing
       # What isn't there counts as empty, as in a browser.
       files[name] = read_file(slice(path, 0, end) + name) else ""
+
+# Where everything goes, with letters that are all as wide as high, as in the font Ahem that tests of browsers use.
+fn planned(page: nonion.Document, looks: nonion.Looks) -> nonion.Plan
+  let plan = nonion.make_plan(page, looks)
+  for face in plan.faces
+    face.up = 0.8
+    face.down = 0.2
+    face.low = 0.8
+  for word in plan.words
+    word.w = number(word.letters)
+  nonion.lay_out(page, looks, plan)
+  return plan

@@ -19,6 +19,11 @@ use colors
 use read_values
 use styles
 use old
+use boxes
+use lines
+use layout
+use tables
+use paint
 
 enum Kind document element words comment instruction doctype fragment
 enum Space html svg math xlink xml xmlns plain
@@ -85,6 +90,9 @@ record Looks
   # Those of `::before` and `::after`, by their element.
   before:{int: int}
   behind:{int: int}
+  # Those of the signs in front of the items of lists.
+  mark_of:{int: int}
+  mark_ranks:[int]
   root=0
   root_style=0
 
@@ -94,6 +102,7 @@ record Looks
   cuts:[Cut]
   name_from=0
   name_size=0
+  edged:{text: int}
   escaped=""
 
   # The rules, and where to look for them.
@@ -142,6 +151,160 @@ record Looks
   contents:[Content]
   customs:[Customs]
   bends:[Bend]
+
+# One kind of letters that a page wants. The program finds a font for it and says how far its letters reach up and down from the line
+# they stand on, how much room is between two lines and how high an `x` is, all for letters of 1 px.
+record Face
+  families=""
+  weight=400
+  slanted=false
+  up=0.9
+  down=0.22
+  gap=0.0
+  low=0.5
+
+# A word that a page has, for the program to measure: `w` is how wide it is with letters of 1 px.
+record Word
+  what=""
+  face:int32
+  letters:int32
+  # The spaces in it, which only a word that keeps them has.
+  spaces:int32
+  w=-1.0
+
+# A picture that a page has. The program says how large it is, in px, and leaves -1 when it can't show it.
+record Picture address="" w=-1.0 h=-1.0
+
+record Shelf places:{text: int}
+record Mark type:int32 word:int32 style:int32 left=0.0 base=0.0
+
+enum Shape block inline words mark picture table row cell caption column
+
+# A box, with places in `boxes` of the plan for the ones around it. 0 is none.
+#   left, top, w, h    where it stands on the page, with its lines and the room inside of them but without its margins
+#   from, to           for a box with lines: its bits. For words: the node with the text
+#   pieces, spans      for a box with lines: where they begin, and `pieces_to` and `spans_to` where they end
+#   base, first_base   where the letters of its last and its first line stand, or `no_base`
+#   up, down           the margin that is still open at its bottom: the largest above 0 and the smallest below
+#   narrow, wide       the widths that its content needs at least and at most, or -1 while nobody asked
+record Box
+  shape=Shape.block
+  node:int32
+  style:int32
+  parent:int32
+  first:int32
+  last:int32
+  next:int32
+  lines=false
+  # Neither beside nor under what comes before: `float`, or a place of its own.
+  floats=false
+  apart=false
+  # Its lines and floats have nothing to do with those outside.
+  alone=false
+  empty:int32
+  from:int32
+  to:int32
+  pieces:int32
+  pieces_to:int32
+  spans:int32
+  spans_to:int32
+  left=0.0
+  top=0.0
+  w=0.0
+  h=0.0
+  base=0.0
+  first_base=0.0
+  up=0.0
+  down=0.0
+  narrow=-1.0
+  wide=-1.0
+  # The number of an item in a list, and how many columns and rows a cell takes.
+  count:int32=1
+  rows:int32=1
+  # What stands in front of an item of a list, as a place in `marks`.
+  mark:int32
+  # For a table: how much of it is captions, over and under the rest, and whether its cells share their lines.
+  over=0.0
+  under=0.0
+  joined=false
+  # A block between the lines of an inline box.
+  between=false
+  # Whether there are such blocks between its lines.
+  divided=false
+
+const no_base = -1000000000.0
+
+# A word on the page. `left` is where it begins, `w` how wide it is, and `base` the line that its letters stand on.
+record Placed
+  box:int32
+  word:int32
+  left=0.0
+  base=0.0
+  w=0.0
+
+# The part of an inline box that is on one line. `first` and `last` say whether the box begins and ends here.
+record Span
+  box:int32
+  left=0.0
+  right=0.0
+  top=0.0
+  bottom=0.0
+  first=false
+  last=false
+
+# What there is to draw, one after another. All places are in px.
+#   box       a filled box, with round corners when it has a `radius`
+#   frame     the line of a box, `thick` px wide and inside of it
+#   word      `words[which]` with letters of `size` px. It begins at `left`, and its letters stand on `top`. `between` is more room
+#             behind each letter
+#   picture   `pictures[which]`
+#   arrow     a small triangle that points down when `which` is 1, and to the right otherwise
+#   cut       from here on, only what is inside of this box shows, until the `uncut` that belongs to it
+enum Draw box frame word picture arrow cut uncut
+
+# `color` is an int with 8 bits each for how solid it is, red, green and blue, from the top.
+record Drawing
+  kind=Draw.box
+  which:int32
+  left=0.0
+  top=0.0
+  w=0.0
+  h=0.0
+  radius=0.0
+  thick=0.0
+  size=0.0
+  between=0.0
+  color=0
+
+# How a page stands in its window. `plan` makes one, the program fills in `faces`, `words` and `pictures`, and `lay_out` puts
+# everything in its place.
+record Plan
+  faces:[Face]
+  words:[Word]
+  pictures:[Picture]
+  boxes:[Box]
+  pieces:[Placed]
+  spans:[Span]
+  root=0
+  # How large the page is with all that sticks out of it.
+  width=0.0
+  height=0.0
+
+  bits:[Bit]
+  marks:[Mark]
+  texts:[text]
+  inks:[Ink]
+  shelves:[Shelf]
+  face_at:{text: int}
+  style_faces:[int32]
+  picture_at:{text: int}
+  counters:{int: int}
+  quotes=0
+  waiting:[Late]
+  drawings:[Drawing]
+  joined_cells:[int]
+  strength=1.0
+  canvas=0
 
 # Reads a whole page. `source` can be any bytes. With `scripts`, what is in `noscript` counts as text, as in a browser that runs
 # scripts.
@@ -293,3 +456,45 @@ fn elements(page: Document) -> [int]
       push(out, node)
     node = next_node(page, node, 0)
   return out
+
+# Makes the boxes of a page, and finds out which letters, words and pictures it needs. The program has to fill in what it knows of
+# them before `lay_out`.
+fn make_plan(page: Document, looks: Looks) -> Plan
+  return grow_plan(page, looks)
+
+# Gives everything its place, for the width of the window that the looks were made for. It can be called again.
+fn lay_out(page: Document, looks: Looks, plan: Plan)
+  lay_page(page, looks, plan)
+
+# A place on the page, in px.
+record Place left=0.0 top=0.0 w=0.0 h=0.0
+
+# Where every element is, by its place in `nodes`. One in lines gets a place around all of its parts. Those without a box have 0
+# everywhere.
+fn places(page: Document, looks: Looks, plan: Plan) -> [Place]
+  return element_places(page, looks, plan)
+
+# The same as a text: a line for each element with its name, left, top, width and height.
+fn outline_places(page: Document, looks: Looks, plan: Plan) -> text
+  let all = element_places(page, looks, plan)
+  let out = ""
+  # In the order of the page, which isn't the one of `nodes` where words were moved out of a table.
+  let at = page.nodes[0].first
+  while at > 0
+    if page.nodes[at].kind == Kind.element
+      let place = all[at]
+      out += f"{page.names[page.nodes[at].name]} {place.left} {place.top} {place.w} {place.h}\n"
+    at = next_node(page, at, 0)
+  return out
+
+# Everything that has to be drawn, from the back to the front.
+fn paint(page: Document, looks: Looks, plan: Plan) -> [Drawing]
+  paint_page(page, looks, plan)
+  return plan.drawings
+
+# The name of the page, for the title of its window, or "" when it has none.
+fn title(page: Document) -> text
+  for i in 1..length(page.nodes)
+    if page.nodes[i].kind == Kind.element and page.nodes[i].name == n_title and page.nodes[i].space == Space.html
+      return trim(inner_text(page, i))
+  return ""

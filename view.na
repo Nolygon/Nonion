@@ -1,0 +1,257 @@
+# Shows a saved page in a window: `view page.html`. It needs Noice for the window and the letters, which `noi add noice` puts into
+# `libraries/noice`.
+use nonion
+use noice
+
+record Fonts
+  # Every font file of the system, by its name without the ending, in small letters and without signs.
+  files:{text: text}
+  loaded:{text: noice.Shapes}
+
+record Page
+  path=""
+  folder=""
+  sheets:{text: text}
+  shown:[nonion.Drawing]
+  words:[nonion.Word]
+  faces:[text]
+  pictures:[nonion.Picture]
+  width=0
+  height=0
+  long=0.0
+  offset=0.0
+
+fn main()
+  if length(args()) != 1
+    print_error("usage: view PAGE.html")
+    exit(2)
+  let page = Page(path=args()[0])
+  page.folder = folder_of(page.path)
+  let source = read_file(page.path) else problem
+    print_error(problem.message)
+    exit(1)
+  let document = nonion.parse(source, false)
+  let fonts = Fonts()
+  find_fonts(fonts)
+  let title = nonion.title(document)
+  if title == ""
+    title = page.path
+  let window = noice.open_app(title, 1000, 800)
+  let ui = noice.Ui()
+  while noice.next_frame(window, ui, [])
+    let left = 0.0
+    let top = 0.0
+    let w = number(window.w)
+    let h = number(window.h)
+    if page.width != window.w or page.height != window.h
+      arrange(window, fonts, page, document, w, h)
+    page.offset = noice.start_scroll(ui, page.offset, left, top, w, h, page.long)
+    draw(window, ui, fonts, page, h)
+    noice.end_scroll(ui)
+
+fn folder_of(path: text) -> text
+  let end = length(path)
+  while end > 0 and path[end - 1] != 47 and path[end - 1] != 92
+    end -= 1
+  return slice(path, 0, end)
+
+# Gives everything on the page its place, for a window of this size.
+fn arrange(window: noice.Window, fonts: Fonts, page: Page, document: nonion.Document, w: number, h: number)
+  page.width = int(w)
+  page.height = int(h)
+  let looks = nonion.new_looks(w, h)
+  while true
+    looks.files = copy(page.sheets)
+    nonion.dress(document, looks)
+    if length(looks.missing) == 0
+      break
+    for name in looks.missing
+      # What isn't there counts as empty, as in a browser.
+      page.sheets[name] = read_file(page.folder + name) else ""
+    looks = nonion.new_looks(w, h)
+  let plan = nonion.make_plan(document, looks)
+  page.faces = []
+  for face in plan.faces
+    let file = font_file(fonts, face)
+    push(page.faces, file)
+    read_sizes(file, face)
+  for word in plan.words
+    if word.what != ""
+      word.w = noice.width_of(letters(window, fonts, page.faces[word.face]), word.what) / 16.0
+  for picture in plan.pictures
+    let size = noice.picture_size(page.folder + picture.address) else [-1, -1]
+    picture.w = number(size[0])
+    picture.h = number(size[1])
+  nonion.lay_out(document, looks, plan)
+  page.shown = copy(nonion.paint(document, looks, plan))
+  page.words = copy(plan.words)
+  page.pictures = copy(plan.pictures)
+  page.long = plan.height
+
+fn draw(window: noice.Window, ui: noice.Ui, fonts: Fonts, page: Page, h: number)
+  let down = round(page.offset)
+  for one in page.shown
+    let top = one.top - down
+    let kind = one.kind
+    # What nobody can see right now costs nothing.
+    if kind != nonion.Draw.cut and kind != nonion.Draw.uncut and (top - one.size * 2.0 > h or top + one.h + one.size * 2.0 < 0.0)
+      continue
+    let color = noice_color(one.color)
+    match kind
+      nonion.Draw.box
+        if one.radius > 0.0
+          noice.round_box(ui, one.left, top, one.w, one.h, one.radius, color)
+        else
+          noice.box(ui, one.left, top, one.w, one.h, color)
+      nonion.Draw.frame
+        if one.radius > 0.0
+          noice.round_frame(ui, one.left, top, one.w, one.h, one.radius, one.thick, color)
+        else
+          noice.box(ui, one.left, top, one.w, one.thick, color)
+          noice.box(ui, one.left, top + one.h - one.thick, one.w, one.thick, color)
+          noice.box(ui, one.left, top + one.thick, one.thick, one.h - one.thick * 2.0, color)
+          noice.box(ui, one.left + one.w - one.thick, top + one.thick, one.thick, one.h - one.thick * 2.0, color)
+      nonion.Draw.word
+        let word = page.words[one.which]
+        let font = letters(window, fonts, page.faces[word.face])
+        let scale = one.size / 16.0
+        if one.between == 0.0
+          noice.write(ui, font, word.what, one.left, top - one.size, scale, color)
+        else
+          let x = one.left
+          let at = 0
+          while at < length(word.what)
+            let end = at + noice.bytes_at(word.what, at)
+            let letter = slice(word.what, at, end)
+            noice.write(ui, font, letter, x, top - one.size, scale, color)
+            x += noice.width_of(font, letter) * scale + one.between
+            at = end
+      nonion.Draw.picture
+        let picture = noice.photo(window, ui, page.folder + page.pictures[one.which].address)
+        if picture > 0
+          noice.picture(ui, picture, one.left, top, one.w, one.h)
+      nonion.Draw.arrow
+        if one.which == 1
+          noice.polygon(ui, [one.left, top, one.left + one.w, top, one.left + one.w / 2.0, top + one.h], color)
+        else
+          noice.polygon(ui, [one.left, top, one.left + one.w, top + one.h / 2.0, one.left, top + one.h], color)
+      nonion.Draw.cut
+        noice.start_clip(ui, one.left, top, one.w, one.h)
+      nonion.Draw.uncut
+        noice.end_clip(ui)
+
+fn noice_color(color: int) -> int
+  let solid = color // 16777216
+  if solid == 255
+    return color % 16777216
+  return noice.faded(color % 16777216, number(solid) / 255.0)
+
+# Fonts.
+
+fn letters(window: noice.Window, fonts: Fonts, file: text) -> noice.Shapes
+  if not contains(fonts.loaded, file)
+    fonts.loaded[file] = noice.smooth_letters(window, file, 16.0, "") else noice.system_letters(window, 16.0)
+  return fonts.loaded[file]
+
+fn find_fonts(fonts: Fonts)
+  let home = environment("HOME")
+  for folder in ["/usr/share/fonts", "/usr/local/share/fonts", home + "/.fonts", home + "/.local/share/fonts", "C:/Windows/Fonts", "/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts"]
+    add_fonts(fonts, folder, 0)
+
+fn add_fonts(fonts: Fonts, folder: text, depth: int)
+  if depth > 5 or not is_folder(folder)
+    return
+  let nothing: [text] = []
+  let names = list_folder(folder) else nothing
+  for name in names
+    let path = folder + "/" + name
+    let small = lower(name)
+    if ends_with(small, ".ttf") or ends_with(small, ".otf")
+      fonts.files[plain_name(slice(small, 0, length(small) - 4))] = path
+    else if ends_with(small, ".ttc")
+      fonts.files[plain_name(slice(small, 0, length(small) - 4))] = path
+    else if not contains(name, ".")
+      add_fonts(fonts, path, depth + 1)
+
+fn plain_name(name: text) -> text
+  let out = ""
+  for part in split(replace(replace(lower(name), "-", " "), "_", " "))
+    out += part
+  return out
+
+# The font files that stand for a family, in the order in which they are tried. The same names as in Chrome come first.
+fn stand_ins(family: text) -> [text]
+  if family == "serif" or family == "times" or family == "timesnewroman" or family == "uiserif" or family == "georgia"
+    return ["times", "timesnewroman", "liberationserif", "dejavuserif"]
+  if family == "sansserif" or family == "arial" or family == "helvetica"
+    return ["arial", "liberationsans", "helvetica", "dejavusans"]
+  if family == "monospace"
+    return ["cour", "dejavusansmono", "liberationmono"]
+  if family == "couriernew" or family == "courier" or family == "uimonospace"
+    return ["cour", "couriernew", "liberationmono", "dejavusansmono"]
+  if family == "systemui" or family == "uisansserif" or family == "applesystem" or family == "blinkmacsystemfont" or family == "segoeui"
+    return ["segoeui", "sfns", "helvetica", "inter", "liberationsans", "dejavusans"]
+  return [family]
+
+fn font_file(fonts: Fonts, face: nonion.Face) -> text
+  let families = split(face.families, ",")
+  push(families, "serif")
+  for one in families
+    let family = plain_name(replace(replace(trim(one), "\"", ""), "'", ""))
+    for name in stand_ins(family)
+      let ends = ["", "regular", "roman", "book"]
+      if face.weight >= 600 and face.slanted
+        ends = ["bolditalic", "bi", "z", "boldoblique", "bold", "bd"]
+      else if face.weight >= 600
+        ends = ["bold", "bd", "b", "semibold"]
+      else if face.slanted
+        ends = ["italic", "i", "oblique"]
+      for end in ends
+        if contains(fonts.files, name + end)
+          return fonts.files[name + end]
+      for end in ["", "regular"]
+        if contains(fonts.files, name + end)
+          return fonts.files[name + end]
+  return ""
+
+# How far the letters of a font reach up and down, from the tables `head`, `hhea` and `OS/2` in its file.
+fn read_sizes(file: text, face: nonion.Face)
+  let what = read_file(file) else ""
+  if length(what) < 12 or slice(what, 0, 4) == "ttcf"
+    return
+  let units = 1000.0
+  let wide = table_at(what, "OS/2")
+  let head = table_at(what, "head")
+  let lines = table_at(what, "hhea")
+  if head > 0
+    units = number(pair(what, head + 18))
+  if lines > 0
+    face.up = number(signed(what, lines + 4)) / units
+    face.down = -number(signed(what, lines + 6)) / units
+    face.gap = number(signed(what, lines + 8)) / units
+  if wide > 0
+    if pair(what, wide + 62) // 128 % 2 == 1
+      # The font says that these are the right ones.
+      face.up = number(signed(what, wide + 68)) / units
+      face.down = -number(signed(what, wide + 70)) / units
+      face.gap = number(signed(what, wide + 72)) / units
+    if pair(what, wide) >= 2
+      face.low = number(signed(what, wide + 86)) / units
+
+fn table_at(what: text, name: text) -> int
+  for i in 0..pair(what, 4)
+    let at = 12 + i * 16
+    if at + 16 <= length(what) and slice(what, at, at + 4) == name
+      return pair(what, at + 8) * 65536 + pair(what, at + 10)
+  return 0
+
+fn pair(what: text, at: int) -> int
+  if at + 1 >= length(what)
+    return 0
+  return what[at] * 256 + what[at + 1]
+
+fn signed(what: text, at: int) -> int
+  let out = pair(what, at)
+  if out >= 32768
+    return out - 65536
+  return out

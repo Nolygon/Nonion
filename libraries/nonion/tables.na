@@ -1,0 +1,731 @@
+# Lays out tables: https://drafts.csswg.org/css-tables-3/
+
+# A cell and where it is in the grid.
+record Slot box=0 row=0 column=0 across=1 down=1
+
+# A column. `said` is the width that the page asks for in px and `part` the one in percent, or -1.
+# `real` is one where a cell begins, which is
+# the only kind that has room in front of it. `sides` is what cells in percent need on top of it in a table with a fixed layout.
+record Column narrow=0.0 wide=0.0 said=-1.0 part=-1.0 real=false sides=0.0
+
+record Grid
+  slots:[Slot]
+  columns:[Column]
+  rows:[int]
+  groups:[int]
+  captions:[int]
+  gap_x=0.0
+  gap_y=0.0
+  # The whole table with its lines and all the room between cells.
+  narrow=0.0
+  wide=0.0
+  caption=0.0
+
+fn is_named(value: Value) -> bool
+  return value.word > 0
+
+# The rows of a table and what is in them. A head comes first and a foot last, wherever the page has them.
+fn read_grid(l: Looks, g: Plan, box: int) -> Grid
+  let t = Grid()
+  let s = style_in(l, g, box)
+  if word_in(s, p_border_collapse) != w_collapse
+    t.gap_x = s.values[p_border_spacing_x].size
+    t.gap_y = s.values[p_border_spacing_y].size
+  let parts: [int] = []
+  let head = 0
+  let foot = 0
+  let child = g.boxes[box].first
+  while child > 0
+    let shape = g.boxes[child].shape
+    if shape == Shape.caption
+      push(t.captions, child)
+    else if shape == Shape.column
+      read_column(l, g, t, child)
+    else if shape == Shape.row
+      let display = word_in(style_in(l, g, child), p_display)
+      if display == w_table_header_group and head == 0
+        head = child
+      else if display == w_table_footer_group and foot == 0
+        foot = child
+      else
+        push(parts, child)
+    child = g.boxes[child].next
+  if head > 0
+    insert(parts, 0, head)
+  if foot > 0
+    push(parts, foot)
+  # How far down cells of rows before reach in each column.
+  let taken: [int] = []
+  for part in parts
+    if not is_group(l, g, part)
+      read_row(g, t, part, taken, 0)
+      continue
+    push(t.groups, part)
+    let first = length(t.rows)
+    let count = 0
+    let row = g.boxes[part].first
+    while row > 0
+      count += 1
+      row = g.boxes[row].next
+    clear(taken)
+    row = g.boxes[part].first
+    while row > 0
+      read_row(g, t, row, taken, first + count)
+      row = g.boxes[row].next
+    clear(taken)
+  if length(t.slots) == 0
+    t.gap_x = 0.0
+    t.gap_y = 0.0
+  if word_in(s, p_table_layout) == w_fixed and not is_named(s.values[p_width])
+    for c in t.columns
+      c.real = true
+  for slot in t.slots
+    slot.down = min(slot.down, length(t.rows) - slot.row)
+  return t
+
+# The room between the columns from one to another, which are inside of a cell.
+fn inner_gaps(t: Grid, from: int, to: int) -> number
+  let out = 0.0
+  for i in from + 1..to
+    if t.columns[i].real
+      out += t.gap_x
+  return out
+
+fn all_gaps(t: Grid) -> number
+  if length(t.columns) == 0
+    return 0.0
+  return inner_gaps(t, 0, length(t.columns)) + t.gap_x * pick(t.columns[0].real, 2.0, 1.0)
+
+fn read_column(l: Looks, g: Plan, t: Grid, box: int)
+  let child = g.boxes[box].first
+  if child > 0
+    while child > 0
+      if g.boxes[child].shape == Shape.column
+        read_column(l, g, t, child)
+      child = g.boxes[child].next
+    return
+  let s = style_in(l, g, box)
+  for i in 0..g.boxes[box].count
+    let c = Column(real=true)
+    say_width(l, c, s, 0.0)
+    push(t.columns, c)
+
+# Notes the width that a column or a cell asks for.
+fn say_width(l: Looks, c: Column, s: Style, edges: number)
+  let value = s.values[p_width]
+  if value.word > 0 or value.word <= first_bend
+    return
+  if value.part > 0.0
+    c.part = max(c.part, value.part)
+  else if value.part == 0.0 and value.size > 0.0
+    c.said = max(c.said, said_size(l, s, p_width, 0.0, edges))
+
+fn read_row(g: Plan, t: Grid, row: int, taken: [int], end: int)
+  let at = length(t.rows)
+  push(t.rows, row)
+  let column = 0
+  let cell = g.boxes[row].first
+  while cell > 0
+    if g.boxes[cell].shape == Shape.cell
+      while column < length(taken) and taken[column] > at
+        column += 1
+      let down = g.boxes[cell].rows
+      if down == 0
+        down = max(end - at, 1)
+      if end > 0
+        down = min(down, end - at)
+      let across = max(g.boxes[cell].count, 1)
+      push(t.slots, Slot(box=cell, row=at, column=column, across=across, down=down))
+      while length(taken) < column + across
+        push(taken, 0)
+      while length(t.columns) < column + across
+        push(t.columns, Column())
+      t.columns[column].real = true
+      for i in column..column + across
+        taken[i] = max(taken[i], at + down)
+      column += across
+    cell = g.boxes[cell].next
+
+fn read_table(d: Document, l: Looks, g: Plan, box: int, base: number) -> Grid
+  let t = read_grid(l, g, box)
+  let s = style_in(l, g, box)
+  let fixed = word_in(s, p_table_layout) == w_fixed and not is_named(s.values[p_width])
+  let widest = 1
+  for slot in t.slots
+    widest = max(widest, slot.across)
+    if slot.across == 1 and (not fixed or slot.row == 0)
+      let cs = style_in(l, g, slot.box)
+      let edges = sum_edges_across(l, cs, 0.0)
+      let c = t.columns[slot.column]
+      if not fixed
+        let one = cell_widths(d, l, g, slot.box)
+        c.narrow = max(c.narrow, one.up)
+        c.wide = max(c.wide, one.down)
+      say_width(l, c, cs, edges)
+      if fixed and word_in(cs, p_box_sizing) != w_border_box
+        c.sides = edges
+  if not fixed
+    for c in t.columns
+      c.said = pick(c.said >= 0.0, max(c.said, c.narrow), c.said)
+      if c.said >= 0.0
+        c.wide = c.said
+  # Cells over several columns, those over few first.
+  let across = 2
+  while across <= widest
+    let rest = widest + 1
+    for slot in t.slots
+      if slot.across > across
+        rest = min(rest, slot.across)
+      if slot.across == across
+        spread_cell(d, l, g, t, slot, fixed)
+    across = rest
+  let gaps = all_gaps(t)
+  let edges = sum_edges_across(l, s, base)
+  let narrow = gaps + edges
+  let wide = 0.0
+  let parts = 0.0
+  let other = 0.0
+  let largest = 0.0
+  for c in t.columns
+    narrow += c.narrow
+    wide += c.wide
+    if c.part > 0.0
+      let part = min(c.part, 100.0 - parts)
+      c.part = part
+      parts += part
+      if part > 0.0
+        largest = max(largest, c.wide * 100.0 / part)
+    else
+      other += c.wide
+  if parts > 0.0
+    # As wide as it takes for the parts in percent to have room for all in them.
+    if parts < 100.0
+      largest = max(largest, other * 100.0 / (100.0 - parts))
+    else if other > 0.0
+      largest = 100000.0
+    wide = max(wide, largest)
+  for one in t.captions
+    t.caption = max(t.caption, outer_widths(d, l, g, one).up)
+  let said = said_size(l, s, p_width, -1.0, edges)
+  t.narrow = max(narrow, t.caption)
+  t.wide = max(wide + gaps + edges, t.narrow)
+  if said >= 0.0
+    t.narrow = max(t.narrow, said)
+    t.wide = t.narrow
+  let least = said_size(l, s, p_min_width, -1.0, edges)
+  t.narrow = max(t.narrow, least)
+  t.wide = max(t.wide, least)
+  return t
+
+fn cell_widths(d: Document, l: Looks, g: Plan, box: int) -> Gap
+  let s = style_in(l, g, box)
+  measure_box(d, l, g, box)
+  let edges = sum_edges_across(l, s, 0.0)
+  let narrow = g.boxes[box].narrow
+  let least = said_size(l, s, p_min_width, -1.0, edges)
+  narrow = max(narrow, least)
+  let wide = max(g.boxes[box].wide, narrow)
+  let most = said_size(l, s, p_max_width, -1.0, edges)
+  if most >= 0.0
+    wide = max(min(wide, most), narrow)
+  # An old attribute keeps the words in one line only as long as no width is said.
+  return Gap(up=narrow, down=wide)
+
+fn spread_cell(d: Document, l: Looks, g: Plan, t: Grid, slot: Slot, fixed: bool)
+  let s = style_in(l, g, slot.box)
+  let edges = sum_edges_across(l, s, 0.0)
+  let own = Column()
+  say_width(l, own, s, edges)
+  let end = slot.column + slot.across
+  let gaps = inner_gaps(t, slot.column, end)
+  if fixed
+    if slot.row == 0 and own.said > 0.0
+      for i in slot.column..end
+        t.columns[i].said = max((own.said - gaps) / number(slot.across), 0.0)
+    return
+  let one = cell_widths(d, l, g, slot.box)
+  let narrow = one.up - gaps
+  let wide = one.down - gaps
+  if own.said >= 0.0
+    wide = max(own.said - gaps, narrow)
+  if own.part > 0.0
+    # What is left of the percent goes to the columns that have none.
+    let left = own.part
+    let free = 0
+    let free_wide = 0.0
+    for i in slot.column..end
+      if t.columns[i].part > 0.0
+        left -= t.columns[i].part
+      else
+        free += 1
+        free_wide += t.columns[i].wide
+    if left > 0.0
+      for i in slot.column..end
+        if t.columns[i].part <= 0.0
+          if free_wide > 0.0
+            t.columns[i].part = left * t.columns[i].wide / free_wide
+          else
+            t.columns[i].part = left / number(free)
+  let sum_narrow = 0.0
+  let sum_wide = 0.0
+  for i in slot.column..end
+    sum_narrow += t.columns[i].narrow
+    sum_wide += t.columns[i].wide
+  if narrow > sum_narrow
+    let sizes = share_width(t.columns, slot.column, end, narrow, narrow)
+    for i in slot.column..end
+      t.columns[i].narrow = max(t.columns[i].narrow, sizes[i - slot.column])
+      t.columns[i].wide = max(t.columns[i].wide, t.columns[i].narrow)
+  if wide > sum_wide
+    let sizes = share_width(t.columns, slot.column, end, wide, wide)
+    for i in slot.column..end
+      t.columns[i].wide = max(t.columns[i].wide, sizes[i - slot.column])
+
+# Divides a width among columns. Every step gives them rest of what they ask for, and the width usually lies between two steps.
+fn share_width(columns: [Column], from: int, to: int, wide: number, base: number) -> [number]
+  let steps: [number] = [0.0, 0.0, 0.0, 0.0]
+  for i in from..to
+    for step in 0..4
+      steps[step] += step_size(columns[i], step, base)
+  let out: [number] = []
+  if wide <= steps[0]
+    for i in from..to
+      push(out, columns[i].narrow)
+    return out
+  for step in 1..4
+    if wide <= steps[step]
+      let part = (wide - steps[step - 1]) / max(steps[step] - steps[step - 1], 0.0001)
+      for i in from..to
+        let before = step_size(columns[i], step - 1, base)
+        push(out, before + (step_size(columns[i], step, base) - before) * part)
+      return out
+  # More than anyone asks for goes to the columns without a width, then to those with one, then to those in percent.
+  let rest = wide - steps[3]
+  let free = 0.0
+  let free_count = 0
+  let said = 0.0
+  let parts = 0.0
+  for i in from..to
+    if not columns[i].real and i > from
+      # Nothing begins in it, so it needs nothing.
+      continue
+    if columns[i].part > 0.0
+      parts += columns[i].part
+    else if columns[i].said >= 0.0
+      said += columns[i].wide
+    else
+      free += columns[i].wide
+      free_count += 1
+  for i in from..to
+    let c = columns[i]
+    let size = step_size(c, 3, base)
+    let is_free = c.part <= 0.0 and c.said < 0.0
+    if not c.real and i > from
+      push(out, size)
+      continue
+    if free > 0.0
+      if is_free
+        size += rest * c.wide / free
+    else if free_count > 0
+      if is_free
+        size += rest / number(free_count)
+    else if said > 0.0
+      if c.part <= 0.0
+        size += rest * c.wide / said
+    else if parts > 0.0
+      if c.part > 0.0
+        size += rest * c.part / parts
+    else
+      size += rest / number(to - from)
+    push(out, size)
+  return out
+
+fn step_size(c: Column, step: int, base: number) -> number
+  if step == 0
+    return c.narrow
+  if c.part > 0.0
+    return max(c.narrow, base * c.part / 100.0)
+  if step == 1 or step == 2 and c.said < 0.0
+    return c.narrow
+  return max(c.wide, c.narrow)
+
+# How wide a table is with its lines, in a place that has `room` for it.
+fn table_width(d: Document, l: Looks, g: Plan, box: int, base: number, room: number) -> number
+  let s = style_in(l, g, box)
+  let t = read_table(d, l, g, box, base)
+  return grid_width(l, s, t, base, room)
+
+fn grid_width(l: Looks, s: Style, t: Grid, base: number, room: number) -> number
+  let edges = sum_edges_across(l, s, base)
+  let out = said_size(l, s, p_width, base, edges)
+  if out < 0.0
+    out = min(room, t.wide)
+  return max(within(l, s, out, p_min_width, p_max_width, base, edges), t.narrow)
+
+fn lay_table(d: Document, l: Looks, g: Plan, box: int, base: number, high: number, left: number, top: number, wide: number)
+  let s = style_in(l, g, box)
+  let t = read_table(d, l, g, box, base)
+  let w = wide
+  let x = left
+  if w < 0.0
+    w = grid_width(l, s, t, base, base - margin_of(l, s, 1, base) - margin_of(l, s, 3, base))
+    x = block_left(l, g, box, s, left, base, w)
+  g.boxes[box].left = x
+  g.boxes[box].top = top
+  g.boxes[box].w = w
+  let y = top
+  for one in t.captions
+    if word_in(style_in(l, g, one), p_caption_side) != w_bottom
+      y = lay_caption(d, l, g, one, x, y, w)
+  g.boxes[box].over = y - top
+  let grid_top = y
+  y += edge_top(l, s, base)
+  let edges = sum_edges_across(l, s, base)
+  let count = length(t.columns)
+  let inner = max(w - edges, 0.0)
+  let room = max(inner - all_gaps(t), 0.0)
+  let sizes: [number] = []
+  if word_in(s, p_table_layout) == w_fixed and not is_named(s.values[p_width])
+    sizes = fixed_widths(t.columns, room)
+  else
+    sizes = share_width(t.columns, 0, count, room, room)
+  # Where each column begins and ends.
+  let starts: [number] = []
+  let ends: [number] = []
+  let at = x + edge_left(l, s, base)
+  for i, size in sizes
+    if t.columns[i].real
+      at += t.gap_x
+    push(starts, at)
+    at += size
+    push(ends, at)
+  # The rows, first with the cells that are only in one.
+  let rows = length(t.rows)
+  let highs = filled(rows, 0.0)
+  let bases = filled(rows, 0.0)
+  let said_rows: [bool] = []
+  for i in 0..rows
+    let rs = style_in(l, g, t.rows[i])
+    let asks = rs.values[p_height]
+    push(said_rows, asks.word <= 0 and (asks.size > 0.0 or asks.part > 0.0 or asks.word <= first_bend))
+    if asks.word <= 0 and asks.part == 0.0
+      highs[i] = max(length_of(l, asks, 0.0), 0.0)
+  for slot in t.slots
+    let size = ends[slot.column + slot.across - 1] - starts[slot.column]
+    lay_block(d, l, g, slot.box, size, -1.0, starts[slot.column], 0.0, Floats(), size)
+    if is_low(l, g, slot.box)
+      bases[slot.row] = max(bases[slot.row], cell_base(l, g, slot.box))
+  for slot in t.slots
+    let need = g.boxes[slot.box].h
+    if is_low(l, g, slot.box)
+      need += bases[slot.row] - cell_base(l, g, slot.box)
+    if slot.down == 1
+      highs[slot.row] = max(highs[slot.row], need)
+    let asks = style_in(l, g, slot.box).values[p_height]
+    if asks.word <= 0 and asks.size > 0.0
+      said_rows[slot.row] = true
+  # Then those that reach over several, which can make rows higher.
+  let rest = rows + 1
+  let down = 2
+  while down <= rows
+    rest = rows + 1
+    for slot in t.slots
+      if slot.down > down
+        rest = min(rest, slot.down)
+      if slot.down == down
+        let need = g.boxes[slot.box].h
+        if is_low(l, g, slot.box)
+          need += bases[slot.row] - cell_base(l, g, slot.box)
+        let has = t.gap_y * number(down - 1)
+        for i in slot.row..slot.row + down
+          has += highs[i]
+        if need > has
+          grow_rows(highs, said_rows, slot.row, slot.row + down, need - has, false)
+    down = rest
+  # A table that has to be higher gives the rest to its rows.
+  let edges_down = sum_edges_down(l, s, base)
+  let said = said_size(l, s, p_height, high, edges_down)
+  let asked = within(l, s, max(said, 0.0), p_min_height, p_max_height, high, edges_down)
+  let full = edges_down
+  if rows > 0
+    full += t.gap_y * number(rows + 1)
+  for one in highs
+    full += one
+  if asked > full + 0.01 and rows > 0
+    grow_rows(highs, said_rows, 0, rows, asked - full, true)
+    full = asked
+  full = max(full, asked)
+  g.boxes[box].h = full + grid_top - top
+  # Now everything can go where it belongs.
+  let tops: [number] = []
+  at = y + t.gap_y
+  for size in highs
+    push(tops, at)
+    at += size + t.gap_y
+  push(tops, at)
+  let row_left = x + edge_left(l, s, base) + t.gap_x
+  let row_wide = 0.0
+  if count > 0
+    row_wide = max(ends[count - 1] - row_left, 0.0)
+  for i, row in t.rows
+    g.boxes[row].left = row_left
+    g.boxes[row].top = tops[i]
+    g.boxes[row].w = row_wide
+    g.boxes[row].h = highs[i]
+  for slot in t.slots
+    let cell = slot.box
+    let own = g.boxes[cell].h
+    let size = tops[slot.row + slot.down] - tops[slot.row] - t.gap_y
+    let align = word_in(style_in(l, g, cell), p_vertical_align)
+    let lower = 0.0
+    if align == w_middle
+      lower = (size - own) / 2.0
+    else if align == w_bottom
+      lower = size - own
+    else if align != w_top
+      lower = bases[slot.row] - cell_base(l, g, cell)
+    let cell_top = g.boxes[cell].top
+    move_box(g, cell, 0.0, tops[slot.row] + max(lower, 0.0) - cell_top)
+    g.boxes[cell].top = tops[slot.row]
+    g.boxes[cell].h = size
+    if slot.row == 0 and g.boxes[box].first_base <= no_base or slot.row == 0 and slot.column == 0
+      g.boxes[box].first_base = tops[0] + bases[0]
+  for group in t.groups
+    let first = g.boxes[group].first
+    g.boxes[group].left = row_left
+    g.boxes[group].w = row_wide
+    if first > 0
+      g.boxes[group].top = g.boxes[first].top
+      let last = g.boxes[group].last
+      g.boxes[group].h = g.boxes[last].top + g.boxes[last].h - g.boxes[first].top
+    else
+      g.boxes[group].top = y + t.gap_y
+      g.boxes[group].h = 0.0
+  if count > 0
+    place_columns(g, box, starts, ends, y + t.gap_y, max(at - t.gap_y * 2.0 - y, 0.0), 0)
+  # The letters of the first row are what a table stands on in a line.
+  g.boxes[box].base = no_base
+  g.boxes[box].first_base = no_base
+  if rows > 0
+    let stands = tops[0] + bases[0]
+    if bases[0] == 0.0
+      stands = tops[0] + highs[0]
+    g.boxes[box].base = stands
+    g.boxes[box].first_base = stands
+  y = grid_top + full
+  g.boxes[box].under = 0.0
+  for one in t.captions
+    if word_in(style_in(l, g, one), p_caption_side) == w_bottom
+      y = lay_caption(d, l, g, one, x, y, w)
+  g.boxes[box].under = y - grid_top - full
+  g.boxes[box].h = y - top
+
+fn lay_caption(d: Document, l: Looks, g: Plan, box: int, left: number, top: number, wide: number) -> number
+  let s = style_in(l, g, box)
+  let start = top + margin_of(l, s, 0, wide)
+  lay_block(d, l, g, box, wide, -1.0, left, start, Floats(), -1.0)
+  return start + g.boxes[box].h + margin_of(l, s, 2, wide)
+
+# Whether the letters of a cell stand on the same line as those of its neighbours.
+fn is_low(l: Looks, g: Plan, box: int) -> bool
+  let align = word_in(style_in(l, g, box), p_vertical_align)
+  return align != w_top and align != w_middle and align != w_bottom
+
+fn cell_base(l: Looks, g: Plan, box: int) -> number
+  let base = g.boxes[box].first_base
+  if base <= no_base
+    # Without any lines it's the end of its content.
+    let s = style_in(l, g, box)
+    return g.boxes[box].h - edge_bottom(l, s, g.boxes[box].w)
+  return base - g.boxes[box].top
+
+# Rows without a height of their own grow first, and the higher ones more. Empty ones only grow when all are empty.
+fn grow_rows(highs: [number], said: [bool], from: int, to: int, rest: number, whole: bool)
+  let free = 0.0
+  let all = 0.0
+  for i in from..to
+    all += highs[i]
+    if not said[i]
+      free += highs[i]
+  for i in from..to
+    if free > 0.0
+      if not said[i]
+        highs[i] += rest * highs[i] / free
+    else if all > 0.0
+      highs[i] += rest * highs[i] / all
+    else if whole
+      highs[i] += rest / number(to - from)
+    else if i == to - 1
+      # Under a cell that reaches over them, the last one takes it all.
+      highs[i] += rest
+
+fn fixed_widths(columns: [Column], room: number) -> [number]
+  let out: [number] = []
+  let sum = 0.0
+  let free = 0
+  for c in columns
+    let size = -1.0
+    if c.part > 0.0
+      size = room * c.part / 100.0 + c.sides
+    else if c.said >= 0.0
+      size = c.said
+    push(out, size)
+    if size < 0.0
+      free += 1
+    else
+      sum += size
+  for i in 0..length(out)
+    if out[i] < 0.0
+      out[i] = max(room - sum, 0.0) / number(free)
+    else if free == 0 and sum > 0.0 and room > sum
+      out[i] = out[i] * room / sum
+  return out
+
+fn place_columns(g: Plan, box: int, starts: [number], ends: [number], top: number, high: number, from: int) -> int
+  let at = from
+  let child = g.boxes[box].first
+  while child > 0
+    if g.boxes[child].shape == Shape.column
+      let start = min(at, length(starts) - 1)
+      if g.boxes[child].first > 0
+        at = place_columns(g, child, starts, ends, top, high, at)
+      else
+        at += g.boxes[child].count
+      at = min(at, length(starts))
+      g.boxes[child].left = starts[start]
+      g.boxes[child].top = top
+      g.boxes[child].w = max(ends[max(at, 1) - 1] - starts[start], 0.0)
+      g.boxes[child].h = high
+    child = g.boxes[child].next
+  return at
+
+# Lines that cells share. The strongest one of all that meet at an edge is drawn, and each side gets half of it.
+
+record Edge size=0.0 style=0 color=0 strength=-1
+
+fn edge_of(s: Style, side: int) -> Edge
+  let style = s.values[p_border_top_style + side].word
+  let e = Edge(size=line_wide(s, side), style=style, color=color_in(s, p_border_top_color + side))
+  if style == w_hidden
+    e.strength = 100000000
+  else if style != w_none
+    e.strength = int(e.size * 1000.0) * 10
+    for i, one in [w_inset, w_groove, w_outset, w_ridge, w_dotted, w_dashed, w_solid, w_double]
+      if one == style
+        e.strength += i + 1
+  return e
+
+fn stronger(a: Edge, b: Edge) -> Edge
+  if b.strength > a.strength
+    return copy(b)
+  return copy(a)
+
+fn join_edges(l: Looks, g: Plan, box: int)
+  let own = copy(style_in(l, g, box))
+  let t = read_grid(l, g, box)
+  let columns = length(t.columns)
+  let rows = length(t.rows)
+  if columns == 0 or rows == 0 or columns * rows > 4000000
+    return
+  # Which cell is where.
+  let who = filled(columns * rows, -1)
+  for i, slot in t.slots
+    for row in slot.row..slot.row + slot.down
+      for column in slot.column..slot.column + slot.across
+        who[row * columns + column] = i
+  let around = [Edge(), Edge(), Edge(), Edge()]
+  let found: [Edge] = []
+  for i, slot in t.slots
+    for side in 0..4
+      push(found, side_edge(l, g, t, who, own, i, slot, side))
+  for i, slot in t.slots
+    let edges: [Edge] = []
+    for side in 0..4
+      push(edges, copy(found[i * 4 + side]))
+      let outer = side == 0 and slot.row == 0 or side == 1 and slot.column + slot.across == columns or side == 2 and slot.row + slot.down == rows or side == 3 and slot.column == 0
+      if outer and edges[side].strength > around[side].strength and edges[side].style != w_hidden
+        around[side] = copy(edges[side])
+    g.boxes[slot.box].style = edged_style(l, g.boxes[slot.box].style, edges, false)
+  g.boxes[box].joined = true
+  g.boxes[box].style = edged_style(l, g.boxes[box].style, around, true)
+
+fn side_edge(l: Looks, g: Plan, t: Grid, who: [int], table: Style, index: int, slot: Slot, side: int) -> Edge
+  let columns = length(t.columns)
+  let rows = length(t.rows)
+  let out = edge_of(style_in(l, g, slot.box), side)
+  let other = 2
+  if side == 1
+    other = 3
+  else if side == 2
+    other = 0
+  else if side == 3
+    other = 1
+  # The cells on the other side of it. The one further left or further up wins when both are equal.
+  let from = slot.row
+  let to = slot.row + slot.down
+  if side == 0 or side == 2
+    from = slot.column
+    to = slot.column + slot.across
+  for i in from..to
+    let row = i
+    let column = slot.column - 1
+    if side == 1
+      column = slot.column + slot.across
+    else if side == 0
+      row = slot.row - 1
+      column = i
+    else if side == 2
+      row = slot.row + slot.down
+      column = i
+    if row >= 0 and row < rows and column >= 0 and column < columns
+      let one = who[row * columns + column]
+      if one >= 0
+        # The style that the page gave it, since its own can have halves already.
+        let edge = edge_of(style_in(l, g, t.slots[one].box), other)
+        if side == 0 or side == 3
+          out = stronger(edge, out)
+        else
+          out = stronger(out, edge)
+  let edge_row = slot.row
+  if side == 2
+    edge_row = slot.row + slot.down - 1
+  if side == 0 or side == 2 or slot.column == 0 and side == 3 or slot.column + slot.across == columns and side == 1
+    let row = t.rows[edge_row]
+    out = stronger(out, edge_of(style_in(l, g, row), side))
+    if side == 0 and edge_row > 0
+      out = stronger(out, edge_of(style_in(l, g, t.rows[edge_row - 1]), 2))
+    if side == 2 and edge_row + 1 < rows
+      out = stronger(out, edge_of(style_in(l, g, t.rows[edge_row + 1]), 0))
+    let group = g.boxes[row].parent
+    if is_group(l, g, group)
+      if side == 0 and g.boxes[group].first == row or side == 2 and g.boxes[group].last == row or side == 1 or side == 3
+        out = stronger(out, edge_of(style_in(l, g, group), side))
+    if side == 0 and edge_row > 0 and g.boxes[t.rows[edge_row - 1]].parent != group and is_group(l, g, g.boxes[t.rows[edge_row - 1]].parent)
+      out = stronger(out, edge_of(style_in(l, g, g.boxes[t.rows[edge_row - 1]].parent), 2))
+    if side == 2 and edge_row + 1 < rows and g.boxes[t.rows[edge_row + 1]].parent != group and is_group(l, g, g.boxes[t.rows[edge_row + 1]].parent)
+      out = stronger(out, edge_of(style_in(l, g, g.boxes[t.rows[edge_row + 1]].parent), 0))
+  if side == 0 and slot.row == 0 or side == 2 and slot.row + slot.down == rows or side == 3 and slot.column == 0 or side == 1 and slot.column + slot.across == columns
+    out = stronger(out, edge_of(table, side))
+  return out
+
+fn edged_style(l: Looks, style: int, edges: [Edge], table: bool) -> int
+  let key = f"{style} {table}"
+  for e in edges
+    key += f" {e.size} {e.style} {e.color}"
+  let known = get(l.edged, key, -1)
+  if known >= 0
+    return known
+  let s = copy(l.styles[style])
+  for side in 0..4
+    let e = edges[side]
+    s.values[p_border_top_width + side].size = e.size / 2.0
+    s.values[p_border_top_width + side].word = 0
+    s.values[p_border_top_style + side].word = e.style
+    if e.strength < 0
+      s.values[p_border_top_style + side].word = w_none
+    s.values[p_border_top_color + side].word = e.color
+    if table
+      s.values[p_padding_top + side] = Value()
+  push(l.styles, s)
+  l.edged[key] = length(l.styles) - 1
+  return length(l.styles) - 1

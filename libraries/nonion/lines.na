@@ -1,0 +1,724 @@
+# Fills lines with words, pictures and blocks: https://www.w3.org/TR/css-inline-3/
+
+# What a style means for lines, in px. `up` and `down` are how far its letters reach from the line they stand on, and `line_up` and
+# `line_down` the same with the room of `line-height`.
+record Ink
+  made=false
+  face:int32
+  size=0.0
+  up=0.0
+  down=0.0
+  line_up=0.0
+  line_down=0.0
+  space=0.0
+  between=0.0
+  word_space=0.0
+
+# The floats of a block and of what is in it, with the edge that lines have to keep away from.
+record Float left=false edge=0.0 top=0.0 bottom=0.0
+record Floats items:[Float] lowest=-1000000000.0
+
+fn ink_of(l: Looks, g: Plan, style: int) -> Ink
+  while length(g.inks) <= style
+    push(g.inks, Ink())
+  if g.inks[style].made
+    return g.inks[style]
+  let s = l.styles[style]
+  let face = face_of(l, g, style)
+  let i = Ink(made=true, face=face, size=min(s.values[p_font_size].size, 10000.0))
+  let f = g.faces[face]
+  # Whole dots, as in Chrome, so that lines don't end up between two of them.
+  i.up = round(f.up * i.size)
+  i.down = round(f.down * i.size)
+  let line = i.up + i.down + round(f.gap * i.size)
+  if word_in(s, p_line_height) != w_normal
+    line = even_size(line_size(s))
+    if s.values[p_line_height].word == plain_number
+      line = even_size(even_size(i.size) * s.values[p_line_height].size)
+    let more_up = floor(number(int((line - i.up - i.down) * 32.0)) / 64.0)
+    i.line_up = i.up + more_up
+    i.line_down = line - i.line_up
+  else
+    i.line_up = i.up + floor(round(f.gap * i.size) / 2.0)
+    i.line_down = line - i.line_up
+  i.between = length_of(l, s.values[p_letter_spacing], i.size)
+  i.word_space = length_of(l, s.values[p_word_spacing], i.size)
+  i.space = g.words[word_id(g, " ", face)].w * i.size + i.between + i.word_space
+  g.inks[style] = i
+  return g.inks[style]
+
+fn word_wide(g: Plan, ink: Ink, word: int) -> number
+  if word == 0
+    return 0.0
+  return g.words[word].w * ink.size + ink.between * number(g.words[word].letters) + ink.word_space * number(g.words[word].spaces)
+
+fn edge_left(l: Looks, s: Style, base: number) -> number
+  return line_wide(s, 3) + length_of(l, s.values[p_padding_left], base)
+
+fn edge_right(l: Looks, s: Style, base: number) -> number
+  return line_wide(s, 1) + length_of(l, s.values[p_padding_right], base)
+
+fn edge_top(l: Looks, s: Style, base: number) -> number
+  return line_wide(s, 0) + length_of(l, s.values[p_padding_top], base)
+
+fn edge_bottom(l: Looks, s: Style, base: number) -> number
+  return line_wide(s, 2) + length_of(l, s.values[p_padding_bottom], base)
+
+# A margin, where `auto` is nothing.
+fn margin_of(l: Looks, s: Style, side: int, base: number) -> number
+  return length_of(l, s.values[p_margin_top + side], base)
+
+# Floats.
+
+fn free_left(f: Floats, top: number, high: number, left: number) -> number
+  let out = left
+  if f.lowest <= top
+    return out
+  for item in f.items
+    if item.left and item.bottom > top and item.top < top + max(high, 0.01)
+      out = max(out, item.edge)
+  return out
+
+fn free_right(f: Floats, top: number, high: number, right: number) -> number
+  let out = right
+  if f.lowest <= top
+    return out
+  for item in f.items
+    if not item.left and item.bottom > top and item.top < top + max(high, 0.01)
+      out = min(out, item.edge)
+  return out
+
+# The next place further down where a float ends, or the same place when there is none.
+fn next_room(f: Floats, top: number) -> number
+  let out = top
+  if f.lowest <= top
+    return out
+  for item in f.items
+    if item.bottom > top and (out == top or item.bottom < out)
+      out = item.bottom
+  return out
+
+fn clear_to(f: Floats, clear: int) -> number
+  let out = no_base
+  if clear == w_none
+    return out
+  for item in f.items
+    let counts = clear == w_both or item.left == (clear == w_left or clear == w_inline_start)
+    if counts
+      out = max(out, item.bottom)
+  return out
+
+# Puts a box at the side, as high as it can go but not above `top`. It's laid out already.
+fn place_float(l: Looks, g: Plan, f: Floats, box: int, left: number, right: number, start: number, base: number)
+  let s = l.styles[g.boxes[box].style]
+  let clears = clear_to(f, word_in(s, p_clear))
+  let top = max(start, clears)
+  for item in f.items
+    # No float is higher than one that comes before it.
+    top = max(top, item.top)
+  let margin_top = margin_of(l, s, 0, base)
+  let margin_right = margin_of(l, s, 1, base)
+  let margin_bottom = margin_of(l, s, 2, base)
+  let margin_left = margin_of(l, s, 3, base)
+  let wide = g.boxes[box].w + margin_left + margin_right
+  let high = g.boxes[box].h + margin_top + margin_bottom
+  while true
+    let from = free_left(f, top, high, left)
+    let to = free_right(f, top, high, right)
+    # One that is wider than its block can still stand where no float is in the way.
+    if to - from >= wide - 0.01 or from <= left and to >= right
+      break
+    let next = next_room(f, top)
+    if next == top
+      break
+    top = next
+  let side = word_in(s, p_float)
+  let at_left = side == w_left or side == w_inline_start
+  let x = free_left(f, top, high, left)
+  if not at_left
+    x = free_right(f, top, high, right) - wide
+  move_box(g, box, x + margin_left - g.boxes[box].left, top + margin_top - g.boxes[box].top)
+  let item = Float(left=at_left, edge=x + wide, top=top, bottom=top + high)
+  if not at_left
+    item.edge = x
+  # One with no height of its own takes no room.
+  if high > 0.0
+    push(f.items, item)
+    f.lowest = max(f.lowest, item.bottom)
+
+# Lines.
+
+# One line while it's filled. The words and boxes from `from` to `to` in the bits are on it.
+record Line
+  from=0
+  to=0
+  wide=0.0
+  spaces=0
+  last=false
+  up=0.0
+  down=0.0
+
+# An inline box that is open at the current place. `shift` is how much lower than the line its letters stand.
+record Open
+  box=0
+  shift=0.0
+  span=0
+  group=0
+  # A box that hangs from the top or the bottom of the line, with all in it: 1 and 2.
+  hangs=0
+
+fn thing_wide(l: Looks, g: Plan, box: int, base: number) -> number
+  let s = l.styles[g.boxes[box].style]
+  return g.boxes[box].w + margin_of(l, s, 1, base) + margin_of(l, s, 3, base)
+
+# Fills the lines of a box.
+fn lay_lines(d: Document, l: Looks, g: Plan, box: int, left: number, right: number, f: Floats, flow: Flow)
+  let own = l.styles[g.boxes[box].style]
+  let ink = copy(ink_of(l, g, g.boxes[box].style))
+  let base = right - left
+  # A copy, because a word can become two here and a float is only placed once.
+  let bits: [Bit] = []
+  for i in g.boxes[box].from..g.boxes[box].to
+    push(bits, copy(g.bits[i]))
+  let top = flow_top(flow)
+  g.boxes[box].pieces = length(g.pieces)
+  g.boxes[box].spans = length(g.spans)
+  g.boxes[box].base = no_base
+  g.boxes[box].first_base = no_base
+  # Pictures and blocks in lines have a size of their own, which has to be known first.
+  for bit in bits
+    if bit.stuff == Stuff.thing
+      lay_alone(d, l, g, bit.box, base, base, left, top)
+  let indent = length_of(l, own.values[p_text_indent], base)
+  let open: [Open] = []
+  let at = 0
+  let count = 0
+  # Floats that didn't fit beside the words before them wait for the end of the line.
+  let waiting: [int] = []
+  while at < length(bits)
+    let line = Line(from=at, to=at)
+    let high = ink.line_up + ink.line_down
+    let from = free_left(f, top, high, left)
+    let to = free_right(f, top, high, right)
+    let room = to - from
+    if count == 0
+      room -= indent
+    let good = -1
+    let good_wide = 0.0
+    let before_good = -1
+    let before_wide = 0.0
+    let wide = 0.0
+    let hanging = 0.0
+    let something = false
+    let next = at
+    let finished = false
+    let block = 0
+    while next < length(bits)
+      let stuff = bits[next].stuff
+      let one = bits[next].box
+      if stuff == Stuff.word
+        let own_ink = copy(ink_of(l, g, g.boxes[one].style))
+        let size = word_wide(g, own_ink, bits[next].word)
+        let spaces = number(bits[next].spaces) * own_ink.space
+        if size > 0.0 and wide + size > room + 0.02
+          if good >= 0
+            next = good
+            wide = good_wide
+            finished = true
+            break
+          let lower = next_room(f, top)
+          if lower > top and max(to - from, 0.0) < right - left - 0.01 and wraps(word_in(l.styles[g.boxes[one].style], p_white_space))
+            # There is rest room further down.
+            next = -1
+            break
+          let cut = cut_word(l, g, bits, next, room - wide, not something)
+          if cut > 0
+            wide += word_wide(g, own_ink, bits[next].word)
+            next += 1
+            finished = true
+            break
+        if size > 0.0
+          something = true
+        wide += size + spaces
+        hanging = pick(size > 0.0, spaces, hanging + spaces)
+        if bits[next].breaks
+          if bits[next].word > 0
+            before_good = good
+            before_wide = good_wide
+          good = next + 1
+          good_wide = wide - hanging
+      else if stuff == Stuff.open
+        let s = l.styles[g.boxes[one].style]
+        let more_wide = edge_left(l, s, base) + margin_of(l, s, 3, base)
+        wide += more_wide
+        if more_wide != 0.0
+          something = true
+          hanging = 0.0
+      else if stuff == Stuff.close
+        let s = l.styles[g.boxes[one].style]
+        let more_wide = edge_right(l, s, base) + margin_of(l, s, 1, base)
+        wide += more_wide
+        if more_wide != 0.0
+          something = true
+        # What ends right behind the last word stays with it, and both go to the next line when they don't fit.
+        if more_wide > 0.0 and wide - hanging > room + 0.02
+          # Behind a space it only counts when nothing else comes on the line.
+          let back = good
+          let back_wide = good_wide
+          if good == next
+            back = -1
+            if next + 1 == length(bits) or bits[next + 1].stuff == Stuff.finish
+              back = before_good
+              back_wide = before_wide
+          if back >= 0
+            next = back
+            wide = back_wide
+            finished = true
+            break
+        if good == next
+          good = next + 1
+          good_wide = wide - hanging
+      else if stuff == Stuff.tab
+        let own_ink = copy(ink_of(l, g, g.boxes[one].style))
+        let stop = own_ink.space * 8.0
+        if stop > 0.0
+          let to_stop = stop - (wide - stop * floor(wide / stop))
+          if to_stop < own_ink.space / 2.0
+            to_stop += stop
+          wide += to_stop
+        something = true
+        hanging = 0.0
+      else if stuff == Stuff.thing
+        let size = thing_wide(l, g, one, base)
+        if wide + size > room + 0.02
+          if good >= 0
+            next = good
+            wide = good_wide
+            finished = true
+            break
+          let lower = next_room(f, top)
+          if lower > top and max(to - from, 0.0) < right - left - 0.01
+            next = -1
+            break
+        something = true
+        wide += size
+        hanging = 0.0
+        if bits[next].breaks
+          good = next + 1
+          good_wide = wide
+      else if stuff == Stuff.float
+        if bits[next].spaces == 0
+          lay_alone(d, l, g, one, base, base, left, top)
+          bits[next].spaces = 1
+        let size = thing_wide(l, g, one, base)
+        if wide - hanging + size <= room or not something
+          place_float(l, g, f, one, left, right, top, base)
+          bits[next].stuff = Stuff.gone
+          let new_from = free_left(f, top, high, left)
+          let new_to = free_right(f, top, high, right)
+          room += new_to - new_from - (to - from)
+          from = new_from
+          to = new_to
+        else
+          push(waiting, next)
+        if good == next
+          good = next + 1
+      else if stuff == Stuff.finish
+        next += 1
+        # What ends here ends on this line.
+        while next < length(bits) and bits[next].stuff == Stuff.close
+          let s = l.styles[g.boxes[bits[next].box].style]
+          wide += edge_right(l, s, base) + margin_of(l, s, 1, base)
+          next += 1
+        finished = true
+        line.last = true
+        wide -= hanging
+        break
+      else if stuff == Stuff.block
+        block = one
+        break
+      if stuff != Stuff.word and stuff != Stuff.thing and bits[next].breaks
+        good = next + 1
+        good_wide = wide - hanging
+      next += 1
+    if next < 0
+      top = next_room(f, top)
+      clear(waiting)
+      continue
+    if next >= length(bits) and not finished or block > 0 and not finished
+      line.last = true
+      wide -= hanging
+    line.to = next
+    if line.last and hanging > 0.0
+      # Spaces that are kept count at the end of the last line, as far as they fit.
+      let last = next - 1
+      while last > line.from and bits[last].stuff != Stuff.word
+        last -= 1
+      if keeps_spaces(word_in(l.styles[g.boxes[bits[last].box].style], p_white_space))
+        wide = max(min(wide + hanging, room), wide)
+    line.wide = wide
+    if counts_as_line(l, g, bits, line, base)
+      let shift = 0.0
+      if count == 0
+        shift = indent
+      top = finish_line(d, l, g, bits, box, line, open, from + shift, to, top, base, ink)
+      count += 1
+      flow.y = top
+      flow.up = 0.0
+      flow.down = 0.0
+      flow.begins = false
+    else
+      # Only boxes with nothing in them, which still open and close.
+      let first_span = length(g.spans)
+      let stands = g.boxes[box].base
+      let first_stands = g.boxes[box].first_base
+      finish_line(d, l, g, bits, box, line, open, from, to, top, base, ink)
+      g.boxes[box].base = stands
+      g.boxes[box].first_base = first_stands
+      for i in first_span..length(g.spans)
+        g.spans[i].top = top
+        g.spans[i].bottom = top
+    for i in waiting
+      if i < next
+        place_float(l, g, f, bits[i].box, left, right, top, base)
+        bits[i].stuff = Stuff.gone
+    clear(waiting)
+    if block > 0 and not finished
+      lay_child(d, l, g, box, block, left, base, -1.0, f, flow)
+      top = flow_top(flow)
+      count += 1
+      next += 1
+    at = max(next, at)
+    if next == line.from and block == 0
+      # Nothing fits here at all, which can't happen, but would never end.
+      at += 1
+  g.boxes[box].pieces_to = length(g.pieces)
+  g.boxes[box].spans_to = length(g.spans)
+
+fn keeps_spaces(space: int) -> bool
+  return space == w_pre_wrap or space == w_break_spaces or space == w_pre
+
+# Whether a line has something on it that makes it stand on the page.
+fn counts_as_line(l: Looks, g: Plan, bits: [Bit], line: Line, base: number) -> bool
+  for i in line.from..line.to
+    let stuff = bits[i].stuff
+    if stuff == Stuff.word and bits[i].word > 0 or stuff == Stuff.finish or stuff == Stuff.tab or stuff == Stuff.thing
+      return true
+    if stuff == Stuff.word and bits[i].spaces > 0
+      let space = word_in(style_in(l, g, bits[i].box), p_white_space)
+      if space == w_pre_wrap or space == w_break_spaces
+        return true
+    if stuff == Stuff.open or stuff == Stuff.close
+      let s = style_in(l, g, bits[i].box)
+      if edge_left(l, s, base) != 0.0 or edge_right(l, s, base) != 0.0 or margin_of(l, s, 1, base) != 0.0 or margin_of(l, s, 3, base) != 0.0
+        return true
+  return false
+
+# Cuts a word that is wider than a line, where its style allows that. The rest becomes the next word.
+fn cut_word(l: Looks, g: Plan, bits: [Bit], at: int, room: number, first: bool) -> int
+  let bit = copy(bits[at])
+  let style = g.boxes[bit.box].style
+  let s = l.styles[style]
+  let space = word_in(s, p_white_space)
+  if not wraps(space) or word_in(s, p_overflow_wrap) == w_normal and word_in(s, p_word_break) != w_break_all and word_in(s, p_word_break) != w_break_word
+    return 0
+  let ink = copy(ink_of(l, g, style))
+  let what = copy(g.words[bit.word].what)
+  let wide = 0.0
+  let end = 0
+  while end < length(what)
+    let next = end + letter_length(what, end)
+    let letter = get(g.shelves[ink.face].places, slice(what, end, next), 0)
+    wide += word_wide(g, ink, letter)
+    if wide > room and (end > 0 or not first)
+      break
+    end = next
+  if end == 0 or end >= length(what)
+    return 0
+  let one = part_word(g, ink, slice(what, 0, end))
+  let rest = part_word(g, ink, slice(what, end, length(what)))
+  bits[at].word = one
+  bits[at].spaces = 0
+  bits[at].breaks = true
+  bit.word = rest
+  insert(bits, at + 1, bit)
+  return end
+
+# A word whose width is the one of its letters.
+fn part_word(g: Plan, ink: Ink, what: text) -> int
+  let known = get(g.shelves[ink.face].places, what, 0)
+  if known > 0 and g.words[known].w >= 0.0
+    return known
+  let id = word_id(g, what, ink.face)
+  let wide = 0.0
+  let at = 0
+  while at < length(what)
+    let end = at + letter_length(what, at)
+    let letter = get(g.shelves[ink.face].places, slice(what, at, end), 0)
+    if letter > 0
+      wide += g.words[letter].w
+    at = end
+  g.words[id].w = wide
+  return id
+
+# Boxes that hang from the top or the bottom of a line, with what is in them. The first one is the line itself.
+# With 3 the box only knows where it stands when all in it is there. `outer` is the group around it, and `at` how much lower than that
+# one its parent stands.
+record Group hangs=0 up=0.0 down=0.0 shift=0.0 outer=0 at=0.0 box=0 parent=0
+
+# How much lower than `parent` something stands whose letters reach from `up` above its line to `down` below it.
+fn shift_of(l: Looks, s: Style, parent: Ink, own_line: number, up: number, down: number, low: number) -> number
+  let value = s.values[p_vertical_align]
+  if value.word == w_baseline
+    return 0.0
+  if value.word == w_sub
+    return parent.size / 5.0 + 1.0
+  if value.word == w_super
+    return -(parent.size / 3.0 + 1.0)
+  if value.word == w_text_top
+    return up - parent.up
+  if value.word == w_text_bottom
+    return parent.down - down
+  if value.word == w_middle
+    return (up - down) / 2.0 - low * parent.size / 2.0
+  return -length_of(l, value, own_line)
+
+# How much lower than the line itself everything in a group is.
+fn group_shift(groups: [Group], at: int) -> number
+  let out = groups[at].shift
+  let outer = at
+  while groups[outer].hangs == 3
+    outer = groups[outer].outer
+    out += groups[outer].shift
+  return out
+
+# The end of a box that stands in the middle, or at the top or the bottom of the letters around it.
+fn settle_group(l: Looks, g: Plan, groups: [Group], at: int)
+  let one = copy(groups[at])
+  let parent = copy(ink_of(l, g, one.parent))
+  let low = g.faces[parent.face].low
+  let shift = one.at + shift_of(l, l.styles[one.box], parent, 0.0, one.up, one.down, low)
+  groups[at].shift = shift
+  grow_group(groups, one.outer, one.up - shift, one.down + shift)
+
+fn hangs_of(s: Style) -> int
+  let word = word_in(s, p_vertical_align)
+  if word == w_top
+    return 1
+  if word == w_bottom
+    return 2
+  if word == w_middle or word == w_text_top or word == w_text_bottom
+    return 3
+  return 0
+
+fn grow_group(groups: [Group], at: int, up: number, down: number)
+  groups[at].up = max(groups[at].up, up)
+  groups[at].down = max(groups[at].down, down)
+
+# Puts everything on a line where it belongs, and gives where the line ends.
+fn finish_line(d: Document, l: Looks, g: Plan, bits: [Bit], box: int, line: Line, open: [Open], from: number, to: number, top: number, base: number, ink: Ink) -> number
+  let own = l.styles[g.boxes[box].style]
+  let groups = [Group(up=ink.line_up, down=ink.line_down)]
+  # First the heights. The boxes that are open since an earlier line count too.
+  let inks: [int] = [g.boxes[box].style]
+  let outer_group = 0
+  let outer_shift = 0.0
+  for one in open
+    let style = g.boxes[one.box].style
+    let i = copy(ink_of(l, g, style))
+    if one.hangs > 0
+      push(groups, Group(hangs=one.hangs, up=i.line_up, down=i.line_down, outer=outer_group, at=outer_shift, box=style, parent=inks[length(inks) - 1]))
+      one.group = length(groups) - 1
+    else
+      one.group = outer_group
+      grow_group(groups, one.group, i.line_up - one.shift, i.line_down + one.shift)
+    outer_group = one.group
+    outer_shift = one.shift
+    push(inks, style)
+  let shifts: [number] = []
+  let places: [int] = []
+  let shift = 0.0
+  let group = 0
+  if length(open) > 0
+    shift = open[length(open) - 1].shift
+    group = open[length(open) - 1].group
+  let stack: [Open] = []
+  for one in open
+    push(stack, copy(one))
+  for i in line.from..line.to
+    let stuff = bits[i].stuff
+    let one = bits[i].box
+    if stuff == Stuff.open or stuff == Stuff.thing
+      let style = g.boxes[one].style
+      let s = l.styles[style]
+      let parent = copy(ink_of(l, g, inks[length(inks) - 1]))
+      let low = g.faces[parent.face].low
+      let up = 0.0
+      let down = 0.0
+      let own_line = 0.0
+      if stuff == Stuff.open
+        let i2 = copy(ink_of(l, g, style))
+        up = i2.line_up
+        down = i2.line_down
+        own_line = up + down
+      else
+        up = thing_up(l, g, one, base)
+        down = g.boxes[one].h + margin_of(l, s, 0, base) + margin_of(l, s, 2, base) - up
+        let i2 = copy(ink_of(l, g, style))
+        own_line = i2.line_up + i2.line_down
+      let hangs = hangs_of(s)
+      if hangs == 3 and stuff == Stuff.thing
+        hangs = 0
+      let own_group = group
+      let own_shift = 0.0
+      if hangs > 0
+        push(groups, Group(hangs=hangs, up=up, down=down, outer=group, at=shift, box=style, parent=inks[length(inks) - 1]))
+        own_group = length(groups) - 1
+        # It hangs lower or higher when the box around it does.
+        if hangs < 3
+          own_shift = shift
+      else
+        own_shift = shift + shift_of(l, s, parent, own_line, up, down, low)
+        grow_group(groups, own_group, up - own_shift, down + own_shift)
+      push(shifts, own_shift)
+      push(places, own_group)
+      if stuff == Stuff.open
+        push(stack, Open(box=one, shift=own_shift, group=own_group, hangs=hangs))
+        push(inks, style)
+        shift = own_shift
+        group = own_group
+      continue
+    push(shifts, shift)
+    push(places, group)
+    if stuff == Stuff.close and length(stack) > 0
+      let closed = pop(stack)
+      if closed.hangs == 3
+        settle_group(l, g, groups, closed.group)
+      pop(inks)
+      shift = 0.0
+      group = 0
+      if length(stack) > 0
+        shift = stack[length(stack) - 1].shift
+        group = stack[length(stack) - 1].group
+  while length(stack) > 0
+    let closed = pop(stack)
+    if closed.hangs == 3
+      settle_group(l, g, groups, closed.group)
+  let up = groups[0].up
+  let down = groups[0].down
+  for one in groups
+    let high = one.up + one.down
+    if one.hangs == 1 and high > up + down
+      down = high - up
+    if one.hangs == 2 and high > up + down
+      up = high - down
+  for one in groups
+    if one.hangs == 1
+      one.shift = one.up - up
+    if one.hangs == 2
+      one.shift = down - one.down
+  let stands = top + up
+  # Then the places from left to right.
+  let left = from
+  let room = to - from - line.wide
+  let align = word_in(own, p_text_align)
+  let gap = 0.0
+  if align == w_justify and not line.last and room > 0.0
+    let last = line.to - 1
+    while last >= line.from and (bits[last].stuff != Stuff.word or bits[last].word == 0)
+      last -= 1
+    let count = 0
+    for i in line.from..last
+      if bits[i].stuff == Stuff.word
+        count += bits[i].spaces
+    if count > 0
+      gap = room / number(count)
+  else if room > 0.0
+    if align == w_center or align == w_webkit_center
+      left += room / 2.0
+    else if align == w_right or align == w_end or align == w_webkit_right
+      left += room
+  let x = left
+  # Spaces at the end of a line take no room.
+  let last_word = line.to - 1
+  while last_word >= line.from and (bits[last_word].stuff == Stuff.word and bits[last_word].word == 0 or bits[last_word].stuff == Stuff.finish or bits[last_word].stuff == Stuff.float or bits[last_word].stuff == Stuff.gone or bits[last_word].stuff == Stuff.apart or bits[last_word].stuff == Stuff.close or bits[last_word].stuff == Stuff.open)
+    last_word -= 1
+  for one in open
+    one.span = begin_span(l, g, one, x, stands + one.shift + group_shift(groups, one.group), base, false)
+  for i in line.from..line.to
+    let stuff = bits[i].stuff
+    let one = bits[i].box
+    let y = stands + shifts[i - line.from] + group_shift(groups, places[i - line.from])
+    if stuff == Stuff.word
+      let i2 = copy(ink_of(l, g, g.boxes[one].style))
+      let word = bits[i].word
+      if word > 0
+        let wide = word_wide(g, i2, word)
+        push(g.pieces, Placed(box=one, word=word, left=x, base=y, w=wide))
+        x += wide
+      if i >= last_word
+        let space = word_in(l.styles[g.boxes[one].style], p_white_space)
+        if keeps_spaces(space)
+          x += number(bits[i].spaces) * i2.space
+      else
+        x += number(bits[i].spaces) * (i2.space + gap)
+    else if stuff == Stuff.tab
+      let i2 = copy(ink_of(l, g, g.boxes[one].style))
+      let stop = i2.space * 8.0
+      if stop > 0.0
+        let done = x - left
+        let to_stop = stop - (done - stop * floor(done / stop))
+        if to_stop < i2.space / 2.0
+          to_stop += stop
+        x += to_stop
+    else if stuff == Stuff.open
+      let s = l.styles[g.boxes[one].style]
+      x += margin_of(l, s, 3, base)
+      let entry = Open(box=one, shift=shifts[i - line.from], group=places[i - line.from], hangs=hangs_of(s))
+      entry.span = begin_span(l, g, entry, x, y, base, true)
+      push(open, entry)
+      x += edge_left(l, s, base)
+    else if stuff == Stuff.close
+      let s = l.styles[g.boxes[one].style]
+      x += edge_right(l, s, base)
+      if length(open) > 0
+        let entry = pop(open)
+        g.spans[entry.span].right = x
+        g.spans[entry.span].last = true
+      x += margin_of(l, s, 1, base)
+    else if stuff == Stuff.thing
+      let s = l.styles[g.boxes[one].style]
+      let to_top = y - thing_up(l, g, one, base) + margin_of(l, s, 0, base)
+      move_box(g, one, x + margin_of(l, s, 3, base) - g.boxes[one].left, to_top - g.boxes[one].top)
+      x += thing_wide(l, g, one, base)
+    else if stuff == Stuff.apart
+      g.boxes[one].left = x
+      g.boxes[one].top = top
+      wait_for(l, g, one)
+    else if stuff == Stuff.finish
+      # The place of a `br` counts for scripts and tests.
+      let i2 = copy(ink_of(l, g, g.boxes[one].style))
+      if g.boxes[one].shape == Shape.inline
+        push(g.spans, Span(box=one, left=x, right=x, top=y - i2.up, bottom=y + i2.down, first=true, last=true))
+  for one in open
+    g.spans[one.span].right = x
+  if g.boxes[box].first_base == no_base
+    g.boxes[box].first_base = stands
+  g.boxes[box].base = stands
+  return top + up + down
+
+fn begin_span(l: Looks, g: Plan, one: Open, x: number, y: number, base: number, first: bool) -> int
+  let style = g.boxes[one.box].style
+  let i = copy(ink_of(l, g, style))
+  let s = l.styles[style]
+  push(g.spans, Span(box=one.box, left=x, right=x, top=y - i.up - edge_top(l, s, base), bottom=y + i.down + edge_bottom(l, s, base), first=first))
+  return length(g.spans) - 1
+
+# How far a picture or a block in a line reaches above the line that the letters stand on, with its margin.
+fn thing_up(l: Looks, g: Plan, box: int, base: number) -> number
+  let s = l.styles[g.boxes[box].style]
+  let above = margin_of(l, s, 0, base)
+  let shows = word_in(s, p_overflow_x) == w_visible or word_in(s, p_overflow_x) == w_clip
+  if g.boxes[box].shape != Shape.picture and g.boxes[box].base > no_base and (shows or g.boxes[box].shape == Shape.table)
+    return above + g.boxes[box].base - g.boxes[box].top
+  return above + g.boxes[box].h + margin_of(l, s, 2, base)

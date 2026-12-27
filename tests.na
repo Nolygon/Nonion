@@ -412,6 +412,51 @@ fn test_styles()
     expect(got[i] == row)
   expect(length(got) == length(wanted))
 
+# Every place in this file is the same in Chrome.
+fn test_places()
+  let page = nonion.parse(try read_file("tests/places.html"), false)
+  let looks = nonion.new_looks(1000.0, 800.0)
+  nonion.dress(page, looks)
+  let got = lines(nonion.outline_places(page, looks, planned(page, looks)))
+  let wanted = lines(try read_file("tests/places.txt"))
+  for i, row in wanted
+    if got[i] != row
+      print(f"wanted: {row}\ngot:    {got[i]}")
+    expect(got[i] == row)
+  expect(length(got) == length(wanted))
+
+# Where everything goes, with letters that are all as wide as high, as in the font Ahem that tests of browsers use.
+fn planned(page: nonion.Document, looks: nonion.Looks) -> nonion.Plan
+  let plan = nonion.make_plan(page, looks)
+  for face in plan.faces
+    face.up = 0.8
+    face.down = 0.2
+    face.low = 0.8
+  for word in plan.words
+    word.w = number(word.letters)
+  nonion.lay_out(page, looks, plan)
+  return plan
+
+# What is drawn, and in which order.
+fn test_drawing()
+  let page = nonion.parse("<!doctype html><body style='margin:0'><div style='background:red;width:50px;height:20px'></div><p style='position:absolute;z-index:-1;top:0;left:0;margin:0'>a</p><u>b</u><img src=c.png width=4 height=4>", false)
+  let looks = nonion.new_looks(1000.0, 800.0)
+  nonion.dress(page, looks)
+  let plan = planned(page, looks)
+  let kinds: [text] = []
+  for one in nonion.paint(page, looks, plan)
+    match one.kind
+      nonion.Draw.box
+        push(kinds, f"box {one.left} {one.top} {one.w} {one.h}")
+      nonion.Draw.word
+        push(kinds, plan.words[one.which].what)
+      nonion.Draw.picture
+        push(kinds, plan.pictures[one.which].address)
+      else
+        push(kinds, "other")
+  # The page, the word behind everything, the red box, the line under the other word, the word and the picture.
+  expect(kinds == ["box 0 0 1000 800", "a", "box 0 0 50 20", "box 0 34 16 1", "b", "c.png"])
+
 fn test_linked_sheets()
   let page = nonion.parse("<!doctype html><link rel=stylesheet href=a.css><p>x", false)
   let looks = nonion.new_looks(1000.0, 800.0)

@@ -4,7 +4,11 @@
 
 An open-source web engine, made for AI first and written in [Noira](https://github.com/Noiraverse/Noira).
 
-**Status:** the very beginning. Nonion reads HTML and CSS and works out how every element should look, but it can't show a page yet. Names can still change.
+**Status:** early. Nonion shows simple pages with text, tables and pictures in a window. It has no scripts, no internet and no flexible boxes or grids yet, so most websites don't look right. Names can still change.
+
+<p align="center"><img src="https://raw.githubusercontent.com/Noiraverse/Nonion/main/assets/article.png" alt="An article about onions in a Nonion window, with a picture at the side, lists, a table and a piece of code" width="560"></p>
+
+`view.na` shows a page like this one in a [Noice](https://github.com/Noiraverse/Noice) window. The page is in `tests/pages`.
 
 ## What it looks like
 
@@ -30,14 +34,19 @@ Copy the folder `libraries/nonion` into the folder `libraries` of your program.
 | `text_of(page, node)` | The text of a node of words or of a comment |
 | `attribute(page, node, name)`, `has_attribute(...)` | The value of an attribute, and whether it is there |
 | `outline(page)` | The whole tree as text, with a node on each line |
-
 | `new_looks(width, height)` | The styles for a window of this size, before anything is read |
 | `dress(page, looks)` | Reads the style sheets and works out the style of every element |
 | `value_text(looks, node, property)` | What a property is for an element, such as `rgb(255, 0, 0)` |
+| `make_plan(page, looks)` | Finds out which fonts, words and pictures the page needs |
+| `lay_out(page, looks, plan)` | Gives everything its place |
+| `places(page, looks, plan)` | Where every element is, in px |
+| `paint(page, looks, plan)` | A list of boxes, words and pictures to draw, from the back to the front |
 
 All nodes are in the list `page.nodes`. Each one has `kind`, `parent`, `first`, `last`, `previous` and `next`, and the last five are places in that list. Node 0 is the page itself, and 0 in one of these fields means that there is no such node.
 
 Nonion never opens a file or the internet itself. When a page wants a style sheet from somewhere else, its address is in `looks.missing` after `dress`. Get the sheet, put it into `looks.files` of new looks under that address, and call `dress` again. `main.na` shows how.
+
+It doesn't draw or read fonts either. After `make_plan`, the program says how large the letters of each font in `plan.faces` are, how wide each word in `plan.words` is and how large each picture in `plan.pictures` is. Then come `lay_out` and `paint`. `view.na` does all of it in about 300 lines, most of them to find the fonts of the system.
 
 ## Try it
 
@@ -48,6 +57,13 @@ noira build main.na --out nonion
 nonion page.html
 nonion --styles page.html
 nonion --time --styles page.html
+```
+
+The window needs Noice, and Noice needs Noira 0.3.157. Put the folder `libraries/noice` from [its repository](https://github.com/Noiraverse/Noice) next to `libraries/nonion`:
+
+```
+noira build view.na --out view
+view tests/pages/article.html
 ```
 
 ## How well it reads HTML
@@ -70,7 +86,20 @@ Of the 10 trees, six need a script to run, and four need a `select` that copies 
 
 The colors that are left out are `currentcolor`, which depends on the element.
 
-There is no public collection for whole pages that works without scripts, so we compared Nonion with Chrome 159. We took 54 pages with random style sheets and three long ones with Bootstrap, Bulma and the style sheet of GitHub's documents. Of 4.3 million values, 233 were different. Most of them are about the smallest size of letters, `svg` pictures, pictures that couldn't load and form elements. In a few places, Firefox agrees with Nonion.
+There is no public collection for whole pages that works without scripts, so we compared Nonion with Chrome 159. We took 54 pages with random style sheets and three long ones with Bootstrap, Bulma and the style sheet of GitHub's documents. Of 4.3 million values, 209 were different. Most of them are about the smallest size of letters, `svg` pictures, pictures that couldn't load and form elements. In a few places, Firefox agrees with Nonion.
+
+## How well it lays out pages
+
+We made random pages and asked Chrome 159 where every element is. An element counts as right when its place and its size are the same to about a tenth of a px. All letters come from the test font Ahem, where each one is as wide as it is high.
+
+| 50 random pages with | Elements | Right |
+|---|---|---|
+| Blocks, lists and lines of text | 1,637 | 92% |
+| Floats too | 956 | 89% |
+| Only tables | 1,932 | 98% |
+| Everything, also boxes with a place of their own | 2,908 | 67% |
+
+One wrong line moves everything below it, so a single mistake often makes half of a page count as wrong. The pages also mix things that nobody would write. In the picture of the article above, 1.5% of the dots are clearly different from Chrome, but the two look the same at a glance.
 
 ## Compared with the big engines
 
@@ -96,6 +125,17 @@ This is how long it takes to read the style sheet and work out all styles:
 
 The browsers know many more properties than Nonion, which costs them time too.
 
+And this is how long styles and layout take together when the page and its fonts are loaded already, as after a change of the window's size:
+
+| | Bootstrap | Bulma | GitHub |
+|---|---|---|---|
+| Nonion | 76 ms | 21 ms | 16 ms |
+| Chrome 159 | 166 ms | 30 ms | 44 ms |
+| Firefox 153 | 213 ms | 48 ms | 47 ms |
+| WebKitGTK 2.52 | 346 ms | 71 ms | 93 ms |
+
+This isn't the same work either. Bootstrap and Bulma use flexible boxes, which Nonion treats as plain blocks. Its time includes the list of what to draw, and theirs doesn't.
+
 To run the tests:
 
 ```
@@ -117,9 +157,12 @@ On Windows, put `-c core.autocrlf=false` behind the `git` words that clone, beca
 - Elements more than 512 deep go next to each other instead of into each other, as in Chrome and Safari
 - `:has()`, `color-mix()`, `@container`, `@scope` and `@property`
 - Properties for flexible boxes, grids, movement and pictures in the background. They are left out, as in a browser that doesn't know them
+- Text boxes, choices and other form elements are only plain boxes
+- Text that goes from right to left, `::first-letter`, `::first-line`, shadows and columns
+- Links that do something when you click them
 - `ex` and `ch` are always half of the size of the letters
 
-Next come the layout of blocks and text, and then a page in a [Noice](https://github.com/Noiraverse/Noice) window. The first goal is a simple article that looks right, without scripts or the internet.
+The first goal was a simple article that looks right, without scripts or the internet. Flexible boxes come next, because nearly every website uses them.
 
 ## Sponsor
 

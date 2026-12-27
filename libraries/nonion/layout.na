@@ -1,0 +1,863 @@
+# Gives every block its place and its size: https://www.w3.org/TR/CSS22/visudet.html and visuren.html
+
+# A box with a place of its own, which waits until the box that it belongs to is done.
+record Late box:int32 around:int32
+
+# Margins that touch count as one: the largest above 0 and the smallest below.
+record Gap up=0.0 down=0.0
+
+fn add_gap(gap: Gap, margin: number)
+  gap.up = max(gap.up, margin)
+  gap.down = min(gap.down, margin)
+
+fn join_gap(gap: Gap, other: Gap)
+  gap.up = max(gap.up, other.up)
+  gap.down = min(gap.down, other.down)
+
+fn gap_size(gap: Gap) -> number
+  return gap.up + gap.down
+
+fn is_auto(s: Style, property: int) -> bool
+  let word = s.values[property].word
+  return word > 0
+
+fn sum_edges_across(l: Looks, s: Style, base: number) -> number
+  return edge_left(l, s, base) + edge_right(l, s, base)
+
+fn sum_edges_down(l: Looks, s: Style, base: number) -> number
+  return edge_top(l, s, base) + edge_bottom(l, s, base)
+
+# A width or a height that the page says, with the lines and the room inside, or -1. `base` is below 0 when a percentage means nothing.
+fn said_size(l: Looks, s: Style, property: int, base: number, edges: number) -> number
+  let value = s.values[property]
+  if value.word > 0
+    return -1.0
+  if base < 0.0 and (value.part != 0.0 or value.word <= first_bend)
+    return -1.0
+  let size = max(length_of(l, value, base), 0.0)
+  if word_in(s, p_box_sizing) == w_border_box
+    return max(size, edges)
+  return size + edges
+
+fn within(l: Looks, s: Style, size: number, least: int, most: int, base: number, edges: number) -> number
+  let out = size
+  let high = said_size(l, s, most, base, edges)
+  if high >= 0.0
+    out = min(out, high)
+  let low = said_size(l, s, least, base, edges)
+  if low >= 0.0
+    out = max(out, low)
+  return max(out, edges)
+
+fn lay_page(d: Document, l: Looks, g: Plan)
+  g.pieces = []
+  g.spans = []
+  g.inks = []
+  g.waiting = []
+  g.width = l.width
+  g.height = 0.0
+  if g.root == 0
+    return
+  for i in 0..length(g.boxes)
+    g.boxes[i].narrow = -1.0
+    g.boxes[i].wide = -1.0
+    g.boxes[i].pieces = 0
+    g.boxes[i].pieces_to = 0
+    g.boxes[i].spans = 0
+    g.boxes[i].spans_to = 0
+  let root = g.root
+  let s = style_in(l, g, root)
+  let gap = Gap()
+  add_gap(gap, margin_of(l, s, 0, l.width))
+  let f = Floats()
+  g.boxes[root].h = 0.0
+  lay_block(d, l, g, root, l.width, l.height, 0.0, gap_size(gap), f, -1.0)
+  let bottom = g.boxes[root].top + g.boxes[root].h + max(margin_of(l, s, 2, l.width), 0.0)
+  lay_waiting(d, l, g, 0, 0.0, 0.0, l.width, l.height)
+  move_relative(d, l, g, root)
+  g.height = bottom
+  for box in g.boxes
+    if box.shape != Shape.words and box.shape != Shape.inline
+      g.width = max(g.width, box.left + box.w)
+      g.height = max(g.height, box.top + box.h)
+
+# Whether a box has nothing that keeps its upper and its lower margin apart.
+fn falls_through(d: Document, l: Looks, g: Plan, box: int) -> bool
+  if g.boxes[box].empty > 0
+    return g.boxes[box].empty == 2
+  let s = style_in(l, g, box)
+  let out = g.boxes[box].shape == Shape.block and not g.boxes[box].alone and edge_top(l, s, 100.0) == 0.0 and edge_bottom(l, s, 100.0) == 0.0
+  if out
+    let high = s.values[p_height]
+    let low = s.values[p_min_height]
+    out = (high.word > 0 or high.size == 0.0 and high.part == 0.0) and (low.word > 0 or low.size == 0.0 and low.part == 0.0) and g.boxes[box].mark == 0
+  if out and g.boxes[box].lines
+    for i in g.boxes[box].from..g.boxes[box].to
+      let stuff = g.bits[i].stuff
+      if stuff == Stuff.block
+        out = out and falls_through(d, l, g, g.bits[i].box)
+      else if stuff != Stuff.float and stuff != Stuff.apart
+        if counts_as_line(l, g, g.bits, Line(from=i, to=i + 1), 100.0)
+          out = false
+  else if out
+    let child = g.boxes[box].first
+    while child > 0 and out
+      if not is_out(g, child)
+        out = falls_through(d, l, g, child)
+      child = g.boxes[child].next
+  g.boxes[box].empty = 1
+  if out
+    g.boxes[box].empty = 2
+  return out
+
+# All margins that touch the upper edge of a box: its own, and those of the first boxes in it.
+fn upper_gap(d: Document, l: Looks, g: Plan, box: int, base: number, gap: Gap)
+  let s = style_in(l, g, box)
+  add_gap(gap, margin_of(l, s, 0, base))
+  if g.boxes[box].shape != Shape.block or g.boxes[box].alone or edge_top(l, s, base) != 0.0
+    return
+  let inner = block_width(l, g, box, s, base) - sum_edges_across(l, s, base)
+  if g.boxes[box].lines
+    # Only blocks that come before anything that makes a line.
+    if not g.boxes[box].divided
+      return
+    for i in g.boxes[box].from..g.boxes[box].to
+      let stuff = g.bits[i].stuff
+      if stuff == Stuff.block
+        let one = g.bits[i].box
+        upper_gap(d, l, g, one, inner, gap)
+        if not falls_through(d, l, g, one)
+          return
+        add_gap(gap, margin_of(l, style_in(l, g, one), 2, inner))
+      else if counts_as_line(l, g, g.bits, Line(from=i, to=i + 1), inner)
+        return
+    return
+  let beside = false
+  let child = g.boxes[box].first
+  while child > 0
+    if g.boxes[child].floats
+      beside = true
+    if not is_out(g, child)
+      if beside and word_in(style_in(l, g, child), p_clear) != w_none
+        # It goes under the floats, wherever its margin ends.
+        return
+      upper_gap(d, l, g, child, inner, gap)
+      if not falls_through(d, l, g, child)
+        return
+      add_gap(gap, margin_of(l, style_in(l, g, child), 2, inner))
+    child = g.boxes[child].next
+
+# The width of a block that takes all the room there is, unless the page says something else.
+fn block_width(l: Looks, g: Plan, box: int, s: Style, base: number) -> number
+  let edges = sum_edges_across(l, s, base)
+  let out = said_size(l, s, p_width, base, edges)
+  if out < 0.0
+    out = base - margin_of(l, s, 1, base) - margin_of(l, s, 3, base)
+  return within(l, s, out, p_min_width, p_max_width, base, edges)
+
+# Where the left edge of a block is, with `auto` margins and old ways to center.
+fn block_left(l: Looks, g: Plan, box: int, s: Style, left: number, base: number, wide: number) -> number
+  let before = margin_of(l, s, 3, base)
+  let room = base - wide - before - margin_of(l, s, 1, base)
+  let auto_left = is_auto(s, p_margin_left)
+  let auto_right = is_auto(s, p_margin_right)
+  if room <= 0.0
+    return left + before
+  if auto_left and auto_right
+    return left + room / 2.0
+  if auto_left
+    return left + before + room
+  let parent = g.boxes[box].parent
+  if parent > 0 and not auto_right
+    let align = word_in(style_in(l, g, parent), p_text_align)
+    if align == w_webkit_center
+      return left + before + room / 2.0
+    if align == w_webkit_right
+      return left + before + room
+  return left + before
+
+# Lays out a block whose upper edge is at `top`. The margins there are done already. `base` and `high` are the width and the height
+# that its percentages mean, and `high` is below 0 when there is none. With `wide` of 0 and more, that is its width.
+fn lay_block(d: Document, l: Looks, g: Plan, box: int, base: number, high: number, left: number, top: number, f: Floats, wide: number)
+  let s = style_in(l, g, box)
+  let shape = g.boxes[box].shape
+  g.boxes[box].up = 0.0
+  g.boxes[box].down = 0.0
+  g.boxes[box].pieces_to = g.boxes[box].pieces
+  g.boxes[box].spans_to = g.boxes[box].spans
+  if shape == Shape.table
+    lay_table(d, l, g, box, base, high, left, top, wide)
+    return
+  g.boxes[box].base = no_base
+  g.boxes[box].first_base = no_base
+  if shape == Shape.picture
+    let size = picture_size(d, l, g, box, base, high)
+    g.boxes[box].w = size.w
+    g.boxes[box].h = size.h
+    g.boxes[box].left = block_left(l, g, box, s, left, base, size.w)
+    g.boxes[box].top = top
+    return
+  let edges = sum_edges_down(l, s, base)
+  let w = wide
+  if w < 0.0
+    w = block_width(l, g, box, s, base)
+  let x = left
+  if wide < 0.0
+    x = block_left(l, g, box, s, left, base, w)
+  g.boxes[box].left = x
+  g.boxes[box].top = top
+  g.boxes[box].w = w
+  let said = said_size(l, s, p_height, high, edges)
+  let inner_left = x + edge_left(l, s, base)
+  let inner_w = max(w - sum_edges_across(l, s, base), 0.0)
+  let inner_top = top + edge_top(l, s, base)
+  let inner_high = -1.0
+  if said >= 0.0
+    inner_high = within(l, s, said, p_min_height, p_max_height, high, edges) - edges
+  # Margins of the first children are part of the ones above this box, unless something keeps them apart.
+  let flow = Flow(y=inner_top, begins=not g.boxes[box].alone and edge_top(l, s, base) == 0.0)
+  let bottom = 0.0
+  if g.boxes[box].alone
+    # Floats inside don't stick out.
+    let own = Floats()
+    lay_content(d, l, g, box, inner_left, inner_w, inner_high, own, flow)
+    bottom = max(flow_top(flow), own.lowest)
+  else
+    lay_content(d, l, g, box, inner_left, inner_w, inner_high, f, flow)
+    bottom = flow.y
+  let gap = Gap(up=flow.up, down=flow.down)
+  let ends = edge_bottom(l, s, base) == 0.0 and said < 0.0 and not g.boxes[box].alone
+  if not ends
+    if not g.boxes[box].alone
+      bottom = flow_top(flow)
+    gap = Gap()
+  let size = bottom - top + edge_bottom(l, s, base)
+  if said >= 0.0
+    size = said
+    if shape == Shape.cell
+      # A cell is never lower than what is in it.
+      size = max(bottom - top + edge_bottom(l, s, base), said)
+  let full = within(l, s, size, p_min_height, p_max_height, high, edges)
+  if ends and abs(full - size) > 0.01
+    gap = Gap()
+  g.boxes[box].h = full
+  g.boxes[box].up = gap.up
+  g.boxes[box].down = gap.down
+  place_mark(l, g, box, inner_left, inner_top, edge_bottom(l, s, base))
+
+fn lay_content(d: Document, l: Looks, g: Plan, box: int, left: number, wide: number, high: number, f: Floats, flow: Flow)
+  if g.boxes[box].lines
+    lay_lines(d, l, g, box, left, left + wide, f, flow)
+  else
+    lay_children(d, l, g, box, left, wide, high, f, flow)
+
+# Where the next block goes. `gap` is the margin that is still open above it. While `begins` holds, all margins are part of those above
+# the box itself, which are done already.
+record Flow y=0.0 up=0.0 down=0.0 begins=false
+
+fn flow_top(flow: Flow) -> number
+  return flow.y + flow.up + flow.down
+
+# Lays out the blocks in a box under each other.
+fn lay_children(d: Document, l: Looks, g: Plan, box: int, left: number, wide: number, high: number, f: Floats, flow: Flow)
+  let child = g.boxes[box].first
+  g.boxes[box].base = no_base
+  g.boxes[box].first_base = no_base
+  while child > 0
+    let here = child
+    child = g.boxes[child].next
+    if g.boxes[here].apart
+      g.boxes[here].left = left
+      g.boxes[here].top = flow_top(flow)
+      wait_for(l, g, here)
+    else if g.boxes[here].floats
+      lay_alone(d, l, g, here, wide, wide, left, flow_top(flow))
+      place_float(l, g, f, here, left, left + wide, flow_top(flow), wide)
+    else
+      lay_child(d, l, g, box, here, left, wide, high, f, flow)
+
+fn lay_child(d: Document, l: Looks, g: Plan, box: int, here: int, left: number, wide: number, high: number, f: Floats, flow: Flow)
+  let s = style_in(l, g, here)
+  let through = falls_through(d, l, g, here)
+  let gap = Gap(up=flow.up, down=flow.down)
+  let top = flow.y
+  if not flow.begins
+    upper_gap(d, l, g, here, wide, gap)
+    top = flow.y + gap_size(gap)
+  let clears = clear_to(f, word_in(s, p_clear))
+  if clears > top
+    top = clears
+    flow.y = clears
+    gap.up = 0.0
+    gap.down = 0.0
+    if through
+      flow.begins = false
+  if g.boxes[here].alone and f.lowest > top and g.boxes[here].shape != Shape.words
+    top = lay_beside(d, l, g, here, left, wide, high, top, f)
+  else
+    lay_block(d, l, g, here, wide, high, left, top, f, -1.0)
+  if g.boxes[here].base > no_base
+    g.boxes[box].base = g.boxes[here].base
+    if g.boxes[box].first_base == no_base
+      g.boxes[box].first_base = g.boxes[here].first_base
+  if through
+    if not flow.begins
+      add_gap(gap, margin_of(l, s, 2, wide))
+      flow.up = max(gap.up, g.boxes[here].up)
+      flow.down = min(gap.down, g.boxes[here].down)
+    return
+  flow.begins = false
+  flow.y = g.boxes[here].top + g.boxes[here].h
+  gap.up = g.boxes[here].up
+  gap.down = g.boxes[here].down
+  add_gap(gap, margin_of(l, s, 2, wide))
+  flow.up = gap.up
+  flow.down = gap.down
+
+# A block that keeps its lines to itself stands beside the floats, or under them when there is too little room.
+fn lay_beside(d: Document, l: Looks, g: Plan, box: int, left: number, wide: number, high: number, start: number, f: Floats) -> number
+  let s = style_in(l, g, box)
+  let top = start
+  let margins = margin_of(l, s, 1, wide) + margin_of(l, s, 3, wide)
+  let edges = sum_edges_across(l, s, wide)
+  let need = said_size(l, s, p_width, wide, edges)
+  if g.boxes[box].shape == Shape.picture
+    need = picture_size(d, l, g, box, wide, high).w
+  else if g.boxes[box].shape == Shape.table
+    need = table_width(d, l, g, box, wide, wide)
+  else if need < 0.0
+    # It gets as narrow as it has to.
+    need = edges
+  need = within(l, s, need, p_min_width, p_max_width, wide, edges) + margins
+  while true
+    let from = free_left(f, top, 1.0, left)
+    let to = free_right(f, top, 1.0, left + wide)
+    let next = next_room(f, top)
+    if to - from >= need - 0.01 or next == top
+      # Its margin can lie under the float.
+      let before = margin_of(l, s, 3, wide)
+      let x = max(left, from - before)
+      let room = max(min(left + wide, to + margin_of(l, s, 1, wide)) - x, 0.0)
+      if g.boxes[box].shape == Shape.block and is_auto(s, p_width)
+        let w = within(l, s, room - margins, p_min_width, p_max_width, wide, edges)
+        lay_block(d, l, g, box, wide, high, x + before, top, f, w)
+      else
+        lay_block(d, l, g, box, wide, high, left, top, f, -1.0)
+        if g.boxes[box].left < from
+          move_box(g, box, from - g.boxes[box].left, 0.0)
+      return top
+    top = next
+
+# Lays out a box that isn't as wide as the room for it, such as a float: only as wide as its content.
+fn lay_alone(d: Document, l: Looks, g: Plan, box: int, base: number, room: number, left: number, top: number)
+  let s = style_in(l, g, box)
+  let shape = g.boxes[box].shape
+  let f = Floats()
+  if shape == Shape.picture
+    lay_block(d, l, g, box, base, -1.0, left, top, f, -1.0)
+    g.boxes[box].left = left
+    return
+  let edges = sum_edges_across(l, s, base)
+  let wide = said_size(l, s, p_width, base, edges)
+  if shape == Shape.table
+    wide = table_width(d, l, g, box, base, room - margin_of(l, s, 1, base) - margin_of(l, s, 3, base))
+  else if wide < 0.0
+    let most = room - margin_of(l, s, 1, base) - margin_of(l, s, 3, base)
+    # The content doesn't know of room in percent.
+    let parts = edges - sum_edges_across(l, s, 0.0)
+    wide = min(max(narrow_of(d, l, g, box) + parts, most), wide_of(d, l, g, box) + parts)
+    if s.values[p_width].word == w_min_content
+      wide = narrow_of(d, l, g, box)
+    if s.values[p_width].word == w_max_content
+      wide = wide_of(d, l, g, box)
+  if shape != Shape.table
+    wide = within(l, s, wide, p_min_width, p_max_width, base, edges)
+  lay_block(d, l, g, box, base, -1.0, left, top, f, wide)
+
+# How wide the content of a box is at least and at most, with its own lines and room but without its margins.
+
+fn narrow_of(d: Document, l: Looks, g: Plan, box: int) -> number
+  measure_box(d, l, g, box)
+  return g.boxes[box].narrow
+
+fn wide_of(d: Document, l: Looks, g: Plan, box: int) -> number
+  measure_box(d, l, g, box)
+  return g.boxes[box].wide
+
+fn measure_box(d: Document, l: Looks, g: Plan, box: int)
+  if g.boxes[box].narrow >= 0.0
+    return
+  let s = style_in(l, g, box)
+  let narrow = 0.0
+  let wide = 0.0
+  let shape = g.boxes[box].shape
+  if shape == Shape.picture
+    let size = picture_size(d, l, g, box, -1.0, -1.0)
+    g.boxes[box].narrow = size.w
+    g.boxes[box].wide = size.w
+    # One that is told in percent can get as small as it has to.
+    if s.values[p_width].part != 0.0 or s.values[p_max_width].part != 0.0
+      g.boxes[box].narrow = 0.0
+    return
+  if shape == Shape.table
+    let t = read_table(d, l, g, box, 0.0)
+    g.boxes[box].narrow = t.narrow
+    g.boxes[box].wide = t.wide
+    return
+  if g.boxes[box].lines
+    measure_lines(d, l, g, box)
+    narrow = g.boxes[box].narrow
+    wide = g.boxes[box].wide
+  else
+    let beside = 0.0
+    let child = g.boxes[box].first
+    while child > 0
+      if not g.boxes[child].apart
+        let one = outer_widths(d, l, g, child)
+        narrow = max(narrow, one.up)
+        if g.boxes[child].floats
+          beside += one.down
+          wide = max(wide, beside)
+        else
+          beside = 0.0
+          wide = max(wide, one.down)
+      child = g.boxes[child].next
+  let edges = sum_edges_across(l, s, 0.0)
+  narrow += edges
+  wide += edges
+  g.boxes[box].narrow = narrow
+  g.boxes[box].wide = max(narrow, wide)
+
+# What a box asks of the one around it: its narrowest width in `up` and its widest in `down`, with margins.
+fn outer_widths(d: Document, l: Looks, g: Plan, box: int) -> Gap
+  let s = style_in(l, g, box)
+  measure_box(d, l, g, box)
+  let edges = sum_edges_across(l, s, 0.0)
+  let narrow = g.boxes[box].narrow
+  let wide = g.boxes[box].wide
+  if g.boxes[box].shape != Shape.picture
+    let said = said_size(l, s, p_width, -1.0, edges)
+    if said >= 0.0 and g.boxes[box].shape != Shape.cell
+      narrow = said
+      wide = said
+    narrow = within(l, s, narrow, p_min_width, p_max_width, -1.0, edges)
+    wide = within(l, s, wide, p_min_width, p_max_width, -1.0, edges)
+  let margins = s.values[p_margin_left].size + s.values[p_margin_right].size
+  return Gap(up=max(narrow + margins, 0.0), down=max(wide + margins, 0.0))
+
+fn measure_lines(d: Document, l: Looks, g: Plan, box: int)
+  let narrow = 0.0
+  let wide = 0.0
+  # The part of a line that can't be divided, and the whole line.
+  let part = 0.0
+  let line = length_of(l, style_in(l, g, box).values[p_text_indent], 0.0)
+  part = line
+  let hanging = 0.0
+  let part_hanging = 0.0
+  let sides = 0.0
+  for i in g.boxes[box].from..g.boxes[box].to
+    let stuff = g.bits[i].stuff
+    let one = g.bits[i].box
+    let ends = g.bits[i].breaks
+    if stuff == Stuff.word
+      let style = g.boxes[one].style
+      let ink = copy(ink_of(l, g, style))
+      let size = word_wide(g, ink, g.bits[i].word)
+      let s = l.styles[style]
+      let breaks_all = word_in(s, p_word_break) == w_break_all or word_in(s, p_word_break) == w_break_word or word_in(s, p_overflow_wrap) == w_anywhere
+      if breaks_all and g.bits[i].word > 0 and wraps(word_in(s, p_white_space))
+        # The widest letter is all that has to stay in one piece.
+        let what = g.words[g.bits[i].word].what
+        let at = 0
+        while at < length(what)
+          let end = at + letter_length(what, at)
+          narrow = max(narrow, word_wide(g, ink, get(g.shelves[ink.face].places, slice(what, at, end), 0)))
+          at = end
+        part = 0.0
+      else
+        part += size
+      let spaces = number(g.bits[i].spaces) * ink.space
+      line += size + spaces
+      hanging = pick(size > 0.0, spaces, hanging + spaces)
+      if keeps_spaces(word_in(s, p_white_space))
+        hanging = 0.0
+      # The spaces at the end of it don't count, but those between its words do.
+      part_hanging = pick(size > 0.0, spaces, part_hanging + spaces)
+      if not ends
+        part += spaces
+      else
+        part_hanging = 0.0
+    else if stuff == Stuff.open or stuff == Stuff.close
+      let s = style_in(l, g, one)
+      let size = edge_left(l, s, 0.0) + s.values[p_margin_left].size
+      if stuff == Stuff.close
+        size = edge_right(l, s, 0.0) + s.values[p_margin_right].size
+      part += size
+      line += size
+      if size != 0.0 and stuff == Stuff.open
+        hanging = 0.0
+        part_hanging = 0.0
+    else if stuff == Stuff.thing
+      let size = outer_widths(d, l, g, one)
+      part_hanging = 0.0
+      if ends
+        narrow = max(narrow, part + size.up)
+        part = 0.0
+      else
+        part += size.up
+      line += size.down
+      hanging = 0.0
+    else if stuff == Stuff.tab
+      let ink = copy(ink_of(l, g, g.boxes[one].style))
+      if ink.space > 0.0
+        line = (floor(line / ink.space / 8.0) + 1.0) * ink.space * 8.0
+      part = line
+    else if stuff == Stuff.float
+      let size = outer_widths(d, l, g, one)
+      narrow = max(narrow, size.up)
+      sides += size.down
+    else if stuff == Stuff.block
+      let size = outer_widths(d, l, g, one)
+      narrow = max(max(narrow, part - part_hanging), size.up)
+      wide = max(max(wide, line - hanging + sides), size.down)
+      part = 0.0
+      line = 0.0
+      sides = 0.0
+      hanging = 0.0
+    if ends
+      narrow = max(narrow, part - part_hanging)
+      part = 0.0
+    if ends or part == 0.0
+      part_hanging = 0.0
+    if stuff == Stuff.finish
+      wide = max(wide, line - hanging + sides)
+      line = 0.0
+      sides = 0.0
+      hanging = 0.0
+  g.boxes[box].narrow = max(narrow, part - part_hanging)
+  g.boxes[box].wide = max(wide, line - hanging + sides)
+
+# Pictures.
+
+record Size w=0.0 h=0.0
+
+fn picture_size(d: Document, l: Looks, g: Plan, box: int, base: number, high: number) -> Size
+  let s = style_in(l, g, box)
+  let node = g.boxes[box].node
+  let picture = g.pictures[g.boxes[box].from]
+  let across = sum_edges_across(l, s, max(base, 0.0))
+  let down = sum_edges_down(l, s, max(base, 0.0))
+  let w = said_size(l, s, p_width, base, across)
+  let h = said_size(l, s, p_height, high, down)
+  let own_w = picture.w
+  let own_h = picture.h
+  let name = d.nodes[node].name
+  if name != n_img
+    # Everything else is this large until somebody says otherwise.
+    own_w = 300.0
+    own_h = 150.0
+  let ratio = 0.0
+  if own_w > 0.0 and own_h > 0.0
+    ratio = own_w / own_h
+  else if name == n_img
+    # What the page says of a picture that isn't there yet.
+    let said_w = number(attribute(d, node, "width")) else 0.0
+    let said_h = number(attribute(d, node, "height")) else 0.0
+    if said_w > 0.0 and said_h > 0.0
+      ratio = said_w / said_h
+  let free_w = w < 0.0
+  let free_h = h < 0.0
+  if free_w and free_h
+    w = max(own_w, 0.0) + across
+    h = max(own_h, 0.0) + down
+  else if free_w
+    w = across + pick(ratio > 0.0, (h - down) * ratio, max(own_w, 0.0))
+  else if free_h
+    h = down + pick(ratio > 0.0, (w - across) / max(ratio, 0.0001), max(own_h, 0.0))
+  let new_w = within(l, s, w, p_min_width, p_max_width, base, across)
+  if new_w != w and free_h and ratio > 0.0
+    h = down + (new_w - across) / ratio
+  let new_h = within(l, s, h, p_min_height, p_max_height, high, down)
+  if new_h != h and free_w and ratio > 0.0
+    new_w = within(l, s, across + (new_h - down) * ratio, p_min_width, p_max_width, base, across)
+  return Size(w=new_w, h=new_h)
+
+# The sign in front of an item of a list. It has no place of its own in the page, only beside its first line.
+fn place_mark(l: Looks, g: Plan, box: int, left: number, top: number, end: number)
+  let mark = g.boxes[box].mark
+  if mark == 0
+    return
+  let ink = copy(ink_of(l, g, g.boxes[box].style))
+  let base = g.boxes[box].first_base
+  if base == no_base
+    base = top + ink.line_up
+    # An item with nothing in it is still as high as a line.
+    g.boxes[box].h = max(g.boxes[box].h, base + ink.line_down + end - g.boxes[box].top)
+  else if base < top + ink.line_up and g.boxes[box].first > 0 and not g.boxes[box].lines
+    # The letters in it are smaller than the sign, so they stand lower than usual.
+    let lower = top + ink.line_up - base
+    let child = g.boxes[box].first
+    while child > 0
+      move_box(g, child, 0.0, lower)
+      child = g.boxes[child].next
+    g.boxes[box].h += lower
+    g.boxes[box].base += lower
+    g.boxes[box].first_base += lower
+    base += lower
+  g.marks[mark].base = base
+  g.marks[mark].left = left
+
+# Moves a box with everything in it.
+fn move_box(g: Plan, box: int, across: number, down: number)
+  if across != 0.0 or down != 0.0
+    move_parts(g, box, across, down, false)
+
+# `done` says that the words in it are moved already: those of a box with lines include the ones of all boxes in it.
+fn move_parts(g: Plan, box: int, across: number, down: number, done: bool)
+  g.boxes[box].left += across
+  g.boxes[box].top += down
+  if g.boxes[box].base > no_base
+    g.boxes[box].base += down
+    g.boxes[box].first_base += down
+  let mark = g.boxes[box].mark
+  if mark > 0
+    g.marks[mark].left += across
+    g.marks[mark].base += down
+  if g.boxes[box].lines and not done
+    for i in g.boxes[box].pieces..g.boxes[box].pieces_to
+      g.pieces[i].left += across
+      g.pieces[i].base += down
+    for i in g.boxes[box].spans..g.boxes[box].spans_to
+      g.spans[i].left += across
+      g.spans[i].right += across
+      g.spans[i].top += down
+      g.spans[i].bottom += down
+  let inner = done or g.boxes[box].lines
+  let child = g.boxes[box].first
+  while child > 0
+    move_parts(g, child, across, down, inner and not g.boxes[child].apart)
+    child = g.boxes[child].next
+
+# Boxes with a place of their own.
+
+# The box that the place of another one is told from.
+fn around_of(l: Looks, g: Plan, box: int) -> int
+  let fixed = word_in(style_in(l, g, box), p_position) == w_fixed
+  let at = g.boxes[box].parent
+  while at > 0
+    if not fixed and word_in(style_in(l, g, at), p_position) != w_static
+      return at
+    at = g.boxes[at].parent
+  return 0
+
+fn wait_for(l: Looks, g: Plan, box: int)
+  push(g.waiting, Late(box=box, around=around_of(l, g, box)))
+
+fn lay_waiting(d: Document, l: Looks, g: Plan, around: int, left: number, top: number, wide: number, high: number)
+  # Boxes can wait in boxes that wait themselves, so the list grows while it's worked on.
+  let i = 0
+  while i < length(g.waiting)
+    let late = copy(g.waiting[i])
+    i += 1
+    let x = left
+    let y = top
+    let w = wide
+    let h = high
+    if late.around > 0
+      let one = late.around
+      let s = style_in(l, g, one)
+      if g.boxes[one].shape == Shape.inline
+        # The first part of an inline box.
+        let found = false
+        for span in g.spans
+          if span.box == one and not found
+            found = true
+            x = span.left
+            y = span.top
+            w = span.right - span.left
+            h = span.bottom - span.top
+      else
+        x = g.boxes[one].left + line_wide(s, 3)
+        y = g.boxes[one].top + line_wide(s, 0)
+        w = g.boxes[one].w - line_wide(s, 3) - line_wide(s, 1)
+        h = g.boxes[one].h - line_wide(s, 0) - line_wide(s, 2)
+    lay_apart(d, l, g, late.box, x, y, w, h)
+
+fn lay_apart(d: Document, l: Looks, g: Plan, box: int, left: number, top: number, wide: number, high: number)
+  let s = style_in(l, g, box)
+  # Where it would be if it had no place of its own.
+  let usual_left = g.boxes[box].left
+  let usual_top = g.boxes[box].top
+  let auto_left = is_auto(s, p_left)
+  let auto_right = is_auto(s, p_right)
+  let auto_top = is_auto(s, p_top)
+  let auto_bottom = is_auto(s, p_bottom)
+  let from_left = length_of(l, s.values[p_left], wide)
+  let from_right = length_of(l, s.values[p_right], wide)
+  let from_top = length_of(l, s.values[p_top], high)
+  let from_bottom = length_of(l, s.values[p_bottom], high)
+  let before = margin_of(l, s, 3, wide)
+  let behind = margin_of(l, s, 1, wide)
+  let edges = sum_edges_across(l, s, wide)
+  let edges_down = sum_edges_down(l, s, wide)
+  let shape = g.boxes[box].shape
+  let f = Floats()
+  let w = said_size(l, s, p_width, wide, edges)
+  if shape == Shape.picture
+    w = -1.0
+  else
+    if w < 0.0 and not auto_left and not auto_right and shape != Shape.table
+      w = max(wide - from_left - from_right - before - behind, edges)
+    if w < 0.0
+      let room = wide - from_left - from_right - before - behind
+      if auto_left and auto_right
+        room = left + wide - usual_left - before - behind
+      let parts = edges - sum_edges_across(l, s, 0.0)
+      w = min(max(narrow_of(d, l, g, box) + parts, room), wide_of(d, l, g, box) + parts)
+    w = within(l, s, w, p_min_width, p_max_width, wide, edges)
+  lay_block(d, l, g, box, wide, high, 0.0, 0.0, f, w)
+  let h = g.boxes[box].h
+  if is_auto(s, p_height) and not auto_top and not auto_bottom and shape == Shape.block
+    h = within(l, s, high - from_top - from_bottom - margin_of(l, s, 0, wide) - margin_of(l, s, 2, wide), p_min_height, p_max_height, high, edges_down)
+    g.boxes[box].h = h
+  w = g.boxes[box].w
+  let x = usual_left + before
+  if not auto_left
+    x = left + from_left + before
+    let room = wide - from_left - from_right - w - before - behind
+    if not auto_right and is_auto(s, p_margin_left) and room > 0.0
+      x += pick(is_auto(s, p_margin_right), room / 2.0, room)
+  else if not auto_right
+    x = left + wide - from_right - behind - w
+  let y = usual_top + margin_of(l, s, 0, wide)
+  if not auto_top
+    y = top + from_top + margin_of(l, s, 0, wide)
+    let room = high - from_top - from_bottom - h - margin_of(l, s, 0, wide) - margin_of(l, s, 2, wide)
+    if not auto_bottom and is_auto(s, p_margin_top) and room > 0.0
+      y += pick(is_auto(s, p_margin_bottom), room / 2.0, room)
+  else if not auto_bottom
+    y = top + high - from_bottom - margin_of(l, s, 2, wide) - h
+  move_box(g, box, x - g.boxes[box].left, y - g.boxes[box].top)
+
+# Moves the boxes with `position: relative` away from where they stand, at the very end.
+fn move_relative(d: Document, l: Looks, g: Plan, root: int)
+  let some = false
+  for box in 1..length(g.boxes)
+    if g.boxes[box].shape == Shape.inline
+      g.boxes[box].up = 0.0
+      g.boxes[box].down = 0.0
+    let s = style_in(l, g, box)
+    if word_in(s, p_position) != w_relative or g.boxes[box].shape == Shape.words
+      continue
+    let parent = g.boxes[box].parent
+    let wide = l.width
+    if parent > 0
+      wide = g.boxes[parent].w - sum_edges_across(l, style_in(l, g, parent), 0.0)
+    let across = 0.0
+    let down = 0.0
+    if not is_auto(s, p_left)
+      across = length_of(l, s.values[p_left], wide)
+    else if not is_auto(s, p_right)
+      across = -length_of(l, s.values[p_right], wide)
+    if not is_auto(s, p_top)
+      down = length_of(l, s.values[p_top], 0.0)
+    else if not is_auto(s, p_bottom)
+      down = -length_of(l, s.values[p_bottom], 0.0)
+    if across == 0.0 and down == 0.0
+      continue
+    if g.boxes[box].shape == Shape.inline
+      # There can be thousands of these in one line, so all of them move together.
+      g.boxes[box].up = across
+      g.boxes[box].down = down
+      some = true
+    else
+      move_box(g, box, across, down)
+  if some
+    spread_shift(g, root, 0.0, 0.0)
+    for piece in g.pieces
+      piece.left += g.boxes[piece.box].up
+      piece.base += g.boxes[piece.box].down
+    for span in g.spans
+      span.left += g.boxes[span.box].up
+      span.right += g.boxes[span.box].up
+      span.top += g.boxes[span.box].down
+      span.bottom += g.boxes[span.box].down
+
+# Adds up how far the inline boxes around each box moved, and moves the other boxes in them.
+fn spread_shift(g: Plan, box: int, across: number, down: number)
+  let x = across
+  let y = down
+  if g.boxes[box].shape == Shape.inline
+    x += g.boxes[box].up
+    y += g.boxes[box].down
+  g.boxes[box].up = x
+  g.boxes[box].down = y
+  if g.boxes[box].shape != Shape.inline and (x != 0.0 or y != 0.0)
+    g.boxes[box].left += x
+    g.boxes[box].top += y
+    let mark = g.boxes[box].mark
+    if mark > 0
+      g.marks[mark].left += x
+      g.marks[mark].base += y
+  let child = g.boxes[box].first
+  while child > 0
+    spread_shift(g, child, x, y)
+    child = g.boxes[child].next
+
+fn is_inside(g: Plan, box: int, outer: int) -> bool
+  let at = box
+  while at > 0
+    if at == outer
+      return true
+    at = g.boxes[at].parent
+  return false
+
+fn element_places(d: Document, l: Looks, g: Plan) -> [Place]
+  let out: [Place] = []
+  for i in 0..length(d.nodes)
+    push(out, Place())
+  let seen = filled(length(d.nodes), false)
+  for box in g.boxes
+    if box.node > 0 and box.count > 0 and box.shape != Shape.words and box.shape != Shape.inline
+      out[box.node] = Place(left=box.left, top=box.top, w=box.w, h=box.h)
+      seen[box.node] = true
+  # Of a box in lines, every part counts, and also the blocks that divide it.
+  for span in g.spans
+    let box = span.box
+    if g.boxes[box].count == 0 or g.boxes[box].node == 0
+      continue
+    add_place(out, seen, g.boxes[box].node, Place(left=span.left, top=span.top, w=span.right - span.left, h=span.bottom - span.top))
+  for i in 1..length(g.boxes)
+    if g.boxes[i].shape == Shape.words or g.boxes[i].shape == Shape.inline or is_out(g, i)
+      continue
+    let box = copy(g.boxes[i])
+    if not box.between
+      continue
+    let around = box.parent
+    while around > 0 and not g.boxes[around].lines
+      around = g.boxes[around].parent
+    let s = style_in(l, g, around)
+    let left = g.boxes[around].left + edge_left(l, s, 0.0)
+    let wide = g.boxes[around].w - sum_edges_across(l, s, 0.0)
+    let at = box.parent
+    while at > 0 and g.boxes[at].shape == Shape.inline
+      if g.boxes[at].node > 0 and g.boxes[at].count > 0
+        add_place(out, seen, g.boxes[at].node, Place(left=left, top=box.top, w=wide, h=box.h))
+      at = g.boxes[at].parent
+  return out
+
+fn add_place(out: [Place], seen: [bool], node: int, one: Place)
+  if seen[node] and (one.w == 0.0 or one.h == 0.0)
+    return
+  if not seen[node] or out[node].w == 0.0 or out[node].h == 0.0
+    out[node] = copy(one)
+    seen[node] = true
+    return
+  if one.w == 0.0 or one.h == 0.0
+    return
+  let right = max(out[node].left + out[node].w, one.left + one.w)
+  let bottom = max(out[node].top + out[node].h, one.top + one.h)
+  out[node].left = min(out[node].left, one.left)
+  out[node].top = min(out[node].top, one.top)
+  out[node].w = right - out[node].left
+  out[node].h = bottom - out[node].top

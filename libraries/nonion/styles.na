@@ -210,8 +210,10 @@ fn try_list(l: Looks, d: Document, first: int, node: int, above: int, out: [int]
           add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, out)
         else if pseudo == 1
           add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, before)
-        else
+        else if pseudo == 2
           add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, behind)
+        else
+          add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, l.mark_ranks)
     at = l.spots[at].next
 
 fn style_all(l: Looks, d: Document)
@@ -228,6 +230,7 @@ fn style_all(l: Looks, d: Document)
   l.names_above = filled(count, 0)
   l.before = {}
   l.behind = {}
+  l.mark_of = {}
   l.styles = []
   l.shared = {}
   # Style 0 is what the whole page begins with.
@@ -247,6 +250,7 @@ fn style_all(l: Looks, d: Document)
       clear(ranks)
       clear(before)
       clear(behind)
+      clear(l.mark_ranks)
       read_classes(l, d, node)
       let id = l.id_of[node]
       let name = d.nodes[node].name
@@ -286,6 +290,9 @@ fn style_all(l: Looks, d: Document)
         l.before[node] = shared_style(l, d, style, before)
       if length(behind) > 0
         l.behind[node] = shared_style(l, d, style, behind)
+      if length(l.mark_ranks) > 0
+        let marks = copy(l.mark_ranks)
+        l.mark_of[node] = shared_style(l, d, style, marks)
       if l.root == 0
         l.root = node
         l.root_style = style
@@ -791,6 +798,12 @@ fn length_of(l: Looks, value: Value, base: number) -> number
     let m = Measures(em=bend.em, rem=bend.rem, line=bend.line, root_line=bend.root_line, width=l.width, height=l.height, base=base)
     let size = add_up(l, bend.from, bend.to, m).size
     if bend.positive
-      return max(size, 0.0)
-    return size
-  return value.size + value.part * base / 100.0
+      return even_size(max(size, 0.0))
+    return even_size(size)
+  if value.part == 0.0
+    return even_size(value.size)
+  return even_size(value.size + value.part * base / 100.0)
+
+# Lengths are whole parts of 1/64 px, as in Chrome, so that sums of them come out the same. They also have the same limit.
+fn even_size(size: number) -> number
+  return floor(clamp(size, -33554432.0, 33554431.0) * 64.0) / 64.0

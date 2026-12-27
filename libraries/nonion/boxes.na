@@ -1,0 +1,830 @@
+# Turns elements into boxes: which ones stand under each other, which ones flow in lines, and what the words in those lines are.
+# https://www.w3.org/TR/CSS22/visuren.html#box-gen
+
+# What stands in lines, one after another.
+#   word     a word with `spaces` behind it, which don't count at the end of a line. `word` is a place in `words`
+#   open     where an inline box begins, and `close` where it ends
+#   finish   the end of a line that the page asks for
+#   tab      as much room as there is up to the next place that is divided by eight letters
+#   thing    a picture or a block that flows like a letter
+#   float    a box at the side
+#   apart    a box with a place of its own
+#   block    a box between two lines
+#   gone     a float that has its place already
+enum Stuff word open close finish tab thing float apart block gone
+
+record Bit
+  stuff=Stuff.word
+  breaks=false
+  box:int32
+  word:int32
+  spaces:int32
+
+# While the bits of one box are made: whether a space here would be one too many.
+record Filling after_space=true bits=0 some=false
+
+fn style_in(l: Looks, g: Plan, box: int) -> Style
+  return l.styles[g.boxes[box].style]
+
+fn word_in(s: Style, property: int) -> int
+  return s.values[property].word
+
+fn add_box(g: Plan, shape: Shape, node: int, style: int) -> int
+  push(g.boxes, Box(shape=shape, node=node, style=style))
+  return length(g.boxes) - 1
+
+fn join_box(g: Plan, parent: int, box: int)
+  g.boxes[box].parent = parent
+  g.boxes[box].next = 0
+  let last = g.boxes[parent].last
+  if last > 0
+    g.boxes[last].next = box
+  else
+    g.boxes[parent].first = box
+  g.boxes[parent].last = box
+
+# The style of a box that no element stands for. It only has what is inherited.
+fn plain_style(l: Looks, d: Document, style: int) -> int
+  let none_of: [int] = []
+  return shared_style(l, d, style, none_of)
+
+fn grow_plan(d: Document, l: Looks) -> Plan
+  let g = Plan()
+  push(g.boxes, Box())
+  push(g.words, Word())
+  if l.root == 0
+    return g
+  let root = grow_box(d, l, g, l.root, 0)
+  if root > 0
+    g.root = root
+    g.boxes[root].alone = true
+  # The program has to measure these even where no word is, because empty lines are high too.
+  for i in 1..length(g.boxes)
+    let style = g.boxes[i].style
+    if style >= length(g.style_faces) or g.style_faces[style] < 0
+      word_id(g, " ", face_of(l, g, style))
+  for i in 1..length(g.boxes)
+    if g.boxes[i].shape == Shape.table and word_in(style_in(l, g, i), p_border_collapse) == w_collapse
+      join_edges(l, g, i)
+  return g
+
+# Whether an element shows something of its own instead of what is in it.
+fn is_replaced(d: Document, node: int) -> bool
+  let name = d.nodes[node].name
+  if name == n_svg
+    return element_above(d, node) == 0 or d.nodes[d.nodes[node].parent].space == Space.html
+  if d.nodes[node].space != Space.html
+    return d.nodes[node].space == Space.svg
+  return name == n_img or name == n_iframe or name == n_embed or name == n_object or name == n_input and small_letters(attribute(d, node, "type")) == "image" or name > n_none and is_media(d.names[name])
+
+fn is_media(name: text) -> bool
+  return name == "video" or name == "canvas" or name == "audio"
+
+# Makes the box of an element with everything in it, or 0 when it has none. `parent` is only looked at.
+fn grow_box(d: Document, l: Looks, g: Plan, node: int, parent: int) -> int
+  let style = l.style_of[node]
+  let s = l.styles[style]
+  let display = word_in(s, p_display)
+  if display == w_none
+    return 0
+  let shape = Shape.block
+  let replaced = is_replaced(d, node)
+  if display == w_inline
+    shape = Shape.inline
+  else if display == w_table or display == w_inline_table
+    shape = Shape.table
+  else if display == w_table_row
+    shape = Shape.row
+  else if display == w_table_cell
+    shape = Shape.cell
+  else if display == w_table_caption
+    shape = Shape.caption
+  else if display == w_table_column or display == w_table_column_group
+    shape = Shape.column
+  else if display == w_table_row_group or display == w_table_header_group or display == w_table_footer_group
+    shape = Shape.row
+  if replaced
+    # A picture that isn't there shows its text instead, if it has one.
+    shape = Shape.picture
+  if d.nodes[node].name == n_br and d.nodes[node].space == Space.html
+    shape = Shape.inline
+  let box = add_box(g, shape, node, style)
+  let position = word_in(s, p_position)
+  g.boxes[box].apart = position == w_absolute or position == w_fixed
+  g.boxes[box].floats = word_in(s, p_float) != w_none
+  let flows = word_in(s, p_overflow_x) == w_visible or word_in(s, p_overflow_x) == w_clip
+  g.boxes[box].alone = replaced or g.boxes[box].apart or g.boxes[box].floats or not flows or display != w_block and display != w_list_item
+  if shape == Shape.picture
+    add_picture(d, g, box, node)
+    return box
+  if shape == Shape.column
+    g.boxes[box].count = clamp(count_said(d, node, "span", 1), 1, 1000)
+    grow_children(d, l, g, box, node)
+    return box
+  if shape == Shape.cell
+    g.boxes[box].count = clamp(count_said(d, node, "colspan", 1), 1, 1000)
+    g.boxes[box].rows = clamp(count_said(d, node, "rowspan", 1), 0, 65534)
+  if display == w_list_item
+    add_marker(d, l, g, box, node, s)
+  grow_children(d, l, g, box, node)
+  if shape != Shape.inline
+    settle_children(d, l, g, box)
+  return box
+
+# A number that an attribute has, or `other`.
+fn count_said(d: Document, node: int, name: text, other: int) -> int
+  let what = trim(attribute(d, node, name))
+  let end = 0
+  while end < length(what) and end < 9 and is_digit(what[end])
+    end += 1
+  return int(slice(what, 0, end)) else other
+
+fn add_picture(d: Document, g: Plan, box: int, node: int)
+  let address = ""
+  if d.nodes[node].name == n_img
+    address = attribute(d, node, "src")
+  let place = get(g.picture_at, address, -1)
+  if place < 0
+    place = length(g.pictures)
+    push(g.pictures, Picture(address=address))
+    g.picture_at[address] = place
+  g.boxes[box].from = place
+
+fn grow_children(d: Document, l: Looks, g: Plan, box: int, node: int)
+  grow_pseudo(d, l, g, box, node, get(l.before, node, -1))
+  let name = d.nodes[node].name
+  let closed = d.nodes[node].space == Space.html and d.names[name] == "details" and not has_attribute(d, node, "open")
+  let seen = false
+  let child = d.nodes[node].first
+  while child > 0
+    let kind = d.nodes[child].kind
+    if kind == Kind.words
+      if not closed and (d.nodes[child].size > 0 or d.nodes[child].first > 0)
+        let words = add_box(g, Shape.words, node, l.style_of[node])
+        g.boxes[words].from = child
+        join_box(g, box, words)
+    else if kind == Kind.element
+      let shown = true
+      if closed
+        shown = not seen and d.names[d.nodes[child].name] == "summary"
+        seen = seen or shown
+      if shown
+        if word_in(l.styles[l.style_of[child]], p_display) == w_contents and not is_replaced(d, child)
+          grow_children(d, l, g, box, child)
+        else
+          let next = grow_box(d, l, g, child, box)
+          if next > 0
+            join_box(g, box, next)
+    child = d.nodes[child].next
+  grow_pseudo(d, l, g, box, node, get(l.behind, node, -1))
+
+# The box of `::before` or `::after`.
+fn grow_pseudo(d: Document, l: Looks, g: Plan, parent: int, node: int, style: int)
+  if style < 0
+    return
+  let s = l.styles[style]
+  let content = word_in(s, p_content)
+  if content < own_text or word_in(s, p_display) == w_none
+    return
+  let shape = Shape.block
+  if word_in(s, p_display) == w_inline
+    shape = Shape.inline
+  let box = add_box(g, shape, node, style)
+  let position = word_in(s, p_position)
+  g.boxes[box].apart = position == w_absolute or position == w_fixed
+  g.boxes[box].floats = word_in(s, p_float) != w_none
+  g.boxes[box].alone = g.boxes[box].apart or g.boxes[box].floats or word_in(s, p_display) != w_block
+  g.boxes[box].count = 0
+  let what = content_text(d, l, g, node, l.contents[content - own_text])
+  if what != ""
+    let words = add_box(g, Shape.words, node, style)
+    g.boxes[words].from = -1 - length(g.texts)
+    push(g.texts, what)
+    join_box(g, box, words)
+  if shape != Shape.inline
+    settle_children(d, l, g, box)
+  join_box(g, parent, box)
+
+fn content_text(d: Document, l: Looks, g: Plan, node: int, content: Content) -> text
+  let out = ""
+  let at = content.from
+  while at < content.to
+    let sign = l.cuts[at].sign
+    if sign == Sign.words
+      out += cut_text(l, at)
+    else if sign == Sign.ident
+      let word = get(l.words, small_letters(cut_text(l, at)), 0)
+      if word == w_open_quote
+        if g.quotes % 2 == 0
+          out += from_bytes([226, 128, 156])
+        else
+          out += from_bytes([226, 128, 152])
+        g.quotes += 1
+      else if word == w_close_quote and g.quotes > 0
+        g.quotes -= 1
+        if g.quotes % 2 == 0
+          out += from_bytes([226, 128, 157])
+        else
+          out += from_bytes([226, 128, 153])
+    else if sign == Sign.function and small_letters(cut_text(l, at)) == "attr"
+      let word = after_space(l, at + 1, l.cuts[at].close)
+      if l.cuts[word].sign == Sign.ident
+        out += attribute(d, node, small_letters(cut_text(l, word)))
+    at = after_space(l, after(l, at), content.to)
+  return out
+
+# Whether a box flows in lines.
+fn in_lines(l: Looks, g: Plan, box: int) -> bool
+  let shape = g.boxes[box].shape
+  if shape == Shape.inline or shape == Shape.words or shape == Shape.mark
+    return true
+  let display = word_in(style_in(l, g, box), p_display)
+  return display == w_inline or display == w_inline_block or display == w_inline_table or display == w_inline_flex or display == w_inline_grid
+
+fn is_out(g: Plan, box: int) -> bool
+  return g.boxes[box].apart or g.boxes[box].floats
+
+# Whether there is nothing but spaces in some words, and they don't count.
+fn is_blank_box(d: Document, l: Looks, g: Plan, box: int) -> bool
+  if g.boxes[box].shape != Shape.words
+    return false
+  let space = word_in(style_in(l, g, box), p_white_space)
+  if space != w_normal and space != w_nowrap
+    return false
+  return only_spaces(words_in(d, g, box))
+
+fn only_spaces(what: text) -> bool
+  for i in 0..length(what)
+    if not is_space(what[i])
+      return false
+  return true
+
+fn words_in(d: Document, g: Plan, box: int) -> text
+  let from = g.boxes[box].from
+  if from < 0
+    return g.texts[-1 - from]
+  return words_of(d, from)
+
+fn is_table_shape(shape: Shape) -> bool
+  return shape == Shape.row or shape == Shape.cell or shape == Shape.caption or shape == Shape.column
+
+# Puts boxes around the children where some are missing, so that a box has only blocks in it or only lines.
+fn settle_children(d: Document, l: Looks, g: Plan, box: int)
+  let shape = g.boxes[box].shape
+  let children: [int] = []
+  let child = g.boxes[box].first
+  while child > 0
+    push(children, child)
+    child = g.boxes[child].next
+  if shape == Shape.table or shape == Shape.row
+    settle_table(d, l, g, box, children)
+    return
+  # Parts of a table that have none around them get one.
+  let parts = false
+  let blocks = false
+  for one in children
+    if is_table_shape(g.boxes[one].shape) and not is_out(g, one)
+      parts = true
+    else if not is_out(g, one) and not in_lines(l, g, one)
+      blocks = true
+  if parts
+    let before = copy(children)
+    clear(children)
+    let table = 0
+    for one in before
+      if is_table_shape(g.boxes[one].shape) and not is_out(g, one)
+        if table == 0
+          table = add_box(g, Shape.table, 0, plain_style(l, d, g.boxes[box].style))
+          g.boxes[table].alone = true
+          push(children, table)
+        join_box(g, table, one)
+      else if table > 0 and is_blank_box(d, l, g, one)
+        continue
+      else
+        if table > 0
+          settle_children(d, l, g, table)
+        table = 0
+        push(children, one)
+    if table > 0
+      settle_children(d, l, g, table)
+    blocks = true
+  if not blocks
+    let some = false
+    for one in children
+      if not g.boxes[one].floats and not g.boxes[one].apart
+        some = true
+    g.boxes[box].first = 0
+    g.boxes[box].last = 0
+    for one in children
+      join_box(g, box, one)
+    if some or length(children) > 0
+      make_lines(d, l, g, box)
+    return
+  g.boxes[box].first = 0
+  g.boxes[box].last = 0
+  let around = 0
+  for one in children
+    let out = is_out(g, one)
+    if (in_lines(l, g, one) or out and around > 0) and not (is_table_shape(g.boxes[one].shape) and not out)
+      if around == 0
+        if is_blank_box(d, l, g, one)
+          continue
+        around = add_box(g, Shape.block, 0, plain_style(l, d, g.boxes[box].style))
+      join_box(g, around, one)
+    else
+      if around > 0
+        make_lines(d, l, g, around)
+        join_box(g, box, around)
+        around = 0
+      join_box(g, box, one)
+  if around > 0
+    make_lines(d, l, g, around)
+    join_box(g, box, around)
+
+# Rows need a table and cells a row.
+fn settle_table(d: Document, l: Looks, g: Plan, box: int, children: [int])
+  let own = g.boxes[box].shape
+  let group = own == Shape.row and is_group(l, g, box)
+  g.boxes[box].first = 0
+  g.boxes[box].last = 0
+  let around = 0
+  for one in children
+    let shape = g.boxes[one].shape
+    let fits_in = false
+    if own == Shape.table
+      fits_in = shape == Shape.row or shape == Shape.caption or shape == Shape.column
+    else if group
+      fits_in = shape == Shape.row and not is_group(l, g, one)
+    else
+      fits_in = shape == Shape.cell
+    if g.boxes[one].apart
+      fits_in = false
+    if fits_in
+      if around > 0
+        settle_children(d, l, g, around)
+        around = 0
+      join_box(g, box, one)
+      continue
+    if is_blank_box(d, l, g, one) or g.boxes[one].apart
+      continue
+    if around == 0
+      let style = plain_style(l, d, g.boxes[box].style)
+      if own == Shape.table or group
+        around = add_box(g, Shape.row, 0, style)
+      else
+        around = add_box(g, Shape.cell, 0, style)
+        g.boxes[around].alone = true
+      join_box(g, box, around)
+    join_box(g, around, one)
+  if around > 0
+    settle_children(d, l, g, around)
+
+# Rows and groups of rows have the same shape. A row that no element stands for is never a group.
+fn is_group(l: Looks, g: Plan, box: int) -> bool
+  let display = word_in(style_in(l, g, box), p_display)
+  return display == w_table_row_group or display == w_table_header_group or display == w_table_footer_group
+
+# Bits.
+
+fn make_lines(d: Document, l: Looks, g: Plan, box: int)
+  g.boxes[box].lines = true
+  # The boxes inside have their own bits by now, so these are all in one piece.
+  g.boxes[box].from = length(g.bits)
+  let f = Filling(bits=length(g.bits))
+  let child = g.boxes[box].first
+  while child > 0
+    fill_bits(d, l, g, child, f)
+    child = g.boxes[child].next
+  g.boxes[box].to = length(g.bits)
+  for i in g.boxes[box].from..g.boxes[box].to
+    if g.bits[i].stuff == Stuff.block
+      g.boxes[box].divided = true
+
+fn fill_bits(d: Document, l: Looks, g: Plan, box: int, f: Filling)
+  let shape = g.boxes[box].shape
+  if g.boxes[box].apart
+    push(g.bits, Bit(stuff=Stuff.apart, box=box))
+    return
+  if g.boxes[box].floats
+    push(g.bits, Bit(stuff=Stuff.float, box=box))
+    return
+  if shape == Shape.words
+    fill_words(l, g, box, words_in(d, g, box), f)
+    return
+  if shape == Shape.inline
+    let node = g.boxes[box].node
+    if node > 0 and d.nodes[node].name == n_br and d.nodes[node].space == Space.html
+      push(g.bits, Bit(stuff=Stuff.finish, box=box, breaks=true))
+      f.after_space = true
+      return
+    push(g.bits, Bit(stuff=Stuff.open, box=box))
+    if node > 0 and d.nodes[node].name == n_wbr
+      push(g.bits, Bit(box=box, breaks=true))
+    let child = g.boxes[box].first
+    while child > 0
+      fill_bits(d, l, g, child, f)
+      child = g.boxes[child].next
+    push(g.bits, Bit(stuff=Stuff.close, box=box))
+    return
+  if in_lines(l, g, box)
+    # A line can end on both sides of it, unless it mustn't end at all.
+    let above = g.boxes[box].parent
+    let free = true
+    if above > 0
+      free = wraps(word_in(style_in(l, g, above), p_white_space))
+    if length(g.bits) > f.bits and free
+      allow_break(g, f.bits)
+    push(g.bits, Bit(stuff=Stuff.thing, box=box, breaks=free))
+    f.after_space = false
+    f.some = true
+    return
+  g.boxes[box].between = true
+  push(g.bits, Bit(stuff=Stuff.block, box=box, breaks=true))
+  f.after_space = true
+
+# Lets a line end before what comes next.
+fn allow_break(g: Plan, first: int)
+  let at = length(g.bits) - 1
+  while at >= first and g.bits[at].stuff == Stuff.open
+    at -= 1
+  if at >= first
+    g.bits[at].breaks = true
+
+fn wraps(space: int) -> bool
+  return space != w_nowrap and space != w_pre
+
+fn word_id(g: Plan, what: text, face: int) -> int
+  let known = get(g.shelves[face].places, what, -1)
+  if known >= 0
+    return known
+  let id = length(g.words)
+  push(g.words, Word(what=what, face=face, letters=count_letters(what), spaces=count_spaces(what)))
+  g.shelves[face].places[what] = id
+  return id
+
+fn count_spaces(what: text) -> int
+  let out = 0
+  for i in 0..length(what)
+    if what[i] == space_letter
+      out += 1
+  return out
+
+fn count_letters(what: text) -> int
+  let out = 0
+  for i in 0..length(what)
+    if what[i] < 128 or what[i] >= 192
+      out += 1
+  return out
+
+# What the letters of a style look like, in an int for each different look.
+fn face_of(l: Looks, g: Plan, style: int) -> int
+  while length(g.style_faces) <= style
+    push(g.style_faces, -1)
+  if g.style_faces[style] >= 0
+    return g.style_faces[style]
+  let s = l.styles[style]
+  let slanted = word_in(s, p_font_style) != w_normal
+  let weight = int(s.values[p_font_weight].size)
+  let key = f"{weight} {slanted} {word_in(s, p_font_family)}"
+  let face = get(g.face_at, key, -1)
+  if face < 0
+    face = length(g.faces)
+    g.face_at[key] = face
+    push(g.faces, Face(families=l.families[word_in(s, p_font_family)], weight=weight, slanted=slanted))
+    push(g.shelves, Shelf())
+  g.style_faces[style] = face
+  return face
+
+# Cuts the text of a box into words, and leaves out the spaces that don't count.
+fn fill_words(l: Looks, g: Plan, box: int, source: text, f: Filling)
+  let style = g.boxes[box].style
+  let s = l.styles[style]
+  let space = word_in(s, p_white_space)
+  let face = face_of(l, g, style)
+  # The space itself is a word that needs a width.
+  word_id(g, " ", face)
+  let what = source
+  if word_in(s, p_text_transform) != w_none
+    what = turned_text(what, word_in(s, p_text_transform))
+  let breaks = wraps(space)
+  let every = word_in(s, p_overflow_wrap) != w_normal or word_in(s, p_word_break) == w_break_all or word_in(s, p_word_break) == w_break_word
+  let keeps_lines = space != w_normal and space != w_nowrap
+  let keeps = keeps_lines and space != w_pre_line
+  let tight = word_in(s, p_word_break) == w_break_all
+  let at = 0
+  let size = length(what)
+  while at < size
+    let c = what[at]
+    if c == line_feed and keeps_lines
+      push(g.bits, Bit(stuff=Stuff.finish, box=box, breaks=true))
+      f.after_space = true
+      at += 1
+      continue
+    if c == tab and keeps
+      push(g.bits, Bit(stuff=Stuff.tab, box=box, breaks=breaks))
+      f.after_space = false
+      at += 1
+      continue
+    if is_space(c) and not keeps
+      # Spaces at the beginning of a text belong to no word.
+      let end = at
+      let line = false
+      while end < size and is_space(what[end])
+        if what[end] == line_feed
+          line = true
+        end += 1
+      if line and keeps_lines
+        while at < end
+          if what[at] == line_feed
+            push(g.bits, Bit(stuff=Stuff.finish, box=box, breaks=true))
+          at += 1
+        f.after_space = true
+        continue
+      if not f.after_space
+        push(g.bits, Bit(box=box, spaces=1, breaks=breaks))
+        f.after_space = true
+      else if breaks and f.some
+        allow_break(g, f.bits)
+      at = end
+      continue
+    # A word up to the next place where a line can end.
+    let from = at
+    if space == w_pre
+      while at < size and what[at] != line_feed and what[at] != tab
+        at += 1
+      push(g.bits, Bit(box=box, word=word_id(g, slice(what, from, at), face)))
+      f.after_space = false
+      continue
+    while at < size and not is_space(what[at])
+      at += letter_length(what, at)
+      if at < size and not is_space(what[at]) and (tight or every and at - from > most_uncut or can_break(what, at))
+        break
+    let word = 0
+    if at > from
+      word = word_id(g, slice(what, from, at), face)
+      if every
+        add_letters(g, slice(what, from, at), face)
+    let spaces = 0
+    if at < size and is_space(what[at])
+      if keeps
+        while at < size and what[at] == space_letter
+          spaces += 1
+          at += 1
+      else
+        # The end of a line that counts isn't a space.
+        let end = at
+        let line = false
+        while end < size and is_space(what[end])
+          if what[end] == line_feed
+            line = true
+          end += 1
+        if not (line and keeps_lines)
+          spaces = 1
+          at = end
+    push(g.bits, Bit(box=box, word=word, spaces=spaces, breaks=breaks and (spaces > 0 or at < size and not is_space(what[at]))))
+    f.after_space = spaces > 0 and not keeps
+    f.some = true
+
+# Words that can be cut anywhere are cut into parts of this many bytes, so that a very long one doesn't take forever.
+const most_uncut = 250
+
+# The width of each letter, for words that may be cut anywhere.
+fn add_letters(g: Plan, what: text, face: int)
+  let at = 0
+  while at < length(what)
+    let end = at + letter_length(what, at)
+    word_id(g, slice(what, at, end), face)
+    at = end
+
+fn letter_length(what: text, at: int) -> int
+  let end = at + 1
+  while end < length(what) and what[end] >= 128 and what[end] < 192
+    end += 1
+  return end - at
+
+# The number of the letter at a place.
+fn letter_code(what: text, at: int) -> int
+  let first = what[at]
+  if first < 128 or at + letter_length(what, at) > length(what)
+    return first
+  if first < 224
+    return (first - 192) * 64 + what[at + 1] - 128
+  if first < 240
+    return (first - 224) * 4096 + (what[at + 1] - 128) * 64 + what[at + 2] - 128
+  return (first - 240) * 262144 + (what[at + 1] - 128) * 4096 + (what[at + 2] - 128) * 64 + what[at + 3] - 128
+
+# Whether a line can end between two letters that no space divides. A short form of https://www.unicode.org/reports/tr14/
+fn can_break(what: text, at: int) -> bool
+  let last = at - 1
+  while last > 0 and what[last] >= 128 and what[last] < 192
+    last -= 1
+  let a = letter_code(what, last)
+  let b = letter_code(what, at)
+  if a < 128 and b < 128
+    if a == dash
+      # Not in front of a number, and not after a dash that begins a word.
+      return last > 0 and is_letter(b) and not is_space(what[last - 1])
+    return a == question and (is_letter(b) or is_digit(b))
+  if a == 8203 or a == 173
+    return true
+  if a == 8212 or b == 8212
+    return a != b
+  if a == 8208 or a == 8211
+    return true
+  if a == 160 or b == 160 or a == 8239 or b == 8239 or a == 8288 or b == 8288 or a == 65279 or b == 65279
+    return false
+  let wide_a = is_wide_letter(a)
+  let wide_b = is_wide_letter(b)
+  if not wide_a and not wide_b
+    return false
+  # Signs that close something stay with what is before them, and those that open something with what comes next.
+  return not contains(closing_signs, letter_text(b)) and not contains(opening_signs, letter_text(a)) and not (b < 128 and not is_letter(b) and not is_digit(b)) and not (a < 128 and not is_letter(a) and not is_digit(a) and a != dash)
+
+const closing_signs = "、。，．：；？！）］｝〕〉》」』】〙〗〟’”»ー々ぁぃぅぇぉっゃゅょァィゥェォッャュョ"
+const opening_signs = "（［｛〔〈《「『【〘〖〝‘“«"
+
+# Letters of Chinese, Japanese and Korean, where every one of them can end a line.
+fn is_wide_letter(code: int) -> bool
+  return code >= 11904 and code <= 12255 or code >= 12288 and code <= 42191 or code >= 44032 and code <= 55215 or code >= 63744 and code <= 64255 or code >= 65280 and code <= 65519 or code >= 126976 and code <= 129791 or code >= 131072 and code <= 201551
+
+# Capitals and small letters. Beyond ASCII this knows the ones of Latin, Greek and Cyrillic letters.
+fn turned_text(what: text, how: int) -> text
+  let out = ""
+  let at = 0
+  let begins = true
+  while at < length(what)
+    let size = letter_length(what, at)
+    let code = letter_code(what, at)
+    let next = code
+    if how == w_uppercase or how == w_capitalize and begins
+      next = capital(code)
+    else if how == w_lowercase
+      next = small_letter(code)
+    if code == 223 and next != code
+      out += "SS"
+    else if next == code
+      out += slice(what, at, at + size)
+    else
+      out += letter_text(next)
+    if code < 128
+      begins = not is_letter(code) and not is_digit(code) and code != single_quote
+    else
+      begins = code == 160 or code >= 8192 and code < 8303 and code != 8217
+    at += size
+  return out
+
+fn capital(code: int) -> int
+  if code < 128
+    if code >= 97 and code <= 122
+      return code - 32
+    return code
+  if code == 223
+    return 7838
+  if code >= 224 and code <= 254 and code != 247
+    return code - 32
+  if code == 255
+    return 376
+  if code >= 256 and code <= 311 or code >= 330 and code <= 375 or code >= 1120 and code <= 1153 or code >= 1162 and code <= 1215 or code >= 7680 and code <= 7829 or code >= 7840 and code <= 7935 or code >= 1232 and code <= 1327
+    if code == 305
+      return 73
+    return code - code % 2
+  if code >= 313 and code <= 328 or code >= 377 and code <= 382
+    return code - 1 + code % 2
+  if code == 417 or code == 432
+    return code - 1
+  if code >= 945 and code <= 969 and code != 962
+    return code - 32
+  if code >= 1072 and code <= 1103
+    return code - 32
+  if code >= 1104 and code <= 1119
+    return code - 80
+  return code
+
+fn small_letter(code: int) -> int
+  if code < 128
+    if code >= 65 and code <= 90
+      return code + 32
+    return code
+  if code >= 192 and code <= 222 and code != 215
+    return code + 32
+  if code >= 256 and code <= 311 or code >= 330 and code <= 375 or code >= 1120 and code <= 1153 or code >= 1162 and code <= 1215 or code >= 7680 and code <= 7829 or code >= 7840 and code <= 7935 or code >= 1232 and code <= 1327
+    if code == 304
+      return 105
+    return code + 1 - code % 2
+  if code >= 313 and code <= 328 or code >= 377 and code <= 382
+    return code + code % 2
+  if code == 416 or code == 431
+    return code + 1
+  if code >= 913 and code <= 937
+    return code + 32
+  if code >= 1040 and code <= 1071
+    return code + 32
+  if code >= 1024 and code <= 1039
+    return code + 80
+  return code
+
+# Lists.
+
+fn add_marker(d: Document, l: Looks, g: Plan, box: int, node: int, s: Style)
+  let list = d.nodes[node].parent
+  let backward = has_attribute(d, list, "reversed")
+  if not contains(g.counters, list)
+    let start = 1
+    if backward
+      start = 0
+      let child = d.nodes[list].first
+      while child > 0
+        if d.nodes[child].name == n_li
+          start += 1
+        child = d.nodes[child].next
+    if d.nodes[list].name == n_ol
+      start = list_number(d, list, "start", start)
+    g.counters[list] = start
+  let number_of = g.counters[list]
+  if d.nodes[node].name == n_li and has_attribute(d, node, "value")
+    number_of = list_number(d, node, "value", number_of)
+  if backward
+    g.counters[list] = number_of - 1
+  else
+    g.counters[list] = number_of + 1
+  let type = word_in(s, p_list_style_type)
+  if type == w_none
+    return
+  let drawn = type == w_disc or type == w_circle or type == w_square or type == w_disclosure_open or type == w_disclosure_closed
+  let what = ""
+  if type >= own_text
+    what = l.texts[type - own_text]
+  else if type == w_disc
+    what = "• "
+  else if type == w_circle
+    what = "◦ "
+  else if type == w_square
+    what = "▪ "
+  else if type == w_disclosure_open
+    what = "▾ "
+  else if type == w_disclosure_closed
+    what = "▸ "
+  else
+    what = counted(number_of, type) + ". "
+  if word_in(s, p_list_style_position) == w_inside
+    let words = add_box(g, Shape.words, 0, plain_style(l, d, g.boxes[box].style))
+    g.boxes[words].from = -1 - length(g.texts)
+    push(g.texts, what)
+    join_box(g, box, words)
+    return
+  if length(g.marks) == 0
+    push(g.marks, Mark())
+  let word = 0
+  let style = get(l.mark_of, node, g.boxes[box].style)
+  # Its letters have to be measured too.
+  face_of(l, g, style)
+  if not drawn
+    word = word_id(g, what, face_of(l, g, style))
+  g.boxes[box].mark = length(g.marks)
+  push(g.marks, Mark(type=type, word=word, style=style))
+
+# The number of an item, which has 32 bits in browsers.
+fn list_number(d: Document, node: int, name: text, other: int) -> int
+  let said = int(trim(attribute(d, node, name))) else other
+  return clamp(said, -2147483648, 2147483647)
+
+fn counted(n: int, type: int) -> text
+  if type == w_decimal_leading_zero and n >= 0 and n < 10
+    return "0" + text(n)
+  if type == w_lower_alpha or type == w_lower_latin or type == w_upper_alpha or type == w_upper_latin
+    if n < 1
+      return text(n)
+    let first = 97
+    if type == w_upper_alpha or type == w_upper_latin
+      first = 65
+    let out = ""
+    let left = n
+    while left > 0
+      out = from_bytes([first + (left - 1) % 26]) + out
+      left = (left - 1) // 26
+    return out
+  if type == w_lower_roman or type == w_upper_roman
+    if n < 1 or n > 3999
+      return text(n)
+    let sizes = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
+    let signs = split("m cm d cd c xc l xl x ix v iv i")
+    let out = ""
+    let left = n
+    for i, size in sizes
+      while left >= size
+        out += signs[i]
+        left -= size
+    if type == w_upper_roman
+      return upper(out)
+    return out
+  if type == w_lower_greek and n > 0
+    let out = ""
+    let left = n
+    while left > 0
+      let place = (left - 1) % 24
+      if place > 16
+        place += 1
+      out = letter_text(945 + place) + out
+      left = (left - 1) // 24
+    return out
+  return text(n)
