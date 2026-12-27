@@ -61,10 +61,14 @@ fn lay_page(d: Document, l: Looks, g: Plan)
   for i in 0..length(g.boxes)
     g.boxes[i].narrow = -1.0
     g.boxes[i].wide = -1.0
+    g.boxes[i].waits = false
     g.boxes[i].pieces = 0
     g.boxes[i].pieces_to = 0
     g.boxes[i].spans = 0
     g.boxes[i].spans_to = 0
+  for i in 0..length(g.items)
+    g.items[i].known = false
+    g.items[i].laid = false
   let root = g.root
   let s = style_in(l, g, root)
   let gap = Gap()
@@ -90,7 +94,9 @@ fn falls_through(d: Document, l: Looks, g: Plan, box: int) -> bool
   if out
     let high = s.values[p_height]
     let low = s.values[p_min_height]
-    out = (high.word > 0 or high.size == 0.0 and high.part == 0.0) and (low.word > 0 or low.size == 0.0 and low.part == 0.0) and g.boxes[box].mark == 0
+    # A part of a height that nobody knows is as good as none.
+    let open = (high.part != 0.0 or low.part != 0.0) and has_open_height(l, g, g.boxes[box].parent)
+    out = (high.word > 0 or high.size == 0.0 and (high.part == 0.0 or open)) and (low.word > 0 or low.size == 0.0 and (low.part == 0.0 or open)) and g.boxes[box].mark == 0
   if out and g.boxes[box].lines
     for i in g.boxes[box].from..g.boxes[box].to
       let stuff = g.bits[i].stuff
@@ -109,6 +115,15 @@ fn falls_through(d: Document, l: Looks, g: Plan, box: int) -> bool
   if out
     g.boxes[box].empty = 2
   return out
+
+fn has_open_height(l: Looks, g: Plan, box: int) -> bool
+  let at = box
+  while at > 0 and g.boxes[at].node == 0 and g.boxes[at].item == 0
+    at = g.boxes[at].parent
+  if at == 0 or g.boxes[at].item > 0 or g.boxes[at].apart
+    return false
+  let s = style_in(l, g, at)
+  return is_auto(s, p_height) or s.values[p_height].part != 0.0 and has_open_height(l, g, g.boxes[at].parent)
 
 # All margins that touch the upper edge of a box: its own, and those of the first boxes in it.
 fn upper_gap(d: Document, l: Looks, g: Plan, box: int, base: number, gap: Gap)
@@ -192,6 +207,11 @@ fn lay_block(d: Document, l: Looks, g: Plan, box: int, base: number, high: numbe
   g.boxes[box].first_base = no_base
   if shape == Shape.picture
     let size = picture_size(d, l, g, box, base, high)
+    if g.boxes[box].item > 0 and wide >= 0.0
+      size.h = picture_high(d, l, g, box, s, base, high, wide)
+      size.w = wide
+      if g.boxes[box].forced >= 0.0
+        size.h = g.boxes[box].forced
     g.boxes[box].w = size.w
     g.boxes[box].h = size.h
     g.boxes[box].left = block_left(l, g, box, s, left, base, size.w)
@@ -208,16 +228,31 @@ fn lay_block(d: Document, l: Looks, g: Plan, box: int, base: number, high: numbe
   g.boxes[box].top = top
   g.boxes[box].w = w
   let said = said_size(l, s, p_height, high, edges)
+  let forced = g.boxes[box].forced
+  let loose = g.boxes[box].loose and forced >= 0.0
+  # What is in it can have a height from outside too.
+  g.boxes[box].forced = -1.0
+  g.boxes[box].loose = false
+  if forced != -1.0
+    said = max(forced, -1.0)
   let inner_left = x + edge_left(l, s, base)
   let inner_w = max(w - sum_edges_across(l, s, base), 0.0)
   let inner_top = top + edge_top(l, s, base)
   let inner_high = -1.0
   if said >= 0.0
     inner_high = within(l, s, said, p_min_height, p_max_height, high, edges) - edges
+    if forced >= 0.0
+      inner_high = max(forced - edges, 0.0)
   # Margins of the first children are part of the ones above this box, unless something keeps them apart.
   let flow = Flow(y=inner_top, begins=not g.boxes[box].alone and edge_top(l, s, base) == 0.0)
   let bottom = 0.0
-  if g.boxes[box].alone
+  if g.boxes[box].flexible
+    # Boxes with a place of their own ask for this later.
+    g.boxes[box].over = inner_w
+    bottom = inner_top + lay_flex(d, l, g, box, base, high, inner_left, inner_top, inner_w, inner_high, loose)
+  else if g.boxes[box].alone
+    if loose
+      inner_high = -1.0
     # Floats inside don't stick out.
     let own = Floats()
     lay_content(d, l, g, box, inner_left, inner_w, inner_high, own, flow)
@@ -228,7 +263,7 @@ fn lay_block(d: Document, l: Looks, g: Plan, box: int, base: number, high: numbe
   let gap = Gap(up=flow.up, down=flow.down)
   let ends = edge_bottom(l, s, base) == 0.0 and said < 0.0 and not g.boxes[box].alone
   if not ends
-    if not g.boxes[box].alone
+    if not g.boxes[box].alone and not g.boxes[box].flexible
       bottom = flow_top(flow)
     gap = Gap()
   let size = bottom - top + edge_bottom(l, s, base)
@@ -238,6 +273,10 @@ fn lay_block(d: Document, l: Looks, g: Plan, box: int, base: number, high: numbe
       # A cell is never lower than what is in it.
       size = max(bottom - top + edge_bottom(l, s, base), said)
   let full = within(l, s, size, p_min_height, p_max_height, high, edges)
+  if forced != -1.0
+    full = max(size, forced)
+  if g.boxes[box].flexible
+    g.boxes[box].under = full - edges
   if ends and abs(full - size) > 0.01
     gap = Gap()
   g.boxes[box].h = full
@@ -397,14 +436,22 @@ fn measure_box(d: Document, l: Looks, g: Plan, box: int)
     g.boxes[box].wide = size.w
     # One that is told in percent can get as small as it has to.
     if s.values[p_width].part != 0.0 or s.values[p_max_width].part != 0.0
-      g.boxes[box].narrow = 0.0
+      g.boxes[box].narrow = sum_edges_across(l, s, 0.0)
     return
   if shape == Shape.table
     let t = read_table(d, l, g, box, 0.0)
     g.boxes[box].narrow = t.narrow
     g.boxes[box].wide = t.wide
+    if length(t.columns) == 0
+      # Even without cells, it has the room around them.
+      g.boxes[box].narrow += t.gap_x * 2.0
+      g.boxes[box].wide += t.gap_x * 2.0
     return
-  if g.boxes[box].lines
+  if g.boxes[box].flexible
+    let both = measure_flex(d, l, g, box)
+    narrow = both.up
+    wide = both.down
+  else if g.boxes[box].lines
     measure_lines(d, l, g, box)
     narrow = g.boxes[box].narrow
     wide = g.boxes[box].wide
@@ -442,6 +489,10 @@ fn outer_widths(d: Document, l: Looks, g: Plan, box: int) -> Gap
       wide = said
     narrow = within(l, s, narrow, p_min_width, p_max_width, -1.0, edges)
     wide = within(l, s, wide, p_min_width, p_max_width, -1.0, edges)
+    if g.boxes[box].shape == Shape.table
+      # Its cells always fit.
+      narrow = max(narrow, g.boxes[box].narrow)
+      wide = max(wide, narrow)
   let margins = s.values[p_margin_left].size + s.values[p_margin_right].size
   return Gap(up=max(narrow + margins, 0.0), down=max(wide + margins, 0.0))
 
@@ -651,6 +702,9 @@ fn around_of(l: Looks, g: Plan, box: int) -> int
   return 0
 
 fn wait_for(l: Looks, g: Plan, box: int)
+  if g.boxes[box].waits
+    return
+  g.boxes[box].waits = true
   push(g.waiting, Late(box=box, around=around_of(l, g, box)))
 
 fn lay_waiting(d: Document, l: Looks, g: Plan, around: int, left: number, top: number, wide: number, high: number)
@@ -715,12 +769,31 @@ fn lay_apart(d: Document, l: Looks, g: Plan, box: int, left: number, top: number
       let parts = edges - sum_edges_across(l, s, 0.0)
       w = min(max(narrow_of(d, l, g, box) + parts, room), wide_of(d, l, g, box) + parts)
     w = within(l, s, w, p_min_width, p_max_width, wide, edges)
+  if is_auto(s, p_height) and not auto_top and not auto_bottom and shape == Shape.block
+    g.boxes[box].forced = within(l, s, high - from_top - from_bottom - margin_of(l, s, 0, wide) - margin_of(l, s, 2, wide), p_min_height, p_max_height, high, edges_down)
   lay_block(d, l, g, box, wide, high, 0.0, 0.0, f, w)
   let h = g.boxes[box].h
-  if is_auto(s, p_height) and not auto_top and not auto_bottom and shape == Shape.block
-    h = within(l, s, high - from_top - from_bottom - margin_of(l, s, 0, wide) - margin_of(l, s, 2, wide), p_min_height, p_max_height, high, edges_down)
-    g.boxes[box].h = h
   w = g.boxes[box].w
+  let around = g.boxes[box].parent
+  if around > 0 and g.boxes[around].flexible
+    # It stands where it would as the only item.
+    let own = style_in(l, g, around)
+    let across = runs_across(own)
+    let way = word_in(own, p_flex_direction)
+    let turned = way == w_row_reverse or way == w_column_reverse
+    let flipped = word_in(own, p_flex_wrap) == w_wrap_reverse
+    let free_x = g.boxes[around].over - w - before - behind
+    let free_y = g.boxes[around].under - h - margin_of(l, s, 0, wide) - margin_of(l, s, 2, wide)
+    let along = word_in(own, p_justify_content)
+    if not across and (along == w_left or along == w_right)
+      along = w_start
+    let over = stand_of(l, g, box, own)
+    if across
+      usual_left += alone_shift(along, free_x, turned)
+      usual_top += alone_shift(over, free_y, flipped)
+    else
+      usual_left += alone_shift(over, free_x, flipped)
+      usual_top += alone_shift(along, free_y, turned)
   let x = usual_left + before
   if not auto_left
     x = left + from_left + before
@@ -738,6 +811,14 @@ fn lay_apart(d: Document, l: Looks, g: Plan, box: int, left: number, top: number
   else if not auto_bottom
     y = top + high - from_bottom - margin_of(l, s, 2, wide) - h
   move_box(g, box, x - g.boxes[box].left, y - g.boxes[box].top)
+
+fn alone_shift(word: int, rest: number, turned: bool) -> number
+  let out = rest / 2.0
+  if word != w_space_around and word != w_space_evenly
+    out = spread_out(word, rest, 1, turned).up
+  if turned
+    return rest - out
+  return out
 
 # Moves the boxes with `position: relative` away from where they stand, at the very end.
 fn move_relative(d: Document, l: Looks, g: Plan, root: int)

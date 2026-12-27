@@ -1,0 +1,770 @@
+# Flexible boxes: https://www.w3.org/TR/css-flexbox-1/#layout-algorithm
+
+# A box in a flexible one. "Along" is the way in which they stand one after another, and "over" is the other way.
+#   basis, least, most   its size along before it grows or shrinks, and the limits for that, with lines and room inside
+#   size, high           how large it gets along and over
+#   before, behind       its margins along, and `above` and `below` those over
+#   auto_*               whether such a margin takes the room that is left
+#   known_*, laid_*      what it was laid out with, so that nothing is done twice
+record Item
+  box:int32
+  basis=0.0
+  least=0.0
+  most=-1.0
+  size=0.0
+  high=0.0
+  before=0.0
+  behind=0.0
+  above=0.0
+  below=0.0
+  auto_before=false
+  auto_behind=false
+  auto_above=false
+  auto_below=false
+  grow=0.0
+  shrink=0.0
+  edges=0.0
+  stand:int32
+  # Whether its size before it grows comes from its content.
+  open=false
+  done=false
+  at=0.0
+  over=0.0
+  known=false
+  known_wide=0.0
+  known_base=0.0
+  known_room=0.0
+  known_high=0.0
+  known_stands=0.0
+  laid=false
+  laid_wide=0.0
+  laid_base=0.0
+  laid_room=0.0
+  laid_high=0.0
+  laid_loose=false
+
+# The items from `from` to `to`, with their size over all and where they stand. Those with `baseline` share a line `stands` px from
+# the edge, and together they are `shared` px high.
+record Row from=0 to=0 high=0.0 stands=0.0 shared=0.0 at=0.0
+
+record Turn box:int32 order=0
+
+# What `forced` of a box says when its height is the one of its content, whatever the page says.
+const by_content = -2.0
+
+fn runs_across(s: Style) -> bool
+  let way = word_in(s, p_flex_direction)
+  return way == w_row or way == w_row_reverse
+
+# Puts text into boxes of its own, and all boxes in the order that they ask for.
+fn settle_flex(d: Document, l: Looks, g: Plan, box: int)
+  let children: [int] = []
+  let child = g.boxes[box].first
+  while child > 0
+    push(children, child)
+    child = g.boxes[child].next
+  g.boxes[box].first = 0
+  g.boxes[box].last = 0
+  g.boxes[box].flexible = true
+  let all: [int] = []
+  let around = 0
+  # Spaces alone make no box, but beside words they count.
+  let waiting: [int] = []
+  for one in children
+    let shape = g.boxes[one].shape
+    if shape == Shape.words or shape == Shape.inline and not g.boxes[one].apart
+      if around == 0 and shape == Shape.words and only_spaces(words_in(d, g, one))
+        push(waiting, one)
+        continue
+      if around == 0
+        around = add_box(g, Shape.block, 0, plain_style(l, d, g.boxes[box].style))
+        push(all, around)
+        for blank in waiting
+          join_box(g, around, blank)
+        clear(waiting)
+      join_box(g, around, one)
+      continue
+    if around > 0
+      make_lines(d, l, g, around)
+    around = 0
+    clear(waiting)
+    push(all, one)
+  if around > 0
+    make_lines(d, l, g, around)
+  let orders: [Turn] = []
+  for i, one in all
+    let order = 0
+    if g.boxes[one].node > 0
+      order = int(clamp(style_in(l, g, one).values[p_order].size, -1000000.0, 1000000.0))
+    # Those with the same order keep the one of the page.
+    push(orders, Turn(box=one, order=order * 10000000 + i))
+  sort(orders, by=order)
+  for turn in orders
+    let one = int(turn.box)
+    join_box(g, box, one)
+    g.boxes[one].floats = false
+    g.boxes[one].alone = true
+    if not g.boxes[one].apart
+      g.boxes[one].item = length(g.items)
+      push(g.items, Item(box=one))
+
+# Whether a height in a style means a part of another one.
+fn in_percent(s: Style, property: int) -> bool
+  let value = s.values[property]
+  return value.word <= 0 and (value.part != 0.0 or value.word <= first_bend)
+
+# Whether anything in a box changes when only its height does.
+fn minds_height(l: Looks, g: Plan, box: int) -> bool
+  if g.boxes[box].flexible
+    return true
+  if g.boxes[box].shape == Shape.picture
+    return false
+  let child = g.boxes[box].first
+  while child > 0
+    if g.boxes[child].shape == Shape.inline or g.boxes[child].shape == Shape.block and g.boxes[child].node == 0
+      if minds_height(l, g, child)
+        return true
+    else if g.boxes[child].shape != Shape.words and not g.boxes[child].apart
+      let s = style_in(l, g, child)
+      if in_percent(s, p_height) or in_percent(s, p_min_height) or in_percent(s, p_max_height)
+        return true
+    child = g.boxes[child].next
+  return false
+
+# Takes away the parts of inline boxes that a box had before it's laid out again.
+fn forget_spans(g: Plan, box: int)
+  for i in g.boxes[box].spans..g.boxes[box].spans_to
+    g.spans[i].box = 0
+  g.boxes[box].spans_to = g.boxes[box].spans
+  let child = g.boxes[box].first
+  while child > 0
+    if g.boxes[child].shape != Shape.words
+      forget_spans(g, child)
+    child = g.boxes[child].next
+
+# The height that percentages of an item's own height mean, or -1 when it has none, so that all other heights count as the same.
+fn room_above(s: Style, room: number) -> number
+  if in_percent(s, p_height) or in_percent(s, p_min_height) or in_percent(s, p_max_height)
+    return room
+  return -1.0
+
+# Lays out an item with a width, and with a height unless that is below 0. It stands somewhere, and is moved to its place later.
+# `loose` says that parts of this height mean nothing for what is in it.
+fn lay_item(d: Document, l: Looks, g: Plan, i: int, base: number, room: number, wide: number, high: number, loose: bool)
+  let box = g.items[i].box
+  let s = style_in(l, g, box)
+  let above = room_above(s, room)
+  if g.items[i].laid and g.items[i].laid_wide == wide and g.items[i].laid_base == base and g.items[i].laid_room == above
+    if g.items[i].laid_high == high and g.items[i].laid_loose == loose
+      return
+    if high >= 0.0 and g.boxes[box].shape != Shape.table and not minds_height(l, g, box)
+      g.boxes[box].h = high
+      g.items[i].laid_high = high
+      g.items[i].laid_loose = loose
+      return
+  if g.items[i].laid
+    forget_spans(g, box)
+  g.items[i].laid = true
+  g.items[i].laid_wide = wide
+  g.items[i].laid_base = base
+  g.items[i].laid_room = above
+  g.items[i].laid_high = high
+  g.items[i].laid_loose = loose
+  g.boxes[box].forced = high
+  g.boxes[box].loose = loose
+  lay_block(d, l, g, box, base, above, 0.0, 0.0, Floats(), wide)
+  g.boxes[box].forced = -1.0
+
+# How high an item gets by itself. `high` is -1, or `by_content`.
+fn item_high(d: Document, l: Looks, g: Plan, i: int, base: number, part: number, wide: number, high: number) -> number
+  let room = room_above(style_in(l, g, g.items[i].box), part)
+  if g.items[i].known and g.items[i].known_wide == wide and g.items[i].known_base == base and g.items[i].known_room == room
+    return g.items[i].known_high
+  lay_item(d, l, g, i, base, room, wide, high, false)
+  let box = g.items[i].box
+  let out = g.boxes[box].h
+  g.items[i].known = true
+  g.items[i].known_wide = wide
+  g.items[i].known_base = base
+  g.items[i].known_room = room
+  g.items[i].known_high = out
+  g.items[i].known_stands = out
+  if g.boxes[box].first_base > no_base
+    g.items[i].known_stands = g.boxes[box].first_base - g.boxes[box].top
+  return out
+
+fn gap_of(l: Looks, s: Style, property: int, base: number) -> number
+  let value = s.values[property]
+  if value.word > 0
+    return 0.0
+  return max(length_of(l, value, max(base, 0.0)), 0.0)
+
+# The narrowest or widest that a box gets by its content, with percentages of `base`.
+fn content_wide(d: Document, l: Looks, g: Plan, box: int, s: Style, base: number, widest: bool) -> number
+  if g.boxes[box].shape == Shape.picture
+    return picture_size(d, l, g, box, base, -1.0).w
+  let parts = sum_edges_across(l, s, base) - sum_edges_across(l, s, 0.0)
+  if widest
+    return wide_of(d, l, g, box) + parts
+  return narrow_of(d, l, g, box) + parts
+
+# A width that is said, or one of the words for the width of the content. Below 0 is none of them.
+fn asked_wide(d: Document, l: Looks, g: Plan, box: int, s: Style, property: int, base: number, edges: number) -> number
+  let word = word_in(s, property)
+  if word == w_content and g.boxes[box].shape == Shape.picture
+    return own_wide(d, l, g, box, s, base, -1.0)
+  if word == w_min_content
+    return content_wide(d, l, g, box, s, base, false)
+  if word == w_max_content or word == w_content or word == w_fit_content
+    return content_wide(d, l, g, box, s, base, true)
+  return said_size(l, s, property, base, edges)
+
+# How wide an item is in a column: all of it when it stretches, and otherwise as wide as its content.
+fn column_wide(d: Document, l: Looks, g: Plan, i: int, wide: number, stretches: bool) -> number
+  let box = g.items[i].box
+  let s = style_in(l, g, box)
+  let edges = sum_edges_across(l, s, wide)
+  if g.boxes[box].shape == Shape.picture and not (stretches and is_auto(s, p_width))
+    return picture_size(d, l, g, box, wide, -1.0).w
+  let room = wide - g.items[i].above - g.items[i].below
+  let out = asked_wide(d, l, g, box, s, p_width, wide, edges)
+  if g.boxes[box].shape == Shape.table
+    if out < 0.0 and stretches
+      return max(room, content_wide(d, l, g, box, s, wide, false))
+    return table_width(d, l, g, box, wide, room)
+  if out < 0.0
+    out = room
+    if not stretches
+      out = min(max(content_wide(d, l, g, box, s, wide, false), room), content_wide(d, l, g, box, s, wide, true))
+  return within(l, s, out, p_min_width, p_max_width, wide, edges)
+
+# How wide a picture is when nobody says a width.
+fn own_wide(d: Document, l: Looks, g: Plan, box: int, s: Style, base: number, room: number) -> number
+  let picture = g.pictures[g.boxes[box].from]
+  let across = sum_edges_across(l, s, base)
+  let down = sum_edges_down(l, s, base)
+  let w = picture.w
+  let h = picture.h
+  let node = g.boxes[box].node
+  if d.nodes[node].name != n_img
+    w = 300.0
+    h = 150.0
+  else if w <= 0.0
+    # What the page says of one that isn't there yet.
+    w = number(attribute(d, node, "width")) else 0.0
+    h = number(attribute(d, node, "height")) else 0.0
+    if w <= 0.0 or h <= 0.0
+      return across
+  let high = said_size(l, s, p_height, room, down)
+  if high < 0.0 and in_percent(s, p_height)
+    # As small as it has to.
+    return across
+  if w > 0.0 and h > 0.0 and high >= 0.0
+    return across + (high - down) * w / h
+  return across + max(w, 0.0)
+
+# How high a picture of this width is when nobody says a height.
+fn own_high(d: Document, l: Looks, g: Plan, box: int, s: Style, base: number, wide: number) -> number
+  let picture = g.pictures[g.boxes[box].from]
+  let w = picture.w
+  let h = picture.h
+  let node = g.boxes[box].node
+  if d.nodes[node].name != n_img
+    return 150.0 + sum_edges_down(l, s, base)
+  if w <= 0.0 or h <= 0.0
+    w = number(attribute(d, node, "width")) else 0.0
+    h = number(attribute(d, node, "height")) else 0.0
+  if w <= 0.0 or h <= 0.0
+    return sum_edges_down(l, s, base)
+  return sum_edges_down(l, s, base) + max(wide - sum_edges_across(l, s, base), 0.0) * h / w
+
+# The height of a picture that is this wide.
+fn picture_high(d: Document, l: Looks, g: Plan, box: int, s: Style, base: number, room: number, wide: number) -> number
+  let size = picture_size(d, l, g, box, base, room)
+  if said_size(l, s, p_height, room, 0.0) >= 0.0 or size.w == wide
+    return size.h
+  let across = sum_edges_across(l, s, base)
+  let down = sum_edges_down(l, s, base)
+  if size.w - across <= 0.0
+    return size.h
+  return within(l, s, down + (size.h - down) * max(wide - across, 0.0) / (size.w - across), p_min_height, p_max_height, room, down)
+
+fn stand_of(l: Looks, g: Plan, box: int, s: Style) -> int
+  let out = w_auto
+  if g.boxes[box].node > 0
+    out = word_in(style_in(l, g, box), p_align_self)
+  if out == w_auto
+    out = word_in(s, p_align_items)
+  if out == w_normal
+    return w_stretch
+  return out
+
+# How far something moves away from the side where its kind begins, when `rest` is left. `turned` says that this side is the right or
+# the lower one.
+fn stand_shift(word: int, rest: number, turned: bool) -> number
+  if word == w_center
+    return rest / 2.0
+  if word == w_flex_end or (word == w_end or word == w_self_end or word == w_right) and not turned or (word == w_start or word == w_self_start or word == w_left) and turned
+    return rest
+  return 0.0
+
+# The room before the first of `count` things, and in `down` the room between two of them.
+fn spread_out(word: int, rest: number, count: int, turned: bool) -> Gap
+  let many = number(max(count, 1))
+  if word == w_space_between
+    if rest <= 0.0 or count < 2
+      return Gap()
+    return Gap(down=rest / (many - 1.0))
+  if word == w_space_around or word == w_space_evenly
+    if rest <= 0.0
+      return Gap(up=stand_shift(w_start, rest, turned))
+    if word == w_space_around
+      return Gap(up=rest / many / 2.0, down=rest / many)
+    return Gap(up=rest / (many + 1.0), down=rest / (many + 1.0))
+  return Gap(up=stand_shift(word, rest, turned))
+
+fn even_near(size: number) -> number
+  return floor(clamp(size, -33554432.0, 33554431.0) * 64.0 + 0.5) / 64.0
+
+# Lets the items of a line grow or shrink until they fill `room`.
+fn fill_row(g: Plan, items: [int], row: Row, room: number, gap: number)
+  let whole = gap * number(row.to - row.from - 1)
+  for k in row.from..row.to
+    let i = items[k]
+    whole += g.items[i].size + g.items[i].before + g.items[i].behind
+  let grows = whole < room
+  let begin = 0.0
+  for k in row.from..row.to
+    let i = items[k]
+    let factor = pick(grows, g.items[i].grow, g.items[i].shrink)
+    g.items[i].done = factor == 0.0 or grows and g.items[i].basis > g.items[i].size or not grows and g.items[i].basis < g.items[i].size
+  let first = true
+  while true
+    let rest = room - gap * number(row.to - row.from - 1)
+    let factors = 0.0
+    let scaled = 0.0
+    let open = 0
+    for k in row.from..row.to
+      let i = items[k]
+      rest -= g.items[i].before + g.items[i].behind
+      if g.items[i].done
+        rest -= g.items[i].size
+      else
+        rest -= g.items[i].basis
+        open += 1
+        factors += pick(grows, g.items[i].grow, g.items[i].shrink)
+        scaled += g.items[i].shrink * max(g.items[i].basis - g.items[i].edges, 0.0)
+    if open == 0
+      return
+    if first
+      begin = rest
+      first = false
+    if factors < 1.0 and abs(begin * factors) < abs(rest)
+      rest = begin * factors
+    # Every open item gets its share, and those that go over a limit stay there.
+    let over = 0.0
+    let shares: [number] = []
+    for k in row.from..row.to
+      let i = items[k]
+      let size = g.items[i].size
+      if not g.items[i].done
+        size = g.items[i].basis
+        if grows and rest > 0.0
+          size += rest * (g.items[i].grow / factors)
+        else if not grows and rest < 0.0 and scaled > 0.0
+          size += rest * (g.items[i].shrink * max(g.items[i].basis - g.items[i].edges, 0.0) / scaled)
+        size = even_near(size)
+        over += limit_item(g, i, size) - size
+      push(shares, size)
+    for k in row.from..row.to
+      let i = items[k]
+      if g.items[i].done
+        continue
+      let size = shares[k - row.from]
+      let fits = limit_item(g, i, size)
+      g.items[i].size = fits
+      if over == 0.0 or over > 0.0 and fits > size or over < 0.0 and fits < size
+        g.items[i].done = true
+
+fn limit_item(g: Plan, i: int, size: number) -> number
+  let out = size
+  if g.items[i].most >= 0.0
+    out = min(out, g.items[i].most)
+  return max(max(out, g.items[i].least), g.items[i].edges)
+
+# Lays out what is in a flexible box. `wide` and `high` are the room in it, and `high` is below 0 when that is still open. `base` and
+# `outer` are what percentages of its own sizes mean, and `loose` says that they mean nothing in its items.
+fn lay_flex(d: Document, l: Looks, g: Plan, box: int, base: number, outer: number, left: number, top: number, wide: number, high: number, loose: bool) -> number
+  let s = style_in(l, g, box)
+  let across = runs_across(s)
+  let way = word_in(s, p_flex_direction)
+  let turned = way == w_row_reverse or way == w_column_reverse
+  let wraps_at = word_in(s, p_flex_wrap)
+  let many = wraps_at != w_nowrap
+  let flipped = wraps_at == w_wrap_reverse
+  let edges = sum_edges_down(l, s, base)
+  let part = pick(loose, -1.0, high)
+  let items: [int] = []
+  let child = g.boxes[box].first
+  while child > 0
+    if g.boxes[child].apart
+      g.boxes[child].left = left
+      g.boxes[child].top = top
+      wait_for(l, g, child)
+    else
+      push(items, int(g.boxes[child].item))
+    child = g.boxes[child].next
+  let gap = gap_of(l, s, p_column_gap, wide)
+  let row_gap = gap_of(l, s, p_row_gap, part)
+  if not across
+    let other = gap
+    gap = row_gap
+    row_gap = other
+  for i in items
+    ready_item(d, l, g, i, s, across, many, wide, part)
+  # How long a line can be.
+  let room = wide
+  if not across
+    room = high
+    if high < 0.0
+      room = said_size(l, s, p_max_height, outer, edges)
+      if room >= 0.0
+        room = max(room - edges, 0.0)
+      else
+        room = 1000000000.0
+  let rows: [Row] = []
+  let at = 0
+  let longest = 0.0
+  while at < length(items)
+    let row = Row(from=at, to=at)
+    let sum = 0.0
+    while at < length(items)
+      let i = items[at]
+      let more_of = g.items[i].size + g.items[i].before + g.items[i].behind
+      if at > row.from
+        more_of += gap
+      if many and at > row.from and sum + more_of > room + 0.005
+        break
+      sum += more_of
+      at += 1
+    row.to = at
+    longest = max(longest, sum)
+    push(rows, row)
+  if not across
+    room = high
+    if high < 0.0
+      room = within(l, s, longest + edges, p_min_height, p_max_height, outer, edges) - edges
+  for row in rows
+    fill_row(g, items, row, room, gap)
+  # How large everything gets the other way.
+  let over_room = wide
+  if across
+    over_room = high
+  for row in rows
+    let up = no_base
+    let down = 0.0
+    for k in row.from..row.to
+      let i = items[k]
+      if across
+        g.items[i].high = item_high(d, l, g, i, wide, part, g.items[i].size, -1.0)
+      else
+        g.items[i].high = column_wide(d, l, g, i, wide, not many and stretches_over(l, g, i))
+      let whole = g.items[i].high + g.items[i].above + g.items[i].below
+      if g.items[i].stand == w_baseline and not g.items[i].auto_above and not g.items[i].auto_below
+        let stands = g.items[i].above + line_in(g, i, across)
+        up = max(up, stands)
+        down = max(down, whole - stands)
+      else
+        row.high = max(row.high, whole)
+    if up == no_base
+      up = 0.0
+    row.high = max(row.high, up + down)
+    row.stands = up
+    row.shared = up + down
+    if not many
+      if over_room >= 0.0
+        row.high = over_room
+      else
+        row.high = within(l, s, row.high + edges, p_min_height, p_max_height, outer, edges) - edges
+  let sum = row_gap * number(max(length(rows) - 1, 0))
+  for row in rows
+    sum += row.high
+  if over_room < 0.0
+    over_room = within(l, s, sum + edges, p_min_height, p_max_height, outer, edges) - edges
+  let packs = word_in(s, p_align_content)
+  let rest = over_room - sum
+  if not many
+    rest = 0.0
+  if (packs == w_normal or packs == w_stretch) and rest > 0.0
+    for row in rows
+      row.high += rest / number(length(rows))
+    rest = 0.0
+  let spread = spread_out(packs, rest, length(rows), flipped)
+  let over = spread.up
+  for row in rows
+    row.at = over
+    over += row.high + row_gap + spread.down
+    place_row(d, l, g, box, items, row, s, across, turned, flipped, many, left, top, wide, room, over_room, part, high, gap)
+  # The line and the item at the upper left say where the words around this box stand.
+  let base_line = no_base
+  if length(rows) > 0
+    let first = rows[0]
+    if flipped
+      first = rows[length(rows) - 1]
+    let one = items[first.from]
+    if turned
+      one = items[first.to - 1]
+    if across
+      for k in first.from..first.to
+        if g.items[items[k]].stand == w_baseline and g.items[one].stand != w_baseline
+          one = items[k]
+    let inner = g.items[one].box
+    base_line = g.boxes[inner].first_base
+    if base_line <= no_base
+      base_line = g.boxes[inner].top + g.boxes[inner].h
+  g.boxes[box].base = base_line
+  g.boxes[box].first_base = base_line
+  if across
+    return over_room
+  return room
+
+# Where the line is that items with `baseline` share, from the edge of one of them. In a column it's the left edge.
+fn line_in(g: Plan, i: int, across: bool) -> number
+  if across
+    return g.items[i].known_stands
+  return 0.0
+
+fn stretches_over(l: Looks, g: Plan, i: int) -> bool
+  return g.items[i].stand == w_stretch and not g.items[i].auto_above and not g.items[i].auto_below
+
+# Finds out what an item asks for.
+fn ready_item(d: Document, l: Looks, g: Plan, i: int, around: Style, across: bool, many: bool, wide: number, part: number)
+  let box = g.items[i].box
+  let s = style_in(l, g, box)
+  let from = 3
+  let over = 0
+  if not across
+    from = 0
+    over = 3
+  g.items[i].before = margin_of(l, s, from, wide)
+  g.items[i].behind = margin_of(l, s, (from + 2) % 4, wide)
+  g.items[i].above = margin_of(l, s, over, wide)
+  g.items[i].below = margin_of(l, s, (over + 2) % 4, wide)
+  g.items[i].auto_before = is_auto(s, p_margin_top + from)
+  g.items[i].auto_behind = is_auto(s, p_margin_top + (from + 2) % 4)
+  g.items[i].auto_above = is_auto(s, p_margin_top + over)
+  g.items[i].auto_below = is_auto(s, p_margin_top + (over + 2) % 4)
+  g.items[i].grow = s.values[p_flex_grow].size
+  g.items[i].shrink = s.values[p_flex_shrink].size
+  g.items[i].stand = stand_of(l, g, box, around)
+  let shows = word_in(s, p_overflow_x) == w_visible or word_in(s, p_overflow_x) == w_clip
+  let shape = g.boxes[box].shape
+  if across
+    let edges = sum_edges_across(l, s, wide)
+    let said = asked_wide(d, l, g, box, s, p_width, wide, edges)
+    let basis = said
+    if not is_auto(s, p_flex_basis) or word_in(s, p_flex_basis) != w_auto
+      basis = asked_wide(d, l, g, box, s, p_flex_basis, wide, edges)
+    let most = asked_wide(d, l, g, box, s, p_max_width, wide, edges)
+    let least = asked_wide(d, l, g, box, s, p_min_width, wide, edges)
+    if basis < 0.0
+      basis = content_wide(d, l, g, box, s, wide, true)
+    if least < 0.0
+      least = edges
+      if shows
+        least = content_wide(d, l, g, box, s, wide, false)
+        if shape == Shape.picture
+          least = own_wide(d, l, g, box, s, wide, part)
+        if said >= 0.0
+          least = min(least, said)
+        if most >= 0.0
+          least = min(least, most)
+    if shape == Shape.table
+      least = max(least, content_wide(d, l, g, box, s, wide, false))
+    g.items[i].edges = edges
+    g.items[i].basis = basis
+    g.items[i].least = least
+    g.items[i].most = most
+  else
+    let edges = sum_edges_down(l, s, wide)
+    let own = column_wide(d, l, g, i, wide, not many and stretches_over(l, g, i))
+    let said = said_size(l, s, p_height, part, edges)
+    let basis = said
+    if word_in(s, p_flex_basis) != w_auto
+      basis = said_size(l, s, p_flex_basis, part, edges)
+    let most = said_size(l, s, p_max_height, part, edges)
+    let least = said_size(l, s, p_min_height, part, edges)
+    let content = 0.0
+    let asks = basis < 0.0 or least < 0.0 and shows
+    if asks
+      if shape == Shape.picture
+        content = own_high(d, l, g, box, s, wide, own)
+      else
+        content = item_high(d, l, g, i, wide, part, own, by_content)
+    g.items[i].open = basis < 0.0
+    if basis < 0.0
+      basis = content
+    if least < 0.0
+      least = edges
+      if shows
+        least = content
+        if said >= 0.0
+          least = min(least, said)
+        if most >= 0.0
+          least = min(least, most)
+    g.items[i].edges = edges
+    g.items[i].basis = basis
+    g.items[i].least = least
+    g.items[i].most = most
+  g.items[i].basis = max(g.items[i].basis, g.items[i].edges)
+  g.items[i].size = limit_item(g, i, g.items[i].basis)
+
+# Gives the items of a line their last size and their place.
+fn place_row(d: Document, l: Looks, g: Plan, box: int, items: [int], row: Row, s: Style, across: bool, turned: bool, flipped: bool, many: bool, left: number, top: number, wide: number, room: number, over_room: number, part: number, high: number, gap: number)
+  let rest = room - gap * number(row.to - row.from - 1)
+  let autos = 0
+  for k in row.from..row.to
+    let i = items[k]
+    rest -= g.items[i].size + g.items[i].before + g.items[i].behind
+    if g.items[i].auto_before
+      autos += 1
+    if g.items[i].auto_behind
+      autos += 1
+  let share = 0.0
+  if autos > 0
+    if rest > 0.0
+      share = rest / number(autos)
+      rest = 0.0
+  let packs = word_in(s, p_justify_content)
+  if not across and (packs == w_left or packs == w_right)
+    packs = w_start
+  let spread = spread_out(packs, rest, row.to - row.from, turned)
+  let at = spread.up
+  for k in row.from..row.to
+    let i = items[k]
+    let one = g.items[i].box
+    let own = style_in(l, g, one)
+    let size = g.items[i].size
+    let before = g.items[i].before + pick(g.items[i].auto_before, share, 0.0)
+    let behind = g.items[i].behind + pick(g.items[i].auto_behind, share, 0.0)
+    if turned
+      # The first one stands at the end.
+      let other = before
+      before = behind
+      behind = other
+    # The last size the other way.
+    let over_size = g.items[i].high
+    let margins = g.items[i].above + g.items[i].below
+    let whole_over = row.high - margins
+    if across
+      let stretched = stretches_over(l, g, i) and is_auto(own, p_height)
+      if stretched
+        over_size = within(l, own, whole_over, p_min_height, p_max_height, part, sum_edges_down(l, own, wide))
+      if stretched or g.boxes[one].shape == Shape.picture
+        lay_item(d, l, g, i, wide, part, size, over_size, false)
+      else
+        lay_item(d, l, g, i, wide, part, size, -1.0, false)
+    else
+      if many and stretches_over(l, g, i) and is_auto(own, p_width)
+        over_size = max(within(l, own, whole_over, p_min_width, p_max_width, wide, sum_edges_across(l, own, wide)), 0.0)
+      lay_item(d, l, g, i, wide, part, over_size, size, part < 0.0 and g.items[i].open)
+    let free = whole_over - over_size
+    let shift = 0.0
+    if g.items[i].auto_above or g.items[i].auto_below
+      if free > 0.0
+        if g.items[i].auto_above and g.items[i].auto_below
+          shift = free / 2.0
+        else if g.items[i].auto_above
+          shift = free
+      shift += g.items[i].above
+    else if g.items[i].stand == w_baseline
+      shift = row.stands - line_in(g, i, across)
+      if flipped
+        # From the other side, but the words still stand on one line.
+        shift = row.shared - shift - over_size
+    else
+      let first = g.items[i].above
+      if flipped
+        first = g.items[i].below
+      shift = first + stand_shift(g.items[i].stand, free, flipped)
+    let over = row.at + shift
+    if flipped
+      if g.items[i].auto_above or g.items[i].auto_below
+        over = over_room - row.at - row.high + shift
+      else
+        over = over_room - over - over_size
+    let along = at + before
+    if turned
+      along = room - along - size
+    let x = left + along
+    let y = top + over
+    if not across
+      x = left + over
+      y = top + along
+    move_box(g, one, even_size(x) - g.boxes[one].left, even_size(y) - g.boxes[one].top)
+    at += before + size + behind + gap + spread.down
+
+# An item that can't grow is never wider than its basis, and one that can't shrink never narrower.
+fn ask_basis(d: Document, l: Looks, g: Plan, box: int, one: Gap, many: bool)
+  let s = style_in(l, g, box)
+  if word_in(s, p_flex_basis) > 0 or in_percent(s, p_flex_basis)
+    return
+  let edges = sum_edges_across(l, s, 0.0)
+  let basis = said_size(l, s, p_flex_basis, -1.0, edges)
+  let least = said_size(l, s, p_min_width, -1.0, edges)
+  let most = said_size(l, s, p_max_width, -1.0, edges)
+  let shows = word_in(s, p_overflow_x) == w_visible or word_in(s, p_overflow_x) == w_clip
+  if least < 0.0
+    least = edges
+    if shows and g.boxes[box].shape == Shape.picture
+      least = own_wide(d, l, g, box, s, 0.0, -1.0)
+    else if shows
+      least = narrow_of(d, l, g, box)
+      let said = said_size(l, s, p_width, -1.0, edges)
+      if said >= 0.0
+        least = min(least, said)
+    if most >= 0.0
+      least = min(least, most)
+  if most >= 0.0
+    basis = min(basis, most)
+  basis = max(basis, least) + s.values[p_margin_left].size + s.values[p_margin_right].size
+  if s.values[p_flex_grow].size == 0.0
+    one.down = min(one.down, basis)
+    if not many
+      one.up = min(one.up, basis)
+  if s.values[p_flex_shrink].size == 0.0
+    one.down = max(one.down, basis)
+    if not many
+      one.up = max(one.up, basis)
+
+# The widths of a flexible box: in a row those of all items, and in a column the one of the widest.
+fn measure_flex(d: Document, l: Looks, g: Plan, box: int) -> Gap
+  let s = style_in(l, g, box)
+  let across = runs_across(s)
+  let many = word_in(s, p_flex_wrap) != w_nowrap
+  let gap = gap_of(l, s, p_column_gap, 0.0)
+  let narrow = 0.0
+  let wide = 0.0
+  let count = 0
+  let child = g.boxes[box].first
+  while child > 0
+    if not g.boxes[child].apart
+      let one = outer_widths(d, l, g, child)
+      if across
+        ask_basis(d, l, g, child, one, many)
+      count += 1
+      if across
+        wide += one.down
+        if count > 1
+          wide += gap
+        if many
+          narrow = max(narrow, one.up)
+        else
+          narrow += one.up
+          if count > 1
+            narrow += gap
+      else
+        narrow = max(narrow, one.up)
+        wide = max(wide, one.down)
+    child = g.boxes[child].next
+  return Gap(up=narrow, down=max(narrow, wide))

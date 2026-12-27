@@ -24,7 +24,7 @@ fn is_placed(l: Looks, g: Plan, box: int) -> bool
   if shape == Shape.words or g.boxes[box].count == 0 and g.boxes[box].node == 0
     return false
   let s = style_in(l, g, box)
-  return word_in(s, p_position) != w_static or s.values[p_opacity].size < 1.0
+  return word_in(s, p_position) != w_static or s.values[p_opacity].size < 1.0 or g.boxes[box].item > 0 and s.values[p_z_index].word != w_auto
 
 # Whether everything in a box is drawn together, so that nothing from outside comes between.
 fn is_closed(l: Looks, g: Plan, box: int) -> bool
@@ -144,6 +144,10 @@ fn paint_flow(d: Document, l: Looks, g: Plan, box: int, back: bool)
   if cut
     show(g, Drawing(kind=Draw.uncut))
 
+# Whether a box is drawn in one piece among the lines, as a block in a line or in a flexible box.
+fn in_one(l: Looks, g: Plan, box: int) -> bool
+  return g.boxes[box].item > 0 or in_lines(l, g, box) and not g.boxes[box].between
+
 fn paint_backs(l: Looks, g: Plan, box: int)
   let child = g.boxes[box].first
   while child > 0
@@ -152,7 +156,7 @@ fn paint_backs(l: Looks, g: Plan, box: int)
       if not is_out(g, child) and not is_placed(l, g, child)
         # Blocks can stand between its lines.
         paint_backs(l, g, child)
-    else if shape != Shape.words and not is_out(g, child) and not is_placed(l, g, child) and not (in_lines(l, g, child) and not g.boxes[child].between) and not cuts_off(l, g, child)
+    else if shape != Shape.words and not is_out(g, child) and not is_placed(l, g, child) and not in_one(l, g, child) and not cuts_off(l, g, child)
       paint_back(l, g, child)
       paint_backs(l, g, child)
       if g.boxes[child].joined
@@ -166,10 +170,10 @@ fn paint_floats(d: Document, l: Looks, g: Plan, box: int)
       if g.boxes[child].floats
         paint_flow(d, l, g, child, true)
       else if cuts_off(l, g, child)
-        if not in_lines(l, g, child)
+        if not in_one(l, g, child) or g.boxes[child].between
           # Everything that it cuts off comes in one piece.
           paint_flow(d, l, g, child, true)
-      else if g.boxes[child].shape == Shape.inline or not in_lines(l, g, child)
+      else if g.boxes[child].shape == Shape.inline or not in_one(l, g, child)
         paint_floats(d, l, g, child)
     child = g.boxes[child].next
 
@@ -185,7 +189,7 @@ fn paint_lines(d: Document, l: Looks, g: Plan, box: int)
     if shape != Shape.words and not is_out(g, child) and not is_placed(l, g, child)
       if shape == Shape.inline
         paint_lines(d, l, g, child)
-      else if in_lines(l, g, child) and not g.boxes[child].between
+      else if in_one(l, g, child)
         paint_flow(d, l, g, child, true)
       else if not cuts_off(l, g, child)
         if shape == Shape.picture

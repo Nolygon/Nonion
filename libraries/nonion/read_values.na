@@ -69,6 +69,11 @@ fn load_properties(l: Looks)
   l.kinds[p_font_family].first = 0
   push(l.families, "serif")
   l.family_ids["serif"] = 0
+  # Old names of the same.
+  l.words["-webkit-flex"] = w_flex
+  l.words["-webkit-inline-flex"] = w_inline_flex
+  l.words["flow-start"] = w_flex_start
+  l.words["flow-end"] = w_flex_end
   l.kinds[p_font_weight].first = 0
   l.kinds[p_font_weight].size = 400.0
   l.kinds[p_text_decoration_line].first = 0
@@ -130,6 +135,18 @@ fn parts_of(property: int) -> [int]
     return [p_border_spacing_x, p_border_spacing_y]
   else if property == s_overflow
     return [p_overflow_x, p_overflow_y]
+  else if property == s_flex
+    return [p_flex_grow, p_flex_shrink, p_flex_basis]
+  else if property == s_flex_flow
+    return [p_flex_direction, p_flex_wrap]
+  else if property == s_gap
+    return [p_row_gap, p_column_gap]
+  else if property == s_place_content
+    return [p_align_content, p_justify_content]
+  else if property == s_place_items
+    return [p_align_items]
+  else if property == s_place_self
+    return [p_align_self]
   else if property == s_border_top
     return [p_border_top_width, p_border_top_style, p_border_top_color]
   else if property == s_border_right
@@ -228,6 +245,13 @@ fn read_one(l: Looks, property: int, from: int, to: int) -> bool
       lines = bit_or(lines, line)
       at = after_space(l, at + 1, to)
     return say(l, property, Worth.plain, lines, 0.0)
+  else if property == p_justify_content or property == p_align_content or property == p_align_items or property == p_align_self
+    let words: [int] = []
+    let at = from
+    while at < to
+      push(words, at)
+      at = after_space(l, after(l, at), to)
+    return read_stand(l, property, words, 0, length(words))
   else if property == p_quotes
     if to == from + 1 and l.cuts[from].sign == Sign.ident
       return read_single(l, property, from)
@@ -290,7 +314,7 @@ fn read_single(l: Looks, property: int, at: int) -> bool
         return say(l, property, Worth.plain, own_text + length(l.texts) - 1, 0.0)
     Sign.digits
       if kind.digits
-        if kind.positive and value < 0.0 or property == p_font_weight and (value < 1.0 or value > 1000.0) or property == p_z_index and bit_and(l.cuts[at].mark, whole_number) == 0
+        if kind.positive and value < 0.0 or property == p_font_weight and (value < 1.0 or value > 1000.0) or (property == p_z_index or property == p_order) and bit_and(l.cuts[at].mark, whole_number) == 0
           return false
         return say(l, property, Worth.digits, 0, value)
       if kind.length and value == 0.0
@@ -392,6 +416,12 @@ fn read_several(l: Looks, property: int, parts: [int], from: int, to: int) -> bo
     return read_list_style(l, parts)
   else if property == s_text_decoration
     return read_text_decoration(l, parts)
+  else if property == s_flex
+    return read_flex(l, parts)
+  else if property == s_flex_flow
+    return read_flex_flow(l, parts)
+  else if property == s_place_content or property == s_place_items or property == s_place_self
+    return read_place(l, property, parts)
   else if property == s_border_radius
     let slashes = 0
     while slashes < count and not is_mark(l, parts[slashes], to, slash)
@@ -503,6 +533,92 @@ fn read_text_decoration(l: Looks, parts: [int]) -> bool
     if not seen[i]
       push(l.declared, Declared(property=rest[i], worth=Worth.initial))
   return say(l, p_text_decoration_line, Worth.plain, max(lines, 0), 0.0)
+
+# `flex: 1`: how much a box grows, how much it shrinks, and its size before that.
+fn read_flex(l: Looks, parts: [int]) -> bool
+  if length(parts) == 1 and l.cuts[parts[0]].sign == Sign.ident and is_word(l, parts[0], parts[0] + 1, "none")
+    return say(l, p_flex_grow, Worth.digits, 0, 0.0) and say(l, p_flex_shrink, Worth.digits, 0, 0.0) and say(l, p_flex_basis, Worth.plain, w_auto, 0.0)
+  let grows = 0
+  let basis = false
+  for i, at in parts
+    let digits = l.cuts[at].sign == Sign.digits
+    if grows == 0 and read_single(l, p_flex_grow, at)
+      grows = 1
+    else if grows == 1 and l.cuts[parts[i - 1]].sign != Sign.ident and read_single(l, p_flex_shrink, at)
+      grows = 2
+    else if not basis and (not digits or grows == 2) and read_single(l, p_flex_basis, at)
+      basis = true
+      if grows == 1
+        # The two numbers stand together.
+        push(l.declared, Declared(property=p_flex_shrink, worth=Worth.initial))
+        grows = 2
+    else
+      return false
+  if grows == 0
+    say(l, p_flex_grow, Worth.digits, 0, 1.0)
+  if grows < 2
+    push(l.declared, Declared(property=p_flex_shrink, worth=Worth.initial))
+  if not basis
+    say(l, p_flex_basis, Worth.percent, 0, 0.0)
+  return true
+
+fn read_flex_flow(l: Looks, parts: [int]) -> bool
+  let direction = false
+  let wrap = false
+  for at in parts
+    if not direction and read_single(l, p_flex_direction, at)
+      direction = true
+    else if not wrap and read_single(l, p_flex_wrap, at)
+      wrap = true
+    else
+      return false
+  if not direction
+    push(l.declared, Declared(property=p_flex_direction, worth=Worth.initial))
+  if not wrap
+    push(l.declared, Declared(property=p_flex_wrap, worth=Worth.initial))
+  return true
+
+fn word_at(l: Looks, at: int) -> int
+  if l.cuts[at].sign != Sign.ident
+    return 0
+  return get(l.words, small_letters(cut_text(l, at)), 0)
+
+# How things line up: one word, or `safe center` and `first baseline`. The words are `parts` from `from` to `to`.
+fn read_stand(l: Looks, property: int, parts: [int], from: int, to: int) -> bool
+  if to == from + 1
+    return read_single(l, property, parts[from])
+  if to != from + 2
+    return false
+  let first = word_at(l, parts[from])
+  let second = word_at(l, parts[from + 1])
+  if second == w_baseline and property != p_justify_content
+    if first == w_first
+      return say(l, property, Worth.plain, w_baseline, 0.0)
+    if first == w_last and property != p_align_content
+      # As far as Nonion goes, the last lines stand on one line when the ends do.
+      return say(l, property, Worth.plain, w_end, 0.0)
+    return false
+  let place = second != w_normal and second != w_stretch and second != w_auto and second != w_baseline and second != w_space_between and second != w_space_around and second != w_space_evenly
+  return (first == w_safe or first == w_unsafe) and place and read_single(l, property, parts[from + 1])
+
+# `place-content` and its like: how things line up downwards, and then across if that is different.
+fn read_place(l: Looks, property: int, parts: [int]) -> bool
+  let down = parts_of(property)[0]
+  let count = length(parts)
+  let first = 1
+  let word = word_at(l, parts[0])
+  if word == w_safe or word == w_unsafe or word == w_first or word == w_last
+    first = 2
+  if first > count or not read_stand(l, down, parts, 0, first)
+    return false
+  if property == s_place_content
+    let from = first
+    if first == count
+      if word_at(l, parts[count - 1]) == w_baseline
+        return say(l, p_justify_content, Worth.plain, w_start, 0.0)
+      from = 0
+    return read_stand(l, p_justify_content, parts, from, count)
+  return count <= first + 2
 
 const font_words = " normal small-caps ultra-condensed extra-condensed condensed semi-condensed semi-expanded expanded extra-expanded ultra-expanded "
 
