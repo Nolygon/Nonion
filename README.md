@@ -1,3 +1,5 @@
+<p align="center"><img src="https://raw.githubusercontent.com/Noiraverse/Nonion/main/assets/logo/nonion_logo.png" alt="Nonion logo: a cream cat sitting inside a grey onion, cut open to show its layers" width="320"></p>
+
 # Nonion
 
 An open-source web engine, made for AI first and written in [Noira](https://github.com/Noiraverse/Noira).
