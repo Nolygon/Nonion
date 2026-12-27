@@ -1,0 +1,829 @@
+# Reads selectors such as `main > p.note:first-child`, and says which elements they fit: https://www.w3.org/TR/selectors-4/
+
+enum Check any tag id class attribute nth nth_last nth_type nth_last_type is unless root empty link enabled disabled checked lang never always below child next later
+
+# One step of a selector. They stand from the last element to the first one, because most elements already differ in the last.
+#   name     of a tag, a class, an id or an attribute, in small letters. `other` is the name as it was written, or the selectors
+#            of `is`, `not` and `nth` as a place in `sets`
+#   a, b     the numbers of `nth`, or for an attribute the letter of its operator and whether capitals don't matter
+record Part
+  check=Check.any
+  name:int32
+  other:int32
+  from:int32
+  size:int32
+  a:int32
+  b:int32
+
+# `pseudo` is 1 for `::before`, 2 for `::after` and 3 for the ones that Nonion doesn't draw.
+record Selector
+  from:int32
+  to:int32
+  weight:int32
+  pseudo:int32
+  rule:int32
+
+# A selector in the list of all that need the same id, class or tag. `above` has a bit for each name that an element above has to
+# have, see `name_bit`.
+record Spot selector:int32 next:int32=-1 above=0
+
+# Several selectors with commas between them: places in `members`.
+record Set from:int32 to:int32 weight:int32
+
+# What is being read. `parent` is the set that `&` means, or -1.
+record Selecting
+  bad=false
+  parent=-1
+  saw_parent=false
+  pseudo=0
+  depth=0
+
+# The bits of all names above an element are in one int. A selector that needs one that isn't there can't fit, and most selectors
+# with a space in them already end here.
+fn name_bit(name: int) -> int
+  return shift_left(1, name * 11 % 63)
+
+const most_steps = 200
+const most_depth = 12
+
+# Three numbers in one, each up to 255: ids, then classes, then tags.
+const id_weight = 65536
+const class_weight = 256
+
+fn add_weight(a: int, b: int) -> int
+  let ids = min(a // id_weight + b // id_weight, 255)
+  let classes = min(a // class_weight % 256 + b // class_weight % 256, 255)
+  return ids * id_weight + classes * class_weight + min(a % 256 + b % 256, 255)
+
+# The end of a part between commas.
+fn comma_from(l: Looks, from: int, to: int) -> int
+  let at = from
+  while at < to and l.cuts[at].sign != Sign.comma
+    at = after(l, at)
+  return min(at, to)
+
+fn is_mark(l: Looks, at: int, to: int, letter: int) -> bool
+  return at < to and l.cuts[at].sign == Sign.letter and l.cuts[at].mark == letter
+
+# The number of a name, in small letters and as it is.
+fn small_id(l: Looks, d: Document, at: int) -> int
+  return name_id(d, small_letters(cut_text(l, at)))
+
+# Reads selectors and gives their place in `sets`, or -1. With `forgiving`, the wrong ones are left out, and `inside` says that they
+# belong to a rule in another rule, where `> p` can be the beginning.
+fn read_selectors(l: Looks, d: Document, from: int, to: int, how: Selecting, forgiving: bool, inside: bool) -> int
+  if how.depth > most_depth
+    return -1
+  let found: [int] = []
+  let weight = 0
+  let at = from
+  while true
+    let end = comma_from(l, at, to)
+    how.bad = false
+    how.pseudo = 0
+    let selector = read_selector(l, d, at, end, how, inside)
+    if not how.bad
+      push(found, selector)
+      weight = max(weight, l.selectors[selector].weight)
+    else if not forgiving
+      return -1
+    if end >= to
+      break
+    at = end + 1
+  how.bad = false
+  let first = length(l.members)
+  for selector in found
+    push(l.members, selector)
+  push(l.sets, Set(from=first, to=length(l.members), weight=weight))
+  return length(l.sets) - 1
+
+fn read_selector(l: Looks, d: Document, from: int, end: int, how: Selecting, inside: bool) -> int
+  let at = after_space(l, from, end)
+  let to = before_space(l, at, end)
+  let saw = how.saw_parent
+  how.saw_parent = false
+  # The steps of the element that is read now, and then of all the ones before it.
+  let steps: [Part] = []
+  let now: [Part] = []
+  let weight = 0
+  let count = 0
+  if at >= to
+    how.bad = true
+  let first_link = combinator_at(l, at, to)
+  if inside and first_link != Check.any
+    push(now, Part(check=first_link))
+    push(now, Part(check=Check.is, other=how.parent))
+    add_steps(now, steps)
+    steps = now
+    now = []
+    weight = add_weight(weight, l.sets[how.parent].weight)
+    how.saw_parent = true
+    at = after_space(l, at + 1, to)
+  while not how.bad
+    let start = at
+    now = []
+    while at < to and not how.bad
+      let next = read_step(l, d, at, to, how, now, at == start)
+      if next == at
+        break
+      weight = add_weight(weight, l.step_weight)
+      at = next
+    if at == start
+      how.bad = true
+      break
+    add_steps(now, steps)
+    steps = now
+    count += 1
+    let space = at
+    at = after_space(l, at, to)
+    if at >= to
+      break
+    let link = combinator_at(l, at, to)
+    if link != Check.any
+      at = after_space(l, at + 1, to)
+    else if at > space
+      link = Check.below
+    else
+      how.bad = true
+    if how.pseudo > 0 or count > most_steps
+      how.bad = true
+    let before = [Part(check=link)]
+    add_steps(before, steps)
+    steps = before
+  if inside and not how.saw_parent and not how.bad
+    push(steps, Part(check=Check.below), Part(check=Check.is, other=how.parent))
+    weight = add_weight(weight, l.sets[how.parent].weight)
+  how.saw_parent = saw or how.saw_parent
+  if how.bad
+    return -1
+  let first = length(l.parts)
+  add_steps(l.parts, steps)
+  push(l.selectors, Selector(from=first, to=length(l.parts), weight=weight, pseudo=how.pseudo))
+  return length(l.selectors) - 1
+
+fn add_steps(to: [Part], steps: [Part])
+  for step in steps
+    push(to, copy(step))
+
+fn combinator_at(l: Looks, at: int, to: int) -> Check
+  if is_mark(l, at, to, more)
+    return Check.child
+  if is_mark(l, at, to, plus)
+    return Check.next
+  if is_mark(l, at, to, 126)
+    return Check.later
+  return Check.any
+
+# Reads one step and gives the place behind it, or the same place when none begins there. `step_weight` is what it counts.
+fn read_step(l: Looks, d: Document, at: int, to: int, how: Selecting, steps: [Part], first: bool) -> int
+  l.step_weight = 0
+  let sign = l.cuts[at].sign
+  if how.pseudo > 0 and sign != Sign.colon
+    how.bad = sign != Sign.space
+    return at
+  match sign
+    Sign.ident
+      if not first
+        how.bad = true
+        return at
+      if is_mark(l, at + 1, to, 124)
+        # No name of a space for names is ever declared here.
+        how.bad = true
+        return at
+      l.step_weight = 1
+      push(steps, Part(check=Check.tag, name=small_id(l, d, at), other=name_id(d, cut_text(l, at))))
+      return at + 1
+    Sign.hash
+      if l.cuts[at].mark != 1
+        how.bad = true
+        return at
+      l.step_weight = id_weight
+      push(steps, Part(check=Check.id, name=named(l, d, at)))
+      return at + 1
+    Sign.letter
+      let letter = l.cuts[at].mark
+      if letter == star and first
+        if is_mark(l, at + 1, to, 124)
+          if at + 2 < to and l.cuts[at + 2].sign == Sign.ident
+            l.step_weight = 1
+            push(steps, Part(check=Check.tag, name=small_id(l, d, at + 2), other=name_id(d, cut_text(l, at + 2))))
+            return at + 3
+          if not is_mark(l, at + 2, to, star)
+            how.bad = true
+            return at
+          at += 2
+        push(steps, Part(check=Check.any))
+        return at + 1
+      if letter == dot and at + 1 < to and l.cuts[at + 1].sign == Sign.ident
+        l.step_weight = class_weight
+        push(steps, Part(check=Check.class, name=named(l, d, at + 1)))
+        return at + 2
+      if letter == ampersand
+        how.saw_parent = true
+        if how.parent < 0
+          push(steps, Part(check=Check.root))
+        else
+          l.step_weight = l.sets[how.parent].weight
+          push(steps, Part(check=Check.is, other=how.parent))
+        return at + 1
+      if letter != more and letter != plus and letter != 126
+        how.bad = true
+      return at
+    Sign.open_square
+      l.step_weight = class_weight
+      return read_attribute_step(l, d, at, how, steps)
+    Sign.colon
+      return read_pseudo(l, d, at, to, how, steps)
+    Sign.space
+      return at
+    else
+      how.bad = true
+      return at
+
+# The name of a class or an id. In old pages without a doctype, capitals don't matter in them.
+fn named(l: Looks, d: Document, at: int) -> int
+  if d.quirks == Quirks.full
+    return small_id(l, d, at)
+  return name_id(d, cut_text(l, at))
+
+fn read_attribute_step(l: Looks, d: Document, start: int, how: Selecting, steps: [Part]) -> int
+  let to = l.cuts[start].close
+  let at = after_space(l, start + 1, to)
+  if is_mark(l, at, to, star) and is_mark(l, at + 1, to, 124)
+    at += 2
+  else if is_mark(l, at, to, 124)
+    at += 1
+  if at >= to or l.cuts[at].sign != Sign.ident
+    how.bad = true
+    return start
+  let part = Part(check=Check.attribute, name=small_id(l, d, at), other=name_id(d, cut_text(l, at)))
+  at = after_space(l, at + 1, to)
+  if at < to
+    if l.cuts[at].sign != Sign.letter
+      how.bad = true
+      return start
+    part.a = l.cuts[at].mark
+    if part.a != equals
+      if part.a != 126 and part.a != 124 and part.a != 94 and part.a != 36 and part.a != star or not is_mark(l, at + 1, to, equals)
+        how.bad = true
+        return start
+      at += 1
+    at = after_space(l, at + 1, to)
+    if at >= to or l.cuts[at].sign != Sign.ident and l.cuts[at].sign != Sign.words
+      how.bad = true
+      return start
+    part.from = l.cuts[at].from
+    part.size = l.cuts[at].size
+    if contains(plain_values, " " + d.names[part.name] + " ")
+      part.b = 1
+    at = after_space(l, at + 1, to)
+    if at < to and l.cuts[at].sign == Sign.ident
+      let flag = small_letters(cut_text(l, at))
+      if flag != "i" and flag != "s"
+        how.bad = true
+      part.b = 0
+      if flag == "i"
+        part.b = 1
+      at = after_space(l, at + 1, to)
+    if at < to
+      how.bad = true
+  push(steps, part)
+  return min(to + 1, length(l.cuts) - 1)
+
+# Attributes of HTML in whose values capitals never matter.
+const plain_values = " accept accept-charset align alink axis bgcolor charset checked clear codetype color compact declare defer dir direction disabled enctype face frame hreflang http-equiv lang language link media method multiple nohref noresize noshade nowrap readonly rel rev rules scope scrolling selected shape target text type valign valuetype vlink "
+
+fn read_pseudo(l: Looks, d: Document, start: int, to: int, how: Selecting, steps: [Part]) -> int
+  let at = start + 1
+  if at < to and l.cuts[at].sign == Sign.colon
+    at += 1
+    if at >= to or l.cuts[at].sign != Sign.ident and l.cuts[at].sign != Sign.function
+      how.bad = true
+      return start
+    return read_pseudo_element(l, at, how, small_letters(cut_text(l, at)))
+  if at >= to
+    how.bad = true
+    return start
+  let name = small_letters(cut_text(l, at))
+  let part = Part(check=Check.never)
+  l.step_weight = class_weight
+  if l.cuts[at].sign == Sign.ident
+    if name == "root"
+      part.check = Check.root
+    else if name == "scope"
+      part.check = Check.root
+    else if name == "empty"
+      part.check = Check.empty
+    else if name == "link"
+      part.check = Check.link
+    else if name == "any-link"
+      part.check = Check.link
+    else if name == "enabled"
+      part.check = Check.enabled
+    else if name == "disabled"
+      part.check = Check.disabled
+    else if name == "checked"
+      part.check = Check.checked
+    else if name == "defined"
+      part.check = Check.always
+    else if name == "first-child"
+      part.check = Check.nth
+      part.b = 1
+    else if name == "last-child"
+      part.check = Check.nth_last
+      part.b = 1
+    else if name == "only-child"
+      push(steps, Part(check=Check.nth, b=1, other=-1))
+      part.check = Check.nth_last
+      part.b = 1
+    else if name == "first-of-type"
+      part.check = Check.nth_type
+      part.b = 1
+    else if name == "last-of-type"
+      part.check = Check.nth_last_type
+      part.b = 1
+    else if name == "only-of-type"
+      push(steps, Part(check=Check.nth_type, b=1, other=-1))
+      part.check = Check.nth_last_type
+      part.b = 1
+    else
+      if name == "before" or name == "after" or name == "first-line" or name == "first-letter"
+        return read_pseudo_element(l, at, how, name)
+      if not contains(quiet_states, " " + name + " ")
+        how.bad = true
+    if part.check == Check.nth or part.check == Check.nth_last or part.check == Check.nth_type or part.check == Check.nth_last_type
+      part.other = -1
+    push(steps, part)
+    return at + 1
+  if l.cuts[at].sign != Sign.function or how.pseudo > 0
+    how.bad = true
+    return start
+  let from = at + 1
+  let end = l.cuts[at].close
+  let out = end + 1
+  if l.cuts[end].sign == Sign.finish
+    out = end
+  if name == "is"
+    part.check = Check.is
+  else if name == "where"
+    part.check = Check.is
+  else if name == "matches"
+    part.check = Check.is
+  else if name == "-webkit-any"
+    part.check = Check.is
+  else if name == "not"
+    part.check = Check.unless
+  else if name == "nth-child"
+    part.check = Check.nth
+  else if name == "nth-last-child"
+    part.check = Check.nth_last
+  else if name == "nth-of-type"
+    part.check = Check.nth_type
+  else if name == "nth-last-of-type"
+    part.check = Check.nth_last_type
+  else if name == "lang"
+    part.check = Check.lang
+    let word = after_space(l, from, end)
+    if word >= end or l.cuts[word].sign != Sign.ident and l.cuts[word].sign != Sign.words
+      how.bad = true
+      return start
+    part.from = l.cuts[word].from
+    part.size = l.cuts[word].size
+    push(steps, part)
+    return out
+  else if name == "dir"
+    if small_letters(cut_text(l, after_space(l, from, end))) == "ltr"
+      part.check = Check.always
+    push(steps, part)
+    return out
+  else if name == "has"
+    # Fits nothing yet.
+    push(steps, part)
+    return out
+  else
+    how.bad = true
+    return start
+  if part.check == Check.is or part.check == Check.unless
+    l.step_weight = 0
+    how.depth += 1
+    let set = read_selectors(l, d, from, end, how, part.check == Check.is, false)
+    how.depth -= 1
+    how.pseudo = 0
+    if set < 0
+      how.bad = true
+      return start
+    part.other = set
+    l.step_weight = 0
+    if name != "where"
+      l.step_weight = l.sets[set].weight
+    push(steps, part)
+    return out
+  part.other = -1
+  let rest = read_nth(l, from, end, part)
+  if rest < 0
+    how.bad = true
+    return start
+  let extra = 0
+  if rest < end
+    if l.cuts[rest].sign != Sign.ident or small_letters(cut_text(l, rest)) != "of" or part.check != Check.nth and part.check != Check.nth_last
+      how.bad = true
+      return start
+    how.depth += 1
+    let set = read_selectors(l, d, rest + 1, end, how, false, false)
+    how.depth -= 1
+    how.pseudo = 0
+    if set < 0
+      how.bad = true
+      return start
+    part.other = set
+    extra = l.sets[set].weight
+  l.step_weight = add_weight(class_weight, extra)
+  push(steps, part)
+  return out
+
+# What an element can be while somebody uses the page. Nonion shows a page as it is before that.
+const quiet_states = " hover active focus focus-visible focus-within visited target target-within indeterminate default valid invalid in-range out-of-range required optional read-only read-write placeholder-shown autofill user-valid user-invalid modal popover-open fullscreen playing paused seeking muted open picture-in-picture local-link -webkit-autofill -webkit-full-screen host current past future "
+
+fn read_pseudo_element(l: Looks, at: int, how: Selecting, name: text) -> int
+  l.step_weight = 1
+  let out = after(l, at)
+  if how.pseudo > 0 or how.depth > 0
+    how.bad = true
+  how.pseudo = 3
+  if l.cuts[at].sign == Sign.ident
+    if name == "before"
+      how.pseudo = 1
+    else if name == "after"
+      how.pseudo = 2
+    else if not contains(other_pseudos, " " + name + " ") and not starts_with(name, "-webkit-")
+      how.bad = true
+  else if name != "slotted" and name != "part" and name != "highlight" and name != "cue"
+    how.bad = true
+  return out
+
+const other_pseudos = " first-line first-letter marker selection placeholder backdrop file-selector-button cue target-text spelling-error grammar-error details-content "
+
+# Reads `2n + 1`, `odd` or `3` into `a` and `b` of a step, and gives the place behind it, or -1.
+fn read_nth(l: Looks, from: int, to: int, part: Part) -> int
+  let at = after_space(l, from, to)
+  if at >= to
+    return -1
+  let sign = l.cuts[at].sign
+  let mark = l.cuts[at].mark
+  if sign == Sign.digits
+    if bit_and(mark, whole_number) == 0
+      return -1
+    part.b = near_int(l.cuts[at].value)
+    return after_space(l, at + 1, to)
+  let rest = ""
+  if sign == Sign.measure
+    if bit_and(mark, whole_number) == 0
+      return -1
+    part.a = near_int(l.cuts[at].value)
+    rest = small_letters(cut_text(l, at))
+  else
+    let plus_first = is_mark(l, at, to, plus)
+    if plus_first
+      at += 1
+    if at >= to or l.cuts[at].sign != Sign.ident
+      return -1
+    rest = small_letters(cut_text(l, at))
+    if not plus_first and (rest == "odd" or rest == "even")
+      part.a = 2
+      if rest == "odd"
+        part.b = 1
+      return after_space(l, at + 1, to)
+    part.a = 1
+    if starts_with(rest, "-") and not plus_first
+      part.a = -1
+      rest = slice(rest, 1, length(rest))
+  if not starts_with(rest, "n")
+    return -1
+  at += 1
+  if length(rest) > 1
+    if rest[1] != dash
+      return -1
+    if length(rest) == 2
+      # `n- 1`: the number is a token of its own.
+      return read_nth_end(l, at, to, part, -1)
+    let digits = 0
+    for i in 2..length(rest)
+      if not is_digit(rest[i])
+        return -1
+      digits = min(digits * 10 + rest[i] - 48, 1000000)
+    part.b = -digits
+    return after_space(l, at, to)
+  let next = after_space(l, at, to)
+  if next < to
+    if l.cuts[next].sign == Sign.digits
+      if bit_and(l.cuts[next].mark, whole_number) == 0 or bit_and(l.cuts[next].mark, signed_number) == 0
+        return -1
+      part.b = near_int(l.cuts[next].value)
+      return after_space(l, next + 1, to)
+    if is_mark(l, next, to, plus)
+      return read_nth_end(l, next + 1, to, part, 1)
+    if is_mark(l, next, to, dash)
+      return read_nth_end(l, next + 1, to, part, -1)
+  return next
+
+fn read_nth_end(l: Looks, from: int, to: int, part: Part, by: int) -> int
+  let at = after_space(l, from, to)
+  if at >= to or l.cuts[at].sign != Sign.digits or l.cuts[at].mark != whole_number
+    return -1
+  part.b = near_int(l.cuts[at].value) * by
+  return after_space(l, at + 1, to)
+
+fn near_int(value: number64) -> int
+  return int(clamp(value, -1000000.0, 1000000.0))
+
+# Fitting. An element that is asked about has its classes in `classes`, and so do all elements before it in the page.
+
+const fits_here = 1
+const fits_not = 0
+const fits_no_sibling = -1
+const fits_never = -2
+
+fn element_before(d: Document, node: int) -> int
+  let at = d.nodes[node].previous
+  while at > 0 and d.nodes[at].kind != Kind.element
+    at = d.nodes[at].previous
+  return at
+
+fn element_above(d: Document, node: int) -> int
+  let at = d.nodes[node].parent
+  if at > 0 and d.nodes[at].kind == Kind.element
+    return at
+  return 0
+
+fn fits_set(l: Looks, d: Document, set: int, node: int) -> bool
+  for i in l.sets[set].from..l.sets[set].to
+    let selector = l.members[i]
+    if fits(l, d, l.selectors[selector].from, l.selectors[selector].to, node) == fits_here
+      return true
+  return false
+
+# Whether an element fits. If not, the answer also says whether another one before or above it could, so that long chains don't
+# get tried again and again.
+fn fits(l: Looks, d: Document, from: int, to: int, element: int) -> int
+  let node = element
+  for i in from..to
+    let part = l.parts[i]
+    match part.check
+      Check.child
+        node = element_above(d, node)
+        if node == 0
+          return fits_never
+      Check.next
+        node = element_before(d, node)
+        if node == 0
+          return fits_no_sibling
+      Check.below
+        node = element_above(d, node)
+        while node > 0
+          let found = fits(l, d, i + 1, to, node)
+          if found == fits_here or found == fits_never
+            return found
+          node = element_above(d, node)
+        return fits_never
+      Check.later
+        node = element_before(d, node)
+        while node > 0
+          let found = fits(l, d, i + 1, to, node)
+          if found != fits_not
+            return found
+          node = element_before(d, node)
+        return fits_no_sibling
+      else
+        if not fits_part(l, d, part, node)
+          return fits_not
+  return fits_here
+
+fn fits_part(l: Looks, d: Document, part: Part, node: int) -> bool
+  match part.check
+    Check.any
+      return true
+    Check.always
+      return true
+    Check.never
+      return false
+    Check.tag
+      if d.nodes[node].space == Space.html
+        return d.nodes[node].name == part.name
+      return d.nodes[node].name == part.other
+    Check.class
+      let first = l.class_from[node]
+      for i in first..first + l.class_count[node]
+        if l.classes[i] == part.name
+          return true
+      return false
+    Check.id
+      return l.id_of[node] == part.name
+    Check.is
+      return fits_set(l, d, part.other, node)
+    Check.unless
+      return not fits_set(l, d, part.other, node)
+    Check.attribute
+      return fits_attribute(l, d, part, node)
+    Check.root
+      return element_above(d, node) == 0
+    Check.empty
+      let at = d.nodes[node].first
+      while at > 0
+        if d.nodes[at].kind == Kind.element or d.nodes[at].kind == Kind.words and d.nodes[at].size > 0
+          return false
+        at = d.nodes[at].next
+      return true
+    Check.link
+      let name = d.nodes[node].name
+      return (name == n_a or name == n_area) and has_attribute(d, node, "href")
+    Check.enabled
+      return can_disable(d, node) and not is_disabled(d, node)
+    Check.disabled
+      return can_disable(d, node) and is_disabled(d, node)
+    Check.checked
+      return d.nodes[node].name == n_input and has_attribute(d, node, "checked") or d.nodes[node].name == n_option and has_attribute(d, node, "selected")
+    Check.lang
+      let at = node
+      while at > 0
+        if has_attribute(d, at, "lang")
+          let value = small_letters(attribute(d, at, "lang"))
+          let wanted = small_letters(cut_stretch(l, part.from, part.size))
+          return value == wanted and wanted != "" or wanted != "" and starts_with(value, wanted + "-")
+        at = element_above(d, at)
+      return false
+    Check.nth
+      if part.other >= 0
+        return nth_in_set(l, d, part, node, false)
+      count_children(l, d, node)
+      return fits_nth(l.nth[node], part.a, part.b)
+    Check.nth_last
+      if part.other >= 0
+        return nth_in_set(l, d, part, node, true)
+      count_children(l, d, node)
+      return fits_nth(l.nth_last[node], part.a, part.b)
+    Check.nth_type
+      count_types(l, d, node)
+      return fits_nth(l.type_nth[node], part.a, part.b)
+    Check.nth_last_type
+      count_types(l, d, node)
+      return fits_nth(l.type_last[node], part.a, part.b)
+    else
+      return false
+
+fn can_disable(d: Document, node: int) -> bool
+  let name = d.nodes[node].name
+  return name == n_button or name == n_input or name == n_select or name == n_textarea or name == n_optgroup or name == n_option or name == n_fieldset
+
+fn is_disabled(d: Document, node: int) -> bool
+  if has_attribute(d, node, "disabled")
+    return true
+  let at = element_above(d, node)
+  while at > 0
+    if d.nodes[at].name == n_fieldset and has_attribute(d, at, "disabled")
+      return true
+    at = element_above(d, at)
+  return false
+
+fn fits_nth(place: int, a: int, b: int) -> bool
+  let left = place - b
+  if a == 0
+    return left == 0
+  return left % a == 0 and left // a >= 0
+
+fn nth_in_set(l: Looks, d: Document, part: Part, node: int, from_end: bool) -> bool
+  let parent = d.nodes[node].parent
+  let key = part.other * 4294967296
+  # `counted` has how many children of a parent fit, and the place of each one among them.
+  if not contains(l.counted, key + parent)
+    let count = 0
+    let at = d.nodes[parent].first
+    while at > 0
+      if d.nodes[at].kind == Kind.element
+        read_classes(l, d, at)
+        if fits_set(l, d, part.other, at)
+          count += 1
+          l.counted[-1 - key - at] = count
+      at = d.nodes[at].next
+    l.counted[key + parent] = count
+  let place = get(l.counted, -1 - key - node, 0)
+  if place == 0
+    return false
+  if from_end
+    place = l.counted[key + parent] + 1 - place
+  return fits_nth(place, part.a, part.b)
+
+# Counts all children of the parent at once, so that a long list of them is only walked through one time.
+fn count_children(l: Looks, d: Document, node: int)
+  if l.nth[node] > 0
+    return
+  let first = d.nodes[d.nodes[node].parent].first
+  let count = 0
+  let at = first
+  while at > 0
+    if d.nodes[at].kind == Kind.element
+      count += 1
+      l.nth[at] = count
+    at = d.nodes[at].next
+  at = first
+  while at > 0
+    if d.nodes[at].kind == Kind.element
+      l.nth_last[at] = count + 1 - l.nth[at]
+    at = d.nodes[at].next
+
+fn count_types(l: Looks, d: Document, node: int)
+  if l.type_nth[node] > 0
+    return
+  let first = d.nodes[d.nodes[node].parent].first
+  let counts: {int: int} = {}
+  let at = first
+  while at > 0
+    if d.nodes[at].kind == Kind.element
+      let type = type_of(d, at)
+      let count = get(counts, type, 0) + 1
+      counts[type] = count
+      l.type_nth[at] = count
+    at = d.nodes[at].next
+  at = first
+  while at > 0
+    if d.nodes[at].kind == Kind.element
+      l.type_last[at] = counts[type_of(d, at)] + 1 - l.type_nth[at]
+    at = d.nodes[at].next
+
+fn type_of(d: Document, node: int) -> int
+  return d.nodes[node].name * 8 + space_number(d.nodes[node].space)
+
+fn space_number(space: Space) -> int
+  if space == Space.html
+    return 0
+  if space == Space.svg
+    return 1
+  return 2
+
+fn fits_attribute(l: Looks, d: Document, part: Part, node: int) -> bool
+  let name = part.other
+  let html = d.nodes[node].space == Space.html
+  if html
+    name = part.name
+  let place = find_attribute(d, d.nodes[node].attributes, name)
+  if place == 0
+    return false
+  if part.a == 0
+    return true
+  let value = value_of(d, place)
+  let wanted = cut_stretch(l, part.from, part.size)
+  if part.b == 1
+    value = small_letters(value)
+    wanted = small_letters(wanted)
+  let choice = part.a
+  if choice == 61
+    return value == wanted
+  else if choice == 94
+    return wanted != "" and starts_with(value, wanted)
+  else if choice == 36
+    return wanted != "" and ends_with(value, wanted)
+  else if choice == 42
+    return wanted != "" and contains(value, wanted)
+  else if choice == 124
+    return value == wanted or starts_with(value, wanted + "-")
+  else
+    if wanted == "" or contains(wanted, " ")
+      return false
+    for word in split(value)
+      if word == wanted
+        return true
+    return false
+
+# Fills the id and the classes of an element. Names that no selector mentions don't matter, so they get no number.
+fn read_classes(l: Looks, d: Document, node: int)
+  if l.class_from[node] >= 0
+    return
+  l.class_from[node] = length(l.classes)
+  l.id_of[node] = -1
+  let at = d.nodes[node].attributes
+  let id = l.id_name
+  let class = l.class_name
+  while at > 0
+    let name = d.attributes[at].name
+    if name == id and d.attributes[at].space == Space.plain
+      let value = value_of(d, at)
+      if d.quirks == Quirks.full
+        value = small_letters(value)
+      l.id_of[node] = get(d.ids, value, -1)
+    else if name == class and d.attributes[at].space == Space.plain
+      let value = value_of(d, at)
+      if d.quirks == Quirks.full
+        value = small_letters(value)
+      let from = 0
+      while from < length(value)
+        if is_space(value[from])
+          from += 1
+          continue
+        let end = from + 1
+        while end < length(value) and not is_space(value[end])
+          end += 1
+        let known = get(d.ids, slice(value, from, end), -1)
+        if known >= 0
+          push(l.classes, known)
+        from = end
+    at = d.attributes[at].next
+  l.class_count[node] = length(l.classes) - l.class_from[node]

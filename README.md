@@ -4,7 +4,7 @@
 
 An open-source web engine, made for AI first and written in [Noira](https://github.com/Noiraverse/Noira).
 
-**Status:** the very beginning. Nonion reads HTML into a tree and can't show a page yet. Names can still change.
+**Status:** the very beginning. Nonion reads HTML and CSS and works out how every element should look, but it can't show a page yet. Names can still change.
 
 ## What it looks like
 
@@ -31,7 +31,13 @@ Copy the folder `libraries/nonion` into the folder `libraries` of your program.
 | `attribute(page, node, name)`, `has_attribute(...)` | The value of an attribute, and whether it is there |
 | `outline(page)` | The whole tree as text, with a node on each line |
 
+| `new_looks(width, height)` | The styles for a window of this size, before anything is read |
+| `dress(page, looks)` | Reads the style sheets and works out the style of every element |
+| `value_text(looks, node, property)` | What a property is for an element, such as `rgb(255, 0, 0)` |
+
 All nodes are in the list `page.nodes`. Each one has `kind`, `parent`, `first`, `last`, `previous` and `next`, and the last five are places in that list. Node 0 is the page itself, and 0 in one of these fields means that there is no such node.
+
+Nonion never opens a file or the internet itself. When a page wants a style sheet from somewhere else, its address is in `looks.missing` after `dress`. Get the sheet, put it into `looks.files` of new looks under that address, and call `dress` again. `main.na` shows how.
 
 ## Try it
 
@@ -40,7 +46,8 @@ Nonion needs Noira 0.3.131 or newer. The latest release of Noira is older than t
 ```
 noira build main.na --out nonion
 nonion page.html
-nonion --time page.html
+nonion --styles page.html
+nonion --time --styles page.html
 ```
 
 ## How well it reads HTML
@@ -54,19 +61,53 @@ The parser follows the [HTML standard](https://html.spec.whatwg.org/multipage/pa
 
 Of the 10 trees, six need a script to run, and four need a `select` that copies the chosen option into its button. The 4 tokens have half of a letter in them, which UTF-8 can't hold. The same tests also read 20,000 random pages and check that every node has the right neighbours.
 
-The source of the HTML standard is a page of 8.2 MB. Nonion reads it in 44 ms, on one core of a rented server with Linux. That is a single page on a single machine, so take it as a rough number.
+## How well it reads CSS
+
+| Tests, from [css-parsing-tests](https://github.com/servo/rust-cssparser/tree/main/src/css-parsing-tests) | Right | Left out |
+|---|---|---|
+| Tokens | 44 of 44 | 0 |
+| Colors | 24,359 of 24,359 | 3 |
+
+The colors that are left out are `currentcolor`, which depends on the element.
+
+There is no public collection for whole pages that works without scripts, so we compared Nonion with Chrome 159. We took 54 pages with random style sheets and three long ones with Bootstrap, Bulma and the style sheet of GitHub's documents. Of 4.3 million values, 233 were different. Most of them are about the smallest size of letters, `svg` pictures, pictures that couldn't load and form elements. In a few places, Firefox agrees with Nonion.
+
+## Compared with the big engines
+
+We ran the same tree tests in the browsers, 1,959 of them without scripts, on a rented server with Linux and four cores. The page is the source of the HTML standard, which has 8.2 MB.
+
+| | Trees that are wrong | Reading the page |
+|---|---|---|
+| Nonion | 4 | 44 ms |
+| Firefox 153 (Gecko) | 101 | 143 ms |
+| Chrome 159 (Blink) | 17 | 194 ms |
+| WebKitGTK 2.52 | 115 | 243 ms |
+
+Most of the wrong ones are about new rules, such as what `<?` means since 2026. The times are the best of 12 or more. They don't compare exactly the same work: the browsers make a tree that scripts can use, and Nonion has none of that. The browsers get the page as text that is ready, while Nonion still checks its bytes.
+
+This is how long it takes to read the style sheet and work out all styles:
+
+| | Bootstrap, 18,132 elements | Bulma, 2,966 elements | GitHub, 4,552 elements |
+|---|---|---|---|
+| Nonion | 20 ms | 12 ms | 3 ms |
+| Chrome 159 | 40 ms | 15 ms | 10 ms |
+| Firefox 153 | 56 ms | 30 ms | 13 ms |
+| WebKitGTK 2.52 | 144 ms | 29 ms | 20 ms |
+
+The browsers know many more properties than Nonion, which costs them time too.
 
 To run the tests:
 
 ```
 git clone --depth 1 https://github.com/html5lib/html5lib-tests
 git clone --depth 1 --filter=blob:none --sparse https://github.com/web-platform-tests/wpt
+git clone --depth 1 https://github.com/servo/rust-cssparser
 git -C wpt sparse-checkout set html/syntax/parsing/resources
 noira build tests.na --out tests
-tests wpt/html/syntax/parsing/resources html5lib-tests/tokenizer
+tests wpt/html/syntax/parsing/resources html5lib-tests/tokenizer rust-cssparser/src/css-parsing-tests
 ```
 
-On Windows, put `-c core.autocrlf=false` behind both `git` words that clone, because some tests are about line ends.
+On Windows, put `-c core.autocrlf=false` behind the `git` words that clone, because some tests are about line ends.
 
 ## What is missing
 
@@ -74,8 +115,11 @@ On Windows, put `-c core.autocrlf=false` behind both `git` words that clone, bec
 - Pages that arrive bit by bit. The parser wants the whole source at once
 - `template` elements that make a shadow tree (`shadowrootmode`) or change another part of the page (`for`)
 - Elements more than 512 deep go next to each other instead of into each other, as in Chrome and Safari
+- `:has()`, `color-mix()`, `@container`, `@scope` and `@property`
+- Properties for flexible boxes, grids, movement and pictures in the background. They are left out, as in a browser that doesn't know them
+- `ex` and `ch` are always half of the size of the letters
 
-Next come CSS, then the layout of blocks and text, and then a page in a [Noice](https://github.com/Noiraverse/Noice) window. The first goal is a simple article that looks right, without scripts or the internet.
+Next come the layout of blocks and text, and then a page in a [Noice](https://github.com/Noiraverse/Noice) window. The first goal is a simple article that looks right, without scripts or the internet.
 
 ## Sponsor
 

@@ -1,7 +1,7 @@
-# Nonion, a web engine. So far it reads HTML into a tree, by the same rules as browsers.
+# Nonion, a web engine. So far it reads HTML into a tree and works out the style of every element, by the same rules as browsers.
 # Needs Noira 0.3.131 or newer.
 #
-#   let page = nonion.parse(read_file("page.html"))
+#   let page = nonion.parse(try read_file("page.html"), false)
 #   print(nonion.outline(page))
 
 use names
@@ -10,6 +10,15 @@ use reader
 use builder
 use decode
 use write
+use css
+use values
+use selectors
+use sheets
+use sums
+use colors
+use read_values
+use styles
+use old
 
 enum Kind document element words comment instruction doctype fragment
 enum Space html svg math xlink xml xmlns plain
@@ -56,6 +65,83 @@ record Document
   quirks=Quirks.standards
   public_id=""
   system_id=""
+
+# The styles of a page: all of its sheets, and the values of each element. The first fields are for the program to set.
+#   width, height   of the window, in the px of CSS
+#   dots            how many dots of the screen one px is
+#   dark            whether the person likes dark pages
+#   files           the sheets with a file of their own, by the address that the page has for them
+#   missing         the addresses of those that weren't in `files`
+#   styles          `style_of` says which one of these a node has
+record Looks
+  width=0.0
+  height=0.0
+  dots=1.0
+  dark=false
+  files:{text: text}
+  missing:[text]
+  styles:[Style]
+  style_of:[int32]
+  # Those of `::before` and `::after`, by their element.
+  before:{int: int}
+  behind:{int: int}
+  root=0
+  root_style=0
+
+  # What css.na cuts.
+  source=""
+  made=""
+  cuts:[Cut]
+  name_from=0
+  name_size=0
+  escaped=""
+
+  # The rules, and where to look for them.
+  rules:[Rule]
+  declared:[Declared]
+  selectors:[Selector]
+  parts:[Part]
+  sets:[Set]
+  members:[int32]
+  used:[int32]
+  by_name:[int32]
+  by_class:[int32]
+  by_id:[int32]
+  by_none=-1
+  spots:[Spot]
+  names_above:[int]
+  layers:{text: int}
+  unnamed_layers=0
+  reading:[text]
+  own_rules:{text: int}
+  shared:{int: int}
+  step_weight=0
+
+  # What each node is among the others.
+  id_name=0
+  class_name=0
+  classes:[int32]
+  class_from:[int32]
+  class_count:[int32]
+  id_of:[int32]
+  nth:[int32]
+  nth_last:[int32]
+  type_nth:[int32]
+  type_last:[int32]
+  counted:{int: int}
+
+  # What the words of CSS mean.
+  words:{text: int}
+  colors:{text: int}
+  units:{text: int}
+  properties:{text: int}
+  kinds:[Property]
+  families:[text]
+  family_ids:{text: int}
+  texts:[text]
+  contents:[Content]
+  customs:[Customs]
+  bends:[Bend]
 
 # Reads a whole page. `source` can be any bytes. With `scripts`, what is in `noscript` counts as text, as in a browser that runs
 # scripts.
@@ -157,3 +243,53 @@ fn tokens(source: text, reading: text, last_start: text) -> [text]
 # The same for a tree from `parse_part`, without the element that holds the parts together.
 fn outline_part(page: Document) -> text
   return outline_of(page, page.nodes[0].first)
+
+# The styles of a page before anything is read, for a window of this size.
+fn new_looks(width: number, height: number) -> Looks
+  return new_looks_of(width, height)
+
+# Reads the sheets of a page and works out the style of every element. Sheets with a file of their own have to be in `files` before.
+# Those that weren't are in `missing` then, and the program can get them and begin again with new looks.
+fn dress(page: Document, looks: Looks)
+  read_sheets(looks, page)
+  style_all(looks, page)
+
+# The value of a property for a node, as a browser would tell it to a script: `rgb(0, 0, 0)` or `16px`.
+fn value_text(looks: Looks, node: int, property: text) -> text
+  return told_value(looks, looks.style_of[node], property)
+
+# The tokens that CSS is cut into, one text for each, to test and to look at. `end` stands where a block ends.
+fn css_tokens(source: text) -> [text]
+  return css_tokens_of(source)
+
+# A color as `rgb(255, 0, 0)`, or "" for what isn't one.
+fn color_text_of(source: text) -> text
+  let l = Looks()
+  load_colors(l)
+  let at = after_space(l, cut_css(l, source), length(l.cuts) - 1)
+  if at >= length(l.cuts) - 1 or after_space(l, after(l, at), length(l.cuts) - 1) < length(l.cuts) - 1
+    return ""
+  let color = read_color(l, at)
+  if color == no_color
+    return ""
+  return color_text(color)
+
+# A line for each element, with its name and the values of many properties.
+fn outline_styles(page: Document, looks: Looks) -> text
+  let out = ""
+  for node in elements(page)
+    out += name_of(page, node)
+    for name in split(shown_properties)
+      out += "|" + value_text(looks, node, name)
+    out += "\n"
+  return out
+
+# All elements, in the order of the page.
+fn elements(page: Document) -> [int]
+  let out: [int] = []
+  let node = next_node(page, 0, 0)
+  while node > 0
+    if page.nodes[node].kind == Kind.element
+      push(out, node)
+    node = next_node(page, node, 0)
+  return out

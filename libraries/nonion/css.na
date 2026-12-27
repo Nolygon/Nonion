@@ -1,0 +1,510 @@
+# Cuts the source of CSS into tokens, by the part "Tokenization" of https://www.w3.org/TR/css-syntax-3/
+#
+# All sheets and `style` attributes of a page go into one source and one list of tokens. A stretch of tokens is then two ints,
+# and what opens a block knows where it closes, so nothing has to be read twice to skip it.
+
+enum Sign ident function at_word hash words bad_words url bad_url digits percent measure space colon semicolon comma open_square open_round open_curly close_square close_round close_curly cdo cdc letter finish
+
+# `from` and `size` are the name, the text or the unit: from 0 on in `source` of the looks, and below 0 in their `made`.
+#   start    where the token begins in the source
+#   mark     the letter itself for `letter`, 1 for a `hash` that can be an id, and `whole_number` or `signed_number` for a number
+#   close    for what opens a block: the token that closes it, or the last one of all when nothing does
+record Cut
+  sign=Sign.finish
+  mark:int32
+  from:int32
+  size:int32
+  start:int32
+  close:int32
+  value:number64
+
+const whole_number = 1
+const signed_number = 2
+
+const backslash = 92
+const at_sign = 64
+const hash_letter = 35
+const colon_letter = 58
+const plus = 43
+const comma_letter = 44
+const dot = 46
+const star = 42
+const percent_letter = 37
+const under = 95
+const open_round_letter = 40
+const close_round_letter = 41
+
+fn starts_name(letter: int) -> bool
+  return is_letter(letter) or letter == under or letter >= 128
+
+fn in_name(letter: int) -> bool
+  return is_letter(letter) or letter == dash or is_digit(letter) or letter == under or letter >= 128
+
+fn hex_digit(letter: int) -> int
+  if is_digit(letter)
+    return letter - 48
+  let small = bit_or(letter, 32)
+  if small >= 97 and small <= 102
+    return small - 87
+  return -1
+
+fn is_escape(s: text, at: int) -> bool
+  return letter_at(s, at) == backslash and letter_at(s, at + 1) != line_feed
+
+# Whether three letters begin a name.
+fn begins_name(s: text, at: int) -> bool
+  let first = letter_at(s, at)
+  if first == dash
+    let second = letter_at(s, at + 1)
+    return starts_name(second) or second == dash or is_escape(s, at + 1)
+  return starts_name(first) or is_escape(s, at)
+
+fn begins_number(s: text, at: int) -> bool
+  let first = letter_at(s, at)
+  if first == plus or first == dash
+    at += 1
+    first = letter_at(s, at)
+  return is_digit(first) or first == dot and is_digit(letter_at(s, at + 1))
+
+# Adds the source of a sheet or of an attribute, and gives the place of its first token. The last one of it is a `finish`.
+fn cut_css(l: Looks, sheet: text) -> int
+  let clean = clean_source(sheet)
+  if contains(clean, from_bytes([0]))
+    clean = without_zeros(clean)
+  # The new line makes sure that nothing runs on from one sheet into the next.
+  let at = length(l.source)
+  l.source += clean
+  let first = length(l.cuts)
+  cut_from(l, l.source, at)
+  l.source += "\n"
+  close_blocks(l, first)
+  return first
+
+fn add_cut(l: Looks, sign: Sign, start: int, from: int, size: int, mark: int)
+  push(l.cuts, Cut(sign=sign, start=start, from=from, size=size, mark=mark))
+
+fn cut_from(l: Looks, s: text, start: int)
+  let at = start
+  let end = length(s)
+  while at < end
+    let c = s[at]
+    let begin = at
+    if is_letter(c) or c == under or c >= 128
+      at = cut_name(l, s, at)
+      continue
+    if is_space(c)
+      while at < end and is_space(s[at])
+        at += 1
+      add_cut(l, Sign.space, begin, begin, at - begin, 0)
+      continue
+    if is_digit(c)
+      at = cut_number(l, s, at)
+      continue
+    let sign = Sign.letter
+    if c == 58
+      sign = Sign.colon
+    else if c == 59
+      sign = Sign.semicolon
+    else if c == 44
+      sign = Sign.comma
+    else if c == 123
+      sign = Sign.open_curly
+    else if c == 125
+      sign = Sign.close_curly
+    else if c == 40
+      sign = Sign.open_round
+    else if c == 41
+      sign = Sign.close_round
+    else if c == 91
+      sign = Sign.open_square
+    else if c == 93
+      sign = Sign.close_square
+    else if c == 34
+      at = cut_words(l, s, at)
+      continue
+    else if c == 39
+      at = cut_words(l, s, at)
+      continue
+    else if c == 47
+      if letter_at(s, at + 1) == star
+        at += 2
+        while true
+          at = next_letter(s, at, star)
+          if at >= end
+            break
+          at += 1
+          if letter_at(s, at) == slash
+            at += 1
+            break
+        continue
+    else if c == 35
+      if in_name(letter_at(s, at + 1)) or is_escape(s, at + 1)
+        let mark = 0
+        if begins_name(s, at + 1)
+          mark = 1
+        at = name_end(l, s, at + 1)
+        add_cut(l, Sign.hash, begin, l.name_from, l.name_size, mark)
+        continue
+    else if c == 64
+      if begins_name(s, at + 1)
+        at = name_end(l, s, at + 1)
+        add_cut(l, Sign.at_word, begin, l.name_from, l.name_size, 0)
+        continue
+    else if c == 43
+      if begins_number(s, at)
+        at = cut_number(l, s, at)
+        continue
+    else if c == 46
+      if begins_number(s, at)
+        at = cut_number(l, s, at)
+        continue
+    else if c == 45
+      if begins_number(s, at)
+        at = cut_number(l, s, at)
+        continue
+      if letter_at(s, at + 1) == dash and letter_at(s, at + 2) == more
+        at += 3
+        add_cut(l, Sign.cdc, begin, begin, 3, 0)
+        continue
+      if begins_name(s, at)
+        at = cut_name(l, s, at)
+        continue
+    else if c == 60
+      if at + 4 <= end and s[at + 1] == 33 and s[at + 2] == dash and s[at + 3] == dash
+        at += 4
+        add_cut(l, Sign.cdo, begin, begin, 4, 0)
+        continue
+    else if c == 92
+      if is_escape(s, at)
+        at = cut_name(l, s, at)
+        continue
+    else
+      sign = Sign.letter
+    at += 1
+    add_cut(l, sign, begin, begin, 1, c)
+  add_cut(l, Sign.finish, end, end, 0, 0)
+
+# Reads a name and gives the place behind it. `name_from` and `name_size` say where its text is.
+fn name_end(l: Looks, s: text, start: int) -> int
+  let at = start
+  while at < length(s) and in_name(s[at])
+    at += 1
+  if not is_escape(s, at)
+    l.name_from = start
+    l.name_size = at - start
+    return at
+  let out = slice(s, start, at)
+  while true
+    if is_escape(s, at)
+      at = read_escape(l, s, at + 1)
+      out += l.escaped
+      continue
+    let from = at
+    while at < length(s) and in_name(s[at])
+      at += 1
+    if at == from
+      break
+    out += slice(s, from, at)
+  l.name_from = keep_name(l, out)
+  l.name_size = length(out)
+  return at
+
+fn keep_name(l: Looks, what: text) -> int
+  let from = -1 - length(l.made)
+  l.made += what
+  return from
+
+# Reads what comes after a `\`, and puts the letter that it means into `escaped`.
+fn read_escape(l: Looks, s: text, start: int) -> int
+  let at = start
+  if at >= length(s)
+    l.escaped = from_bytes([239, 191, 189])
+    return at
+  if hex_digit(s[at]) < 0
+    let count = 1
+    while at + count < length(s) and s[at + count] >= 128 and s[at + count] < 192
+      count += 1
+    l.escaped = slice(s, at, at + count)
+    return at + count
+  let code = 0
+  while at < length(s) and at < start + 6 and hex_digit(s[at]) >= 0
+    code = code * 16 + hex_digit(s[at])
+    at += 1
+  if at < length(s) and is_space(s[at])
+    at += 1
+  if code == 0 or code > 1114111 or code >= 55296 and code < 57344
+    code = 65533
+  l.escaped = letter_text(code)
+  return at
+
+fn cut_name(l: Looks, s: text, start: int) -> int
+  let at = name_end(l, s, start)
+  if letter_at(s, at) != open_round_letter
+    add_cut(l, Sign.ident, start, l.name_from, l.name_size, 0)
+    return at
+  at += 1
+  if l.name_size == 3 and small_letters(cut_stretch(l, l.name_from, 3)) == "url"
+    let next = at
+    while next < length(s) and is_space(s[next])
+      next += 1
+    let first = letter_at(s, next)
+    if first != quote and first != single_quote
+      return cut_url(l, s, start, next)
+  add_cut(l, Sign.function, start, l.name_from, l.name_size, 0)
+  return at
+
+fn cut_url(l: Looks, s: text, start: int, first: int) -> int
+  let at = first
+  let out = ""
+  while true
+    let c = letter_at(s, at)
+    if c < 0 or c == close_round_letter
+      break
+    if is_space(c)
+      while at < length(s) and is_space(s[at])
+        at += 1
+      if at >= length(s) or s[at] == close_round_letter
+        break
+      return cut_bad_url(l, s, start, at)
+    if c == quote or c == single_quote or c == open_round_letter or c < 32 or c == 127
+      return cut_bad_url(l, s, start, at)
+    if c == backslash
+      if not is_escape(s, at)
+        return cut_bad_url(l, s, start, at)
+      at = read_escape(l, s, at + 1)
+      out += l.escaped
+      continue
+    let from = at
+    while at < length(s) and s[at] > 41 and s[at] != backslash and s[at] != 127
+      at += 1
+    if at == from
+      at += 1
+    out += slice(s, from, at)
+  add_cut(l, Sign.url, start, keep_name(l, out), length(out), 0)
+  return min(at + 1, length(s))
+
+fn cut_bad_url(l: Looks, s: text, start: int, first: int) -> int
+  let at = first
+  while at < length(s) and s[at] != close_round_letter
+    if is_escape(s, at)
+      at += 1
+    at += 1
+  add_cut(l, Sign.bad_url, start, 0, 0, 0)
+  return min(at + 1, length(s))
+
+fn cut_words(l: Looks, s: text, start: int) -> int
+  let end = s[start]
+  let at = start + 1
+  let from = at
+  let out = ""
+  let changed = false
+  while true
+    let c = letter_at(s, at)
+    if c < 0 or c == end
+      break
+    if c == line_feed or c == form_feed
+      add_cut(l, Sign.bad_words, start, 0, 0, 0)
+      return at
+    if c == backslash
+      changed = true
+      out += slice(s, from, at)
+      if at + 1 >= length(s)
+        at += 1
+      else if is_escape(s, at)
+        at = read_escape(l, s, at + 1)
+        out += l.escaped
+      else
+        at += 2
+      from = at
+      continue
+    at += 1
+  if changed
+    out += slice(s, from, at)
+    add_cut(l, Sign.words, start, keep_name(l, out), length(out), 0)
+  else
+    add_cut(l, Sign.words, start, from, at - from, 0)
+  return min(at + 1, length(s))
+
+# 10 to the power of a whole_number number, as far as it matters.
+fn power_of_ten(by: int) -> number64
+  let out: number64 = 1.0
+  let base: number64 = 10.0
+  let left = min(abs(by), 400)
+  while left > 0
+    if left % 2 == 1
+      out *= base
+    base *= base
+    left = left // 2
+  return out
+
+fn cut_number(l: Looks, s: text, start: int) -> int
+  let at = start
+  let mark = whole_number
+  let below = false
+  if s[at] == plus or s[at] == dash
+    below = s[at] == dash
+    mark = whole_number + signed_number
+    at += 1
+  let digits = 0
+  let shift = 0
+  while at < length(s) and is_digit(s[at])
+    if digits < 100000000000000000
+      digits = digits * 10 + s[at] - 48
+    else
+      shift += 1
+    at += 1
+  if letter_at(s, at) == dot and is_digit(letter_at(s, at + 1))
+    mark -= whole_number
+    at += 1
+    while at < length(s) and is_digit(s[at])
+      if digits < 100000000000000000
+        digits = digits * 10 + s[at] - 48
+        shift -= 1
+      at += 1
+  if bit_or(letter_at(s, at), 32) == 101
+    let next = at + 1
+    let smaller = letter_at(s, next) == dash
+    if smaller or letter_at(s, next) == plus
+      next += 1
+    if is_digit(letter_at(s, next))
+      mark = bit_and(mark, signed_number)
+      let by = 0
+      while next < length(s) and is_digit(s[next])
+        by = min(by * 10 + s[next] - 48, 100000)
+        next += 1
+      if smaller
+        by = -by
+      shift += by
+      at = next
+  let value = number64(digits)
+  if shift > 0
+    value = value * power_of_ten(shift)
+  else if shift < 0
+    value = value / power_of_ten(shift)
+  # A number too large for anything stays one that can be worked with.
+  value = min(value, power_of_ten(38))
+  if below
+    value = -value
+  let sign = Sign.digits
+  let from = start
+  let size = at - start
+  if letter_at(s, at) == percent_letter
+    at += 1
+    sign = Sign.percent
+  else if begins_name(s, at)
+    at = name_end(l, s, at)
+    from = l.name_from
+    size = l.name_size
+    sign = Sign.measure
+  push(l.cuts, Cut(sign=sign, start=start, from=from, size=size, mark=mark, value=value))
+  return at
+
+fn opens(sign: Sign) -> bool
+  return sign == Sign.open_curly or sign == Sign.open_round or sign == Sign.function or sign == Sign.open_square
+
+# Fills `close` from a place on. What closes nothing is a token like any other.
+fn close_blocks(l: Looks, first: int)
+  let last = length(l.cuts) - 1
+  let open: [int] = []
+  for i in first..length(l.cuts)
+    let sign = l.cuts[i].sign
+    if opens(sign)
+      l.cuts[i].close = last
+      push(open, i)
+    else if length(open) > 0 and (sign == Sign.close_curly or sign == Sign.close_round or sign == Sign.close_square)
+      let top = open[length(open) - 1]
+      let wanted = Sign.close_round
+      if l.cuts[top].sign == Sign.open_curly
+        wanted = Sign.close_curly
+      else if l.cuts[top].sign == Sign.open_square
+        wanted = Sign.close_square
+      if sign == wanted
+        l.cuts[top].close = i
+        pop(open)
+
+fn cut_stretch(l: Looks, from: int, size: int) -> text
+  if from >= 0
+    return slice(l.source, from, from + size)
+  return slice(l.made, -1 - from, size - 1 - from)
+
+fn cut_text(l: Looks, at: int) -> text
+  return cut_stretch(l, l.cuts[at].from, l.cuts[at].size)
+
+# The place behind a token, or behind the whole_number block that it opens.
+fn after(l: Looks, at: int) -> int
+  if opens(l.cuts[at].sign)
+    return l.cuts[at].close + 1
+  return at + 1
+
+fn after_space(l: Looks, start: int, to: int) -> int
+  let at = start
+  while at < to and l.cuts[at].sign == Sign.space
+    at += 1
+  return at
+
+# The end of a stretch without the spaces there.
+fn before_space(l: Looks, from: int, end: int) -> int
+  let to = end
+  while to > from and l.cuts[to - 1].sign == Sign.space
+    to -= 1
+  return to
+
+fn css_tokens_of(source: text) -> [text]
+  let l = Looks()
+  let out: [text] = []
+  let ends: {int: bool} = {}
+  let unclosed = 0
+  for i in cut_css(l, source)..length(l.cuts)
+    let cut = l.cuts[i]
+    let kind = "letter"
+    let name = slice(l.source, cut.start, cut.start + 1)
+    if contains(ends, i)
+      push(out, "end")
+      continue
+    if opens(cut.sign)
+      if cut.close == length(l.cuts) - 1
+        unclosed += 1
+      else
+        ends[cut.close] = true
+    if cut.sign == Sign.finish
+      for _i in 0..unclosed
+        push(out, "end")
+      break
+    if cut.sign == Sign.space
+      name = " "
+    else if cut.sign == Sign.cdo or cut.sign == Sign.cdc
+      name = cut_text(l, i)
+    else if cut.sign == Sign.open_curly or cut.sign == Sign.open_square or cut.sign == Sign.open_round
+      kind = "open"
+    else if cut.sign == Sign.digits or cut.sign == Sign.percent or cut.sign == Sign.measure
+      kind = "number"
+      let value = number(cut.value)
+      if value == 0.0
+        value = 0.0
+      name = f"{value} number"
+      if bit_and(cut.mark, whole_number) != 0
+        name = f"{value} integer"
+      if cut.sign == Sign.percent
+        kind = "percentage"
+      if cut.sign == Sign.measure
+        kind = "dimension"
+        name += " " + cut_text(l, i)
+    else if cut.sign == Sign.bad_words or cut.sign == Sign.bad_url
+      push(out, "bad-" + pick_text(cut.sign == Sign.bad_url, "url", "string"))
+      continue
+    else if cut.sign == Sign.ident or cut.sign == Sign.function or cut.sign == Sign.at_word or cut.sign == Sign.hash or cut.sign == Sign.words or cut.sign == Sign.url
+      name = cut_text(l, i)
+      kind = text(cut.sign)
+      if cut.sign == Sign.words
+        kind = "string"
+      if cut.sign == Sign.at_word
+        kind = "at-keyword"
+      if cut.sign == Sign.hash
+        name += pick_text(cut.mark == 1, " id", " unrestricted")
+    push(out, kind + " " + name)
+  return out
+
+fn pick_text(first: bool, a: text, b: text) -> text
+  if first
+    return a
+  return b

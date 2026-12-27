@@ -1,4 +1,4 @@
-# Runs the public tests for HTML parsers: `tests FOLDER_OF_PAGES FOLDER_OF_TOKENS`. The README says where they come from.
+# Runs the public tests for HTML and CSS: `tests FOLDER_OF_PAGES FOLDER_OF_TOKENS FOLDER_OF_CSS`. The README says where they come from.
 use nonion
 
 # One value of a JSON file. Only the fields that belong to `kind` count.
@@ -47,8 +47,12 @@ fn read_json(s: Source) -> Json
       out.shape = Shape.yes
     else if first == 102
       out.shape = Shape.no
+    let from = s.at
     while s.at < length(s.all) and not contains(",]} \n\r", slice(s.all, s.at, s.at + 1))
       s.at += 1
+    if first == 45 or first >= 48 and first <= 57
+      out.shape = Shape.digits
+      out.word = slice(s.all, from, s.at)
   return out
 
 fn read_word(s: Source) -> text
@@ -317,6 +321,73 @@ fn test_random_pages(count: Count)
       count.wrong += 1
       print(f"BROKEN TREE for: {source}\n(in: {part})")
 
+# The tokens of a CSS test in the words of `nonion.css_tokens`.
+fn add_css_tokens(items: [Json], from: int, to: [text])
+  for i in from..length(items)
+    let item = items[i]
+    if item.shape == Shape.word
+      let word = item.word
+      if word == "~=" or word == "|=" or word == "^=" or word == "$=" or word == "*=" or word == "||"
+        # These were tokens of their own once.
+        push(to, "letter " + slice(word, 0, 1), "letter " + slice(word, 1, 2))
+      else
+        push(to, "letter " + word)
+      continue
+    let kind = item.items[0].word
+    if kind == "[]" or kind == "()" or kind == "{}"
+      push(to, "open " + slice(kind, 0, 1))
+      add_css_tokens(item.items, 1, to)
+      push(to, "end")
+      continue
+    let name = item.items[1].word
+    if kind == "function"
+      push(to, "function " + name)
+      add_css_tokens(item.items, 2, to)
+      push(to, "end")
+    else if kind == "error"
+      if length(name) == 1
+        push(to, "letter " + name)
+      else
+        push(to, name)
+    else if kind == "number" or kind == "percentage" or kind == "dimension"
+      let value = number64(item.items[2].word) else 0.0
+      if value == 0.0
+        value = 0.0
+      let row = f"{kind} {number(value)} {item.items[3].word}"
+      if kind == "dimension"
+        row += " " + item.items[4].word
+      push(to, row)
+    else if kind == "hash"
+      push(to, "hash " + name + " " + item.items[2].word)
+    else
+      push(to, kind + " " + name)
+
+fn test_css_tokens(file: Json, count: Count)
+  for i in 0..length(file.items) // 2
+    let source = file.items[i * 2].word
+    let wanted: [text] = []
+    add_css_tokens(file.items[i * 2 + 1].items, 0, wanted)
+    let got = nonion.css_tokens(source)
+    if got == wanted
+      count.right += 1
+    else
+      count.wrong += 1
+      print(f"WRONG CSS: {source}\n  wanted: {join(wanted, " | ")}\n  got:    {join(got, " | ")}")
+
+fn test_colors(file: Json, count: Count)
+  for i in 0..length(file.items) // 2
+    let source = file.items[i * 2].word
+    let wanted = file.items[i * 2 + 1].word
+    if wanted == "currentcolor"
+      count.skipped += 1
+      continue
+    let got = nonion.color_text_of(source)
+    if got == wanted
+      count.right += 1
+    else
+      count.wrong += 1
+      print(f"WRONG COLOR: {source}, wanted: {wanted}, got: {got}")
+
 fn test_reading_a_tree()
   let page = nonion.parse("<p class=a TITLE='x &amp; y'>One &lt; two<!--three-->", false)
   let body = page.nodes[page.nodes[0].first].last
@@ -328,10 +399,36 @@ fn test_reading_a_tree()
   expect(nonion.text_of(page, page.nodes[p].first) == "One < two")
   expect(nonion.text_of(page, page.nodes[p].last) == "three")
 
+# tests/styles.html has a bit of everything, and Chrome says the same about each of its elements as tests/styles.txt.
+fn test_styles()
+  let page = nonion.parse(try read_file("tests/styles.html"), false)
+  let looks = nonion.new_looks(1000.0, 800.0)
+  nonion.dress(page, looks)
+  let got = lines(nonion.outline_styles(page, looks))
+  let wanted = lines(try read_file("tests/styles.txt"))
+  for i, row in wanted
+    if got[i] != row
+      print(f"wanted: {row}\ngot:    {got[i]}")
+    expect(got[i] == row)
+  expect(length(got) == length(wanted))
+
+fn test_linked_sheets()
+  let page = nonion.parse("<!doctype html><link rel=stylesheet href=a.css><p>x", false)
+  let looks = nonion.new_looks(1000.0, 800.0)
+  nonion.dress(page, looks)
+  expect(looks.missing == ["a.css"])
+  looks = nonion.new_looks(1000.0, 800.0)
+  looks.files["a.css"] = "@import 'b.css' screen; p { color: red }"
+  nonion.dress(page, looks)
+  expect(looks.missing == ["b.css"])
+  let elements = nonion.elements(page)
+  let p = elements[length(elements) - 1]
+  expect(nonion.value_text(looks, p, "color") == "rgb(255, 0, 0)")
+
 fn main()
   let folders = args()
-  if length(folders) != 2
-    print_error("usage: tests FOLDER_OF_PAGES FOLDER_OF_TOKENS")
+  if length(folders) != 3
+    print_error("usage: tests FOLDER_OF_PAGES FOLDER_OF_TOKENS FOLDER_OF_CSS")
     exit(2)
   let count = Count()
   for name in try list_folder(folders[1])
@@ -355,8 +452,15 @@ fn main()
         if page.scripts != 0
           test_page(page, true, trees)
   print(f"trees: {trees.right} right, {trees.wrong} wrong, {trees.skipped} left out")
+  let css = Count()
+  test_css_tokens(read_json(Source(all=try read_file(folders[2] + "/component_value_list.json"))), css)
+  print(f"CSS tokens: {css.right} right, {css.wrong} wrong")
+  let colors = Count()
+  for name in ["color3", "color3_hsl", "color3_keywords", "color4_hwb"]
+    test_colors(read_json(Source(all=try read_file(folders[2] + "/" + name + ".json"))), colors)
+  print(f"colors: {colors.right} right, {colors.wrong} wrong, {colors.skipped} left out")
   let random = Count()
   test_random_pages(random)
   print(f"random pages: {random.right} right, {random.wrong} wrong")
-  if count.wrong + trees.wrong + random.wrong > 0 or count.right == 0 or trees.right == 0
+  if count.wrong + trees.wrong + css.wrong + colors.wrong + random.wrong > 0 or css.right == 0 or colors.right == 0 or count.right == 0 or trees.right == 0
     exit(1)

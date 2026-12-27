@@ -1,0 +1,378 @@
+# Turns old attributes such as `width`, `bgcolor` and `align` into CSS, and values back into text.
+# https://html.spec.whatwg.org/multipage/rendering.html
+
+# A length in an attribute: `50`, `50px` and `50%`. "" is for everything else.
+fn old_length(what: text) -> text
+  let at = 0
+  while at < length(what) and is_space(what[at])
+    at += 1
+  let from = at
+  while at < length(what) and is_digit(what[at])
+    at += 1
+  if at == from
+    return ""
+  if letter_at(what, at) == dot
+    at += 1
+    while at < length(what) and is_digit(what[at])
+      at += 1
+  let size = slice(what, from, at)
+  if ends_with(size, ".")
+    size += "0"
+  if letter_at(what, at) == percent_letter
+    return size + "%"
+  return size + "px"
+
+# A color as old pages tell it, where every text is one.
+fn old_color(what: text) -> text
+  let word = small_letters(trim(what))
+  if word == "" or word == "transparent"
+    return ""
+  if length(word) == 4 and word[0] == hash_letter and hex_color(slice(word, 1, 4)) != no_color
+    return word
+  let plain = true
+  let digits: [int] = []
+  for i in 0..length(word)
+    if not is_letter(word[i])
+      plain = false
+  if plain and contains("\n" + embed("colors.txt"), "\n" + word + " ")
+    return word
+  for i in 0..min(length(word), 128)
+    if i == 0 and word[0] == hash_letter
+      continue
+    if hex_digit(word[i]) < 0
+      push(digits, 0)
+    else
+      push(digits, hex_digit(word[i]))
+  while length(digits) == 0 or length(digits) % 3 != 0
+    push(digits, 0)
+  let size = length(digits) // 3
+  let start = 0
+  if size > 8
+    start = size - 8
+  while size - start > 2 and digits[start] == 0 and digits[size + start] == 0 and digits[size * 2 + start] == 0
+    start += 1
+  let out = "#"
+  for i in 0..3
+    let from = i * size + start
+    let part = digits[from]
+    let last = min(size - start, 2)
+    if last == 2
+      part = part * 16 + digits[from + 1]
+    out += hex_text(part)
+  return out
+
+fn hex_text(part: int) -> text
+  let letters = "0123456789abcdef"
+  let high = part // 16
+  let low = part % 16
+  return slice(letters, high, high + 1) + slice(letters, low, low + 1)
+
+fn say_length(d: Document, node: int, name: text, property: text) -> text
+  let place = place_of(d, node, name)
+  if place == 0
+    return ""
+  let value = old_length(value_of(d, place))
+  if value == ""
+    return ""
+  return property + ":" + value + ";"
+
+fn say_color(d: Document, node: int, name: text, property: text) -> text
+  let place = place_of(d, node, name)
+  if place == 0
+    return ""
+  let value = old_color(value_of(d, place))
+  if value == ""
+    return ""
+  return property + ":" + value + ";"
+
+fn say_align(d: Document, node: int) -> text
+  let choice = small_letters(attribute(d, node, "align"))
+  if choice == "left"
+    return "text-align:-webkit-left;"
+  else if choice == "right"
+    return "text-align:-webkit-right;"
+  else if choice == "center"
+    return "text-align:-webkit-center;"
+  else if choice == "middle"
+    return "text-align:-webkit-center;"
+  else if choice == "justify"
+    return "text-align:justify;"
+  else
+    return ""
+
+fn old_attributes(d: Document, node: int) -> text
+  let out = ""
+  let name = d.nodes[node].name
+  if name == n_div
+    return say_align(d, node)
+  else if name == n_p
+    return say_align(d, node)
+  else if name == n_h1
+    return say_align(d, node)
+  else if name == n_h2
+    return say_align(d, node)
+  else if name == n_h3
+    return say_align(d, node)
+  else if name == n_h4
+    return say_align(d, node)
+  else if name == n_h5
+    return say_align(d, node)
+  else if name == n_h6
+    return say_align(d, node)
+  else if name == n_caption
+    if small_letters(attribute(d, node, "align")) == "bottom"
+      return "caption-side:bottom"
+  else if name == n_font
+    out += say_color(d, node, "color", "color")
+    if has_attribute(d, node, "face")
+      out += "font-family:" + replace(attribute(d, node, "face"), ";", "") + ";"
+    out += old_font_size(trim(attribute(d, node, "size")))
+  else if name == n_body
+    out += say_color(d, node, "bgcolor", "background-color") + say_color(d, node, "text", "color")
+    out += say_length(d, node, "marginheight", "margin-top") + say_length(d, node, "topmargin", "margin-top")
+    out += say_length(d, node, "marginheight", "margin-bottom") + say_length(d, node, "bottommargin", "margin-bottom")
+    out += say_length(d, node, "marginwidth", "margin-left") + say_length(d, node, "leftmargin", "margin-left")
+    out += say_length(d, node, "marginwidth", "margin-right") + say_length(d, node, "rightmargin", "margin-right")
+  else if name == n_br
+    let choice = small_letters(attribute(d, node, "clear"))
+    if choice == "left"
+      return "clear:left"
+    else if choice == "right"
+      return "clear:right"
+    else if choice == "all"
+      return "clear:both"
+    else if choice == "both"
+      return "clear:both"
+    else
+      return ""
+  else if name == n_hr
+    out += say_length(d, node, "width", "width")
+    if has_attribute(d, node, "color")
+      out += say_color(d, node, "color", "color") + "border-style:solid;" + say_color(d, node, "color", "border-color") + say_color(d, node, "color", "background-color")
+    else if has_attribute(d, node, "noshade")
+      out += "border-style:solid;border-color:gray;background-color:gray;"
+    let size = int(trim(attribute(d, node, "size"))) else 0
+    if size == 1
+      out += "border-bottom-width:0;"
+    else if size > 1
+      out += f"height:{size - 2}px;"
+    let choice = small_letters(attribute(d, node, "align"))
+    if choice == "left"
+      out += "margin-left:0;margin-right:auto;"
+    else if choice == "right"
+      out += "margin-left:auto;margin-right:0;"
+    else
+      return out
+  else if name == n_ol
+    out = old_list_type(attribute(d, node, "type"))
+  else if name == n_ul
+    out = old_list_type(attribute(d, node, "type"))
+  else if name == n_li
+    out = old_list_type(attribute(d, node, "type"))
+  else if name == n_pre
+    return ""
+  else if name == n_table
+    out += say_length(d, node, "width", "width") + say_length(d, node, "height", "height") + say_color(d, node, "bgcolor", "background-color")
+    out += say_length(d, node, "cellspacing", "border-spacing")
+    let choice = small_letters(attribute(d, node, "align"))
+    if choice == "left"
+      out += "float:left;"
+    else if choice == "right"
+      out += "float:right;"
+    else if choice == "center"
+      out += "margin-left:auto;margin-right:auto;"
+    else
+      out += ""
+    if has_attribute(d, node, "border")
+      let wide = old_length(attribute(d, node, "border"))
+      if wide == "" or ends_with(wide, "%")
+        wide = "1px"
+      if wide != "0px"
+        out += "border:" + wide + " outset;"
+    if has_attribute(d, node, "bordercolor")
+      out += say_color(d, node, "bordercolor", "border-color")
+  else if name == n_col
+    return say_length(d, node, "width", "width")
+  else if name == n_colgroup
+    return say_length(d, node, "width", "width")
+  else if name == n_tr
+    return old_cell(d, node)
+  else if name == n_tbody
+    return old_cell(d, node)
+  else if name == n_thead
+    return old_cell(d, node)
+  else if name == n_tfoot
+    return old_cell(d, node)
+  else if name == n_td
+    return old_cell(d, node)
+  else if name == n_th
+    return old_cell(d, node)
+  else if name == n_img
+    return old_picture(d, node)
+  else if name == n_iframe
+    if attribute(d, node, "frameborder") == "0"
+      out = "border-width:0;"
+    return out + old_picture(d, node)
+  else if name == n_object
+    return old_picture(d, node)
+  else if name == n_embed
+    return old_picture(d, node)
+  else
+    if name >= n_none and (name == n_svg or d.names[name] == "video" or d.names[name] == "canvas")
+      return say_length(d, node, "width", "width") + say_length(d, node, "height", "height")
+  return out
+
+fn old_picture(d: Document, node: int) -> text
+  let out = say_length(d, node, "width", "width") + say_length(d, node, "height", "height")
+  out += say_length(d, node, "hspace", "margin-left") + say_length(d, node, "hspace", "margin-right")
+  out += say_length(d, node, "vspace", "margin-top") + say_length(d, node, "vspace", "margin-bottom")
+  let border = say_length(d, node, "border", "border-width")
+  if border != ""
+    out += border + "border-style:solid;"
+  let choice = small_letters(attribute(d, node, "align"))
+  if choice == "left"
+    out += "float:left;"
+  else if choice == "right"
+    out += "float:right;"
+  else if choice == "top"
+    out += "vertical-align:top;"
+  else if choice == "middle"
+    out += "vertical-align:middle;"
+  else if choice == "center"
+    out += "vertical-align:middle;"
+  else if choice == "texttop"
+    out += "vertical-align:text-top;"
+  else if choice == "absmiddle"
+    out += "vertical-align:middle;"
+  else
+    return out
+  return out
+
+fn old_cell(d: Document, node: int) -> text
+  let out = say_color(d, node, "bgcolor", "background-color") + say_length(d, node, "height", "height") + say_align(d, node)
+  let choice = small_letters(attribute(d, node, "valign"))
+  if choice == "top"
+    out += "vertical-align:top;"
+  else if choice == "middle"
+    out += "vertical-align:middle;"
+  else if choice == "bottom"
+    out += "vertical-align:bottom;"
+  else if choice == "baseline"
+    out += "vertical-align:baseline;"
+  else
+    out += ""
+  if d.nodes[node].name != n_td and d.nodes[node].name != n_th
+    return out
+  if has_attribute(d, node, "nowrap")
+    out += "white-space:nowrap;"
+  return out + say_length(d, node, "width", "width")
+
+# `cellpadding` and `border` of a table are about its cells.
+fn table_says(d: Document, node: int) -> text
+  let at = element_above(d, node)
+  while at > 0 and d.nodes[at].name != n_table
+    at = element_above(d, at)
+  if at == 0 or d.nodes[at].attributes == 0
+    return ""
+  let out = say_length(d, at, "cellpadding", "padding")
+  if has_attribute(d, at, "border") and old_length(attribute(d, at, "border")) != "0px"
+    out += "border:1px inset;"
+  return out
+
+fn old_list_type(type: text) -> text
+  if type == "1"
+    return "list-style-type:decimal"
+  else if type == "a"
+    return "list-style-type:lower-alpha"
+  else if type == "A"
+    return "list-style-type:upper-alpha"
+  else if type == "i"
+    return "list-style-type:lower-roman"
+  else if type == "I"
+    return "list-style-type:upper-roman"
+  else
+    let choice = small_letters(type)
+    if choice == "disc"
+      return "list-style-type:disc"
+    else if choice == "circle"
+      return "list-style-type:circle"
+    else if choice == "square"
+      return "list-style-type:square"
+    else if choice == "none"
+      return "list-style-type:none"
+    else
+      return ""
+
+fn old_font_size(what: text) -> text
+  if what == ""
+    return ""
+  let digits = replace(replace(what, "+", ""), "-", "")
+  let size = int(digits) else 0
+  if size == 0 and digits != "0"
+    return ""
+  if what[0] == plus
+    size = 3 + size
+  if what[0] == dash
+    size = 3 - size
+  let words = ["x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large"]
+  return "font-size:" + words[clamp(size, 1, 7) - 1]
+
+# Values as text, for tests and tools.
+
+const shown_properties = "display position float clear color background-color font-family font-size font-weight font-style line-height text-align text-indent text-transform text-decoration-line text-decoration-color text-decoration-style letter-spacing word-spacing list-style-type list-style-position visibility border-collapse margin-top margin-right margin-bottom margin-left padding-top padding-right padding-bottom padding-left border-top-width border-right-width border-bottom-width border-left-width border-top-style border-right-style border-bottom-style border-left-style border-top-color border-right-color border-bottom-color border-left-color border-top-left-radius border-bottom-right-radius width height min-width max-width min-height top left box-sizing vertical-align overflow-x overflow-y opacity z-index caption-side table-layout"
+
+fn number_text(value: number) -> text
+  let rounded = round(value * 1000.0) / 1000.0
+  let out = text(rounded)
+  if ends_with(out, ".0")
+    return slice(out, 0, length(out) - 2)
+  return out
+
+fn color_text(color: int) -> text
+  let parts = f"{color // 65536 % 256}, {color // 256 % 256}, {color % 256}"
+  let solid = color // 16777216
+  if solid == 255
+    return "rgb(" + parts + ")"
+  # The shortest number that means the same byte.
+  let part = round(number(solid) / 2.55) / 100.0
+  if int(part * 255.0 + 0.5) != solid
+    part = round(number(solid) / 0.255) / 1000.0
+  return "rgba(" + parts + ", " + number_text(part) + ")"
+
+fn told_value(l: Looks, style: int, property: text) -> text
+  let which = l.properties[property]
+  let value = l.styles[style].values[which]
+  let kind = l.kinds[which]
+  if kind.color
+    return color_text(color_in(l.styles[style], which))
+  if which == p_font_family
+    return l.families[value.word]
+  if which == p_text_decoration_line
+    let out: [text] = []
+    for i, name in ["underline", "overline", "line-through"]
+      if bit_and(value.word, shift_left(1, i)) != 0
+        push(out, name)
+    if length(out) == 0
+      return "none"
+    return join(out, " ")
+  if value.word <= first_bend
+    let bend = l.bends[first_bend - value.word - 1]
+    return cuts_text(l, bend.from, bend.to)
+  if value.word >= own_text
+    return "\"" + "\""
+  if value.word > 0
+    return known_words()[value.word]
+  if value.word == plain_number and which == p_line_height
+    return number_text(line_size(l.styles[style])) + "px"
+  if value.word == plain_number or which == p_font_weight or which == p_opacity or which == p_z_index
+    return number_text(value.size)
+  if which >= p_border_top_width and which <= p_border_left_width
+    return number_text(line_wide(l.styles[style], which - p_border_top_width)) + "px"
+  if value.part == 0.0
+    return number_text(value.size) + "px"
+  if value.size == 0.0
+    return number_text(value.part) + "%"
+  let sign = " + "
+  if value.size < 0.0
+    sign = " - "
+  return "calc(" + number_text(value.part) + "%" + sign + number_text(abs(value.size)) + "px)"

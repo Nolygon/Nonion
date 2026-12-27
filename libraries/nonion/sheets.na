@@ -1,0 +1,576 @@
+# Reads the rules of a sheet: selectors with their declarations, and `@media`, `@supports`, `@layer` and `@import` around them.
+# https://www.w3.org/TR/css-syntax-3/#parsing and https://www.w3.org/TR/mediaqueries-5/
+
+# The declarations of a rule are `from` to `to` in `declared`. `serious` says whether one of them is `!important`, and `usual`
+# whether one isn't.
+record Rule
+  from:int32
+  to:int32
+  layer:int32
+  level:int32
+  serious=false
+  usual=false
+
+# Where the rules that are read now stand. `parent` is the set of selectors around them, or -1.
+record Around
+  level=0
+  layer=0
+  parent=-1
+  depth=0
+  layer_name=""
+
+# Levels of the cascade. Each one wins over those before it. The first two are for what a browser itself says and for old attributes
+# such as `width` and `bgcolor`. Important declarations have `level + 4`, and those of the browser win over all.
+const level_browser = 0
+const level_old = 1
+const level_sheet = 2
+const level_inline = 3
+
+const no_layer = 4095
+
+fn read_sheet(l: Looks, d: Document, sheet: text, level: int)
+  let first = cut_css(l, sheet)
+  read_rules(l, d, first, length(l.cuts) - 1, Around(level=level, layer=no_layer))
+
+# Rules that stand next to each other, in a sheet or in a block such as that of `@media`.
+fn read_rules(l: Looks, d: Document, from: int, to: int, place: Around)
+  if place.depth > 30
+    return
+  let at = from
+  while at < to
+    let sign = l.cuts[at].sign
+    if sign == Sign.space or sign == Sign.cdo or sign == Sign.cdc
+      at += 1
+    else if sign == Sign.at_word
+      at = read_at_rule(l, d, at, to, place)
+    else
+      let open = at
+      while open < to and l.cuts[open].sign != Sign.open_curly
+        open = after(l, open)
+      if open >= to
+        return
+      read_rule(l, d, at, open, place)
+      at = after(l, open)
+
+# A rule whose block begins at `open`.
+fn read_rule(l: Looks, d: Document, from: int, open: int, place: Around)
+  let how = Selecting(parent=place.parent)
+  let set = read_selectors(l, d, from, open, how, false, place.parent >= 0)
+  if set < 0
+    return
+  read_block(l, d, open + 1, l.cuts[open].close, set, place)
+
+# What is in the block of a rule: declarations, and maybe more rules.
+fn read_block(l: Looks, d: Document, from: int, to: int, set: int, place: Around)
+  if place.depth > 30
+    return
+  let first = length(l.declared)
+  let at = from
+  while at < to
+    let sign = l.cuts[at].sign
+    if sign == Sign.space or sign == Sign.semicolon
+      at += 1
+      continue
+    if sign == Sign.at_word
+      add_rule(l, d, set, first, place)
+      at = read_at_rule(l, d, at, to, Around(level=place.level, layer=place.layer, layer_name=place.layer_name, parent=set, depth=place.depth + 1))
+      first = length(l.declared)
+      continue
+    let end = at
+    let open = -1
+    while end < to and l.cuts[end].sign != Sign.semicolon
+      if open < 0 and l.cuts[end].sign == Sign.open_curly
+        open = end
+        if not starts_custom(l, at)
+          break
+      end = after(l, end)
+    if open >= 0 and not starts_custom(l, at)
+      add_rule(l, d, set, first, place)
+      read_rule(l, d, at, open, Around(level=place.level, layer=place.layer, layer_name=place.layer_name, parent=set, depth=place.depth + 1))
+      first = length(l.declared)
+      at = after(l, open)
+      continue
+    end = min(end, to)
+    if sign == Sign.ident
+      read_declaration_of(l, d, at, end)
+    at = end + 1
+  add_rule(l, d, set, first, place)
+
+fn starts_custom(l: Looks, at: int) -> bool
+  return l.cuts[at].sign == Sign.ident and l.cuts[at].size > 2 and starts_with(cut_text(l, at), "--")
+
+# Makes a rule of the declarations from `first` on, for each of the selectors.
+fn add_rule(l: Looks, d: Document, set: int, first: int, place: Around)
+  let rule = finish_rule(l, first, place.level, place.layer)
+  if rule < 0
+    return
+  for i in l.sets[set].from..l.sets[set].to
+    let selector = l.members[i]
+    if l.selectors[selector].pseudo < 3
+      # Rules inside of this one use the same selectors, and declarations behind those are a rule of their own.
+      if l.selectors[selector].rule > 0
+        push(l.selectors, copy(l.selectors[selector]))
+        selector = length(l.selectors) - 1
+      l.selectors[selector].rule = rule
+      push(l.used, selector)
+
+fn finish_rule(l: Looks, first: int, level: int, layer: int) -> int
+  if length(l.declared) == first
+    return -1
+  let rule = Rule(from=first, to=length(l.declared), level=level, layer=layer)
+  for i in first..length(l.declared)
+    if l.declared[i].serious
+      rule.serious = true
+    else
+      rule.usual = true
+  push(l.rules, rule)
+  return length(l.rules) - 1
+
+# `name: value` between two tokens. What Nonion doesn't know is left out, as in all browsers.
+fn read_declaration_of(l: Looks, d: Document, from: int, end: int) -> bool
+  if from >= end or l.cuts[from].sign != Sign.ident
+    return false
+  let at = after_space(l, from + 1, end)
+  if at >= end or l.cuts[at].sign != Sign.colon
+    return false
+  at = after_space(l, at + 1, end)
+  let to = before_space(l, at, end)
+  let serious = false
+  if to > at and l.cuts[to - 1].sign == Sign.ident and l.cuts[to - 1].size == 9 and small_letters(cut_text(l, to - 1)) == "important"
+    let sign = before_space(l, at, to - 1)
+    if is_mark(l, sign - 1, to, 33)
+      serious = true
+      to = before_space(l, at, sign - 1)
+  for i in at..to
+    let sign = l.cuts[i].sign
+    if sign == Sign.bad_words or sign == Sign.bad_url or is_mark(l, i, to, 33)
+      return false
+  if starts_custom(l, from)
+    push(l.declared, Declared(property=-1, worth=Worth.custom, word=name_id(d, cut_text(l, from)), from=at, to=to, serious=serious))
+    return true
+  let property = get(l.properties, small_letters(cut_text(l, from)), -1)
+  if property < 0
+    return false
+  let first = length(l.declared)
+  if not read_worth(l, property, at, to)
+    while length(l.declared) > first
+      pop(l.declared)
+    return false
+  if serious
+    for i in first..length(l.declared)
+      l.declared[i].serious = true
+  return true
+
+fn read_at_rule(l: Looks, d: Document, start: int, to: int, place: Around) -> int
+  let from = start + 1
+  let open = from
+  while open < to and l.cuts[open].sign != Sign.open_curly and l.cuts[open].sign != Sign.semicolon
+    open = after(l, open)
+  open = min(open, to)
+  let name = small_letters(cut_text(l, start))
+  if open >= to or l.cuts[open].sign == Sign.semicolon
+    if name == "import" and place.depth == 0
+      read_import(l, d, from, open, place)
+    else if name == "layer"
+      let at = from
+      while at < open
+        let end = comma_from(l, at, open)
+        layer_id(l, place, cuts_text(l, at, end))
+        at = end + 1
+    return open + 1
+  let inside = open + 1
+  let end = l.cuts[open].close
+  let out = after(l, open)
+  let inner = Around(level=place.level, layer=place.layer, parent=place.parent, depth=place.depth + 1, layer_name=place.layer_name)
+  let wanted = false
+  if name == "media"
+    wanted = media_fits(l, from, open)
+  else if name == "supports"
+    wanted = condition(l, d, from, open, false, 0) == 1
+  else if name == "layer"
+    wanted = true
+    let layer = cuts_text(l, from, open)
+    if layer == ""
+      l.unnamed_layers += 1
+      layer = f"({l.unnamed_layers})"
+    inner.layer = layer_id(l, place, layer)
+    inner.layer_name = layer_path(place, layer)
+  else if name == "scope"
+    wanted = false
+  else if name == "container"
+    wanted = false
+  else if name == "starting-style"
+    wanted = false
+  else
+    wanted = false
+  if wanted
+    if place.parent >= 0
+      read_block(l, d, inside, end, place.parent, inner)
+    else
+      read_rules(l, d, inside, end, inner)
+  return out
+
+fn layer_path(place: Around, name: text) -> text
+  if place.layer_name == ""
+    return copy(name)
+  return place.layer_name + "." + name
+
+# The number of a layer. Later ones win over earlier ones, and rules outside of all layers win over both.
+fn layer_id(l: Looks, place: Around, name: text) -> int
+  let path = layer_path(place, name)
+  let known = get(l.layers, path, -1)
+  if known < 0
+    known = min(length(l.layers) + 1, no_layer - 1)
+    l.layers[path] = known
+  return known
+
+# The text of some tokens without the spaces around them.
+fn cuts_text(l: Looks, from: int, to: int) -> text
+  let first = after_space(l, from, to)
+  let last = before_space(l, first, to)
+  if first >= last
+    return ""
+  return slice(l.source, l.cuts[first].start, l.cuts[last].start)
+
+fn read_import(l: Looks, d: Document, from: int, to: int, place: Around)
+  let at = after_space(l, from, to)
+  if at >= to
+    return
+  let address = ""
+  let next = after(l, at)
+  let sign = l.cuts[at].sign
+  if sign == Sign.words or sign == Sign.url
+    address = cut_text(l, at)
+  else if sign == Sign.function and small_letters(cut_text(l, at)) == "url"
+    let word = after_space(l, at + 1, l.cuts[at].close)
+    if l.cuts[word].sign != Sign.words
+      return
+    address = cut_text(l, word)
+  else
+    return
+  let inner = Around(level=place.level, layer=place.layer, depth=place.depth, layer_name=place.layer_name)
+  next = after_space(l, next, to)
+  if next < to and (l.cuts[next].sign == Sign.ident or l.cuts[next].sign == Sign.function) and small_letters(cut_text(l, next)) == "layer"
+    let layer = ""
+    if l.cuts[next].sign == Sign.function
+      layer = cuts_text(l, next + 1, l.cuts[next].close)
+    if layer == ""
+      l.unnamed_layers += 1
+      layer = f"({l.unnamed_layers})"
+    inner.layer = layer_id(l, place, layer)
+    inner.layer_name = layer_path(place, layer)
+    next = after_space(l, after(l, next), to)
+  if next < to and l.cuts[next].sign == Sign.function and small_letters(cut_text(l, next)) == "supports"
+    let close = l.cuts[next].close
+    if not read_test(l, d, next + 1, close) and condition(l, d, next + 1, close, false, 0) != 1
+      return
+    next = after_space(l, after(l, next), to)
+  if not media_fits(l, next, to)
+    return
+  read_file_of(l, d, address, inner)
+
+# Reads a sheet that has a file of its own. The program that shows the page gets it, see `missing`.
+fn read_file_of(l: Looks, d: Document, address: text, place: Around)
+  if not contains(l.files, address)
+    if not contains(l.missing, address)
+      push(l.missing, copy(address))
+    return
+  # A sheet that imports itself would never end.
+  if contains(l.reading, address) or length(l.reading) > 30
+    return
+  push(l.reading, copy(address))
+  let first = cut_css(l, l.files[address])
+  read_rules(l, d, first, length(l.cuts) - 1, place)
+  pop(l.reading)
+
+# Conditions. 1 is yes, 0 is no, and -1 is for what Nonion doesn't know, which `not` doesn't turn into a yes.
+
+fn media_fits(l: Looks, from: int, to: int) -> bool
+  let at = after_space(l, from, to)
+  if at >= to
+    return true
+  while at < to
+    let end = comma_from(l, at, to)
+    if media_query(l, at, end) == 1
+      return true
+    at = end + 1
+  return false
+
+fn is_word(l: Looks, at: int, to: int, word: text) -> bool
+  return at < to and l.cuts[at].sign == Sign.ident and l.cuts[at].size == length(word) and small_letters(cut_text(l, at)) == word
+
+fn media_query(l: Looks, from: int, to: int) -> int
+  let at = after_space(l, from, to)
+  let inverted = is_word(l, at, to, "not")
+  let next = at
+  if inverted or is_word(l, at, to, "only")
+    next = after_space(l, at + 1, to)
+  if next >= to
+    return 0
+  if l.cuts[next].sign != Sign.ident
+    return condition(l, Document(), at, to, true, 0)
+  let type = small_letters(cut_text(l, next))
+  let out = 0
+  if type == "all" or type == "screen"
+    out = 1
+  next = after_space(l, next + 1, to)
+  if next < to
+    if not is_word(l, next, to, "and")
+      return 0
+    let rest = condition(l, Document(), next + 1, to, true, 0)
+    if rest < 1 and out == 1
+      out = rest
+  if inverted and out >= 0
+    return 1 - out
+  return out
+
+# `not (..)`, `(..) and (..)` and `(..) or (..)`, for `@media` and `@supports`.
+fn condition(l: Looks, d: Document, from: int, to: int, media: bool, depth: int) -> int
+  let at = after_space(l, from, to)
+  if at >= to or depth > 50
+    return -1
+  if is_word(l, at, to, "not")
+    let inner = condition(l, d, at + 1, to, media, depth + 1)
+    if inner < 0
+      return -1
+    return 1 - inner
+  let out = condition_part(l, d, at, media, depth)
+  let word = ""
+  at = after_space(l, after(l, at), to)
+  while at < to
+    if l.cuts[at].sign != Sign.ident
+      return -1
+    let next = small_letters(cut_text(l, at))
+    if next != "and" and next != "or" or word != "" and next != word
+      return -1
+    word = next
+    at = after_space(l, at + 1, to)
+    if at >= to
+      return -1
+    let part = condition_part(l, d, at, media, depth)
+    if word == "and"
+      if out == 0 or part == 0
+        out = 0
+      else
+        out = min(out, part)
+    else
+      out = max(out, part)
+    at = after_space(l, after(l, at), to)
+  return out
+
+fn condition_part(l: Looks, d: Document, at: int, media: bool, depth: int) -> int
+  let from = at + 1
+  let to = l.cuts[at].close
+  if l.cuts[at].sign == Sign.function and not media
+    if small_letters(cut_text(l, at)) == "selector"
+      let set = read_selectors(l, d, from, to, Selecting(), false, false)
+      if set >= 0
+        return 1
+      return 0
+    return 0
+  if l.cuts[at].sign != Sign.open_round
+    return -1
+  let first = after_space(l, from, to)
+  if first < to and (l.cuts[first].sign == Sign.open_round or is_word(l, first, to, "not") or l.cuts[first].sign == Sign.function and not media)
+    return condition(l, d, from, to, media, depth + 1)
+  if media
+    return media_feature(l, first, to)
+  if read_test(l, d, first, to)
+    return 1
+  return 0
+
+# Whether Nonion knows a declaration.
+fn read_test(l: Looks, d: Document, from: int, to: int) -> bool
+  let first = length(l.declared)
+  let out = read_declaration_of(l, d, after_space(l, from, to), to)
+  while length(l.declared) > first
+    pop(l.declared)
+  return out
+
+fn media_feature(l: Looks, from: int, to: int) -> int
+  # `400px <= width < 900px` has signs of comparing, and `min-width: 400px` a colon.
+  let sides: [int] = [from]
+  let signs: [int] = []
+  let colon = -1
+  let at = from
+  while at < to
+    if l.cuts[at].sign == Sign.colon and colon < 0
+      colon = at
+    let letter = l.cuts[at].mark
+    if l.cuts[at].sign == Sign.letter and (letter == less or letter == more or letter == equals)
+      push(sides, at)
+      if is_mark(l, at + 1, to, equals)
+        letter += 1000
+        at += 1
+      push(signs, letter)
+      push(sides, at + 1)
+    at = after(l, at)
+  push(sides, to)
+  if length(signs) == 0
+    if from >= to or l.cuts[from].sign != Sign.ident
+      return -1
+    let name = small_letters(cut_text(l, from))
+    if colon < 0
+      if after_space(l, from + 1, to) < to
+        return -1
+      return feature_there(l, name)
+    let value = after_space(l, colon + 1, to)
+    if starts_with(name, "min-")
+      return compare_feature(l, slice(name, 4, length(name)), 1000 + more, value, to)
+    if starts_with(name, "max-")
+      return compare_feature(l, slice(name, 4, length(name)), 1000 + less, value, to)
+    return compare_feature(l, name, equals, value, to)
+  if length(signs) == 1
+    let left = after_space(l, sides[0], sides[1])
+    if l.cuts[left].sign == Sign.ident
+      return compare_feature(l, small_letters(cut_text(l, left)), signs[0], after_space(l, sides[2], to), to)
+    let right = after_space(l, sides[2], to)
+    if right >= to or l.cuts[right].sign != Sign.ident
+      return -1
+    return compare_feature(l, small_letters(cut_text(l, right)), turned_sign(signs[0]), left, sides[1])
+  if length(signs) != 2
+    return -1
+  let middle = after_space(l, sides[2], sides[3])
+  if middle >= sides[3] or l.cuts[middle].sign != Sign.ident
+    return -1
+  let name = small_letters(cut_text(l, middle))
+  let first = compare_feature(l, name, turned_sign(signs[0]), after_space(l, sides[0], sides[1]), sides[1])
+  let second = compare_feature(l, name, signs[1], after_space(l, sides[4], to), to)
+  return min(first, second)
+
+fn turned_sign(sign: int) -> int
+  let letter = sign % 1000
+  if letter == less
+    return sign - less + more
+  if letter == more
+    return sign - more + less
+  return sign
+
+# Whether something is there at all, such as `(hover)`.
+fn feature_there(l: Looks, name: text) -> int
+  if name == "width"
+    return yes_or_no(l.width > 0.0)
+  else if name == "height"
+    return yes_or_no(l.height > 0.0)
+  else if name == "color"
+    return 1
+  else if name == "hover"
+    return 1
+  else if name == "any-hover"
+    return 1
+  else if name == "pointer"
+    return 1
+  else if name == "any-pointer"
+    return 1
+  else if name == "aspect-ratio"
+    return 1
+  else if name == "orientation"
+    return 1
+  else if name == "resolution"
+    return 1
+  else if name == "prefers-color-scheme"
+    return 1
+  else if name == "monochrome"
+    return 0
+  else if name == "grid"
+    return 0
+  else if name == "prefers-reduced-motion"
+    return 0
+  else if name == "prefers-contrast"
+    return 0
+  else if name == "scripting"
+    return 0
+  else
+    return -1
+
+fn yes_or_no(what: bool) -> int
+  if what
+    return 1
+  return 0
+
+fn compare_feature(l: Looks, name: text, sign: int, at: int, to: int) -> int
+  if at >= to
+    return -1
+  let word = ""
+  if l.cuts[at].sign == Sign.ident
+    word = small_letters(cut_text(l, at))
+  let have: number = 0.0
+  if name == "width"
+    have = l.width
+  else if name == "device-width"
+    have = l.width
+  else if name == "height"
+    have = l.height
+  else if name == "device-height"
+    have = l.height
+  else if name == "aspect-ratio"
+    have = l.width / max(l.height, 1.0)
+  else if name == "resolution"
+    have = l.dots
+  else if name == "color"
+    have = 8.0
+  else if name == "monochrome"
+    have = 0.0
+  else if name == "grid"
+    have = 0.0
+  else if name == "orientation"
+    return yes_or_no(word == "landscape" and l.width > l.height or word == "portrait" and l.width <= l.height)
+  else if name == "prefers-color-scheme"
+    return yes_or_no(word == "dark" and l.dark or word == "light" and not l.dark)
+  else if name == "prefers-reduced-motion"
+    return yes_or_no(word == "no-preference")
+  else if name == "prefers-contrast"
+    return yes_or_no(word == "no-preference")
+  else if name == "hover"
+    return yes_or_no(word == "hover")
+  else if name == "any-hover"
+    return yes_or_no(word == "hover")
+  else if name == "pointer"
+    return yes_or_no(word == "fine")
+  else if name == "any-pointer"
+    return yes_or_no(word == "fine")
+  else if name == "scripting"
+    return yes_or_no(word == "none")
+  else if name == "forced-colors"
+    return yes_or_no(word == "none")
+  else if name == "display-mode"
+    return yes_or_no(word == "browser")
+  else
+    return -1
+  let wanted: number = 0.0
+  let kind = l.cuts[at].sign
+  let next = after_space(l, after(l, at), to)
+  if name == "resolution"
+    if kind != Sign.measure
+      return -1
+    wanted = number(l.cuts[at].value)
+    let unit = small_letters(cut_text(l, at))
+    if unit == "dpi"
+      wanted = wanted / 96.0
+    else if unit == "dpcm"
+      wanted = wanted * 2.54 / 96.0
+    else if unit != "dppx" and unit != "x"
+      return -1
+  else if name == "aspect-ratio" or name == "color" or name == "monochrome" or name == "grid"
+    if kind != Sign.digits
+      return -1
+    wanted = number(l.cuts[at].value)
+    if name == "aspect-ratio" and is_mark(l, next, to, slash)
+      next = after_space(l, next + 1, to)
+      if next >= to or l.cuts[next].sign != Sign.digits
+        return -1
+      wanted = wanted / max(number(l.cuts[next].value), 0.000001)
+      next = after_space(l, next + 1, to)
+  else
+    # `em` is the usual size of letters here, whatever the page says.
+    let sum = add_up(l, at, after(l, at), Measures(em=16.0, rem=16.0, width=l.width, height=l.height))
+    if sum.kind != Worth.length and not (sum.kind == Worth.digits and sum.size == 0.0)
+      return -1
+    wanted = sum.size
+  if next < to
+    return -1
+  let letter = sign % 1000
+  let same = abs(have - wanted) < 0.0001
+  if same
+    return yes_or_no(sign > 1000 or letter == equals)
+  return yes_or_no(letter == less and have < wanted or letter == more and have > wanted)

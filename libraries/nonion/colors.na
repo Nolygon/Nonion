@@ -1,0 +1,284 @@
+# Reads colors: https://www.w3.org/TR/css-color-4/
+#
+# A color is one int: 256 times 256 times 256 for how solid it is, then red, green and blue, each from 0 to 255.
+
+const no_color = -1
+
+fn pack_color(red: number64, green: number64, blue: number64, solid: number64) -> int
+  return color_byte(solid) * 16777216 + color_byte(red) * 65536 + color_byte(green) * 256 + color_byte(blue)
+
+fn color_byte(part: number64) -> int
+  return int(clamp(part, 0.0, 1.0) * 255.0 + 0.5)
+
+fn hex_color(what: text) -> int
+  let size = length(what)
+  if size != 3 and size != 4 and size != 6 and size != 8
+    return no_color
+  let out = 0
+  for i in 0..size
+    let digit = hex_digit(what[i])
+    if digit < 0
+      return no_color
+    out = out * 16 + digit
+    if size < 6
+      out = out * 16 + digit
+  if size == 3 or size == 6
+    return out + 4278190080
+  return out % 256 * 16777216 + out // 256
+
+# The color that begins at a token, or -1. `currentcolor` isn't one, because it depends on the element.
+fn read_color(l: Looks, at: int) -> int
+  let sign = l.cuts[at].sign
+  if sign == Sign.hash
+    return hex_color(cut_text(l, at))
+  if sign == Sign.ident
+    return get(l.colors, small_letters(cut_text(l, at)), no_color)
+  if sign != Sign.function
+    return no_color
+  let name = small_letters(cut_text(l, at))
+  let to = l.cuts[at].close
+  let first = after_space(l, at + 1, to)
+  if name == "light-dark"
+    let end = comma_from(l, first, to)
+    let second = after_space(l, end + 1, to)
+    if end >= to or second >= to
+      return no_color
+    if l.dark
+      return read_color(l, second)
+    return read_color(l, first)
+  let space = ""
+  if name == "color"
+    if first >= to or l.cuts[first].sign != Sign.ident
+      return no_color
+    space = small_letters(cut_text(l, first))
+    first += 1
+  else if not contains(" rgb rgba hsl hsla hwb lab lch oklab oklch ", " " + name + " ")
+    return no_color
+  # The parts, and what stands between them.
+  let parts: [int] = []
+  let commas = 0
+  let solid = -1
+  let i = first
+  while true
+    i = after_space(l, i, to)
+    if i >= to
+      break
+    if l.cuts[i].sign == Sign.comma
+      commas += 1
+      if commas != length(parts) or solid >= 0
+        return no_color
+      i += 1
+      continue
+    if is_mark(l, i, to, slash)
+      if solid >= 0 or length(parts) != 3 or commas > 0
+        return no_color
+      solid = 1
+      i += 1
+      continue
+    if commas > 0 and commas != length(parts)
+      return no_color
+    if solid == 1
+      solid = i
+    else
+      push(parts, i)
+      if solid > 1
+        return no_color
+    i = after(l, i)
+  if solid == 1
+    return no_color
+  if commas > 0
+    if length(parts) == 4 and commas == 3
+      solid = parts[3]
+    else if length(parts) != 3 or commas != 2
+      return no_color
+    if name != "rgb" and name != "rgba" and name != "hsl" and name != "hsla"
+      return no_color
+  else if length(parts) != 3
+    return no_color
+  let alpha: number64 = 1.0
+  if solid >= 0
+    let part = color_part(l, solid, commas == 0, 1.0, 1.0)
+    if part.bad
+      return no_color
+    alpha = part.value
+  let old = commas > 0
+  if name == "hsl" or name == "hsla" or name == "hwb"
+    let hue = color_hue(l, parts[0], not old)
+    let a = color_part(l, parts[1], not old, 0.01, 1.0)
+    let b = color_part(l, parts[2], not old, 0.01, 1.0)
+    if hue.bad or a.bad or b.bad or old and not (a.percent and b.percent)
+      return no_color
+    if name == "hwb"
+      return hwb_color(hue.value, clamp(a.value, 0.0, 1.0), clamp(b.value, 0.0, 1.0), alpha)
+    return hsl_color(hue.value, clamp(a.value, 0.0, 1.0), clamp(b.value, 0.0, 1.0), alpha)
+  if name == "lch" or name == "oklch"
+    let hue = color_hue(l, parts[2], true)
+    let light = color_part(l, parts[0], true, 1.0, pick(name == "lch", 100.0, 1.0))
+    let far = color_part(l, parts[1], true, 1.0, pick(name == "lch", 150.0, 0.4))
+    if hue.bad or light.bad or far.bad
+      return no_color
+    let angle = number(hue.value) * 3.1415927 / 180.0
+    let chroma = max(far.value, 0.0)
+    return lab_color(name == "oklch", light.value, chroma * number64(cos(angle)), chroma * number64(sin(angle)), alpha)
+  let scale = 1.0
+  let whole_part = 1.0
+  if name == "rgb" or name == "rgba"
+    scale = 1.0 / 255.0
+  if name == "lab"
+    whole_part = 125.0
+  if name == "oklab"
+    whole_part = 0.4
+  let light_part = whole_part
+  if name == "lab"
+    light_part = 100.0
+  if name == "oklab"
+    light_part = 1.0
+  let a = color_part(l, parts[0], not old, scale, light_part)
+  let b = color_part(l, parts[1], not old, scale, whole_part)
+  let c = color_part(l, parts[2], not old, scale, whole_part)
+  if a.bad or b.bad or c.bad or old and (a.percent != b.percent or b.percent != c.percent)
+    return no_color
+  if name == "lab" or name == "oklab"
+    return lab_color(name == "oklab", a.value, b.value, c.value, alpha)
+  if name == "color"
+    return space_color(space, a.value, b.value, c.value, alpha)
+  return pack_color(a.value, b.value, c.value, alpha)
+
+fn pick(first: bool, a: number, b: number) -> number
+  if first
+    return a
+  return b
+
+record ColorPart value:number64 percent=false bad=false
+
+# A number is worth `scale` for each 1, and 100% is `whole_part`.
+fn color_part(l: Looks, at: int, modern: bool, scale: number, whole_part: number) -> ColorPart
+  if modern and l.cuts[at].sign == Sign.ident and small_letters(cut_text(l, at)) == "none"
+    return ColorPart()
+  if l.cuts[at].sign == Sign.digits
+    return ColorPart(value=l.cuts[at].value * number64(scale))
+  if l.cuts[at].sign == Sign.percent
+    return ColorPart(value=l.cuts[at].value * number64(whole_part) / 100.0, percent=true)
+  let sum = add_up(l, at, after(l, at), Measures())
+  if sum.kind == Worth.digits
+    return ColorPart(value=number64(sum.size * scale))
+  if sum.kind == Worth.percent
+    return ColorPart(value=number64(sum.part * whole_part / 100.0), percent=true)
+  return ColorPart(bad=true)
+
+# An angle in degrees.
+fn color_hue(l: Looks, at: int, modern: bool) -> ColorPart
+  if l.cuts[at].sign != Sign.measure
+    let out = color_part(l, at, modern, 1.0, 1.0)
+    out.bad = out.bad or out.percent
+    return out
+  let value = l.cuts[at].value
+  let choice = small_letters(cut_text(l, at))
+  if choice == "deg"
+    return ColorPart(value=value)
+  else if choice == "grad"
+    return ColorPart(value=value * 0.9)
+  else if choice == "rad"
+    return ColorPart(value=value * 57.29577951308232)
+  else if choice == "turn"
+    return ColorPart(value=value * 360.0)
+  else
+    return ColorPart(bad=true)
+
+fn hsl_part(place: number64, hue: number64, strong: number64, light: number64) -> number64
+  let k = place + hue / 30.0
+  k -= 12.0 * floor(k / 12.0)
+  return light - strong * min(light, 1.0 - light) * max(-1.0, min(min(k - 3.0, 9.0 - k), 1.0))
+
+fn turn_hue(hue: number64) -> number64
+  return hue - 360.0 * floor(hue / 360.0)
+
+fn hsl_color(hue: number64, strong: number64, light: number64, solid: number64) -> int
+  let h = turn_hue(hue)
+  return pack_color(hsl_part(0.0, h, strong, light), hsl_part(8.0, h, strong, light), hsl_part(4.0, h, strong, light), solid)
+
+fn hwb_color(hue: number64, white: number64, black: number64, solid: number64) -> int
+  if white + black >= 1.0
+    let gray = white / (white + black)
+    return pack_color(gray, gray, gray, solid)
+  let h = turn_hue(hue)
+  let left = 1.0 - white - black
+  return pack_color(hsl_part(0.0, h, 1.0, 0.5) * left + white, hsl_part(8.0, h, 1.0, 0.5) * left + white, hsl_part(4.0, h, 1.0, 0.5) * left + white, solid)
+
+# From light, as a screen adds it up, to the numbers of a screen.
+fn bend_light(part: number64) -> number64
+  let size = abs(part)
+  let out = size * 12.92
+  if size > 0.0031308
+    out = 1.055 * power(size, 1.0 / 2.4) - 0.055
+  if part < 0.0
+    return -out
+  return out
+
+fn unbend_light(part: number64) -> number64
+  let size = abs(part)
+  let out = size / 12.92
+  if size > 0.04045
+    out = power((size + 0.055) / 1.055, 2.4)
+  if part < 0.0
+    return -out
+  return out
+
+fn light_color(red: number64, green: number64, blue: number64, solid: number64) -> int
+  return pack_color(bend_light(red), bend_light(green), bend_light(blue), solid)
+
+# From the numbers of light that all colors can be told in, for the white of daylight.
+fn xyz_color(x: number64, y: number64, z: number64, solid: number64) -> int
+  let red = 3.2409699419045226 * x - 1.537383177570094 * y - 0.4986107602930034 * z
+  let green = -0.9692436362808796 * x + 1.8759675015077202 * y + 0.0415550574071755 * z
+  let blue = 0.0556300796969936 * x - 0.2039769588889765 * y + 1.0569715142428786 * z
+  return light_color(red, green, blue, solid)
+
+# The same for the white of paper.
+fn paper_color(x: number64, y: number64, z: number64, solid: number64) -> int
+  let a = 0.955473421488075 * x - 0.0230984549487647 * y + 0.0632592432005707 * z
+  let b = -0.0283697093338637 * x + 1.0099953980813041 * y + 0.0210414411919173 * z
+  let c = 0.0123140148644819 * x - 0.0205076492988989 * y + 1.330365926242124 * z
+  return xyz_color(a, b, c, solid)
+
+fn lab_part(part: number64) -> number64
+  let cube = part * part * part
+  if cube > 0.0088564516790356
+    return cube
+  return (116.0 * part - 16.0) / 903.2962962962963
+
+fn lab_color(new: bool, light: number64, a: number64, b: number64, solid: number64) -> int
+  if new
+    let l0 = clamp(light, 0.0, 1.0)
+    let x = l0 + 0.3963377773761749 * a + 0.2158037573099136 * b
+    let y = l0 - 0.1055613458156586 * a - 0.0638541728258133 * b
+    let z = l0 - 0.0894841775298119 * a - 1.2914855480194092 * b
+    x = x * x * x
+    y = y * y * y
+    z = z * z * z
+    return light_color(4.0767416360759583 * x - 3.3077115392580629 * y + 0.2309699031821043 * z, -1.2684379732850315 * x + 2.6093323231298003 * y - 0.3413953477993388 * z, -0.0041960761386755 * x - 0.7034186179359362 * y + 1.7076146940746117 * z, solid)
+  let l1 = clamp(light, 0.0, 100.0)
+  let middle = (l1 + 16.0) / 116.0
+  let y = l1 / 903.2962962962963
+  if l1 > 8.0
+    y = middle * middle * middle
+  return paper_color(lab_part(middle + a / 500.0) * 0.9642956764295677, y, lab_part(middle - b / 200.0) * 0.8251046025104602, solid)
+
+fn space_color(space: text, a: number64, b: number64, c: number64, solid: number64) -> int
+  if space == "srgb"
+    return pack_color(a, b, c, solid)
+  else if space == "srgb-linear"
+    return light_color(a, b, c, solid)
+  else if space == "xyz"
+    return xyz_color(a, b, c, solid)
+  else if space == "xyz-d65"
+    return xyz_color(a, b, c, solid)
+  else if space == "xyz-d50"
+    return paper_color(a, b, c, solid)
+  else if space == "display-p3"
+    let red = unbend_light(a)
+    let green = unbend_light(b)
+    let blue = unbend_light(c)
+    return xyz_color(0.4865709486482162 * red + 0.2656676931690930 * green + 0.1982172852343625 * blue, 0.2289745640697488 * red + 0.6917385218365064 * green + 0.079286914093745 * blue, 0.0451133818589026 * green + 1.043944368900976 * blue, solid)
+  else
+    return no_color

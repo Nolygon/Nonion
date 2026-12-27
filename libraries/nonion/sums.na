@@ -1,0 +1,289 @@
+# Works out lengths, percentages and sums such as `calc(100% - 2em)`: https://www.w3.org/TR/css-values-4/
+
+# What the relative units mean for an element. `base` is what 100% is, or below 0 while nobody knows.
+record Measures
+  em=16.0
+  rem=16.0
+  line=19.2
+  root_line=19.2
+  width=0.0
+  height=0.0
+  base=-1.0
+
+# `size` px and `part` percent of something. `kind` is `length`, `percent`, `digits`, or `none` when it makes no sense. `bent`
+# says that it can't be known before the base is, as in `min(100%, 40em)`.
+record Sum
+  kind=Worth.nothing
+  size=0.0
+  part=0.0
+  bent=false
+
+const unit_names = "px in cm mm q pt pc em rem ex ch lh rlh cap ic vw vh vi vb vmin vmax svw svh svi svb svmin svmax lvw lvh lvi lvb lvmin lvmax dvw dvh dvi dvb dvmin dvmax"
+
+fn unit_id(l: Looks, at: int) -> int
+  let name = cut_text(l, at)
+  let out = get(l.units, name, -1)
+  if out < 0
+    out = get(l.units, small_letters(name), -1)
+  return out
+
+# How many px one of a unit is. The numbers are places in `unit_names`.
+fn unit_size(m: Measures, unit: int) -> number
+  if unit == 0
+    return 1.0
+  if unit == 1
+    return 96.0
+  if unit == 2
+    return 96.0 / 2.54
+  if unit == 3
+    return 9.6 / 2.54
+  if unit == 4
+    return 2.4 / 2.54
+  if unit == 5
+    return 96.0 / 72.0
+  if unit == 6
+    return 16.0
+  if unit == 7
+    return m.em
+  if unit == 8
+    return m.rem
+  if unit == 9 or unit == 10
+    return m.em * 0.5
+  if unit == 11
+    return m.line
+  if unit == 12
+    return m.root_line
+  if unit == 13
+    return m.em * 0.7
+  if unit == 14
+    return m.em
+  let choice = (unit - 15) % 6
+  if choice == 0
+    return m.width / 100.0
+  else if choice == 1
+    return m.height / 100.0
+  else if choice == 2
+    return m.width / 100.0
+  else if choice == 3
+    return m.height / 100.0
+  else if choice == 4
+    return min(m.width, m.height) / 100.0
+  else
+    return max(m.width, m.height) / 100.0
+
+fn wrong_sum() -> Sum
+  return Sum()
+
+# One value: a number, a length, a percentage or a function of them.
+fn add_up(l: Looks, from: int, to: int, m: Measures) -> Sum
+  let at = after_space(l, from, to)
+  if at >= to or after_space(l, after(l, at), to) < to
+    return wrong_sum()
+  return sum_value(l, at, m, 0, false)
+
+# `inside` says that this stands in a sum, where an open round bracket and `pi` are fine too.
+fn sum_value(l: Looks, at: int, m: Measures, depth: int, inside: bool) -> Sum
+  if depth > 60
+    return wrong_sum()
+  let value = number(l.cuts[at].value)
+  match l.cuts[at].sign
+    Sign.digits
+      return Sum(kind=Worth.digits, size=value)
+    Sign.percent
+      if m.base >= 0.0
+        return Sum(kind=Worth.percent, size=value * m.base / 100.0)
+      return Sum(kind=Worth.percent, part=value)
+    Sign.measure
+      let unit = unit_id(l, at)
+      if unit < 0
+        return wrong_sum()
+      return Sum(kind=Worth.length, size=value * unit_size(m, unit))
+    Sign.open_round
+      if inside
+        return sum_of(l, at + 1, l.cuts[at].close, m, depth + 1)
+      return wrong_sum()
+    Sign.ident
+      if inside
+        let name = small_letters(cut_text(l, at))
+        if name == "pi"
+          return Sum(kind=Worth.digits, size=3.1415927)
+        if name == "e"
+          return Sum(kind=Worth.digits, size=2.7182817)
+        if name == "infinity"
+          return Sum(kind=Worth.digits, size=1000000000.0)
+        if name == "-infinity"
+          return Sum(kind=Worth.digits, size=-1000000000.0)
+      return wrong_sum()
+    Sign.function
+      return sum_function(l, at, m, depth)
+    else
+      return wrong_sum()
+
+fn sum_function(l: Looks, start: int, m: Measures, depth: int) -> Sum
+  let name = small_letters(cut_text(l, start))
+  let to = l.cuts[start].close
+  if name == "calc" or name == "-webkit-calc" or name == "-moz-calc"
+    return sum_of(l, start + 1, to, m, depth + 1)
+  if name != "min" and name != "max" and name != "clamp" and name != "abs"
+    return wrong_sum()
+  let sums: [Sum] = []
+  let at = start + 1
+  while true
+    let end = comma_from(l, at, to)
+    if name == "clamp" and is_word(l, after_space(l, at, end), end, "none")
+      let far = 1000000000.0
+      if length(sums) == 0
+        far = -far
+      push(sums, Sum(kind=Worth.nothing, size=far))
+    else
+      let next = sum_of(l, at, end, m, depth + 1)
+      if next.kind == Worth.nothing
+        return next
+      push(sums, next)
+    if end >= to
+      break
+    at = end + 1
+  if name == "abs"
+    if length(sums) != 1
+      return wrong_sum()
+    let one = copy(sums[0])
+    if one.part != 0.0
+      one.bent = true
+    one.size = abs(one.size)
+    return one
+  if name == "clamp"
+    if length(sums) != 3
+      return wrong_sum()
+    for i in 0..3
+      if sums[i].kind == Worth.nothing
+        sums[i].kind = sums[1].kind
+        sums[i].part = sums[1].part
+    let low = sum_choice(sums[1], sums[2], false)
+    return sum_choice(low, sums[0], true)
+  let out = copy(sums[0])
+  for i in 1..length(sums)
+    out = sum_choice(out, sums[i], name == "max")
+  return out
+
+fn mixed_kind(a: Worth, b: Worth) -> Worth
+  if a == b
+    return a
+  if a == Worth.digits or b == Worth.digits or a == Worth.nothing or b == Worth.nothing
+    return Worth.nothing
+  return Worth.length
+
+fn sum_choice(a: Sum, b: Sum, larger: bool) -> Sum
+  let out = copy(b)
+  if larger and a.size > b.size or not larger and a.size < b.size
+    out = copy(a)
+  out.kind = mixed_kind(a.kind, b.kind)
+  out.bent = a.bent or b.bent
+  if a.part != b.part
+    # Percentages alone can be compared, because what they are of is never below 0.
+    if a.size == 0.0 and b.size == 0.0
+      out.part = min(a.part, b.part)
+      if larger
+        out.part = max(a.part, b.part)
+    else
+      out.bent = true
+  return out
+
+fn sum_of(l: Looks, from: int, to: int, m: Measures, depth: int) -> Sum
+  let at = after_space(l, from, to)
+  if at >= to
+    return wrong_sum()
+  let out = Sum()
+  let by = 1.0
+  let first = true
+  while true
+    # A product.
+    let part = sum_value(l, at, m, depth, true)
+    at = after(l, at)
+    let next = after_space(l, at, to)
+    while next < to and part.kind != Worth.nothing and (is_mark(l, next, to, star) or is_mark(l, next, to, slash))
+      let divides = is_mark(l, next, to, slash)
+      next = after_space(l, next + 1, to)
+      if next >= to
+        return wrong_sum()
+      let other = sum_value(l, next, m, depth, true)
+      if other.kind == Worth.nothing or divides and other.kind != Worth.digits or part.kind != Worth.digits and other.kind != Worth.digits
+        return wrong_sum()
+      if divides
+        # Nothing is ever infinite here, only very large.
+        let divisor = other.size
+        if abs(divisor) < 0.000000001
+          divisor = 0.000000001
+        part.size = part.size / divisor
+        part.part = part.part / divisor
+      else if other.kind == Worth.digits
+        part.size *= other.size
+        part.part *= other.size
+      else
+        let times = part.size
+        part = copy(other)
+        part.size *= times
+        part.part *= times
+      part.bent = part.bent or other.bent
+      at = after(l, next)
+      next = after_space(l, at, to)
+    if part.kind == Worth.nothing
+      return part
+    if first
+      out = copy(part)
+    else
+      out.kind = mixed_kind(out.kind, part.kind)
+      if out.kind == Worth.nothing
+        return out
+      out.size += part.size * by
+      out.part += part.part * by
+      out.bent = out.bent or part.bent
+    first = false
+    if next >= to
+      return out
+    # The sign of a sum needs a space on both sides.
+    if next == at or next + 1 >= to or l.cuts[next + 1].sign != Sign.space
+      return wrong_sum()
+    if is_mark(l, next, to, plus)
+      by = 1.0
+    else if is_mark(l, next, to, dash)
+      by = -1.0
+    else
+      return wrong_sum()
+    at = after_space(l, next + 1, to)
+    if at >= to
+      return wrong_sum()
+
+# `x` to the power of `y`, for `x` of 0 and more.
+fn power(x: number64, y: number64) -> number64
+  if x <= 0.0
+    return 0.0
+  # The logarithm: `x` is made to be near 1 first.
+  let base = x
+  let twos: number64 = 0.0
+  while base > 1.5
+    base = base / 2.0
+    twos += 1.0
+  while base < 0.75
+    base = base * 2.0
+    twos -= 1.0
+  let part = (base - 1.0) / (base + 1.0)
+  let square = part * part
+  let sum: number64 = 0.0
+  let term = part
+  for i in 0..18
+    sum += term / number64(2 * i + 1)
+    term *= square
+  let exponent = (sum * 2.0 + twos * 0.6931471805599453) * y
+  # And back.
+  let halves = 0
+  while abs(exponent) > 0.5
+    exponent = exponent / 2.0
+    halves += 1
+  let out: number64 = 1.0
+  let next: number64 = 1.0
+  for i in 1..16
+    next = next * exponent / number64(i)
+    out += next
+  for i in 0..halves
+    out *= out
+  return out

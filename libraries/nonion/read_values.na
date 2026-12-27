@@ -1,0 +1,569 @@
+# Reads what stands behind the colon of a declaration. Declarations for several properties, such as `margin: 1em 0`, become one for
+# each of them. properties.txt says for every property whether it's inherited, what it is at first and what it can be.
+
+# What kind of value a declaration has. `pending` waits for the custom properties of the element, and `current` is its color.
+enum Worth nothing plain current length percent digits sum pending custom inherit initial unset revert
+
+# `word` is the value itself for `plain`, the unit for `length`, and the name for `custom`. `from` and `to` are tokens.
+record Declared
+  property:int32
+  worth=Worth.nothing
+  serious=false
+  word=0
+  value=0.0
+  from:int32
+  to:int32
+
+record Property
+  name=""
+  inherited=false
+  length=false
+  percent=false
+  digits=false
+  positive=false
+  color=false
+  words:[int]
+  # The value at first.
+  first=0
+  size=0.0
+  current=false
+
+fn load_properties(l: Looks)
+  let names = known_words()
+  for i in 1..length(names)
+    l.words[names[i]] = i
+  for place, line in lines(embed("properties.txt"))
+    let halves = split(line, "|")
+    let head = split(halves[0])
+    let one = Property(name=head[0], inherited=head[1] == "i")
+    for i in 3..length(head)
+      let choice = head[i]
+      if choice == "length"
+        one.length = true
+      else if choice == "percent"
+        one.percent = true
+      else if choice == "number"
+        one.digits = true
+      else if choice == "positive"
+        one.positive = true
+      else if choice == "color"
+        one.color = true
+      else
+        one.first = 0
+    for word in split(halves[1])
+      push(one.words, l.words[word])
+    let first = head[2]
+    if first == "currentcolor"
+      one.current = true
+    else if is_digit(first[0])
+      one.size = number(first) else 0.0
+    else if one.color
+      one.first = l.colors[first]
+    else
+      one.first = get(l.words, first, 0)
+    l.properties[one.name] = place
+    push(l.kinds, one)
+  # These four keep something else than a word.
+  l.kinds[p_font_size].first = 0
+  l.kinds[p_font_size].size = 16.0
+  l.kinds[p_font_family].first = 0
+  push(l.families, "serif")
+  l.family_ids["serif"] = 0
+  l.kinds[p_font_weight].first = 0
+  l.kinds[p_font_weight].size = 400.0
+  l.kinds[p_text_decoration_line].first = 0
+  for i, name in known_shorthands()
+    l.properties[name] = property_count + i
+  let others = other_names()
+  for i in 0..length(others) // 2
+    l.properties[others[i * 2]] = l.properties[others[i * 2 + 1]]
+  for i, name in split(unit_names)
+    l.units[name] = i
+
+fn load_colors(l: Looks)
+  for line in lines(embed("colors.txt"))
+    let parts = split(line)
+    if length(parts) == 2
+      l.colors[parts[0]] = hex_color(parts[1])
+
+# The properties that one of them stands for. Any other is only itself.
+fn parts_of(property: int) -> [int]
+  if property == s_margin
+    return [p_margin_top, p_margin_right, p_margin_bottom, p_margin_left]
+  else if property == s_padding
+    return [p_padding_top, p_padding_right, p_padding_bottom, p_padding_left]
+  else if property == s_inset
+    return [p_top, p_right, p_bottom, p_left]
+  else if property == s_border_width
+    return [p_border_top_width, p_border_right_width, p_border_bottom_width, p_border_left_width]
+  else if property == s_border_style
+    return [p_border_top_style, p_border_right_style, p_border_bottom_style, p_border_left_style]
+  else if property == s_border_color
+    return [p_border_top_color, p_border_right_color, p_border_bottom_color, p_border_left_color]
+  else if property == s_border_radius
+    return [p_border_top_left_radius, p_border_top_right_radius, p_border_bottom_right_radius, p_border_bottom_left_radius]
+  else if property == s_margin_inline
+    return [p_margin_left, p_margin_right]
+  else if property == s_margin_block
+    return [p_margin_top, p_margin_bottom]
+  else if property == s_padding_inline
+    return [p_padding_left, p_padding_right]
+  else if property == s_padding_block
+    return [p_padding_top, p_padding_bottom]
+  else if property == s_inset_inline
+    return [p_left, p_right]
+  else if property == s_inset_block
+    return [p_top, p_bottom]
+  else if property == s_border_inline_width
+    return [p_border_left_width, p_border_right_width]
+  else if property == s_border_block_width
+    return [p_border_top_width, p_border_bottom_width]
+  else if property == s_border_inline_style
+    return [p_border_left_style, p_border_right_style]
+  else if property == s_border_block_style
+    return [p_border_top_style, p_border_bottom_style]
+  else if property == s_border_inline_color
+    return [p_border_left_color, p_border_right_color]
+  else if property == s_border_block_color
+    return [p_border_top_color, p_border_bottom_color]
+  else if property == s_border_spacing
+    return [p_border_spacing_x, p_border_spacing_y]
+  else if property == s_overflow
+    return [p_overflow_x, p_overflow_y]
+  else if property == s_border_top
+    return [p_border_top_width, p_border_top_style, p_border_top_color]
+  else if property == s_border_right
+    return [p_border_right_width, p_border_right_style, p_border_right_color]
+  else if property == s_border_bottom
+    return [p_border_bottom_width, p_border_bottom_style, p_border_bottom_color]
+  else if property == s_border_left
+    return [p_border_left_width, p_border_left_style, p_border_left_color]
+  else if property == s_background
+    return [p_background_color]
+  else if property == s_font
+    return [p_font_style, p_font_weight, p_font_size, p_line_height, p_font_family]
+  else if property == s_list_style
+    return [p_list_style_type, p_list_style_position]
+  else if property == s_text_decoration
+    return [p_text_decoration_line, p_text_decoration_style, p_text_decoration_color, p_text_decoration_thickness]
+  else
+    let out: [int] = []
+    if property < property_count
+      push(out, property)
+    else if property == s_all
+      for i in 0..property_count
+        if i != p_direction
+          push(out, i)
+    else
+      # `border`, `border-inline` and `border-block`.
+      if property != s_border_inline
+        push_all(out, parts_of(s_border_top))
+        push_all(out, parts_of(s_border_bottom))
+      if property != s_border_block
+        push_all(out, parts_of(s_border_left))
+        push_all(out, parts_of(s_border_right))
+    return out
+
+fn wide_word(l: Looks, at: int) -> Worth
+  if l.cuts[at].sign != Sign.ident
+    return Worth.nothing
+  let choice = get(l.words, small_letters(cut_text(l, at)), 0)
+  if choice == w_inherit
+    return Worth.inherit
+  else if choice == w_initial
+    return Worth.initial
+  else if choice == w_unset
+    return Worth.unset
+  else if choice == w_revert
+    return Worth.revert
+  else if choice == w_revert_layer
+    return Worth.revert
+  else
+    return Worth.nothing
+
+fn waits(l: Looks, from: int, to: int) -> bool
+  for i in from..to
+    if l.cuts[i].sign == Sign.function and l.cuts[i].size == 3 and small_letters(cut_text(l, i)) == "var"
+      return true
+  return false
+
+# Reads the value of a property and adds what it says to `declared`. The tokens have no space at their beginning and end.
+fn read_worth(l: Looks, property: int, from: int, to: int) -> bool
+  if from >= to
+    return false
+  if waits(l, from, to)
+    push(l.declared, Declared(property=property, worth=Worth.pending, from=from, to=to))
+    return true
+  let wide = wide_word(l, from)
+  if wide != Worth.nothing
+    if to > from + 1
+      return false
+    for part in parts_of(property)
+      push(l.declared, Declared(property=part, worth=wide))
+    return true
+  if property < property_count
+    return read_one(l, property, from, to)
+  # The places where the parts between the spaces begin.
+  let parts: [int] = []
+  let at = from
+  while at < to
+    push(parts, at)
+    at = after_space(l, after(l, at), to)
+  return read_several(l, property, parts, from, to)
+
+fn say(l: Looks, property: int, worth: Worth, word: int, value: number) -> bool
+  push(l.declared, Declared(property=property, worth=worth, word=word, value=value))
+  return true
+
+fn read_one(l: Looks, property: int, from: int, to: int) -> bool
+  if property == p_font_family
+    return read_families(l, from, to)
+  else if property == p_text_decoration_line
+    let lines = 0
+    let at = from
+    while at < to
+      let line = line_word(l, at)
+      if line < 0 or line == 0 and (at > from or to > at + 1)
+        return false
+      lines = bit_or(lines, line)
+      at = after_space(l, at + 1, to)
+    return say(l, property, Worth.plain, lines, 0.0)
+  else if property == p_quotes
+    if to == from + 1 and l.cuts[from].sign == Sign.ident
+      return read_single(l, property, from)
+    return say(l, property, Worth.plain, w_auto, 0.0)
+  else if property == p_content
+    if to == from + 1 and l.cuts[from].sign == Sign.ident and read_single(l, property, from)
+      return true
+    return read_parts(l, from, to)
+  else
+    let end = after(l, from)
+    if end < to
+      # `oblique 10deg`, and the two sizes of a round corner.
+      let second = after_space(l, end, to)
+      if property >= p_border_top_left_radius and property <= p_border_bottom_left_radius
+        return after(l, second) >= to and read_single(l, property, from)
+      if property != p_font_style or l.cuts[second].sign != Sign.measure or after(l, second) < to
+        return false
+    return read_single(l, property, from)
+
+# 1 for a line under the letters, 2 for one over them and 4 for one through them. -1 is none of these words.
+fn line_word(l: Looks, at: int) -> int
+  if l.cuts[at].sign != Sign.ident
+    return -1
+  let choice = get(l.words, small_letters(cut_text(l, at)), 0)
+  if choice == w_none
+    return 0
+  else if choice == w_underline
+    return 1
+  else if choice == w_overline
+    return 2
+  else if choice == w_line_through
+    return 4
+  else if choice == w_blink
+    return 8
+  else
+    return -1
+
+# A value of one token or one function.
+fn read_single(l: Looks, property: int, at: int) -> bool
+  let kind = l.kinds[property]
+  let value = number(l.cuts[at].value)
+  match l.cuts[at].sign
+    Sign.ident
+      let word = get(l.words, small_letters(cut_text(l, at)), 0)
+      if kind.color
+        if word == w_currentcolor
+          return say(l, property, Worth.current, 0, 0.0)
+      else if word > 0 and contains(kind.words, word)
+        if property == p_font_weight and word == w_normal
+          return say(l, property, Worth.digits, 0, 400.0)
+        if property == p_font_weight and word == w_bold
+          return say(l, property, Worth.digits, 0, 700.0)
+        return say(l, property, Worth.plain, word, 0.0)
+      else if property == p_list_style_type
+        # A way of counting that Nonion doesn't know.
+        return say(l, property, Worth.plain, w_decimal, 0.0)
+    Sign.words
+      if property == p_list_style_type
+        push(l.texts, cut_text(l, at))
+        return say(l, property, Worth.plain, own_text + length(l.texts) - 1, 0.0)
+    Sign.digits
+      if kind.digits
+        if kind.positive and value < 0.0 or property == p_font_weight and (value < 1.0 or value > 1000.0) or property == p_z_index and bit_and(l.cuts[at].mark, whole_number) == 0
+          return false
+        return say(l, property, Worth.digits, 0, value)
+      if kind.length and value == 0.0
+        return say(l, property, Worth.length, 0, 0.0)
+      return false
+    Sign.percent
+      if not kind.percent or kind.positive and value < 0.0
+        return false
+      return say(l, property, Worth.percent, 0, value)
+    Sign.measure
+      let unit = unit_id(l, at)
+      if not kind.length or unit < 0 or kind.positive and value < 0.0
+        return false
+      return say(l, property, Worth.length, unit, value)
+    Sign.function
+      if not kind.color
+        let sum = add_up(l, at, after(l, at), Measures())
+        if sum.kind == Worth.nothing or sum.kind == Worth.digits and not kind.digits or sum.kind != Worth.digits and not kind.length and not kind.percent or sum.kind == Worth.percent and not kind.percent
+          return false
+        push(l.declared, Declared(property=property, worth=Worth.sum, from=at, to=after(l, at)))
+        return true
+    else
+      if not kind.color
+        return false
+  if not kind.color
+    return false
+  let color = read_color(l, at)
+  if color == no_color
+    return false
+  return say(l, property, Worth.plain, color, 0.0)
+
+# Words from here on are places in `texts`, and those of `content` places in `contents`.
+const own_text = 1000000
+
+record Content from:int32 to:int32
+
+fn read_parts(l: Looks, from: int, to: int) -> bool
+  let at = from
+  let end = to
+  while at < to
+    let sign = l.cuts[at].sign
+    if is_mark(l, at, to, slash)
+      # Behind it is a text for people who can't see the page.
+      end = before_space(l, from, at)
+      break
+    if sign == Sign.ident
+      let word = get(l.words, small_letters(cut_text(l, at)), 0)
+      if word != w_open_quote and word != w_close_quote and word != w_no_open_quote and word != w_no_close_quote
+        return false
+    else if sign != Sign.words and sign != Sign.function and sign != Sign.url
+      return false
+    at = after_space(l, after(l, at), to)
+  push(l.contents, Content(from=from, to=end))
+  return say(l, p_content, Worth.plain, own_text + length(l.contents) - 1, 0.0)
+
+fn read_families(l: Looks, from: int, to: int) -> bool
+  let out = ""
+  let at = from
+  while true
+    let end = comma_from(l, at, to)
+    let name = ""
+    at = after_space(l, at, end)
+    if at >= end
+      return false
+    if l.cuts[at].sign == Sign.words
+      if after_space(l, at + 1, end) < end
+        return false
+      name = cut_text(l, at)
+    else
+      while at < end
+        if l.cuts[at].sign != Sign.ident
+          return false
+        if name != ""
+          name += " "
+        name += cut_text(l, at)
+        at = after_space(l, at + 1, end)
+    if out != ""
+      out += ","
+    out += small_letters(name)
+    if end >= to
+      break
+    at = end + 1
+  let id = get(l.family_ids, out, -1)
+  if id < 0
+    id = length(l.families)
+    push(l.families, out)
+    l.family_ids[out] = id
+  return say(l, p_font_family, Worth.plain, id, 0.0)
+
+fn read_several(l: Looks, property: int, parts: [int], from: int, to: int) -> bool
+  let count = length(parts)
+  if property == s_all
+    return false
+  else if property == s_background
+    return read_background(l, from, to)
+  else if property == s_font
+    return read_font_line(l, parts, to)
+  else if property == s_list_style
+    return read_list_style(l, parts)
+  else if property == s_text_decoration
+    return read_text_decoration(l, parts)
+  else if property == s_border_radius
+    let slashes = 0
+    while slashes < count and not is_mark(l, parts[slashes], to, slash)
+      slashes += 1
+    return read_corners(l, property, parts, slashes)
+  else if property == s_border
+    return read_border(l, parts, [p_border_top_width, p_border_right_width, p_border_bottom_width, p_border_left_width])
+  else if property == s_border_top
+    return read_border(l, parts, [p_border_top_width])
+  else if property == s_border_right
+    return read_border(l, parts, [p_border_right_width])
+  else if property == s_border_bottom
+    return read_border(l, parts, [p_border_bottom_width])
+  else if property == s_border_left
+    return read_border(l, parts, [p_border_left_width])
+  else if property == s_border_inline
+    return read_border(l, parts, [p_border_left_width, p_border_right_width])
+  else if property == s_border_block
+    return read_border(l, parts, [p_border_top_width, p_border_bottom_width])
+  else
+    return read_corners(l, property, parts, count)
+
+# One value for each side, or fewer: `1px 2px` is the first one for the top and the bottom, and the second one for the rest.
+fn read_corners(l: Looks, property: int, parts: [int], count: int) -> bool
+  let sides = parts_of(property)
+  if count == 0 or count > length(sides)
+    return false
+  for i, side in sides
+    let which = i
+    if which >= count
+      which -= 2
+    if which < 0 or which >= count
+      which = 0
+    if not read_single(l, side, parts[which])
+      return false
+  return true
+
+# The width of a line, how it looks and its color, in any order. `widths` are the properties of the sides, and those of the style
+# and the color come 4 and 8 later.
+fn read_border(l: Looks, parts: [int], widths: [int]) -> bool
+  if length(parts) > 3
+    return false
+  let width = widths[0]
+  let first = length(l.declared)
+  let seen = [false, false, false]
+  for at in parts
+    let found = false
+    for i in 0..3
+      if not found and not seen[i] and read_single(l, width + i * 4, at)
+        seen[i] = true
+        found = true
+    if not found
+      return false
+  for i in 0..3
+    if not seen[i]
+      push(l.declared, Declared(property=width + i * 4, worth=Worth.initial))
+  let end = length(l.declared)
+  for i in 1..length(widths)
+    for k in first..end
+      let other = copy(l.declared[k])
+      other.property += widths[i] - width
+      push(l.declared, other)
+  return true
+
+fn read_list_style(l: Looks, parts: [int]) -> bool
+  let nothing = 0
+  let type = false
+  let position = false
+  for at in parts
+    if is_word(l, at, at + 1, "none")
+      nothing += 1
+    else if l.cuts[at].sign == Sign.url or l.cuts[at].sign == Sign.function
+      continue
+    else if not position and l.cuts[at].sign == Sign.ident and contains(l.kinds[p_list_style_position].words, get(l.words, small_letters(cut_text(l, at)), 0))
+      position = read_single(l, p_list_style_position, at)
+    else if not type and read_single(l, p_list_style_type, at)
+      type = true
+    else
+      return false
+  if nothing > 2 or nothing == 2 and type
+    return false
+  if nothing > 0 and not type
+    type = say(l, p_list_style_type, Worth.plain, w_none, 0.0)
+  if not type
+    push(l.declared, Declared(property=p_list_style_type, worth=Worth.initial))
+  if not position
+    push(l.declared, Declared(property=p_list_style_position, worth=Worth.initial))
+  return true
+
+fn read_text_decoration(l: Looks, parts: [int]) -> bool
+  let lines = -1
+  let seen = [false, false, false]
+  let rest = [p_text_decoration_style, p_text_decoration_color, p_text_decoration_thickness]
+  for at in parts
+    let line = line_word(l, at)
+    if line >= 0
+      if lines >= 0 and (line == 0 or lines == 0 or bit_and(lines, line) != 0)
+        return false
+      lines = bit_or(max(lines, 0), line)
+      continue
+    let found = false
+    for i in 0..3
+      if not found and not seen[i] and read_single(l, rest[i], at)
+        seen[i] = true
+        found = true
+    if not found
+      return false
+  for i in 0..3
+    if not seen[i]
+      push(l.declared, Declared(property=rest[i], worth=Worth.initial))
+  return say(l, p_text_decoration_line, Worth.plain, max(lines, 0), 0.0)
+
+const font_words = " normal small-caps ultra-condensed extra-condensed condensed semi-condensed semi-expanded expanded extra-expanded ultra-expanded "
+
+fn read_font_line(l: Looks, parts: [int], to: int) -> bool
+  let style = false
+  let weight = false
+  let i = 0
+  while i < length(parts)
+    let at = parts[i]
+    if not style and is_word(l, at, to, "italic") or is_word(l, at, to, "oblique")
+      style = read_single(l, p_font_style, at)
+      if i + 1 < length(parts) and l.cuts[parts[i + 1]].sign == Sign.measure and contains(" deg rad grad turn ", " " + small_letters(cut_text(l, parts[i + 1])) + " ")
+        i += 1
+    else if l.cuts[at].sign == Sign.ident and contains(font_words, " " + small_letters(cut_text(l, at)) + " ")
+      i += 0
+    else if not weight and l.cuts[at].sign != Sign.percent and l.cuts[at].sign != Sign.measure and read_single(l, p_font_weight, at)
+      weight = true
+    else
+      break
+    i += 1
+  if i + 1 >= length(parts) or not read_single(l, p_font_size, parts[i])
+    return false
+  let next = i + 1
+  let line = false
+  if is_mark(l, parts[next], to, slash)
+    if next + 2 >= length(parts) or not read_single(l, p_line_height, parts[next + 1])
+      return false
+    line = true
+    next += 2
+  if not read_families(l, parts[next], to)
+    return false
+  if not style
+    push(l.declared, Declared(property=p_font_style, worth=Worth.initial))
+  if not weight
+    push(l.declared, Declared(property=p_font_weight, worth=Worth.initial))
+  if not line
+    push(l.declared, Declared(property=p_line_height, worth=Worth.initial))
+  return true
+
+const background_words = " none repeat repeat-x repeat-y no-repeat space round scroll fixed local top bottom left right center cover contain auto border-box padding-box content-box text "
+
+# Only the color counts so far. The rest has to make sense, so that a page that offers something simpler first gets that.
+fn read_background(l: Looks, from: int, to: int) -> bool
+  let at = from
+  let color = false
+  while at < to
+    let sign = l.cuts[at].sign
+    if sign == Sign.comma
+      if color
+        return false
+    else if sign == Sign.ident and contains(background_words, " " + small_letters(cut_text(l, at)) + " ") or sign == Sign.url or sign == Sign.percent or sign == Sign.measure or sign == Sign.digits or is_mark(l, at, to, slash)
+      # A picture and where it stands.
+      color = color
+    else if not color and read_single(l, p_background_color, at)
+      color = true
+    else if sign != Sign.function or color_function(small_letters(cut_text(l, at)))
+      return false
+    at = after_space(l, after(l, at), to)
+  if not color
+    push(l.declared, Declared(property=p_background_color, worth=Worth.initial))
+  return true
+
+fn color_function(name: text) -> bool
+  return contains(" rgb rgba hsl hsla hwb lab lch oklab oklch color color-mix ", " " + name + " ")

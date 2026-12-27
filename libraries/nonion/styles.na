@@ -1,0 +1,796 @@
+# Works out the values of all properties for every element: https://www.w3.org/TR/css-cascade-5/
+#
+# Elements that fit the same rules and have the same style above them share one style, so a long page has few of them.
+
+# A value that is worked out. A length has `word` 0, `size` px and `part` percent. What `min(50%, 3em)` is depends on the place, so it
+# has a word below `first_bend`. A plain number, such as a line height of 1.5, has `plain_number`. All others are only a word: one
+# of the list in values.na, a color, `current_color` for the one of the letters, or a place in a list of the looks.
+record Value
+  word=0
+  size=0.0
+  part=0.0
+
+const plain_number = -2
+const current_color = -3
+const first_bend = -1000
+
+record Style
+  values:[Value]
+  keys:[int]
+  above:int32
+  # The custom properties that count here, as a place in `customs`.
+  customs:int32
+  # The word that the size of the letters comes from, as long as nothing else says it, and whether the letters are the usual ones
+  # that are all equally wide. Those are smaller.
+  size_word:int32
+  even=false
+  # Whether the size of the letters comes from one that the page has in px, which stays as it is then.
+  fixed=false
+  # Its elements are out of the usual flow, or have a box around lines although they said they had none.
+  next:int32=-1
+
+record Bend from:int32 to:int32 em=0.0 rem=0.0 line=0.0 root_line=0.0 positive=false
+
+# The tokens of custom properties, by the number of their names.
+record Custom from:int32 to:int32
+record Customs items:{int: Custom}
+
+fn new_looks_of(width: number, height: number) -> Looks
+  let l = Looks(width=width, height=height)
+  # Place 0 stays empty, because it means none.
+  push(l.rules, Rule())
+  push(l.customs, Customs())
+  load_colors(l)
+  load_properties(l)
+  return l
+
+fn first_value(l: Looks, property: int) -> Value
+  if l.kinds[property].current
+    return Value(word=current_color)
+  return Value(word=l.kinds[property].first, size=l.kinds[property].size)
+
+fn read_sheets(l: Looks, d: Document)
+  l.id_name = name_id(d, "id")
+  l.class_name = name_id(d, "class")
+  read_sheet(l, d, embed("browser.css"), level_browser)
+  if d.quirks == Quirks.full
+    read_sheet(l, d, embed("quirks.css"), level_browser)
+  let at = next_node(d, 0, 0)
+  while at > 0
+    if d.nodes[at].kind == Kind.element and d.nodes[at].space == Space.html
+      let name = d.nodes[at].name
+      if name == n_style
+        let type = small_letters(attribute(d, at, "type"))
+        if (type == "" or type == "text/css") and media_text_fits(l, attribute(d, at, "media"))
+          read_sheet(l, d, inner_text(d, at), level_sheet)
+      else if name == n_link and has_attribute(d, at, "href") and not has_attribute(d, at, "disabled")
+        let words = split(small_letters(attribute(d, at, "rel")))
+        if contains(words, "stylesheet") and not contains(words, "alternate") and media_text_fits(l, attribute(d, at, "media"))
+          read_file_of(l, d, trim(attribute(d, at, "href")), Around(level=level_sheet, layer=no_layer))
+    at = next_node(d, at, 0)
+
+fn media_text_fits(l: Looks, media: text) -> bool
+  if trim(media) == ""
+    return true
+  let first = cut_css(l, media)
+  return media_fits(l, first, length(l.cuts) - 1)
+
+# The next node in the order of the page, or 0 behind all that is in `top`.
+fn next_node(d: Document, node: int, top: int) -> int
+  if d.nodes[node].first > 0 and (node == 0 or d.nodes[node].kind == Kind.element)
+    return d.nodes[node].first
+  return node_behind(d, node, top)
+
+# The same without what is in the node.
+fn node_behind(d: Document, node: int, top: int) -> int
+  let at = node
+  while at != top
+    if d.nodes[at].next > 0
+      return d.nodes[at].next
+    at = d.nodes[at].parent
+  return 0
+
+fn inner_text(d: Document, node: int) -> text
+  let out = ""
+  let at = d.nodes[node].first
+  while at > 0
+    if d.nodes[at].kind == Kind.words
+      out += words_of(d, at)
+    at = d.nodes[at].next
+  return out
+
+# The part that says best which elements a selector is for: an id, a class or a tag, or `any` when it has none of them.
+fn best_part(l: Looks, selector: int) -> Part
+  let best = Part()
+  for i in l.selectors[selector].from..l.selectors[selector].to
+    let check = l.parts[i].check
+    if is_link(check)
+      break
+    # The two names of a tag only differ when it has capitals, which HTML never has.
+    let better = check == Check.id or check == Check.class and best.check != Check.id or check == Check.tag and best.check == Check.any and l.parts[i].name == l.parts[i].other
+    if better
+      best = copy(l.parts[i])
+  return best
+
+fn is_link(check: Check) -> bool
+  return check == Check.child or check == Check.below or check == Check.next or check == Check.later
+
+# The bits of the names that have to be above an element.
+fn bits_above(l: Looks, selector: int) -> int
+  let out = 0
+  let above = false
+  for i in l.selectors[selector].from..l.selectors[selector].to
+    let check = l.parts[i].check
+    if check == Check.child or check == Check.below
+      above = true
+    else if check == Check.next or check == Check.later
+      above = false
+    else if above and (check == Check.id or check == Check.class or check == Check.tag and l.parts[i].name == l.parts[i].other)
+      out = bit_or(out, name_bit(l.parts[i].name))
+  return out
+
+# Puts the selectors into lists by what their last step needs, so that an element is only compared with those that could fit.
+fn sort_selectors(l: Looks, d: Document)
+  l.by_name = filled(length(d.names), -1)
+  l.by_class = filled(length(d.names), -1)
+  l.by_id = filled(length(d.names), -1)
+  l.by_none = -1
+  l.spots = []
+  for selector in l.used
+    let above = bits_above(l, selector)
+    let best = best_part(l, selector)
+    if best.check == Check.any and put_choices(l, selector, above)
+      continue
+    put_spot(l, selector, above, best)
+
+fn put_spot(l: Looks, selector: int, above: int, best: Part)
+  let spot = Spot(selector=selector, above=above)
+  let place = length(l.spots)
+  if best.check == Check.id
+    spot.next = l.by_id[best.name]
+    l.by_id[best.name] = place
+  else if best.check == Check.class
+    spot.next = l.by_class[best.name]
+    l.by_class[best.name] = place
+  else if best.check == Check.tag
+    spot.next = l.by_name[best.name]
+    l.by_name[best.name] = place
+  else
+    spot.next = l.by_none
+    l.by_none = place
+  push(l.spots, spot)
+
+# `:is(ul, ol)` goes into the lists of all its choices, if each of them is for something.
+fn put_choices(l: Looks, selector: int, above: int) -> bool
+  for i in l.selectors[selector].from..l.selectors[selector].to
+    if is_link(l.parts[i].check)
+      return false
+    if l.parts[i].check == Check.is
+      let choices: [Part] = []
+      let set = l.parts[i].other
+      for m in l.sets[set].from..l.sets[set].to
+        let best = best_part(l, l.members[m])
+        if best.check == Check.any
+          return false
+        let known = false
+        for other in choices
+          if other.check == best.check and other.name == best.name
+            known = true
+        if not known
+          push(choices, best)
+      for best in choices
+        put_spot(l, selector, above, best)
+      return true
+  return false
+
+# How much a rule counts, in one int: its level, its layer, the weight of its selector and its place in the sheets.
+fn rank(level: int, layer: int, weight: int, rule: int) -> int
+  return ((level * 4096 + layer) * 16777216 + weight) * 16777216 + rule
+
+fn add_ranks(l: Looks, rule: int, weight: int, into: [int])
+  let level = l.rules[rule].level
+  let layer = l.rules[rule].layer
+  if l.rules[rule].usual
+    push(into, rank(level, layer, weight, rule))
+  if l.rules[rule].serious
+    let high = level + 3
+    if level == level_browser
+      high = 7
+    push(into, rank(high, no_layer - layer, weight, rule))
+
+fn try_list(l: Looks, d: Document, first: int, node: int, above: int, out: [int], before: [int], behind: [int])
+  let at = first
+  while at >= 0
+    let needed = l.spots[at].above
+    if bit_and(needed, above) == needed
+      let selector = l.spots[at].selector
+      if fits(l, d, l.selectors[selector].from, l.selectors[selector].to, node) == fits_here
+        let pseudo = l.selectors[selector].pseudo
+        if pseudo == 0
+          add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, out)
+        else if pseudo == 1
+          add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, before)
+        else
+          add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, behind)
+    at = l.spots[at].next
+
+fn style_all(l: Looks, d: Document)
+  sort_selectors(l, d)
+  let count = length(d.nodes)
+  l.class_from = filled(count, -1)
+  l.class_count = filled(count, 0)
+  l.id_of = filled(count, -1)
+  l.nth = filled(count, 0)
+  l.nth_last = filled(count, 0)
+  l.type_nth = filled(count, 0)
+  l.type_last = filled(count, 0)
+  l.style_of = filled(count, 0)
+  l.names_above = filled(count, 0)
+  l.before = {}
+  l.behind = {}
+  l.styles = []
+  l.shared = {}
+  # Style 0 is what the whole page begins with.
+  let first = Style(above=-1)
+  for i in 0..property_count
+    push(first.values, first_value(l, i))
+  first.values[p_font_size].size = 16.0
+  first.size_word = w_medium
+  push(l.styles, first)
+  let known = length(l.by_name)
+  let ranks: [int] = []
+  let before: [int] = []
+  let behind: [int] = []
+  let node = next_node(d, 0, 0)
+  while node > 0
+    if d.nodes[node].kind == Kind.element
+      clear(ranks)
+      clear(before)
+      clear(behind)
+      read_classes(l, d, node)
+      let id = l.id_of[node]
+      let name = d.nodes[node].name
+      let above_bits = l.names_above[d.nodes[node].parent]
+      # What the elements in this one have above them.
+      let bits = bit_or(above_bits, name_bit(name))
+      if id >= 0
+        bits = bit_or(bits, name_bit(id))
+      for i in l.class_from[node]..l.class_from[node] + l.class_count[node]
+        bits = bit_or(bits, name_bit(l.classes[i]))
+      l.names_above[node] = bits
+      if id >= 0 and id < known and l.by_id[id] >= 0
+        try_list(l, d, l.by_id[id], node, above_bits, ranks, before, behind)
+      for i in l.class_from[node]..l.class_from[node] + l.class_count[node]
+        let class = l.classes[i]
+        if class < known and l.by_class[class] >= 0
+          try_list(l, d, l.by_class[class], node, above_bits, ranks, before, behind)
+      if name < known
+        try_list(l, d, l.by_name[name], node, above_bits, ranks, before, behind)
+      try_list(l, d, l.by_none, node, above_bits, ranks, before, behind)
+      if (name == n_td or name == n_th) and d.nodes[node].space == Space.html
+        let old = table_says(d, node)
+        if old != ""
+          add_own(l, d, old, level_old, ranks)
+      if d.nodes[node].attributes > 0
+        if d.nodes[node].space == Space.html
+          let old = old_attributes(d, node)
+          if old != ""
+            add_own(l, d, old, level_old, ranks)
+        let own = attribute(d, node, "style")
+        if own != ""
+          add_own(l, d, own, level_inline, ranks)
+      let above = l.style_of[d.nodes[node].parent]
+      let style = shared_style(l, d, above, ranks)
+      l.style_of[node] = style
+      if length(before) > 0
+        l.before[node] = shared_style(l, d, style, before)
+      if length(behind) > 0
+        l.behind[node] = shared_style(l, d, style, behind)
+      if l.root == 0
+        l.root = node
+        l.root_style = style
+    node = next_node(d, node, 0)
+
+# The declarations of a `style` attribute, or what old attributes mean.
+fn add_own(l: Looks, d: Document, source: text, level: int, ranks: [int])
+  let key = f"{level}{source}"
+  let rule = get(l.own_rules, key, 0)
+  if rule == 0
+    let first = cut_css(l, source)
+    let from = length(l.declared)
+    let at = first
+    let to = length(l.cuts) - 1
+    while at < to
+      let end = at
+      while end < to and l.cuts[end].sign != Sign.semicolon
+        end = after(l, end)
+      read_declaration_of(l, d, after_space(l, at, to), min(end, to))
+      at = end + 1
+    rule = finish_rule(l, from, level, no_layer)
+    l.own_rules[key] = rule
+  if rule > 0
+    add_ranks(l, rule, 0, ranks)
+
+fn shared_style(l: Looks, d: Document, above: int, ranks: [int]) -> int
+  sort(ranks)
+  let hash = above + 7
+  for one in ranks
+    hash = wrapping_mul(bit_xor(hash, one), 1099511628211)
+    hash = bit_xor(hash, unsigned_shift_right(hash, 29))
+  let first = get(l.shared, hash, -1)
+  let at = first
+  while at >= 0
+    if l.styles[at].above == above and l.styles[at].keys == ranks
+      return at
+    at = l.styles[at].next
+  push(l.styles, make_style(l, d, above, ranks))
+  let style = length(l.styles) - 1
+  l.styles[style].next = first
+  l.shared[hash] = style
+  return style
+
+fn make_style(l: Looks, d: Document, above: int, ranks: [int]) -> Style
+  let parent = l.styles[above]
+  let s = Style(above=above, keys=copy(ranks), customs=parent.customs)
+  # The declaration that wins for each property, and what would win without the page's own sheets.
+  let chosen = filled(property_count, -1)
+  let plain: [int] = []
+  let own: {int: int} = {}
+  for one in ranks
+    let rule = one % 16777216
+    let level = one // 281474976710656 // 4096
+    if level > level_browser and length(plain) == 0
+      plain = copy(chosen)
+    for i in l.rules[rule].from..l.rules[rule].to
+      if l.declared[i].serious != (level > level_inline)
+        continue
+      let property = l.declared[i].property
+      if property < 0
+        own[l.declared[i].word] = i
+        continue
+      let which = i
+      if l.declared[i].worth == Worth.revert
+        which = -1
+        if length(plain) > 0
+          which = plain[property]
+      if property < property_count
+        chosen[property] = which
+      else
+        for part in parts_of(property)
+          chosen[part] = i
+  if length(own) > 0
+    add_customs(l, d, s, own)
+  let found: {int: int} = {}
+  for i in 0..property_count
+    if l.kinds[i].inherited
+      push(s.values, copy(parent.values[i]))
+    else
+      push(s.values, first_value(l, i))
+  # Letters come first, because lengths can be told by them.
+  s.even = parent.even
+  if chosen[p_font_family] >= 0
+    set_value(l, d, s, parent, p_font_family, chosen[p_font_family], found)
+    s.even = l.families[s.values[p_font_family].word] == "monospace"
+  s.size_word = parent.size_word
+  s.fixed = parent.fixed
+  if chosen[p_font_size] >= 0
+    set_value(l, d, s, parent, p_font_size, chosen[p_font_size], found)
+  else if s.even != parent.even
+    fit_even(l, s, parent)
+  if chosen[p_line_height] >= 0
+    set_value(l, d, s, parent, p_line_height, chosen[p_line_height], found)
+  if chosen[p_color] >= 0
+    set_value(l, d, s, parent, p_color, chosen[p_color], found)
+  for i in 0..property_count
+    if i == p_font_family or i == p_font_size or i == p_line_height or i == p_color
+      continue
+    if chosen[i] >= 0
+      set_value(l, d, s, parent, i, chosen[i], found)
+    else if i >= p_border_top_width and i <= p_border_left_width
+      s.values[i] = Value(size=3.0)
+  settle(l, s, parent)
+  return s
+
+# Letters that are all equally wide are smaller, unless the page says their size in px.
+fn fit_even(l: Looks, s: Style, parent: Style)
+  if s.size_word > 0
+    s.values[p_font_size].size = word_size(s.size_word, s.even)
+    return
+  if s.even == parent.even or s.fixed
+    return
+  if s.even
+    s.values[p_font_size].size = s.values[p_font_size].size * 13.0 / 16.0
+  else
+    s.values[p_font_size].size = s.values[p_font_size].size * 16.0 / 13.0
+
+fn word_size(word: int, even: bool) -> number
+  if word == w_xx_small
+    return 9.0
+  else if word == w_x_small
+    return 10.0
+  else if word == w_small
+    return pick(even, 12.0, 13.0)
+  else if word == w_large
+    return pick(even, 16.0, 18.0)
+  else if word == w_x_large
+    return pick(even, 20.0, 24.0)
+  else if word == w_xx_large
+    return pick(even, 26.0, 32.0)
+  else if word == w_xxx_large
+    return pick(even, 39.0, 48.0)
+  else
+    return pick(even, 13.0, 16.0)
+
+fn measures_of(l: Looks, s: Style) -> Measures
+  let size = s.values[p_font_size].size
+  let m = Measures(em=size, rem=size, width=l.width, height=l.height, line=line_size(s))
+  m.root_line = m.line
+  if l.root > 0
+    m.rem = l.styles[l.root_style].values[p_font_size].size
+    m.root_line = line_size(l.styles[l.root_style])
+  return m
+
+fn line_size(s: Style) -> number
+  let line = s.values[p_line_height]
+  if line.word == plain_number
+    return line.size * s.values[p_font_size].size
+  if line.word == w_normal
+    return 1.2 * s.values[p_font_size].size
+  return line.size
+
+fn set_value(l: Looks, d: Document, s: Style, parent: Style, property: int, declared: int, found: {int: int})
+  let which = declared
+  if l.declared[which].worth == Worth.pending
+    which = settled(l, d, s, property, declared, found)
+  let kind = l.kinds[property]
+  let worth = Worth.unset
+  if which >= 0
+    worth = l.declared[which].worth
+  if worth == Worth.unset or worth == Worth.revert
+    worth = Worth.initial
+    if kind.inherited
+      worth = Worth.inherit
+  let out = Value()
+  let m = Measures()
+  match worth
+    Worth.inherit
+      out = copy(parent.values[property])
+      if property == p_font_size
+        s.values[property] = out
+        s.size_word = parent.size_word
+        fit_even(l, s, parent)
+        return
+    Worth.initial
+      out = first_value(l, property)
+      if property == p_font_size
+        s.size_word = w_medium
+        s.fixed = false
+        out = Value(size=word_size(w_medium, s.even))
+      if property >= p_border_top_width and property <= p_border_left_width
+        out = Value(size=3.0)
+    Worth.plain
+      out.word = l.declared[which].word
+      if property == p_font_size
+        set_font_word(l, s, parent, out.word)
+        return
+      if property == p_font_weight
+        out = Value(size=bolder(parent.values[property].size, out.word == w_bolder))
+      if property >= p_border_top_width and property <= p_border_left_width
+        let wide = 3.0
+        if out.word == w_thin
+          wide = 1.0
+        if out.word == w_thick
+          wide = 5.0
+        out = Value(size=wide)
+      if property == p_text_align and (out.word == w_match_parent or out.word == w_webkit_match_parent)
+        out = copy(parent.values[property])
+        if out.word == w_start
+          out.word = w_left
+        if out.word == w_end
+          out.word = w_right
+      if (property == p_letter_spacing or property == p_word_spacing) and out.word == w_normal
+        out = Value()
+    Worth.current
+      out.word = current_color
+      if property == p_color
+        out.word = parent.values[p_color].word
+    Worth.digits
+      out.size = l.declared[which].value
+      if property == p_line_height
+        out.word = plain_number
+      if property == p_opacity
+        out.size = clamp(out.size, 0.0, 1.0)
+    Worth.percent
+      out.part = l.declared[which].value
+      if property == p_font_size
+        out = Value(size=parent.values[property].size * out.part / 100.0)
+      if property == p_line_height
+        out = Value(size=s.values[p_font_size].size * out.part / 100.0)
+      if property == p_opacity
+        out = Value(size=clamp(out.part / 100.0, 0.0, 1.0))
+    Worth.length
+      let unit = l.declared[which].word
+      if unit == 0
+        out.size = l.declared[which].value
+      else
+        m = measures_here(l, s, parent, property)
+        out.size = l.declared[which].value * unit_size(m, unit)
+    Worth.sum
+      m = measures_here(l, s, parent, property)
+      if property == p_font_size or property == p_line_height
+        m.base = m.em
+      let from = l.declared[which].from
+      let to = l.declared[which].to
+      let sum = add_up(l, from, to, m)
+      out.size = sum.size
+      out.part = sum.part
+      if sum.kind == Worth.digits and property == p_line_height
+        out.word = plain_number
+      if property == p_opacity
+        out.size = clamp(sum.size + sum.part / 100.0, 0.0, 1.0)
+        out.part = 0.0
+      if sum.bent
+        push(l.bends, Bend(from=from, to=to, em=m.em, rem=m.rem, line=m.line, root_line=m.root_line, positive=kind.positive))
+        out = Value(word=first_bend - length(l.bends))
+      else if kind.positive and out.part == 0.0
+        out.size = max(out.size, 0.0)
+    else
+      return
+  s.values[property] = out
+  if property == p_font_size and worth != Worth.initial
+    s.size_word = 0
+    # The units from 7 to 14 but `rem` are those that depend on the letters around.
+    if worth == Worth.sum or worth == Worth.length and (l.declared[which].word < 7 or l.declared[which].word == 8 or l.declared[which].word > 14)
+      s.fixed = true
+    fit_even(l, s, parent)
+
+fn measures_here(l: Looks, s: Style, parent: Style, property: int) -> Measures
+  if property == p_font_size
+    let m = measures_of(l, parent)
+    if l.root == 0
+      m.rem = 16.0
+    return m
+  let m = measures_of(l, s)
+  if property == p_line_height
+    m.line = line_size(parent)
+  return m
+
+fn set_font_word(l: Looks, s: Style, parent: Style, word: int)
+  let size = parent.values[p_font_size].size
+  if word == w_larger or word == w_smaller
+    s.size_word = 0
+    if word == w_larger
+      s.values[p_font_size] = Value(size=size * 1.2)
+    else
+      s.values[p_font_size] = Value(size=size / 1.2)
+    fit_even(l, s, parent)
+    return
+  s.size_word = word
+  s.fixed = false
+  s.values[p_font_size] = Value(size=word_size(word, s.even))
+
+fn bolder(weight: number, more_of: bool) -> number
+  if more_of
+    if weight < 350.0
+      return 400.0
+    if weight < 550.0
+      return 700.0
+    return max(weight, 900.0)
+  if weight < 100.0
+    return weight
+  if weight < 550.0
+    return 100.0
+  if weight < 750.0
+    return 400.0
+  return 700.0
+
+# What some values mean for others.
+fn settle(l: Looks, s: Style, parent: Style)
+  for side in 0..4
+    let wide = s.values[p_border_top_width + side].size
+    # Lines are always whole dots wide.
+    if wide > 0.0 and wide < 1.0
+      wide = 1.0
+    s.values[p_border_top_width + side] = Value(size=floor(wide))
+  # The cells of a head are centered, unless the page says something for all of the table.
+  if s.values[p_text_align].word == w_webkit_auto
+    s.values[p_text_align].word = w_center
+    if parent.values[p_text_align].word != w_start
+      s.values[p_text_align].word = parent.values[p_text_align].word
+  let position = s.values[p_position].word
+  if position == w_absolute or position == w_fixed
+    s.values[p_float] = Value(word=w_none)
+  if s.values[p_float].word != w_none or position == w_absolute or position == w_fixed or s.above == 0
+    s.values[p_display].word = block_like(s.values[p_display].word)
+  let above = parent.values[p_display].word
+  if s.above > 0 and (above == w_flex or above == w_inline_flex or above == w_grid or above == w_inline_grid)
+    s.values[p_display].word = block_like(s.values[p_display].word)
+  # What scrolls one way can't stick out the other way.
+  let across = s.values[p_overflow_x].word
+  let down = s.values[p_overflow_y].word
+  let free_across = across == w_visible or across == w_clip
+  let free_down = down == w_visible or down == w_clip
+  if free_across and not free_down
+    s.values[p_overflow_x].word = pick_word(across == w_visible, w_auto, w_hidden)
+  if free_down and not free_across
+    s.values[p_overflow_y].word = pick_word(down == w_visible, w_auto, w_hidden)
+  # Tables don't scroll.
+  if s.values[p_display].word == w_table or s.values[p_display].word == w_inline_table
+    for property in [p_overflow_x, p_overflow_y]
+      let word = s.values[property].word
+      if word == w_auto or word == w_scroll
+        s.values[p_overflow_x].word = w_visible
+        s.values[p_overflow_y].word = w_visible
+
+fn pick_word(first: bool, a: int, b: int) -> int
+  if first
+    return a
+  return b
+
+fn block_like(display: int) -> int
+  if display == w_inline_flex
+    return w_flex
+  else if display == w_inline_grid
+    return w_grid
+  else if display == w_inline_table
+    return w_table
+  else if display == w_block
+    return display
+  else if display == w_none
+    return display
+  else if display == w_contents
+    return display
+  else if display == w_flex
+    return display
+  else if display == w_grid
+    return display
+  else if display == w_table
+    return display
+  else if display == w_list_item
+    return display
+  else if display == w_flow_root
+    return display
+  else
+    return w_block
+
+# Custom properties and `var()`: https://www.w3.org/TR/css-variables-1/
+
+const most_cuts = 20000
+
+fn add_customs(l: Looks, d: Document, s: Style, own: {int: int})
+  let all = copy(l.customs[s.customs])
+  let above = l.customs[s.customs]
+  let open: {int: int} = {}
+  for name, declared in own
+    settle_custom(l, d, all, above, own, name, open, 0)
+  push(l.customs, all)
+  s.customs = length(l.customs) - 1
+
+fn drop_custom(all: Customs, name: int)
+  if contains(all.items, name)
+    remove(all.items, name)
+
+# Fills one of an element's own custom properties, after the ones that it needs. `open` has 1 for what is being filled and 2 for what
+# is done, so a property that needs itself is found.
+fn settle_custom(l: Looks, d: Document, all: Customs, above: Customs, own: {int: int}, name: int, open: {int: int}, depth: int)
+  if get(open, name, 0) == 2
+    return
+  if get(open, name, 0) == 1 or depth > 100
+    drop_custom(all, name)
+    open[name] = 2
+    return
+  open[name] = 1
+  let from = l.declared[own[name]].from
+  let to = l.declared[own[name]].to
+  let wide = Worth.nothing
+  if to == from + 1
+    wide = wide_word(l, from)
+  if wide == Worth.initial
+    drop_custom(all, name)
+  else if wide != Worth.nothing
+    # As above, which is there already.
+    open[name] = 2
+    return
+  else if not waits(l, from, to)
+    all.items[name] = Custom(from=from, to=to)
+  else
+    for i in from..to
+      if l.cuts[i].sign == Sign.function and l.cuts[i].size == 3 and small_letters(cut_text(l, i)) == "var"
+        let word = after_space(l, i + 1, l.cuts[i].close)
+        if l.cuts[word].sign == Sign.ident
+          let other = name_id(d, cut_text(l, word))
+          if contains(own, other)
+            settle_custom(l, d, all, above, own, other, open, depth + 1)
+    if get(open, name, 0) == 2
+      # It needed itself.
+      return
+    let first = length(l.cuts)
+    if put_values(l, d, all, from, to, first, 0)
+      push(l.cuts, Cut())
+      close_blocks(l, first)
+      let begin = after_space(l, first, length(l.cuts) - 1)
+      all.items[name] = Custom(from=begin, to=before_space(l, begin, length(l.cuts) - 1))
+    else
+      drop_custom(all, name)
+  open[name] = 2
+
+# Copies tokens to the end of the list, with the values of the custom properties in their places.
+fn put_values(l: Looks, d: Document, all: Customs, from: int, to: int, first: int, depth: int) -> bool
+  if depth > 50
+    return false
+  let at = from
+  while at < to
+    if length(l.cuts) - first > most_cuts
+      return false
+    if l.cuts[at].sign == Sign.function and l.cuts[at].size == 3 and small_letters(cut_text(l, at)) == "var"
+      let end = l.cuts[at].close
+      let word = after_space(l, at + 1, end)
+      if word >= end or not starts_custom(l, word)
+        return false
+      let next = after_space(l, word + 1, end)
+      if next < end and l.cuts[next].sign != Sign.comma
+        return false
+      let name = name_id(d, cut_text(l, word))
+      if contains(all.items, name)
+        let value = all.items[name]
+        for i in value.from..value.to
+          push(l.cuts, copy(l.cuts[i]))
+      else
+        if next >= end or not put_values(l, d, all, next + 1, end, first, depth + 1)
+          return false
+      at = after(l, at)
+      continue
+    push(l.cuts, copy(l.cuts[at]))
+    at += 1
+  return true
+
+# The declaration that a property gets out of one with `var()`, or -1 when that makes no sense.
+fn settled(l: Looks, d: Document, s: Style, property: int, declared: int, found: {int: int}) -> int
+  if not contains(found, declared)
+    let from = l.declared[declared].from
+    let to = l.declared[declared].to
+    let first = length(l.cuts)
+    let begin = length(l.declared)
+    # `declared` grows here, so what it had is read first.
+    let whole_property = l.declared[declared].property
+    found[declared] = -1
+    if put_values(l, d, l.customs[s.customs], from, to, first, 0)
+      push(l.cuts, Cut())
+      close_blocks(l, first)
+      let start = after_space(l, first, length(l.cuts) - 1)
+      let end = before_space(l, start, length(l.cuts) - 1)
+      if not waits(l, start, end) and read_worth(l, whole_property, start, end)
+        found[declared] = begin
+        push(l.declared, Declared(property=-1))
+  let at = found[declared]
+  if at < 0
+    return -1
+  let out = -1
+  while l.declared[at].property >= 0
+    if l.declared[at].property == property
+      out = at
+    at += 1
+  return out
+
+# How wide the line of a side is, from 0 for the top to 3 for the left. The width counts for nothing without a line.
+fn line_wide(s: Style, side: int) -> number
+  let style = s.values[p_border_top_style + side].word
+  if style == w_none or style == w_hidden
+    return 0.0
+  return s.values[p_border_top_width + side].size
+
+fn color_in(s: Style, property: int) -> int
+  if s.values[property].word == current_color
+    return s.values[p_color].word
+  return s.values[property].word
+
+# A length for a place where 100% is `base`. It's never below 0 where the property can't be.
+fn length_of(l: Looks, value: Value, base: number) -> number
+  if value.word <= first_bend
+    let bend = l.bends[first_bend - value.word - 1]
+    let m = Measures(em=bend.em, rem=bend.rem, line=bend.line, root_line=bend.root_line, width=l.width, height=l.height, base=base)
+    let size = add_up(l, bend.from, bend.to, m).size
+    if bend.positive
+      return max(size, 0.0)
+    return size
+  return value.size + value.part * base / 100.0

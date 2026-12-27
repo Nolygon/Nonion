@@ -1,25 +1,60 @@
-# Shows the tree of a page: `nonion page.html`. With `--time`, it says how long reading takes instead.
+# Shows how Nonion reads a page: `nonion page.html` prints its tree, and `nonion --styles page.html` the values of CSS for each
+# element. With `--time` in front, it says how long that takes instead.
 use nonion
 
 fn main()
-  let words = args()
-  let timed = length(words) == 2 and words[0] == "--time"
-  if length(words) != 1 and not timed
-    print_error("usage: nonion [--time] PAGE.html")
+  let words = copy(args())
+  let timed = length(words) > 0 and words[0] == "--time"
+  if timed
+    remove(words, 0)
+  let styled = length(words) > 0 and words[0] == "--styles"
+  if styled
+    remove(words, 0)
+  if length(words) != 1
+    print_error("usage: nonion [--time] [--styles] PAGE.html")
     exit(2)
-  let source = read_file(words[length(words) - 1]) else problem
+  let source = read_file(words[0]) else problem
     print_error(problem.message)
     exit(1)
   if not timed
-    write(nonion.outline(nonion.parse(source, false)))
+    let page = nonion.parse(source, false)
+    if styled
+      write(nonion.outline_styles(page, dressed(page, words[0])))
+    else
+      write(nonion.outline(page))
     return
   let best = 0
   let count = 0
+  let files: {text: text} = {}
   for i in 0..20
     let start = clock()
     let page = nonion.parse(source, false)
+    if styled
+      if i == 0
+        let first = dressed(page, words[0])
+        files = copy(first.files)
+      start = clock()
+      let looks = nonion.new_looks(1000.0, 800.0)
+      looks.files = copy(files)
+      nonion.dress(page, looks)
     let taken = clock() - start
     count = length(page.nodes)
     if i == 0 or taken < best
       best = taken
   print(f"{length(source)} bytes, {count} nodes, {best} microseconds, the best of 20 times")
+
+# The styles of a page, with the sheets that are in files next to it.
+fn dressed(page: nonion.Document, path: text) -> nonion.Looks
+  let end = length(path)
+  while end > 0 and path[end - 1] != 47
+    end -= 1
+  let files: {text: text} = {}
+  while true
+    let looks = nonion.new_looks(1000.0, 800.0)
+    looks.files = copy(files)
+    nonion.dress(page, looks)
+    if length(looks.missing) == 0
+      return looks
+    for name in looks.missing
+      # What isn't there counts as empty, as in a browser.
+      files[name] = read_file(slice(path, 0, end) + name) else ""
