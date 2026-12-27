@@ -1,0 +1,79 @@
+# Turns the bytes of a page into text that the parser can read: https://encoding.spec.whatwg.org/#utf-8-decoder
+#
+# So far this only knows UTF-8, which almost all pages use.
+
+fn has_wide(source: text) -> bool
+  let at = 0
+  while at < length(source)
+    if mask_between(source, at, 128, 255) != 0
+      return true
+    at += 64
+  return false
+
+fn clean_source(source: text) -> text
+  let out = source
+  if starts_with(out, from_bytes([239, 187, 191]))
+    out = slice(out, 3, length(out))
+  if has_wide(out)
+    out = valid_letters(out)
+  if contains(out, "\r")
+    out = replace(replace(out, "\r\n", "\n"), "\r", "\n")
+  return out
+
+# How many bytes the letter at a place has. Below 0, that many bytes are wrong.
+fn letter_size(source: text, at: int) -> int
+  let first = source[at]
+  if first < 128
+    return 1
+  let size = 0
+  let low = 128
+  let high = 191
+  if first >= 194 and first <= 223
+    size = 2
+  else if first >= 224 and first <= 239
+    size = 3
+    if first == 224
+      low = 160
+    if first == 237
+      high = 159
+  else if first >= 240 and first <= 244
+    size = 4
+    if first == 240
+      low = 144
+    if first == 244
+      high = 143
+  if size == 0
+    return -1
+  for i in 1..size
+    if at + i >= length(source)
+      return -i
+    let next = source[at + i]
+    if next < low or next > high
+      return -i
+    low = 128
+    high = 191
+  return size
+
+# Replaces everything that isn't UTF-8.
+fn valid_letters(source: text) -> text
+  let out = ""
+  let start = 0
+  let at = 0
+  while at < length(source)
+    let mask = mask_between(source, at, 128, 255)
+    if mask == 0
+      at += 64
+      continue
+    at += first_one(mask)
+    while at < length(source) and source[at] >= 128
+      let size = letter_size(source, at)
+      if size > 0
+        at += size
+        continue
+      out += slice(source, start, at)
+      out += from_bytes([239, 191, 189])
+      at -= size
+      start = at
+  if start == 0
+    return source
+  return out + slice(source, start, length(source))

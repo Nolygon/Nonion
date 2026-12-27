@@ -1,0 +1,127 @@
+# Changes the tree of a page. All of its nodes are in one list and name each other by their place in it, so a large page needs few
+# pieces of memory, and nothing has to be freed one by one. `nonion.na` has the records.
+
+fn new_document(source: text) -> Document
+  let d = Document(source=source, names=known_names())
+  # The replacement for letters that aren't allowed is always at -1.
+  d.made = from_bytes([239, 191, 189])
+  for i, name in d.names
+    if i > 0
+      d.ids[name] = i
+  push(d.nodes, Node())
+  # The first place of these two stays empty, because 0 is none.
+  push(d.attributes, Attribute())
+  push(d.pieces, Piece())
+  return d
+
+# The int of a name, which is a new one when no name like it was there before.
+fn name_id(d: Document, name: text) -> int
+  let known = get(d.ids, name, -1)
+  if known >= 0
+    return known
+  let id = length(d.names)
+  push(d.names, name)
+  d.ids[name] = id
+  return id
+
+fn stretch(d: Document, from: int, size: int) -> text
+  if from >= 0
+    return slice(d.source, from, from + size)
+  return slice(d.made, -1 - from, size - 1 - from)
+
+# Puts a text behind the ones that aren't in the source, and gives its place.
+fn make_text(d: Document, what: text) -> int
+  let from = -1 - length(d.made)
+  d.made += what
+  return from
+
+fn add_node(d: Document, kind: Kind, name: int, space: Space) -> int
+  push(d.nodes, Node(kind=kind, name=name, space=space))
+  return length(d.nodes) - 1
+
+# Puts a node without a parent in front of `before`, or at the end when that is 0.
+fn insert_node(d: Document, node: int, parent: int, before: int)
+  let previous = d.nodes[parent].last
+  if before > 0
+    previous = d.nodes[before].previous
+    d.nodes[before].previous = node
+  else
+    d.nodes[parent].last = node
+  if previous > 0
+    d.nodes[previous].next = node
+  else
+    d.nodes[parent].first = node
+  d.nodes[node].parent = parent
+  d.nodes[node].previous = previous
+  d.nodes[node].next = before
+
+# Takes a node with everything in it out of its parent.
+fn remove_node(d: Document, node: int)
+  let previous = d.nodes[node].previous
+  let next = d.nodes[node].next
+  let parent = d.nodes[node].parent
+  if previous > 0
+    d.nodes[previous].next = next
+  else if d.nodes[parent].first == node
+    d.nodes[parent].first = next
+  if next > 0
+    d.nodes[next].previous = previous
+  else if d.nodes[parent].last == node
+    d.nodes[parent].last = previous
+  d.nodes[node].parent = 0
+  d.nodes[node].previous = 0
+  d.nodes[node].next = 0
+
+fn move_children(d: Document, from: int, to: int)
+  let child = d.nodes[from].first
+  while child > 0
+    let next = d.nodes[child].next
+    remove_node(d, child)
+    insert_node(d, child, to, 0)
+    child = next
+
+# Whether a piece begins right where another one ends.
+fn follows(from: int, size: int, next: int) -> bool
+  if from >= 0
+    return next == from + size
+  return next == from - size
+
+fn add_words(d: Document, node: int, from: int, size: int)
+  let last = d.nodes[node].last
+  if last == 0
+    if follows(d.nodes[node].from, d.nodes[node].size, from)
+      d.nodes[node].size += size
+      return
+  else if follows(d.pieces[last].from, d.pieces[last].size, from)
+    d.pieces[last].size += size
+    return
+  push(d.pieces, Piece(from=from, size=size))
+  let piece = length(d.pieces) - 1
+  if last == 0
+    d.nodes[node].first = piece
+  else
+    d.pieces[last].next = piece
+  d.nodes[node].last = piece
+
+# The text of a node of words, a comment or an instruction.
+fn words_of(d: Document, node: int) -> text
+  let out = stretch(d, d.nodes[node].from, d.nodes[node].size)
+  if d.nodes[node].kind != Kind.words
+    return out
+  let piece = d.nodes[node].first
+  while piece > 0
+    out += stretch(d, d.pieces[piece].from, d.pieces[piece].size)
+    piece = d.pieces[piece].next
+  return out
+
+# The place of an attribute that has no prefix, or 0.
+fn find_attribute(d: Document, first: int, name: int) -> int
+  let at = first
+  while at > 0
+    if d.attributes[at].name == name and d.attributes[at].space == Space.plain
+      return at
+    at = d.attributes[at].next
+  return 0
+
+fn value_of(d: Document, attribute: int) -> text
+  return stretch(d, d.attributes[attribute].from, d.attributes[attribute].size)

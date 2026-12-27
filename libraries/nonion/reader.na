@@ -1,0 +1,769 @@
+# Cuts the source of a page into tokens: tags, words, comments. This is the part "Tokenization" of the HTML standard:
+# https://html.spec.whatwg.org/multipage/parsing.html#tokenization
+#
+# The standard goes letter by letter. This looks for the end of each token instead, and leaves its text where it is in the source.
+# Only what has to change is written anew, such as `&amp;`.
+
+enum Token words null start end comment instruction doctype finish
+
+# What the source means at the current place. Inside of a `script`, for example, there are no tags.
+enum Reading data references raw script plain cdata
+
+# Everything that reading a page needs. `reader.na` fills the fields up to `raw_end`, and `builder.na` uses the others.
+record Parser
+  source=""
+  at=0
+  token=Token.finish
+  name=0
+  from=0
+  size=0
+  attributes=0
+  closed=false
+  has_name=false
+  has_public=false
+  has_system=false
+  force_quirks=false
+  public_id=""
+  system_id=""
+  reading=Reading.data
+  last_start=0
+  raw_end=-1
+  # The attributes from `spare` on belong to a tag that made no element, so the next tag can use their places.
+  spare=0
+  seen:[int32]
+  tag=0
+  references:{text: text}
+  short_references:{text: text}
+
+  mode=Mode.initial
+  original=Mode.initial
+  template_modes:[Mode]
+  stack:[int]
+  formatting:[int]
+  open:[int32]
+  flags:[int32]
+  head=0
+  form=0
+  context=0
+  frames_ok=true
+  foster=false
+  skip_line=false
+  scripts=false
+  place_parent=0
+  place_before=0
+  waiting:[Piece]
+  merged:{int: int}
+  svg_tags:{int: int}
+  svg_attributes:{int: int}
+  foreign_attributes:{int: int}
+
+const tab = 9
+const line_feed = 10
+const form_feed = 12
+const space_letter = 32
+const less = 60
+const more = 62
+const slash = 47
+const dash = 45
+const ampersand = 38
+const equals = 61
+const question = 63
+const semicolon = 59
+const quote = 34
+const single_quote = 39
+
+fn is_space(letter: int) -> bool
+  return letter == space_letter or letter == line_feed or letter == tab or letter == form_feed
+
+fn is_letter(letter: int) -> bool
+  let small = bit_or(letter, 32)
+  return small >= 97 and small <= 122
+
+fn is_digit(letter: int) -> bool
+  return letter >= 48 and letter <= 57
+
+# The letter at a place, or -1 behind the end.
+fn letter_at(source: text, at: int) -> int
+  if at < length(source)
+    return source[at]
+  return -1
+
+# Where a letter is next, or the end of the source.
+fn next_letter(source: text, start: int, letter: int) -> int
+  let at = start
+  while at < length(source)
+    let mask = mask_of(source, at, letter)
+    if mask != 0
+      return at + first_one(mask)
+    at += 64
+  return length(source)
+
+# Where words end in ordinary text: at a `<`, a `&` or a zero.
+fn words_end(source: text, start: int) -> int
+  let at = start
+  while at < length(source)
+    let mask = bit_or(bit_or(mask_of(source, at, less), mask_of(source, at, ampersand)), mask_of(source, at, 0))
+    if mask != 0
+      return at + first_one(mask)
+    at += 64
+  return length(source)
+
+# Only the letters from A to Z change here. `lower` would change `Ä` too.
+fn small_letters(what: text) -> text
+  let out: [int] = []
+  for i in 0..length(what)
+    let letter = what[i]
+    if letter >= 65 and letter <= 90
+      letter += 32
+    push(out, letter)
+  return from_bytes(out)
+
+fn without_zeros(what: text) -> text
+  return replace(what, from_bytes([0]), from_bytes([239, 191, 189]))
+
+# Takes the next token out of the source.
+fn read_token(p: Parser, d: Document)
+  while true
+    if p.at >= length(p.source)
+      p.token = Token.finish
+      return
+    if p.reading == Reading.data
+      let letter = p.source[p.at]
+      if letter == less
+        if read_markup(p, d)
+          return
+        continue
+      if letter == ampersand
+        read_reference_words(p, d)
+        return
+      if letter == 0
+        give_null(p)
+        return
+      give_words(p, words_end(p.source, p.at))
+      return
+    if p.reading == Reading.cdata
+      if read_cdata(p)
+        return
+      continue
+    if read_raw(p, d)
+      return
+
+fn give_words(p: Parser, end: int)
+  p.token = Token.words
+  p.from = p.at
+  p.size = end - p.at
+  p.at = end
+
+fn has_zero(source: text, from: int, end: int) -> bool
+  let at = from
+  while at < end
+    let mask = mask_of(source, at, 0)
+    if mask != 0
+      return at + first_one(mask) < end
+    at += 64
+  return false
+
+fn give_null(p: Parser)
+  p.token = Token.null
+  p.at += 1
+
+# The text from here up to `end` becomes the text of the token, with zeros replaced.
+fn keep_text(p: Parser, d: Document, from: int, end: int)
+  p.from = from
+  p.size = end - from
+  if has_zero(p.source, from, end)
+    let clean = without_zeros(slice(p.source, from, end))
+    p.from = make_text(d, clean)
+    p.size = length(clean)
+
+# What a `<` begins. Gives false when nothing came of it, such as from `</>`.
+fn read_markup(p: Parser, d: Document) -> bool
+  let letter = letter_at(p.source, p.at + 1)
+  if is_letter(letter)
+    p.at += 1
+    read_tag(p, d, false)
+    return true
+  if letter == slash
+    let next = letter_at(p.source, p.at + 2)
+    if is_letter(next)
+      p.at += 2
+      read_tag(p, d, true)
+      return true
+    if next == more
+      p.at += 3
+      return false
+    if next == -1
+      give_words(p, p.at + 2)
+      return true
+    read_bogus(p, d, p.at + 2)
+    return true
+  if letter == 33
+    return read_declaration(p, d)
+  if letter == question
+    read_instruction(p, d)
+    return true
+  give_words(p, p.at + 1)
+  return true
+
+# A comment that doesn't begin with `<!--` ends at the next `>`.
+fn read_bogus(p: Parser, d: Document, from: int)
+  let end = next_letter(p.source, from, more)
+  p.token = Token.comment
+  keep_text(p, d, from, end)
+  p.at = end + 1
+
+fn same_word(source: text, at: int, word: text) -> bool
+  if at + length(word) > length(source)
+    return false
+  for i in 0..length(word)
+    let letter = source[at + i]
+    if letter >= 65 and letter <= 90
+      letter += 32
+    if letter != word[i]
+      return false
+  return true
+
+fn read_declaration(p: Parser, d: Document) -> bool
+  let from = p.at + 2
+  if letter_at(p.source, from) == dash and letter_at(p.source, from + 1) == dash
+    read_comment(p, d, from + 2)
+  else if same_word(p.source, from, "doctype")
+    p.at = from + 7
+    read_doctype(p, d)
+  else if slice_is(p.source, from, "[CDATA[") and in_foreign(p, d)
+    p.at = from + 7
+    p.reading = Reading.cdata
+    return false
+  else
+    read_bogus(p, d, from)
+  return true
+
+fn slice_is(source: text, at: int, word: text) -> bool
+  return at + length(word) <= length(source) and slice(source, at, at + length(word)) == word
+
+fn read_comment(p: Parser, d: Document, from: int)
+  p.token = Token.comment
+  let first = letter_at(p.source, from)
+  if first == more or (first == dash and letter_at(p.source, from + 1) == more)
+    p.from = from
+    p.size = 0
+    p.at = next_letter(p.source, from, more) + 1
+    return
+  let at = from
+  while true
+    at = next_letter(p.source, at, dash)
+    if at >= length(p.source)
+      break
+    if letter_at(p.source, at + 1) != dash
+      at += 1
+      continue
+    let third = letter_at(p.source, at + 2)
+    if third == more
+      keep_text(p, d, from, at)
+      p.at = at + 3
+      return
+    if third == 33 and letter_at(p.source, at + 3) == more
+      keep_text(p, d, from, at)
+      p.at = at + 4
+      return
+    at += 1
+  # The page ends inside of the comment, and what could have begun its end isn't part of it.
+  let end = length(p.source)
+  if end - from >= 3 and slice(p.source, end - 3, end) == "--!"
+    end -= 3
+  else if end - from >= 2 and slice(p.source, end - 2, end) == "--"
+    end -= 2
+  else if end - from >= 1 and p.source[end - 1] == dash
+    end -= 1
+  keep_text(p, d, from, end)
+  p.at = length(p.source)
+
+# `<?name words>`. When the name isn't allowed, it's a comment.
+fn read_instruction(p: Parser, d: Document)
+  let from = p.at + 2
+  let at = from
+  let letter = letter_at(p.source, at)
+  if letter == -1
+    drop_rest(p)
+    return
+  if is_letter(letter) or letter == 95
+    while is_letter(letter) or letter == 95 or letter == dash or is_digit(letter)
+      at += 1
+      letter = letter_at(p.source, at)
+    if letter == -1
+      drop_rest(p)
+      return
+    let target = slice(p.source, from, at)
+    let small = small_letters(target)
+    if (is_space(letter) or letter == question or letter == more) and small != "xml" and small != "xml-stylesheet"
+      while is_space(letter_at(p.source, at))
+        at += 1
+      let end = next_letter(p.source, at, more)
+      if end == length(p.source)
+        drop_rest(p)
+        return
+      p.at = end + 1
+      if end > at and p.source[end - 1] == question
+        end -= 1
+      p.token = Token.instruction
+      p.name = name_id(d, target)
+      p.from = at
+      p.size = end - at
+      return
+  read_bogus(p, d, from - 1)
+
+# The page ends inside of something that then counts for nothing.
+fn drop_rest(p: Parser)
+  p.at = length(p.source)
+  p.token = Token.finish
+
+fn read_tag(p: Parser, d: Document, closing: bool)
+  p.token = Token.start
+  if closing
+    p.token = Token.end
+  p.closed = false
+  p.attributes = 0
+  p.tag += 1
+  if p.spare > 0
+    while length(d.attributes) > p.spare
+      pop(d.attributes)
+  p.spare = length(d.attributes)
+  let from = p.at
+  let at = from
+  let plain = true
+  while at < length(p.source)
+    let letter = p.source[at]
+    if letter == more or letter == slash or is_space(letter)
+      break
+    if letter == 0 or (letter >= 65 and letter <= 90)
+      plain = false
+    at += 1
+  p.name = read_name(p, d, from, at, plain)
+  let last = 0
+  while true
+    let letter = letter_at(p.source, at)
+    if letter == more
+      break
+    if letter == -1
+      drop_rest(p)
+      return
+    if is_space(letter)
+      at += 1
+      continue
+    if letter == slash
+      at += 1
+      if letter_at(p.source, at) == more
+        p.closed = true
+      continue
+
+    let start = at
+    plain = true
+    # A `=` at the beginning belongs to the name.
+    at += 1
+    if letter == 0 or (letter >= 65 and letter <= 90)
+      plain = false
+    while at < length(p.source)
+      letter = p.source[at]
+      if letter == equals or letter == more or letter == slash or is_space(letter)
+        break
+      if letter == 0 or (letter >= 65 and letter <= 90)
+        plain = false
+      at += 1
+    let end = at
+    while is_space(letter_at(p.source, at))
+      at += 1
+    p.from = at
+    p.size = 0
+    if letter_at(p.source, at) == equals
+      at = read_value(p, d, at + 1)
+    if closing or at >= length(p.source)
+      continue
+
+    let name = read_name(p, d, start, end, plain)
+    while length(p.seen) <= name
+      push(p.seen, 0)
+    # Only the first attribute of each name counts.
+    if p.seen[name] == p.tag
+      continue
+    p.seen[name] = p.tag
+    push(d.attributes, Attribute(name=name, from=p.from, size=p.size))
+    let place = length(d.attributes) - 1
+    if last == 0
+      p.attributes = place
+    else
+      d.attributes[last].next = place
+    last = place
+  p.at = at + 1
+  if not closing
+    p.last_start = p.name
+
+fn read_name(p: Parser, d: Document, from: int, end: int, plain: bool) -> int
+  if plain
+    return name_id(d, slice(p.source, from, end))
+  return name_id(d, without_zeros(small_letters(slice(p.source, from, end))))
+
+# Reads the value of an attribute into `from` and `size`, and gives the place behind it.
+fn read_value(p: Parser, d: Document, start: int) -> int
+  let at = start
+  while is_space(letter_at(p.source, at))
+    at += 1
+  let first = letter_at(p.source, at)
+  p.from = at
+  p.size = 0
+  if first == more or first == -1
+    return at
+  let end = at
+  let behind = at
+  if first == quote or first == single_quote
+    at += 1
+    end = next_letter(p.source, at, first)
+    behind = end + 1
+  else
+    while end < length(p.source) and p.source[end] != more and not is_space(p.source[end])
+      end += 1
+    behind = end
+  p.from = at
+  p.size = end - at
+  if end < length(p.source) and needs_change(p.source, at, end)
+    change_value(p, d, at, end)
+  return behind
+
+# Whether there is a `&` or a zero between two places.
+fn needs_change(source: text, from: int, end: int) -> bool
+  let at = from
+  while at < end
+    let mask = bit_or(mask_of(source, at, ampersand), mask_of(source, at, 0))
+    if mask != 0
+      return at + first_one(mask) < end
+    at += 64
+  return false
+
+fn change_value(p: Parser, d: Document, from: int, end: int)
+  let made = -1 - length(d.made)
+  let start = from
+  let at = from
+  while at < end
+    let letter = p.source[at]
+    if letter == 0
+      d.made += slice(p.source, start, at)
+      d.made += from_bytes([239, 191, 189])
+      at += 1
+      start = at
+    else if letter == ampersand
+      let behind = read_reference(p, at, true)
+      if behind > 0
+        d.made += slice(p.source, start, at)
+        d.made += p.public_id
+        at = behind
+        start = at
+      else
+        at += 1
+    else
+      at += 1
+  d.made += slice(p.source, start, end)
+  p.from = made
+  p.size = made + 1 + length(d.made)
+
+fn read_reference_words(p: Parser, d: Document)
+  let behind = read_reference(p, p.at, false)
+  if behind == 0
+    give_words(p, p.at + 1)
+    return
+  p.token = Token.words
+  p.from = make_text(d, p.public_id)
+  p.size = length(p.public_id)
+  p.at = behind
+
+# Reads a reference such as `&amp;` or `&#38;`. Gives the place behind it and puts what it stands for into `public_id`, which
+# nothing else needs meanwhile. Gives 0 when it isn't one.
+fn read_reference(p: Parser, start: int, in_value: bool) -> int
+  let at = start + 1
+  let first = letter_at(p.source, at)
+  if first == 35
+    return read_number(p, at + 1)
+  let end = at
+  while end < length(p.source) and end - at < 33 and (is_letter(p.source[end]) or is_digit(p.source[end]))
+    end += 1
+  if end == at
+    return 0
+  let known = letter_at(p.source, end) == semicolon
+  if known
+    let size = end - at
+    let common = 0
+    if size == 3 and slice_is(p.source, at, "amp")
+      common = ampersand
+    else if size == 2 and slice_is(p.source, at, "lt")
+      common = less
+    else if size == 2 and slice_is(p.source, at, "gt")
+      common = more
+    else if size == 4 and slice_is(p.source, at, "quot")
+      common = quote
+    if common > 0
+      p.public_id = from_bytes([common])
+      return end + 1
+  if length(p.references) == 0
+    fill_references(p)
+  if known
+    let whole = slice(p.source, at, end + 1)
+    if contains(p.references, whole)
+      p.public_id = p.references[whole]
+      return end + 1
+  # 106 old names also work without the `;`. They have 2 to 6 letters.
+  let size = min(end - at, 6)
+  while size >= 2
+    let part = slice(p.source, at, at + size)
+    if contains(p.short_references, part)
+      let next = letter_at(p.source, at + size)
+      if in_value and (next == equals or is_letter(next) or is_digit(next))
+        return 0
+      p.public_id = p.short_references[part]
+      return at + size
+    size -= 1
+  return 0
+
+fn fill_references(p: Parser)
+  for line in lines(embed("entities.txt"))
+    let parts = split(line)
+    let what = ""
+    for i in 1..length(parts)
+      let n = int(parts[i]) else 0
+      what += letter_text(n)
+    if ends_with(parts[0], ";")
+      p.references[parts[0]] = what
+    else
+      p.short_references[parts[0]] = what
+
+fn read_number(p: Parser, start: int) -> int
+  let at = start
+  let base = 10
+  if bit_or(max(letter_at(p.source, at), 0), 32) == 120
+    base = 16
+    at += 1
+  let first = at
+  let n = 0
+  while true
+    let letter = letter_at(p.source, at)
+    let digit = -1
+    if is_digit(letter)
+      digit = letter - 48
+    else if base == 16 and is_letter(letter)
+      digit = bit_or(letter, 32) - 87
+    if digit < 0 or digit >= base
+      break
+    n = min(n * base + digit, 1114112)
+    at += 1
+  if at == first
+    return 0
+  if letter_at(p.source, at) == semicolon
+    at += 1
+  p.public_id = letter_text(allowed_letter(n))
+  return at
+
+# Some numbers can't be letters, and those from 128 to 159 mean what they do in an old code of Windows.
+fn allowed_letter(n: int) -> int
+  if n == 0 or n > 1114111 or (n >= 55296 and n <= 57343)
+    return 65533
+  if n < 128 or n > 159
+    return n
+  let old = [8364, 129, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 141, 381, 143]
+  push_all(old, [144, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 157, 382, 376])
+  return old[n - 128]
+
+# A letter in UTF-8.
+fn letter_text(n: int) -> text
+  if n < 128
+    return from_bytes([n])
+  if n < 2048
+    return from_bytes([192 + n // 64, 128 + n % 64])
+  if n < 65536
+    return from_bytes([224 + n // 4096, 128 + n // 64 % 64, 128 + n % 64])
+  return from_bytes([240 + n // 262144, 128 + n // 4096 % 64, 128 + n // 64 % 64, 128 + n % 64])
+
+# Inside of `<![CDATA[`, which only pictures and formulas have.
+fn read_cdata(p: Parser) -> bool
+  if slice_is(p.source, p.at, "]]>")
+    p.at += 3
+    p.reading = Reading.data
+    return false
+  if p.source[p.at] == 0
+    give_null(p)
+    return true
+  let at = p.at
+  while at < length(p.source)
+    let mask = bit_or(mask_of(p.source, at, 93), mask_of(p.source, at, 0))
+    if mask == 0
+      at += 64
+      continue
+    at += first_one(mask)
+    if p.source[at] == 0 or slice_is(p.source, at, "]]>")
+      break
+    at += 1
+  give_words(p, min(at, length(p.source)))
+  return true
+
+# Inside of elements whose content has no tags, such as `title`, `style` and `script`.
+fn read_raw(p: Parser, d: Document) -> bool
+  if p.raw_end < 0
+    p.raw_end = length(p.source)
+    if p.reading == Reading.script
+      p.raw_end = script_end(p, d)
+    else if p.reading != Reading.plain
+      p.raw_end = closing_tag(p, d, p.at)
+  if p.at >= p.raw_end
+    p.at += 2
+    p.reading = Reading.data
+    read_tag(p, d, true)
+    return true
+  let letter = p.source[p.at]
+  if letter == 0
+    p.token = Token.words
+    p.from = -1
+    p.size = 3
+    p.at += 1
+    return true
+  let stop = 0
+  if p.reading == Reading.references
+    if letter == ampersand
+      read_reference_words(p, d)
+      return true
+    stop = ampersand
+  let at = p.at
+  while at < p.raw_end
+    let mask = bit_or(mask_of(p.source, at, 0), mask_of(p.source, at, stop))
+    if mask != 0
+      at += first_one(mask)
+      break
+    at += 64
+  give_words(p, min(at, p.raw_end))
+  return true
+
+fn read_as(p: Parser, reading: Reading)
+  p.reading = reading
+  p.raw_end = -1
+
+# Whether `</name` or the like ends at a place where a tag's name can end.
+fn is_tag(source: text, at: int, name: text) -> bool
+  if not same_word(source, at, name)
+    return false
+  let next = letter_at(source, at + length(name))
+  return next == more or next == slash or is_space(next)
+
+# Where the tag is that closes the last opened element.
+fn closing_tag(p: Parser, d: Document, start: int) -> int
+  let name = "</" + d.names[p.last_start]
+  let at = next_letter(p.source, start, less)
+  while at < length(p.source)
+    if p.last_start > 0 and is_tag(p.source, at, name)
+      return at
+    at = next_letter(p.source, at + 1, less)
+  return at
+
+# A script can have `<!-- <script> </script> -->` in it, and the tag in there doesn't close it.
+fn script_end(p: Parser, d: Document) -> int
+  let name = "</" + d.names[p.last_start]
+  let hidden = false
+  let inner = false
+  let at = p.at
+  while at < length(p.source)
+    let letter = p.source[at]
+    if letter == less
+      if not inner and p.last_start > 0 and is_tag(p.source, at, name)
+        return at
+      if not hidden
+        if slice_is(p.source, at, "<!--")
+          hidden = true
+          # The two dashes can also be those of the end, as in `<!-->`.
+          at += 2
+          continue
+      else if inner
+        if is_tag(p.source, at, "</script")
+          inner = false
+          at += 9
+          continue
+      else if is_tag(p.source, at, "<script")
+        inner = true
+        at += 8
+        continue
+      at += 1
+    else if hidden and letter == dash and slice_is(p.source, at, "-->")
+      hidden = false
+      inner = false
+      at += 3
+    else if hidden
+      at += 1
+    else
+      at = next_letter(p.source, at, less)
+  return length(p.source)
+
+fn skip_spaces(p: Parser)
+  while is_space(letter_at(p.source, p.at))
+    p.at += 1
+
+# `<!doctype html>`, from behind the word on.
+fn read_doctype(p: Parser, d: Document)
+  p.token = Token.doctype
+  p.name = 0
+  p.has_name = false
+  p.has_public = false
+  p.has_system = false
+  p.public_id = ""
+  p.system_id = ""
+  p.force_quirks = false
+  skip_spaces(p)
+  let from = p.at
+  let letter = letter_at(p.source, p.at)
+  if letter == more or letter == -1
+    p.force_quirks = true
+    p.at += 1
+    return
+  while letter != -1 and letter != more and not is_space(letter)
+    p.at += 1
+    letter = letter_at(p.source, p.at)
+  p.has_name = true
+  p.name = read_name(p, d, from, p.at, false)
+  skip_spaces(p)
+  letter = letter_at(p.source, p.at)
+  if same_word(p.source, p.at, "public")
+    p.at += 6
+    p.has_public = at_quote(p)
+    p.public_id = read_doctype_id(p)
+    if not p.force_quirks
+      p.has_system = at_quote(p)
+      if p.has_system or letter_at(p.source, p.at) != more
+        p.system_id = read_doctype_id(p)
+  else if same_word(p.source, p.at, "system")
+    p.at += 6
+    p.has_system = at_quote(p)
+    p.system_id = read_doctype_id(p)
+  else if letter != more
+    p.force_quirks = true
+  skip_spaces(p)
+  if letter_at(p.source, p.at) == -1
+    p.force_quirks = true
+  end_doctype(p)
+
+fn at_quote(p: Parser) -> bool
+  skip_spaces(p)
+  let letter = letter_at(p.source, p.at)
+  return letter == quote or letter == single_quote
+
+fn end_doctype(p: Parser)
+  p.at = next_letter(p.source, p.at, more) + 1
+
+# A text in quotes. Without its end, the page counts as an old one, but the text is still there.
+fn read_doctype_id(p: Parser) -> text
+  skip_spaces(p)
+  let first = letter_at(p.source, p.at)
+  if first != quote and first != single_quote
+    p.force_quirks = true
+    return ""
+  let from = p.at + 1
+  let end = from
+  while end < length(p.source) and p.source[end] != first and p.source[end] != more
+    end += 1
+  p.at = end
+  if letter_at(p.source, end) == first
+    p.at = end + 1
+  else
+    p.force_quirks = true
+  return without_zeros(slice(p.source, from, end))

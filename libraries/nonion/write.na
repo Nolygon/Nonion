@@ -1,0 +1,117 @@
+# Writes a tree down, to look at it or to compare it.
+
+fn space_word(space: Space) -> text
+  match space
+    Space.svg
+      return "svg "
+    Space.math
+      return "math "
+    Space.xlink
+      return "xlink "
+    Space.xml
+      return "xml "
+    Space.xmlns
+      return "xmlns "
+    Space.html, Space.plain
+      return ""
+
+# Everything inside of one node. It keeps its own place in the tree instead of calling itself, so depth is no problem.
+fn outline_of(d: Document, top: int) -> text
+  let out = ""
+  let depth = 0
+  # The templates whose content is being written, because a content doesn't know its template.
+  let templates: [int] = []
+  let node = d.nodes[top].first
+  while node > 0
+    out += "| "
+    for _i in 0..depth
+      out += "  "
+    out += line_of(d, node, depth)
+    let next = 0
+    if d.nodes[node].kind == Kind.element
+      next = d.nodes[node].first
+      if d.nodes[node].name == n_template and d.nodes[node].space == Space.html
+        let content = d.nodes[node].from
+        out += "| "
+        for _i in 0..depth + 1
+          out += "  "
+        out += "content\n"
+        if d.nodes[content].first > 0
+          push(templates, node)
+          node = d.nodes[content].first
+          depth += 2
+          continue
+    if next > 0
+      depth += 1
+      node = next
+      continue
+    while node > 0 and d.nodes[node].next == 0
+      node = d.nodes[node].parent
+      depth -= 1
+      if node == top
+        return out
+      if d.nodes[node].kind == Kind.fragment
+        node = pop(templates)
+        depth -= 1
+    node = d.nodes[node].next
+  return out
+
+fn line_of(d: Document, node: int, depth: int) -> text
+  match d.nodes[node].kind
+    Kind.element
+      let out = "<" + space_word(d.nodes[node].space) + d.names[d.nodes[node].name] + ">\n"
+      let rows: [text] = []
+      let at = d.nodes[node].attributes
+      while at > 0
+        push(rows, space_word(d.attributes[at].space) + d.names[d.attributes[at].name] + "=\"" + value_of(d, at) + "\"")
+        at = d.attributes[at].next
+      sort(rows)
+      for row in rows
+        out += "| "
+        for _i in 0..depth + 1
+          out += "  "
+        out += row + "\n"
+      return out
+    Kind.words
+      return "\"" + words_of(d, node) + "\"\n"
+    Kind.comment
+      return "<!-- " + words_of(d, node) + " -->\n"
+    Kind.instruction
+      return "<?" + d.names[d.nodes[node].name] + " " + words_of(d, node) + "?>\n"
+    Kind.doctype
+      let out = "<!DOCTYPE " + d.names[d.nodes[node].name]
+      if d.public_id != "" or d.system_id != ""
+        out += " \"" + d.public_id + "\" \"" + d.system_id + "\""
+      return out + ">\n"
+    Kind.document, Kind.fragment
+      return "\n"
+
+fn token_text(p: Parser, d: Document) -> text
+  let name = d.names[p.name]
+  match p.token
+    Token.start
+      let rows: [text] = []
+      let at = p.attributes
+      while at > 0
+        push(rows, " " + d.names[d.attributes[at].name] + "=\"" + value_of(d, at) + "\"")
+        at = d.attributes[at].next
+      sort(rows)
+      let end = ""
+      if p.closed
+        end = " /"
+      return "start " + name + join(rows, "") + end
+    Token.end
+      return "end " + name
+    Token.comment
+      return "comment " + stretch(d, p.from, p.size)
+    Token.instruction
+      return "instruction " + name + " " + stretch(d, p.from, p.size)
+    Token.doctype
+      return "doctype " + quoted(p.has_name, name) + quoted(p.has_public, p.public_id) + quoted(p.has_system, p.system_id) + text(not p.force_quirks)
+    Token.words, Token.null, Token.finish
+      return ""
+
+fn quoted(is_there: bool, what: text) -> text
+  if is_there
+    return "\"" + what + "\" "
+  return "missing "

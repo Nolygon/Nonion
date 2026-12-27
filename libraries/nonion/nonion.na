@@ -1,0 +1,159 @@
+# Nonion, a web engine. So far it reads HTML into a tree, by the same rules as browsers.
+# Needs Noira 0.3.131 or newer.
+#
+#   let page = nonion.parse(read_file("page.html"))
+#   print(nonion.outline(page))
+
+use names
+use tree
+use reader
+use builder
+use decode
+use write
+
+enum Kind document element words comment instruction doctype fragment
+enum Space html svg math xlink xml xmlns plain
+
+# How a page wants to be laid out. Old pages without a doctype rely on mistakes of old browsers.
+enum Quirks standards limited full
+
+# Place 0 is the document itself. It is never a child, so 0 stands for "no node" in all fields that name one.
+#
+# `from` and `size` say where the text of a node is: from 0 on in the document's `source`, and below 0 in its `made`, where -1 is
+# the first byte. A node of words can have more pieces, which begin at `first` in the document's `pieces` and end at `last`.
+# For a `template`, `from` is the fragment with its content.
+record Node
+  kind=Kind.document
+  space=Space.html
+  name:int32
+  parent:int32
+  first:int32
+  last:int32
+  previous:int32
+  next:int32
+  from:int32
+  size:int32
+  attributes:int32
+
+# An attribute of an element. The next one of the same element is at `next`, and 0 is none.
+record Attribute
+  name:int32
+  space=Space.plain
+  from:int32
+  size:int32
+  next:int32
+
+record Piece from:int32 size:int32 next:int32
+
+record Document
+  source=""
+  made=""
+  nodes:[Node]
+  attributes:[Attribute]
+  pieces:[Piece]
+  names:[text]
+  ids:{text: int}
+  quirks=Quirks.standards
+  public_id=""
+  system_id=""
+
+# Reads a whole page. `source` can be any bytes. With `scripts`, what is in `noscript` counts as text, as in a browser that runs
+# scripts.
+fn parse(source: text, scripts: bool) -> Document
+  let d = new_document(clean_source(source))
+  let p = new_parser(d, scripts)
+  build(p, d)
+  return d
+
+# Reads a part of a page, as `innerHTML` does. `around` is the element that it will be in, such as `div`, `svg path` or `math mi`.
+# The parts are the children of the document's only child.
+fn parse_part(source: text, around: text, scripts: bool) -> Document
+  let d = new_document(clean_source(source))
+  let p = new_parser(d, scripts)
+  let space = Space.html
+  let name = around
+  if starts_with(around, "svg ")
+    space = Space.svg
+    name = slice(around, 4, length(around))
+  else if starts_with(around, "math ")
+    space = Space.math
+    name = slice(around, 5, length(around))
+  let id = name_id(d, name)
+  p.context = add_node(d, Kind.element, id, space)
+  if space == Space.html
+    if id == n_title or id == n_textarea
+      read_as(p, Reading.references)
+    else if id == n_style or id == n_xmp or id == n_iframe or id == n_noembed or id == n_noframes or (id == n_noscript and scripts)
+      read_as(p, Reading.raw)
+    else if id == n_script
+      read_as(p, Reading.script)
+    else if id == n_plaintext
+      read_as(p, Reading.plain)
+    else if id == n_template
+      push(p.template_modes, Mode.template)
+    else if id == n_form
+      p.form = p.context
+  open_root(p, d, 0)
+  reset_mode(p, d)
+  build(p, d)
+  return d
+
+# The tree with a node on each line, in the form of the public tests for HTML parsers.
+fn outline(page: Document) -> text
+  return outline_of(page, 0)
+
+# The name of an element or the target of an instruction, such as `div`. Other nodes have an empty one.
+fn name_of(page: Document, node: int) -> text
+  return page.names[page.nodes[node].name]
+
+# The text of a node of words, a comment or an instruction. An element has none itself.
+fn text_of(page: Document, node: int) -> text
+  let kind = page.nodes[node].kind
+  if kind == Kind.words or kind == Kind.comment or kind == Kind.instruction
+    return words_of(page, node)
+  return ""
+
+fn has_attribute(page: Document, node: int, name: text) -> bool
+  return place_of(page, node, name) > 0
+
+# The value of an attribute, which is also empty when the element doesn't have it.
+fn attribute(page: Document, node: int, name: text) -> text
+  let place = place_of(page, node, name)
+  if place == 0
+    return ""
+  return value_of(page, place)
+
+fn place_of(page: Document, node: int, name: text) -> int
+  if page.nodes[node].kind != Kind.element
+    return 0
+  return find_attribute(page, page.nodes[node].attributes, get(page.ids, name, -1))
+
+# The tokens that a page is cut into, one text for each, to test and to look at. `reading` says what the source is at its
+# beginning, such as `data`, and `last_start` is the element that it's in when that isn't `data`.
+fn tokens(source: text, reading: text, last_start: text) -> [text]
+  let d = new_document(source)
+  let p = new_parser(d, false)
+  let first = Reading(reading) else Reading.data
+  read_as(p, first)
+  if last_start != ""
+    p.last_start = name_id(d, last_start)
+  let out: [text] = []
+  let words = ""
+  while true
+    read_token(p, d)
+    if p.token == Token.words
+      words += stretch(d, p.from, p.size)
+      continue
+    if p.token == Token.null
+      words += from_bytes([0])
+      continue
+    if words != ""
+      push(out, "words " + words)
+      words = ""
+    if p.token == Token.finish
+      return out
+    push(out, token_text(p, d))
+
+# The same for a tree from `parse_part`, without the element that holds the parts together.
+fn outline_part(page: Document) -> text
+  return outline_of(page, page.nodes[0].first)

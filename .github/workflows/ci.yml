@@ -1,0 +1,62 @@
+# Runs the public tests for HTML parsers on Windows and Linux.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Nonion needs a newer Noira than the last release, so that release builds this version first.
+  NOIRA_RELEASE: https://github.com/Noiraverse/Noira/releases/download/compiler-v0.3.59
+  NOIRA_COMMIT: cd57562b1d22eab8bb8ac33a80fd46a059ae360963341f407602429fac1062ed
+  TREES_COMMIT: 4ad746aa56904f76f7ae069c404c66de1e30564d
+  TOKENS_COMMIT: c5495c539ca8a79c3c5107f5f14010bcff9a35d5
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: test (${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: windows, os: windows-latest, file: noira.exe, hash: c10fc4b219317530760e13d690c1f08b929f38f2d980ce398274ca44cbc1ed13 }
+          - { system: linux, os: ubuntu-latest, file: noira, hash: 4e0c61e9bb57ca4bacdbac9c8c99243171f86ccc863938be114f39517ddcc2ce }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Get Noira
+        run: |
+          mkdir build
+          curl -fsSL -o build/old.exe "$NOIRA_RELEASE/${{ matrix.file }}"
+          echo "${{ matrix.hash }}  build/old.exe" | sha256sum -c -
+          chmod +x build/old.exe
+          get() {
+            kind=sha1
+            if [ ${#3} = 64 ]; then kind=sha256; fi
+            git init -q --object-format=$kind "build/$1"
+            cd "build/$1"
+            git config core.autocrlf false
+            git remote add origin "$2"
+            if [ -n "$4" ]; then git sparse-checkout set "$4"; fi
+            git fetch -q --depth 1 --filter=blob:none origin "$3"
+            git checkout -q FETCH_HEAD
+            cd ../..
+          }
+          get Noira https://github.com/Noiraverse/Noira "$NOIRA_COMMIT" ""
+          get trees https://github.com/web-platform-tests/wpt "$TREES_COMMIT" html/syntax/parsing/resources
+          get tokens https://github.com/html5lib/html5lib-tests "$TOKENS_COMMIT" ""
+          build/old.exe build build/Noira/compiler/main.na --out build/noira.exe
+      - run: build/noira.exe check main.na
+      - run: build/noira.exe test tests.na
+      - run: build/noira.exe build tests.na --out build/tests.exe
+      - run: build/tests.exe build/trees/html/syntax/parsing/resources build/tokens/tokenizer

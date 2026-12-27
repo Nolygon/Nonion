@@ -1,0 +1,1660 @@
+# Makes the tree of a page out of its tokens. This is the part "Tree construction" of the HTML standard, which also says what
+# happens to pages with mistakes: https://html.spec.whatwg.org/multipage/parsing.html#tree-construction
+#
+# Each `in_...` function has the rules of one of the standard's insertion modes. It gives true when it has used up the token, and
+# false when the token has to go through the rules of the mode that is now set.
+
+use names
+use tree
+use reader
+
+enum Mode initial before_html before_head head noscript after_head body raw table table_words caption columns table_body row cell template after_body frameset after_frameset after_after_body after_after_frameset
+
+# What the rules want to know about an element of HTML, as bits.
+const f_special = 1
+const f_scope = 2
+const f_list_scope = 4
+const f_button_scope = 8
+const f_table_scope = 16
+const f_implied = 32
+const f_thorough = 64
+const f_formatting = 128
+const f_block = 256
+const f_block_end = 512
+const f_head = 1024
+const f_breaks_out = 2048
+const f_table_part = 4096
+const f_heading = 8192
+const f_foster = 16384
+const f_void = 32768
+const f_void_body = 65536
+
+# Deeper elements go next to each other instead of into each other. Chrome and Safari have the same limit.
+const deepest = 512
+
+fn set_flag(p: Parser, d: Document, flag: int, names: text)
+  for name in split(names)
+    let id = d.ids[name]
+    p.flags[id] = bit_or(p.flags[id], flag)
+
+fn new_parser(d: Document, scripts: bool) -> Parser
+  let p = Parser(source=d.source, scripts=scripts)
+  for _i in 0..length(d.names)
+    push(p.flags, 0)
+    push(p.open, 0)
+  set_flag(p, d, f_special, "address applet area article aside base basefont bgsound blockquote body br button caption center col colgroup")
+  set_flag(p, d, f_special, "dd details dir div dl dt embed fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head")
+  set_flag(p, d, f_special, "header hgroup hr html iframe img input keygen li link listing main marquee menu meta nav noembed noframes")
+  set_flag(p, d, f_special, "noscript object ol p param plaintext pre script search section select source style summary table tbody td")
+  set_flag(p, d, f_special, "template textarea tfoot th thead title tr track ul wbr xmp")
+  set_flag(p, d, f_scope, "applet caption html table td th marquee object select template")
+  set_flag(p, d, f_list_scope, "applet caption html table td th marquee object select template ol ul")
+  set_flag(p, d, f_button_scope, "applet caption html table td th marquee object select template button")
+  set_flag(p, d, f_table_scope, "html table template")
+  set_flag(p, d, f_implied, "dd dt li optgroup option p rb rp rt rtc")
+  set_flag(p, d, f_thorough, "dd dt li optgroup option p rb rp rt rtc caption colgroup tbody td tfoot th thead tr")
+  set_flag(p, d, f_formatting, "a b big code em font i nobr s small strike strong tt u")
+  set_flag(p, d, f_block, "address article aside blockquote center details dialog dir div dl fieldset figcaption figure footer header")
+  set_flag(p, d, f_block, "hgroup main menu nav ol p search section summary ul")
+  set_flag(p, d, f_block_end, "address article aside blockquote button center details dialog dir div dl fieldset figcaption figure footer")
+  set_flag(p, d, f_block_end, "header hgroup listing main menu nav ol pre search section select summary ul")
+  set_flag(p, d, f_head, "base basefont bgsound link meta noframes script style template title")
+  set_flag(p, d, f_breaks_out, "b big blockquote body br center code dd div dl dt em embed h1 h2 h3 h4 h5 h6 head hr i img li listing menu")
+  set_flag(p, d, f_breaks_out, "meta nobr ol p pre ruby s small span strong strike sub sup table tt u ul var")
+  set_flag(p, d, f_table_part, "caption col colgroup tbody td tfoot th thead tr")
+  set_flag(p, d, f_heading, "h1 h2 h3 h4 h5 h6")
+  set_flag(p, d, f_foster, "table tbody tfoot thead tr")
+  set_flag(p, d, f_void, "area base basefont bgsound br col embed frame hr img input keygen link meta param source track wbr")
+  set_flag(p, d, f_void_body, "area br embed img keygen wbr")
+  return p
+
+fn has_flag(p: Parser, name: int, flag: int) -> bool
+  return name < length(p.flags) and bit_and(p.flags[name], flag) != 0
+
+# The flags of a node. Outside of HTML, a few elements count as special and end a scope.
+fn node_flags(p: Parser, d: Document, node: int) -> int
+  let name = d.nodes[node].name
+  if d.nodes[node].space == Space.html
+    if name < length(p.flags)
+      return p.flags[name]
+    return 0
+  let bounds = f_special + f_scope + f_list_scope + f_button_scope
+  if d.nodes[node].space == Space.math
+    if is_math_text(name) or name == n_annotation_xml
+      return bounds
+  else if name == n_foreignobject or name == n_desc or name == n_title
+    return bounds
+  return 0
+
+fn is_math_text(name: int) -> bool
+  return name == n_mi or name == n_mo or name == n_mn or name == n_ms or name == n_mtext
+
+fn is_html(p: Parser, d: Document, node: int, name: int) -> bool
+  return d.nodes[node].name == name and d.nodes[node].space == Space.html
+
+fn current(p: Parser) -> int
+  return p.stack[length(p.stack) - 1]
+
+fn at_html(p: Parser, d: Document, name: int) -> bool
+  return is_html(p, d, current(p), name)
+
+# Whether the next token goes into a picture or a formula. A page that is only a part takes the element around it into account.
+fn outer(p: Parser) -> int
+  if length(p.stack) == 1 and p.context > 0
+    return p.context
+  return current(p)
+
+fn in_foreign(p: Parser, d: Document) -> bool
+  return length(p.stack) > 0 and d.nodes[outer(p)].space != Space.html
+
+# The stack of open elements
+
+fn push_open(p: Parser, d: Document, node: int)
+  push(p.stack, node)
+  if d.nodes[node].space == Space.html
+    let name = d.nodes[node].name
+    while length(p.open) <= name
+      push(p.open, 0)
+    p.open[name] += 1
+
+fn count_closed(p: Parser, d: Document, node: int)
+  if d.nodes[node].space == Space.html
+    p.open[d.nodes[node].name] -= 1
+
+fn pop_open(p: Parser, d: Document)
+  count_closed(p, d, pop(p.stack))
+
+fn remove_open(p: Parser, d: Document, at: int)
+  count_closed(p, d, remove(p.stack, at))
+
+# Whether an element with this name is open. Most rules can stop here, without going through the stack.
+fn is_open(p: Parser, name: int) -> bool
+  return name < length(p.open) and p.open[name] > 0
+
+fn in_scope(p: Parser, d: Document, name: int, bounds: int) -> bool
+  if not is_open(p, name)
+    return false
+  let at = length(p.stack) - 1
+  while at >= 0
+    let node = p.stack[at]
+    if is_html(p, d, node, name)
+      return true
+    if bit_and(node_flags(p, d, node), bounds) != 0
+      return false
+    at -= 1
+  return false
+
+fn place_in_stack(p: Parser, node: int) -> int
+  let at = length(p.stack) - 1
+  while at >= 0 and p.stack[at] != node
+    at -= 1
+  return at
+
+fn node_in_scope(p: Parser, d: Document, node: int) -> bool
+  let at = length(p.stack) - 1
+  while at >= 0
+    if p.stack[at] == node
+      return true
+    if bit_and(node_flags(p, d, p.stack[at]), f_scope) != 0
+      return false
+    at -= 1
+  return false
+
+# Closes elements up to the last one with this name. The first of all always stays open.
+fn close_to(p: Parser, d: Document, name: int)
+  while length(p.stack) > 1
+    let found = at_html(p, d, name)
+    pop_open(p, d)
+    if found
+      return
+
+fn close_implied(p: Parser, d: Document, except: int)
+  while bit_and(node_flags(p, d, current(p)), f_implied) != 0 and d.nodes[current(p)].name != except
+    pop_open(p, d)
+
+fn close_paragraph(p: Parser, d: Document)
+  if in_scope(p, d, n_p, f_button_scope)
+    close_implied(p, d, n_p)
+    close_to(p, d, n_p)
+
+fn close_until(p: Parser, d: Document, flags: int, other: int)
+  while length(p.stack) > 1 and bit_and(node_flags(p, d, current(p)), flags) == 0 and not at_html(p, d, other)
+    pop_open(p, d)
+
+fn in_template_content(p: Parser, d: Document) -> bool
+  return is_open(p, n_template) or (p.context > 0 and is_html(p, d, p.context, n_template))
+
+# Putting nodes into the tree
+
+# Finds where a new node goes and leaves that in `place_parent` and `place_before`. What a table can't have goes in front of it.
+fn find_place(p: Parser, d: Document, target: int)
+  p.place_parent = target
+  p.place_before = 0
+  if p.foster and bit_and(node_flags(p, d, target), f_foster) != 0
+    let at = length(p.stack) - 1
+    while at >= 0 and not is_html(p, d, p.stack[at], n_table) and not is_html(p, d, p.stack[at], n_template)
+      at -= 1
+    if at < 0
+      p.place_parent = p.stack[0]
+      return
+    let last = p.stack[at]
+    if is_html(p, d, last, n_template)
+      p.place_parent = last
+    else if d.nodes[last].parent > 0
+      p.place_parent = d.nodes[last].parent
+      p.place_before = last
+      return
+    else
+      p.place_parent = p.stack[max(at - 1, 0)]
+  if is_html(p, d, p.place_parent, n_template)
+    p.place_parent = d.nodes[p.place_parent].from
+
+fn new_element(p: Parser, d: Document, name: int, space: Space, attributes: int) -> int
+  let node = add_node(d, Kind.element, name, space)
+  d.nodes[node].attributes = attributes
+  if attributes > 0
+    p.spare = 0
+  if name == n_template and space == Space.html
+    d.nodes[node].from = add_node(d, Kind.fragment, 0, Space.html)
+  return node
+
+fn open_element(p: Parser, d: Document, name: int, space: Space, attributes: int) -> int
+  if length(p.stack) >= deepest
+    pop_open(p, d)
+  find_place(p, d, current(p))
+  let node = new_element(p, d, name, space, attributes)
+  insert_node(d, node, p.place_parent, p.place_before)
+  push_open(p, d, node)
+  return node
+
+# Opens an element of HTML for the tag that was just read.
+fn open_tag(p: Parser, d: Document) -> int
+  return open_element(p, d, p.name, Space.html, p.attributes)
+
+fn open_plain(p: Parser, d: Document, name: int) -> int
+  return open_element(p, d, name, Space.html, 0)
+
+# An element that can't have anything in it.
+fn add_tag(p: Parser, d: Document)
+  open_tag(p, d)
+  pop_open(p, d)
+
+fn add_text(p: Parser, d: Document, from: int, size: int)
+  if size == 0
+    return
+  find_place(p, d, current(p))
+  let parent = p.place_parent
+  if parent == 0
+    return
+  let previous = d.nodes[parent].last
+  if p.place_before > 0
+    previous = d.nodes[p.place_before].previous
+  if previous > 0 and d.nodes[previous].kind == Kind.words
+    add_words(d, previous, from, size)
+    return
+  let node = add_node(d, Kind.words, 0, Space.html)
+  d.nodes[node].from = from
+  d.nodes[node].size = size
+  insert_node(d, node, parent, p.place_before)
+
+# A comment or an instruction.
+fn add_note(p: Parser, d: Document, parent: int, before: int)
+  let kind = Kind.comment
+  let name = 0
+  if p.token == Token.instruction
+    kind = Kind.instruction
+    name = p.name
+  let node = add_node(d, kind, name, Space.html)
+  d.nodes[node].from = p.from
+  d.nodes[node].size = p.size
+  insert_node(d, node, parent, before)
+
+fn is_note(p: Parser) -> bool
+  return p.token == Token.comment or p.token == Token.instruction
+
+fn add_note_here(p: Parser, d: Document)
+  find_place(p, d, current(p))
+  add_note(p, d, p.place_parent, p.place_before)
+
+# The list of active formatting elements, such as `b`, which are opened again when something else has closed them. 0 is a marker.
+
+fn clear_formatting(p: Parser)
+  while length(p.formatting) > 0
+    if pop(p.formatting) == 0
+      return
+
+fn same_attributes(d: Document, a: int, b: int) -> bool
+  let count = 0
+  let at = a
+  while at > 0
+    let other = b
+    while other > 0 and (d.attributes[other].name != d.attributes[at].name or d.attributes[other].space != d.attributes[at].space)
+      other = d.attributes[other].next
+    if other == 0 or d.attributes[at].size != d.attributes[other].size or value_of(d, at) != value_of(d, other)
+      return false
+    count += 1
+    at = d.attributes[at].next
+  at = b
+  while at > 0
+    count -= 1
+    at = d.attributes[at].next
+  return count == 0
+
+# At most three elements that are the same stay in the list.
+fn push_formatting(p: Parser, d: Document, node: int)
+  let same = 0
+  let earliest = 0
+  let at = length(p.formatting) - 1
+  while at >= 0 and p.formatting[at] != 0
+    let other = p.formatting[at]
+    if d.nodes[other].name == d.nodes[node].name
+      if same_attributes(d, d.nodes[other].attributes, d.nodes[node].attributes)
+        same += 1
+        earliest = at
+    at -= 1
+  if same >= 3
+    remove(p.formatting, earliest)
+  push(p.formatting, node)
+
+fn reopen_formatting(p: Parser, d: Document)
+  let at = length(p.formatting) - 1
+  if at < 0 or p.formatting[at] == 0 or place_in_stack(p, p.formatting[at]) >= 0
+    return
+  while at > 0 and p.formatting[at - 1] != 0 and place_in_stack(p, p.formatting[at - 1]) < 0
+    at -= 1
+  while at < length(p.formatting)
+    p.formatting[at] = open_again(p, d, p.formatting[at])
+    at += 1
+
+fn open_again(p: Parser, d: Document, node: int) -> int
+  return open_element(p, d, d.nodes[node].name, Space.html, d.nodes[node].attributes)
+
+fn clone(p: Parser, d: Document, node: int) -> int
+  return new_element(p, d, d.nodes[node].name, Space.html, d.nodes[node].attributes)
+
+fn find_formatting(p: Parser, d: Document, name: int) -> int
+  let at = length(p.formatting) - 1
+  while at >= 0 and p.formatting[at] != 0
+    if d.nodes[p.formatting[at]].name == name
+      return at
+    at -= 1
+  return -1
+
+# The "adoption agency algorithm": closes `b` and the like when they and other elements aren't inside each other as they should be.
+fn close_formatting(p: Parser, d: Document, name: int)
+  if at_html(p, d, name) and not contains(p.formatting, current(p))
+    pop_open(p, d)
+    return
+  for _round in 0..8
+    let place = find_formatting(p, d, name)
+    if place < 0
+      close_other(p, d, name)
+      return
+    let element = p.formatting[place]
+    let at = place_in_stack(p, element)
+    if at < 0
+      remove(p.formatting, place)
+      return
+    if not node_in_scope(p, d, element)
+      return
+    let block_at = at + 1
+    while block_at < length(p.stack) and bit_and(node_flags(p, d, p.stack[block_at]), f_special) == 0
+      block_at += 1
+    if block_at == length(p.stack)
+      while length(p.stack) > at
+        pop_open(p, d)
+      remove(p.formatting, place)
+      return
+
+    let block = p.stack[block_at]
+    let around = p.stack[at - 1]
+    let bookmark = place
+    let last = block
+    let node_at = block_at - 1
+    let inner = 1
+    while p.stack[node_at] != element
+      let node = p.stack[node_at]
+      let listed = find(p.formatting, node)
+      if inner > 3 and listed >= 0
+        remove(p.formatting, listed)
+        if listed < bookmark
+          bookmark -= 1
+        listed = -1
+      if listed < 0
+        remove_open(p, d, node_at)
+      else
+        let made = clone(p, d, node)
+        p.formatting[listed] = made
+        # Both have the same name, so the count of open ones stays right.
+        p.stack[node_at] = made
+        if last == block
+          bookmark = listed + 1
+        remove_node(d, last)
+        insert_node(d, last, made, 0)
+        last = made
+      inner += 1
+      node_at -= 1
+    find_place(p, d, around)
+    remove_node(d, last)
+    insert_node(d, last, p.place_parent, p.place_before)
+
+    let again = clone(p, d, element)
+    move_children(d, block, again)
+    insert_node(d, again, block, 0)
+    let old = find(p.formatting, element)
+    remove(p.formatting, old)
+    if old < bookmark
+      bookmark -= 1
+    insert(p.formatting, bookmark, again)
+    remove_open(p, d, at)
+    let below = place_in_stack(p, block) + 1
+    insert(p.stack, below, again)
+    p.open[name] += 1
+
+# The end tag of an element that has no rules of its own.
+fn close_other(p: Parser, d: Document, name: int)
+  if not is_open(p, name)
+    return
+  let at = length(p.stack) - 1
+  while at > 0
+    if is_html(p, d, p.stack[at], name)
+      close_implied(p, d, name)
+      while length(p.stack) > at
+        pop_open(p, d)
+      return
+    if bit_and(node_flags(p, d, p.stack[at]), f_special) != 0
+      return
+    at -= 1
+
+# Modes
+
+fn reset_mode(p: Parser, d: Document)
+  let at = length(p.stack) - 1
+  while at >= 0
+    let node = p.stack[at]
+    let last = at == 0
+    if last and p.context > 0
+      node = p.context
+    if d.nodes[node].space == Space.html
+      let name = d.nodes[node].name
+      if (name == n_td or name == n_th) and not last
+        p.mode = Mode.cell
+        return
+      if name == n_tr
+        p.mode = Mode.row
+        return
+      if name == n_tbody or name == n_thead or name == n_tfoot
+        p.mode = Mode.table_body
+        return
+      if name == n_caption
+        p.mode = Mode.caption
+        return
+      if name == n_colgroup
+        p.mode = Mode.columns
+        return
+      if name == n_table
+        p.mode = Mode.table
+        return
+      if name == n_template
+        p.mode = p.template_modes[length(p.template_modes) - 1]
+        return
+      if name == n_head and not last
+        p.mode = Mode.head
+        return
+      if name == n_body
+        p.mode = Mode.body
+        return
+      if name == n_frameset
+        p.mode = Mode.frameset
+        return
+      if name == n_html
+        p.mode = Mode.after_head
+        if p.head == 0
+          p.mode = Mode.before_head
+        return
+    at -= 1
+  p.mode = Mode.body
+
+# Reads what is up to the end tag of the element that was just opened as `reading` says.
+fn read_content(p: Parser, d: Document, reading: Reading)
+  open_tag(p, d)
+  read_as(p, reading)
+  p.original = p.mode
+  p.mode = Mode.raw
+
+# Gives all tokens of the source to the rules.
+fn build(p: Parser, d: Document)
+  while true
+    read_token(p, d)
+    if p.token == Token.words
+      if p.skip_line
+        p.skip_line = false
+        if letter_of(d, p.from) == line_feed
+          skip_words(p, 1)
+          if p.size == 0
+            continue
+      use_words(p, d)
+      continue
+    p.skip_line = false
+    use_token(p, d)
+    if p.token == Token.finish
+      return
+
+fn letter_of(d: Document, from: int) -> int
+  if from >= 0
+    return d.source[from]
+  return d.made[-1 - from]
+
+fn skip_words(p: Parser, size: int)
+  if p.from >= 0
+    p.from += size
+  else
+    p.from -= size
+  p.size -= size
+
+# How many spaces and lines the words of the token begin with.
+fn leading_spaces(p: Parser, d: Document) -> int
+  let source = p.source
+  let at = p.from
+  if at < 0
+    at = -1 - at
+    source = d.made
+  let n = 0
+  while n < p.size and is_space(source[at + n])
+    n += 1
+  return n
+
+fn use_token(p: Parser, d: Document)
+  while true
+    if uses_foreign_rules(p, d) and in_foreign_content(p, d)
+      return
+    if use_mode(p, d)
+      return
+
+# Words between tags. Many modes treat spaces and other letters differently, so they get them in parts.
+fn use_words(p: Parser, d: Document)
+  while p.size > 0
+    if not splits_words(p.mode) or uses_foreign_rules(p, d)
+      use_token(p, d)
+      return
+    let from = p.from
+    let size = p.size
+    let part = leading_spaces(p, d)
+    if part == 0
+      part = 1
+      if p.mode != Mode.frameset and p.mode != Mode.after_frameset and p.mode != Mode.after_after_frameset
+        # The first of these letters changes the mode, or all of them count for nothing.
+        part = size
+    p.size = part
+    use_token(p, d)
+    p.from = from
+    p.size = size
+    skip_words(p, part)
+
+fn splits_words(mode: Mode) -> bool
+  match mode
+    Mode.body, Mode.raw, Mode.table, Mode.table_words, Mode.caption, Mode.table_body, Mode.row, Mode.cell, Mode.template
+      return false
+    else
+      return true
+
+# Only for the modes that get their words in parts.
+fn is_blank(p: Parser, d: Document) -> bool
+  return p.token == Token.words and leading_spaces(p, d) > 0
+
+fn uses_foreign_rules(p: Parser, d: Document) -> bool
+  if not in_foreign(p, d) or p.token == Token.finish
+    return false
+  let node = outer(p)
+  let name = d.nodes[node].name
+  let starts = p.token == Token.start
+  let words = p.token == Token.words or p.token == Token.null
+  if d.nodes[node].space == Space.math
+    if is_math_text(name) and (words or (starts and p.name != n_mglyph and p.name != n_malignmark))
+      return false
+    if name == n_annotation_xml and starts and p.name == n_svg
+      return false
+  return not ((starts or words) and is_html_point(p, d, node))
+
+# Whether an element of a picture or formula has ordinary HTML in it.
+fn is_html_point(p: Parser, d: Document, node: int) -> bool
+  let name = d.nodes[node].name
+  if d.nodes[node].space == Space.svg
+    return name == n_foreignobject or name == n_desc or name == n_title
+  if name != n_annotation_xml
+    return false
+  let encoding = find_attribute(d, d.nodes[node].attributes, n_encoding)
+  if encoding == 0
+    return false
+  let value = small_letters(value_of(d, encoding))
+  return value == "text/html" or value == "application/xhtml+xml"
+
+fn use_mode(p: Parser, d: Document) -> bool
+  match p.mode
+    Mode.body
+      return in_body(p, d)
+    Mode.raw
+      return in_raw(p, d)
+    Mode.initial
+      return in_initial(p, d)
+    Mode.before_html
+      return in_before_html(p, d)
+    Mode.before_head
+      return in_before_head(p, d)
+    Mode.head
+      return in_head(p, d)
+    Mode.noscript
+      return in_noscript(p, d)
+    Mode.after_head
+      return in_after_head(p, d)
+    Mode.table
+      return in_table(p, d)
+    Mode.table_words
+      return in_table_words(p, d)
+    Mode.caption
+      return in_caption(p, d)
+    Mode.columns
+      return in_columns(p, d)
+    Mode.table_body
+      return in_table_body(p, d)
+    Mode.row
+      return in_row(p, d)
+    Mode.cell
+      return in_cell(p, d)
+    Mode.template
+      return in_template(p, d)
+    Mode.after_body
+      return in_after_body(p, d)
+    Mode.frameset
+      return in_frameset(p, d)
+    Mode.after_frameset
+      return in_after_frameset(p, d)
+    Mode.after_after_body
+      return in_after_after_body(p, d)
+    Mode.after_after_frameset
+      return in_after_after_frameset(p, d)
+
+fn starts(p: Parser, name: int) -> bool
+  return p.token == Token.start and p.name == name
+
+fn ends(p: Parser, name: int) -> bool
+  return p.token == Token.end and p.name == name
+
+# The end tags that mean something almost everywhere in front of the body.
+fn ends_page_part(p: Parser) -> bool
+  return p.name == n_body or p.name == n_html or p.name == n_br
+
+fn in_initial(p: Parser, d: Document) -> bool
+  if is_blank(p, d)
+    return true
+  if is_note(p)
+    add_note(p, d, 0, 0)
+    return true
+  p.mode = Mode.before_html
+  if p.token != Token.doctype
+    d.quirks = Quirks.full
+    return false
+  let node = add_node(d, Kind.doctype, p.name, Space.html)
+  insert_node(d, node, 0, 0)
+  d.public_id = p.public_id
+  d.system_id = p.system_id
+  d.quirks = quirks_of(p)
+  return true
+
+fn begins_with_any(what: text, list: text) -> bool
+  for start in split(list, "|")
+    if starts_with(what, start)
+      return true
+  return false
+
+fn quirks_of(p: Parser) -> Quirks
+  let public = small_letters(p.public_id)
+  if p.force_quirks or p.name != n_html
+    return Quirks.full
+  if public == "-//w3o//dtd w3 html strict 3.0//en//" or public == "-/w3c/dtd html 4.0 transitional/en" or public == "html"
+    return Quirks.full
+  if small_letters(p.system_id) == "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd"
+    return Quirks.full
+  if public == ""
+    return Quirks.standards
+  if begins_with_any(public, embed("quirks.txt"))
+    return Quirks.full
+  if begins_with_any(public, "-//w3c//dtd html 4.01 frameset//|-//w3c//dtd html 4.01 transitional//")
+    if p.has_system
+      return Quirks.limited
+    return Quirks.full
+  if begins_with_any(public, "-//w3c//dtd xhtml 1.0 frameset//|-//w3c//dtd xhtml 1.0 transitional//")
+    return Quirks.limited
+  return Quirks.standards
+
+fn open_root(p: Parser, d: Document, attributes: int)
+  let node = new_element(p, d, n_html, Space.html, attributes)
+  insert_node(d, node, 0, 0)
+  push_open(p, d, node)
+  p.mode = Mode.before_head
+
+fn in_before_html(p: Parser, d: Document) -> bool
+  if is_note(p)
+    add_note(p, d, 0, 0)
+    return true
+  if p.token == Token.doctype or is_blank(p, d)
+    return true
+  if starts(p, n_html)
+    open_root(p, d, p.attributes)
+    return true
+  if p.token == Token.end and p.name != n_head and not ends_page_part(p)
+    return true
+  open_root(p, d, 0)
+  return false
+
+fn in_before_head(p: Parser, d: Document) -> bool
+  if is_note(p)
+    add_note_here(p, d)
+    return true
+  if p.token == Token.doctype or is_blank(p, d)
+    return true
+  if starts(p, n_html)
+    return in_body(p, d)
+  if starts(p, n_head)
+    p.head = open_tag(p, d)
+    p.mode = Mode.head
+    return true
+  if p.token == Token.end and p.name != n_head and not ends_page_part(p)
+    return true
+  p.head = open_plain(p, d, n_head)
+  p.mode = Mode.head
+  return false
+
+fn in_head(p: Parser, d: Document) -> bool
+  match p.token
+    Token.words
+      if is_blank(p, d)
+        add_text(p, d, p.from, p.size)
+        return true
+    Token.comment, Token.instruction
+      add_note_here(p, d)
+      return true
+    Token.doctype
+      return true
+    Token.start
+      if p.name == n_html
+        return in_body(p, d)
+      if p.name == n_head
+        return true
+      if has_flag(p, p.name, f_head) or p.name == n_noscript
+        open_in_head(p, d)
+        return true
+    Token.end
+      if p.name == n_template
+        close_template(p, d)
+        return true
+      if p.name == n_head
+        pop_open(p, d)
+        p.mode = Mode.after_head
+        return true
+      if not ends_page_part(p)
+        return true
+    Token.null, Token.finish
+      p.name = 0
+  pop_open(p, d)
+  p.mode = Mode.after_head
+  return false
+
+# The tags that are at home in the head, but can be anywhere.
+fn open_in_head(p: Parser, d: Document)
+  let name = p.name
+  if name == n_title
+    read_content(p, d, Reading.references)
+  else if name == n_script
+    read_content(p, d, Reading.script)
+  else if name == n_style or name == n_noframes or (name == n_noscript and p.scripts)
+    read_content(p, d, Reading.raw)
+  else if name == n_noscript
+    open_tag(p, d)
+    p.mode = Mode.noscript
+  else if name == n_template
+    open_tag(p, d)
+    push(p.formatting, 0)
+    p.frames_ok = false
+    p.mode = Mode.template
+    push(p.template_modes, Mode.template)
+  else
+    add_tag(p, d)
+
+fn close_template(p: Parser, d: Document)
+  if not is_open(p, n_template)
+    return
+  while bit_and(node_flags(p, d, current(p)), f_thorough) != 0
+    pop_open(p, d)
+  close_to(p, d, n_template)
+  clear_formatting(p)
+  pop(p.template_modes)
+  reset_mode(p, d)
+
+fn in_noscript(p: Parser, d: Document) -> bool
+  if p.token == Token.doctype
+    return true
+  if starts(p, n_html)
+    return in_body(p, d)
+  if ends(p, n_noscript)
+    pop_open(p, d)
+    p.mode = Mode.head
+    return true
+  if is_blank(p, d) or is_note(p)
+    return in_head(p, d)
+  if p.token == Token.start
+    let name = p.name
+    if name == n_basefont or name == n_bgsound or name == n_link or name == n_meta or name == n_noframes or name == n_style
+      return in_head(p, d)
+    if name == n_head or name == n_noscript
+      return true
+  if p.token == Token.end and p.name != n_br
+    return true
+  pop_open(p, d)
+  p.mode = Mode.head
+  return false
+
+fn in_after_head(p: Parser, d: Document) -> bool
+  match p.token
+    Token.words
+      if is_blank(p, d)
+        add_text(p, d, p.from, p.size)
+        return true
+    Token.comment, Token.instruction
+      add_note_here(p, d)
+      return true
+    Token.doctype
+      return true
+    Token.start
+      if p.name == n_html
+        return in_body(p, d)
+      if p.name == n_body
+        open_tag(p, d)
+        p.frames_ok = false
+        p.mode = Mode.body
+        return true
+      if p.name == n_frameset
+        open_tag(p, d)
+        p.mode = Mode.frameset
+        return true
+      if has_flag(p, p.name, f_head)
+        push_open(p, d, p.head)
+        open_in_head(p, d)
+        let at = place_in_stack(p, p.head)
+        if at >= 0
+          remove_open(p, d, at)
+        return true
+      if p.name == n_head
+        return true
+    Token.end
+      if p.name == n_template
+        close_template(p, d)
+        return true
+      if not ends_page_part(p)
+        return true
+    Token.null, Token.finish
+      p.name = 0
+  open_plain(p, d, n_body)
+  p.frames_ok = true
+  p.mode = Mode.body
+  return false
+
+fn in_body(p: Parser, d: Document) -> bool
+  match p.token
+    Token.words
+      reopen_formatting(p, d)
+      add_text(p, d, p.from, p.size)
+      if p.frames_ok and leading_spaces(p, d) < p.size
+        p.frames_ok = false
+    Token.null, Token.doctype
+      return true
+    Token.comment, Token.instruction
+      add_note_here(p, d)
+    Token.start
+      return start_in_body(p, d)
+    Token.end
+      return end_in_body(p, d)
+    Token.finish
+      if length(p.template_modes) > 0
+        return in_template(p, d)
+  return true
+
+# Adds the attributes of a second `<html>` or `<body>` that the element doesn't have yet. `merged` knows which ones it has, so
+# that thousands of such tags stay fast. Its keys are the names, doubled and with 1 added for the body, and below 0 is the last one.
+fn merge_attributes(p: Parser, d: Document, place: int)
+  let node = p.stack[place]
+  let last_key = -1 - place
+  let last = get(p.merged, last_key, -1)
+  if last < 0
+    last = 0
+    let old = d.nodes[node].attributes
+    while old > 0
+      p.merged[d.attributes[old].name * 2 + place] = 1
+      last = old
+      old = d.attributes[old].next
+  let at = p.attributes
+  while at > 0
+    let next = d.attributes[at].next
+    let key = d.attributes[at].name * 2 + place
+    if not contains(p.merged, key)
+      p.merged[key] = 1
+      d.attributes[at].next = 0
+      if last == 0
+        d.nodes[node].attributes = at
+      else
+        d.attributes[last].next = at
+      last = at
+      p.spare = 0
+    at = next
+  p.merged[last_key] = last
+
+fn close_list_item(p: Parser, d: Document, name: int, other: int)
+  p.frames_ok = false
+  let at = length(p.stack) - 1
+  while at >= 0
+    let node = p.stack[at]
+    let found = d.nodes[node].name
+    if is_html(p, d, node, name) or is_html(p, d, node, other)
+      close_implied(p, d, found)
+      close_to(p, d, found)
+      break
+    if bit_and(node_flags(p, d, node), f_special) != 0
+      if d.nodes[node].space != Space.html or (found != n_address and found != n_div and found != n_p)
+        break
+    at -= 1
+  close_paragraph(p, d)
+  open_tag(p, d)
+
+# A `type` other than `hidden`, or none.
+fn is_visible_input(p: Parser, d: Document) -> bool
+  let kind = find_attribute(d, p.attributes, n_type)
+  return kind == 0 or small_letters(value_of(d, kind)) != "hidden"
+
+fn in_select_context(p: Parser, d: Document) -> bool
+  return p.context > 0 and is_html(p, d, p.context, n_select)
+
+fn start_in_body(p: Parser, d: Document) -> bool
+  let name = p.name
+  if name >= length(p.flags)
+    reopen_formatting(p, d)
+    open_tag(p, d)
+    return true
+  let flags = p.flags[name]
+  if bit_and(flags, f_block) != 0
+    close_paragraph(p, d)
+    open_tag(p, d)
+    return true
+  if bit_and(flags, f_formatting) != 0
+    if name == n_a
+      let place = find_formatting(p, d, n_a)
+      if place >= 0
+        let old = p.formatting[place]
+        close_formatting(p, d, n_a)
+        place = find(p.formatting, old)
+        if place >= 0
+          remove(p.formatting, place)
+        let at = place_in_stack(p, old)
+        if at >= 0
+          remove_open(p, d, at)
+    reopen_formatting(p, d)
+    if name == n_nobr and in_scope(p, d, n_nobr, f_scope)
+      close_formatting(p, d, n_nobr)
+      reopen_formatting(p, d)
+    push_formatting(p, d, open_tag(p, d))
+    return true
+  if bit_and(flags, f_head) != 0
+    open_in_head(p, d)
+    return true
+  if bit_and(flags, f_void_body) != 0
+    reopen_formatting(p, d)
+    add_tag(p, d)
+    p.frames_ok = false
+    return true
+  if name == n_li
+    close_list_item(p, d, n_li, n_li)
+    return true
+  if name == n_dd or name == n_dt
+    close_list_item(p, d, n_dd, n_dt)
+    return true
+  if bit_and(flags, f_heading) != 0
+    close_paragraph(p, d)
+    if bit_and(node_flags(p, d, current(p)), f_heading) != 0
+      pop_open(p, d)
+    open_tag(p, d)
+    return true
+  if bit_and(flags, f_table_part) != 0 or name == n_frame or name == n_head
+    return true
+  return start_rare(p, d, name)
+
+fn start_rare(p: Parser, d: Document, name: int) -> bool
+  if name == n_input
+    if in_select_context(p, d)
+      return true
+    if in_scope(p, d, n_select, f_scope)
+      close_to(p, d, n_select)
+    reopen_formatting(p, d)
+    let visible = is_visible_input(p, d)
+    add_tag(p, d)
+    if visible
+      p.frames_ok = false
+  else if name == n_table
+    if d.quirks != Quirks.full
+      close_paragraph(p, d)
+    open_tag(p, d)
+    p.frames_ok = false
+    p.mode = Mode.table
+  else if name == n_form
+    if p.form > 0 and not in_template_content(p, d)
+      return true
+    close_paragraph(p, d)
+    let node = open_tag(p, d)
+    if not in_template_content(p, d)
+      p.form = node
+  else if name == n_button
+    if in_scope(p, d, n_button, f_scope)
+      close_implied(p, d, 0)
+      close_to(p, d, n_button)
+    reopen_formatting(p, d)
+    open_tag(p, d)
+    p.frames_ok = false
+  else if name == n_pre or name == n_listing
+    close_paragraph(p, d)
+    open_tag(p, d)
+    p.skip_line = true
+    p.frames_ok = false
+  else if name == n_hr
+    close_paragraph(p, d)
+    if in_scope(p, d, n_select, f_scope)
+      close_implied(p, d, 0)
+    add_tag(p, d)
+    p.frames_ok = false
+  else if name == n_option
+    if in_scope(p, d, n_select, f_scope)
+      close_implied(p, d, n_optgroup)
+    else if at_html(p, d, n_option)
+      pop_open(p, d)
+    reopen_formatting(p, d)
+    open_tag(p, d)
+  else if name == n_optgroup
+    if in_scope(p, d, n_select, f_scope)
+      close_implied(p, d, 0)
+    else if at_html(p, d, n_option)
+      pop_open(p, d)
+    reopen_formatting(p, d)
+    open_tag(p, d)
+  else if name == n_select
+    if in_select_context(p, d)
+      return true
+    if in_scope(p, d, n_select, f_scope)
+      close_to(p, d, n_select)
+      return true
+    reopen_formatting(p, d)
+    open_tag(p, d)
+    p.frames_ok = false
+  else if name == n_textarea
+    p.frames_ok = false
+    read_content(p, d, Reading.references)
+    p.skip_line = true
+  else if name == n_param or name == n_source or name == n_track
+    add_tag(p, d)
+  else if name == n_applet or name == n_marquee or name == n_object
+    reopen_formatting(p, d)
+    open_tag(p, d)
+    push(p.formatting, 0)
+    p.frames_ok = false
+  else if name == n_svg or name == n_math
+    reopen_formatting(p, d)
+    if name == n_svg
+      open_foreign(p, d, Space.svg)
+    else
+      open_foreign(p, d, Space.math)
+    if p.closed
+      pop_open(p, d)
+  else if name == n_iframe
+    p.frames_ok = false
+    read_content(p, d, Reading.raw)
+  else if name == n_noembed or (name == n_noscript and p.scripts)
+    read_content(p, d, Reading.raw)
+  else if name == n_xmp
+    close_paragraph(p, d)
+    reopen_formatting(p, d)
+    p.frames_ok = false
+    read_content(p, d, Reading.raw)
+  else if name == n_plaintext
+    close_paragraph(p, d)
+    open_tag(p, d)
+    read_as(p, Reading.plain)
+  else if name == n_image
+    p.name = n_img
+    return false
+  else if name == n_rb or name == n_rtc
+    if in_scope(p, d, n_ruby, f_scope)
+      close_implied(p, d, 0)
+    open_tag(p, d)
+  else if name == n_rp or name == n_rt
+    if in_scope(p, d, n_ruby, f_scope)
+      close_implied(p, d, n_rtc)
+    open_tag(p, d)
+  else if name == n_html
+    if not is_open(p, n_template)
+      merge_attributes(p, d, 0)
+  else if name == n_body
+    if length(p.stack) > 1 and is_html(p, d, p.stack[1], n_body) and not is_open(p, n_template)
+      p.frames_ok = false
+      merge_attributes(p, d, 1)
+  else if name == n_frameset
+    if p.frames_ok and length(p.stack) > 1 and is_html(p, d, p.stack[1], n_body)
+      if d.nodes[p.stack[1]].parent > 0
+        remove_node(d, p.stack[1])
+      while length(p.stack) > 1
+        pop_open(p, d)
+      open_tag(p, d)
+      p.mode = Mode.frameset
+  else
+    reopen_formatting(p, d)
+    open_tag(p, d)
+  return true
+
+fn end_in_body(p: Parser, d: Document) -> bool
+  let name = p.name
+  if name >= length(p.flags)
+    close_other(p, d, name)
+    return true
+  let flags = p.flags[name]
+  if bit_and(flags, f_block_end) != 0
+    if in_scope(p, d, name, f_scope)
+      close_implied(p, d, 0)
+      close_to(p, d, name)
+  else if name == n_p
+    if not in_scope(p, d, n_p, f_button_scope)
+      open_plain(p, d, n_p)
+    close_paragraph(p, d)
+  else if bit_and(flags, f_formatting) != 0
+    close_formatting(p, d, name)
+  else if name == n_li
+    if in_scope(p, d, n_li, f_list_scope)
+      close_implied(p, d, n_li)
+      close_to(p, d, n_li)
+  else if name == n_dd or name == n_dt
+    if in_scope(p, d, name, f_scope)
+      close_implied(p, d, name)
+      close_to(p, d, name)
+  else if bit_and(flags, f_heading) != 0
+    close_heading(p, d)
+  else if name == n_body or name == n_html
+    if in_scope(p, d, n_body, f_scope)
+      p.mode = Mode.after_body
+      return name == n_body
+  else if name == n_form
+    close_form(p, d)
+  else if name == n_template
+    close_template(p, d)
+  else if name == n_applet or name == n_marquee or name == n_object
+    if in_scope(p, d, name, f_scope)
+      close_implied(p, d, 0)
+      close_to(p, d, name)
+      clear_formatting(p)
+  else if name == n_br
+    reopen_formatting(p, d)
+    open_plain(p, d, n_br)
+    pop_open(p, d)
+    p.frames_ok = false
+  else
+    close_other(p, d, name)
+  return true
+
+# `</h2>` also closes an `h3`.
+fn close_heading(p: Parser, d: Document)
+  let found = false
+  for name in n_h1..n_h6 + 1
+    if in_scope(p, d, name, f_scope)
+      found = true
+  if not found
+    return
+  close_implied(p, d, 0)
+  close_until(p, d, f_heading, 0)
+  pop_open(p, d)
+
+fn close_form(p: Parser, d: Document)
+  if in_template_content(p, d)
+    if in_scope(p, d, n_form, f_scope)
+      close_implied(p, d, 0)
+      close_to(p, d, n_form)
+    return
+  let node = p.form
+  p.form = 0
+  if node == 0 or not node_in_scope(p, d, node)
+    return
+  close_implied(p, d, 0)
+  remove_open(p, d, place_in_stack(p, node))
+
+fn in_raw(p: Parser, d: Document) -> bool
+  if p.token == Token.words
+    add_text(p, d, p.from, p.size)
+    return true
+  pop_open(p, d)
+  p.mode = p.original
+  return p.token != Token.finish
+
+fn in_table(p: Parser, d: Document) -> bool
+  match p.token
+    Token.words, Token.null
+      let flags = node_flags(p, d, current(p))
+      if bit_and(flags, f_foster) != 0 or at_html(p, d, n_template)
+        clear(p.waiting)
+        p.original = p.mode
+        p.mode = Mode.table_words
+        return false
+    Token.comment, Token.instruction
+      add_note_here(p, d)
+      return true
+    Token.doctype
+      return true
+    Token.start
+      let name = p.name
+      if has_flag(p, name, f_table_part)
+        close_until(p, d, f_table_scope, 0)
+        if name == n_caption
+          push(p.formatting, 0)
+          open_tag(p, d)
+          p.mode = Mode.caption
+          return true
+        if name == n_colgroup
+          open_tag(p, d)
+          p.mode = Mode.columns
+          return true
+        if name == n_col
+          open_plain(p, d, n_colgroup)
+          p.mode = Mode.columns
+          return false
+        p.mode = Mode.table_body
+        if name == n_td or name == n_th or name == n_tr
+          open_plain(p, d, n_tbody)
+          return false
+        open_tag(p, d)
+        return true
+      if name == n_table
+        return not close_table(p, d)
+      if name == n_style or name == n_script or name == n_template
+        open_in_head(p, d)
+        return true
+      if name == n_input and not is_visible_input(p, d)
+        add_tag(p, d)
+        return true
+      if name == n_form
+        if p.form == 0 or in_template_content(p, d)
+          let node = open_tag(p, d)
+          if not in_template_content(p, d)
+            p.form = node
+          pop_open(p, d)
+        return true
+    Token.end
+      let name = p.name
+      if name == n_table
+        close_table(p, d)
+        return true
+      if name == n_body or name == n_html or has_flag(p, name, f_table_part)
+        return true
+      if name == n_template
+        close_template(p, d)
+        return true
+    Token.finish
+      return in_body(p, d)
+  p.foster = true
+  let done = in_body(p, d)
+  p.foster = false
+  return done
+
+fn close_table(p: Parser, d: Document) -> bool
+  if not in_scope(p, d, n_table, f_table_scope)
+    return false
+  close_to(p, d, n_table)
+  reset_mode(p, d)
+  return true
+
+fn in_table_words(p: Parser, d: Document) -> bool
+  if p.token == Token.null
+    return true
+  if p.token == Token.words
+    push(p.waiting, Piece(from=p.from, size=p.size))
+    return true
+  let token = p.token
+  let from = p.from
+  let size = p.size
+  let blank = true
+  p.token = Token.words
+  for i in 0..length(p.waiting)
+    p.from = p.waiting[i].from
+    p.size = p.waiting[i].size
+    if leading_spaces(p, d) < p.size
+      blank = false
+  for i in 0..length(p.waiting)
+    p.from = p.waiting[i].from
+    p.size = p.waiting[i].size
+    if blank
+      add_text(p, d, p.from, p.size)
+    else
+      p.foster = true
+      in_body(p, d)
+      p.foster = false
+  clear(p.waiting)
+  p.token = token
+  p.from = from
+  p.size = size
+  p.mode = p.original
+  return false
+
+fn close_caption(p: Parser, d: Document) -> bool
+  if not in_scope(p, d, n_caption, f_table_scope)
+    return false
+  close_implied(p, d, 0)
+  close_to(p, d, n_caption)
+  clear_formatting(p)
+  p.mode = Mode.table
+  return true
+
+fn in_caption(p: Parser, d: Document) -> bool
+  if p.token == Token.end
+    if p.name == n_caption
+      close_caption(p, d)
+      return true
+    if p.name == n_table
+      return not close_caption(p, d)
+    if p.name == n_body or p.name == n_html or has_flag(p, p.name, f_table_part)
+      return true
+  if p.token == Token.start and has_flag(p, p.name, f_table_part)
+    return not close_caption(p, d)
+  return in_body(p, d)
+
+fn in_columns(p: Parser, d: Document) -> bool
+  if is_blank(p, d)
+    add_text(p, d, p.from, p.size)
+    return true
+  if is_note(p)
+    add_note_here(p, d)
+    return true
+  if p.token == Token.doctype
+    return true
+  if p.token == Token.finish
+    return in_body(p, d)
+  if p.name == n_template and (p.token == Token.start or p.token == Token.end)
+    return in_head(p, d)
+  if starts(p, n_html)
+    return in_body(p, d)
+  if starts(p, n_col)
+    add_tag(p, d)
+    return true
+  if ends(p, n_col) or not at_html(p, d, n_colgroup)
+    return true
+  pop_open(p, d)
+  p.mode = Mode.table
+  return ends(p, n_colgroup)
+
+fn is_body_part(name: int) -> bool
+  return name == n_tbody or name == n_tfoot or name == n_thead
+
+fn close_table_body(p: Parser, d: Document) -> bool
+  if not (in_scope(p, d, n_tbody, f_table_scope) or in_scope(p, d, n_thead, f_table_scope) or in_scope(p, d, n_tfoot, f_table_scope))
+    return false
+  to_table_body(p, d)
+  pop_open(p, d)
+  p.mode = Mode.table
+  return true
+
+fn to_table_body(p: Parser, d: Document)
+  while length(p.stack) > 1 and not is_body_part(d.nodes[current(p)].name) and not at_html(p, d, n_template)
+    pop_open(p, d)
+
+fn in_table_body(p: Parser, d: Document) -> bool
+  let name = p.name
+  if p.token == Token.start and has_flag(p, name, f_table_part)
+    if name == n_tr
+      to_table_body(p, d)
+      open_tag(p, d)
+      p.mode = Mode.row
+      return true
+    if name == n_td or name == n_th
+      to_table_body(p, d)
+      open_plain(p, d, n_tr)
+      p.mode = Mode.row
+      return false
+    return not close_table_body(p, d)
+  if p.token == Token.end
+    if is_body_part(name)
+      if in_scope(p, d, name, f_table_scope)
+        to_table_body(p, d)
+        pop_open(p, d)
+        p.mode = Mode.table
+      return true
+    if name == n_table
+      return not close_table_body(p, d)
+    if name == n_body or name == n_html or has_flag(p, name, f_table_part)
+      return true
+  return in_table(p, d)
+
+fn close_row(p: Parser, d: Document) -> bool
+  if not in_scope(p, d, n_tr, f_table_scope)
+    return false
+  to_row_or_template(p, d)
+  pop_open(p, d)
+  p.mode = Mode.table_body
+  return true
+
+fn to_row_or_template(p: Parser, d: Document)
+  while length(p.stack) > 1 and not at_html(p, d, n_tr) and not at_html(p, d, n_template)
+    pop_open(p, d)
+
+fn in_row(p: Parser, d: Document) -> bool
+  let name = p.name
+  if p.token == Token.start and has_flag(p, name, f_table_part)
+    if name == n_td or name == n_th
+      to_row_or_template(p, d)
+      open_tag(p, d)
+      p.mode = Mode.cell
+      push(p.formatting, 0)
+      return true
+    return not close_row(p, d)
+  if p.token == Token.end
+    if name == n_tr
+      close_row(p, d)
+      return true
+    if name == n_table
+      return not close_row(p, d)
+    if is_body_part(name)
+      if not in_scope(p, d, name, f_table_scope)
+        return true
+      return not close_row(p, d)
+    if name == n_body or name == n_html or has_flag(p, name, f_table_part)
+      return true
+  return in_table(p, d)
+
+fn close_cell(p: Parser, d: Document)
+  close_implied(p, d, 0)
+  while length(p.stack) > 1
+    let found = at_html(p, d, n_td) or at_html(p, d, n_th)
+    pop_open(p, d)
+    if found
+      break
+  clear_formatting(p)
+  p.mode = Mode.row
+
+fn in_cell(p: Parser, d: Document) -> bool
+  let name = p.name
+  if p.token == Token.end
+    if name == n_td or name == n_th
+      if in_scope(p, d, name, f_table_scope)
+        close_implied(p, d, 0)
+        close_to(p, d, name)
+        clear_formatting(p)
+        p.mode = Mode.row
+      return true
+    if name == n_body or name == n_html or name == n_caption or name == n_col or name == n_colgroup
+      return true
+    if name == n_table or name == n_tr or is_body_part(name)
+      if not in_scope(p, d, name, f_table_scope)
+        return true
+      close_cell(p, d)
+      return false
+  if p.token == Token.start and has_flag(p, name, f_table_part)
+    close_cell(p, d)
+    return false
+  return in_body(p, d)
+
+fn in_template(p: Parser, d: Document) -> bool
+  match p.token
+    Token.start
+      if has_flag(p, p.name, f_head)
+        return in_head(p, d)
+      let mode = Mode.body
+      if p.name == n_col
+        mode = Mode.columns
+      else if p.name == n_tr
+        mode = Mode.table_body
+      else if p.name == n_td or p.name == n_th
+        mode = Mode.row
+      else if has_flag(p, p.name, f_table_part)
+        mode = Mode.table
+      p.template_modes[length(p.template_modes) - 1] = mode
+      p.mode = mode
+      return false
+    Token.end
+      if p.name == n_template
+        close_template(p, d)
+      return true
+    Token.finish
+      if not is_open(p, n_template)
+        return true
+      close_to(p, d, n_template)
+      clear_formatting(p)
+      pop(p.template_modes)
+      reset_mode(p, d)
+      return false
+    else
+      return in_body(p, d)
+
+fn in_after_body(p: Parser, d: Document) -> bool
+  if is_note(p)
+    add_note(p, d, p.stack[0], 0)
+    return true
+  if p.token == Token.doctype or p.token == Token.finish
+    return true
+  if is_blank(p, d) or starts(p, n_html)
+    return in_body(p, d)
+  if ends(p, n_html)
+    if p.context == 0
+      p.mode = Mode.after_after_body
+    return true
+  p.mode = Mode.body
+  return false
+
+fn in_frameset(p: Parser, d: Document) -> bool
+  if is_blank(p, d)
+    add_text(p, d, p.from, p.size)
+  else if is_note(p)
+    add_note_here(p, d)
+  else if starts(p, n_html)
+    return in_body(p, d)
+  else if starts(p, n_frameset)
+    open_tag(p, d)
+  else if starts(p, n_frame)
+    add_tag(p, d)
+  else if starts(p, n_noframes)
+    open_in_head(p, d)
+  else if ends(p, n_frameset) and length(p.stack) > 1
+    pop_open(p, d)
+    if p.context == 0 and not at_html(p, d, n_frameset)
+      p.mode = Mode.after_frameset
+  return true
+
+fn in_after_frameset(p: Parser, d: Document) -> bool
+  if is_blank(p, d)
+    add_text(p, d, p.from, p.size)
+  else if is_note(p)
+    add_note_here(p, d)
+  else if starts(p, n_html)
+    return in_body(p, d)
+  else if starts(p, n_noframes)
+    open_in_head(p, d)
+  else if ends(p, n_html)
+    p.mode = Mode.after_after_frameset
+  return true
+
+fn in_after_after_body(p: Parser, d: Document) -> bool
+  if is_note(p)
+    add_note(p, d, 0, 0)
+    return true
+  if p.token == Token.doctype or p.token == Token.finish
+    return true
+  if is_blank(p, d) or starts(p, n_html)
+    return in_body(p, d)
+  p.mode = Mode.body
+  return false
+
+fn in_after_after_frameset(p: Parser, d: Document) -> bool
+  if is_note(p)
+    add_note(p, d, 0, 0)
+  else if is_blank(p, d) or starts(p, n_html)
+    return in_body(p, d)
+  else if starts(p, n_noframes)
+    open_in_head(p, d)
+  return true
+
+# Pictures (SVG) and formulas (MathML)
+
+# Gives false when the rules of HTML have to take the token.
+fn in_foreign_content(p: Parser, d: Document) -> bool
+  match p.token
+    Token.null
+      add_text(p, d, -1, 3)
+    Token.words
+      add_text(p, d, p.from, p.size)
+      if p.frames_ok and leading_spaces(p, d) < p.size
+        p.frames_ok = false
+    Token.comment, Token.instruction
+      add_note_here(p, d)
+    Token.doctype, Token.finish
+      return true
+    Token.start
+      if has_flag(p, p.name, f_breaks_out) or (p.name == n_font and is_old_font(p, d))
+        leave_foreign(p, d)
+        return use_mode(p, d)
+      open_foreign(p, d, d.nodes[outer(p)].space)
+      if p.closed
+        pop_open(p, d)
+    Token.end
+      if p.name == n_br or p.name == n_p
+        leave_foreign(p, d)
+        return use_mode(p, d)
+      return end_in_foreign(p, d)
+  return true
+
+fn is_old_font(p: Parser, d: Document) -> bool
+  for name in [n_color, n_face, n_size]
+    if find_attribute(d, p.attributes, name) > 0
+      return true
+  return false
+
+fn leave_foreign(p: Parser, d: Document)
+  while length(p.stack) > 1
+    let node = current(p)
+    if d.nodes[node].space == Space.html or is_html_point(p, d, node)
+      return
+    if d.nodes[node].space == Space.math and is_math_text(d.nodes[node].name)
+      return
+    pop_open(p, d)
+
+fn end_in_foreign(p: Parser, d: Document) -> bool
+  let at = length(p.stack) - 1
+  while at > 0
+    let node = p.stack[at]
+    if d.nodes[node].space == Space.html
+      return use_mode(p, d)
+    if d.nodes[node].name == p.name or small_letters(d.names[d.nodes[node].name]) == d.names[p.name]
+      while length(p.stack) > at
+        pop_open(p, d)
+      return true
+    at -= 1
+  return true
+
+# Tags and attributes come in small letters, but some names in SVG and MathML have large ones.
+fn open_foreign(p: Parser, d: Document, space: Space)
+  if length(p.svg_tags) == 0
+    fill_foreign_names(p, d)
+  let name = p.name
+  if space == Space.svg
+    name = get(p.svg_tags, name, name)
+  let at = p.attributes
+  while at > 0
+    let old = d.attributes[at].name
+    if space == Space.svg
+      d.attributes[at].name = get(p.svg_attributes, old, old)
+    else if d.names[old] == "definitionurl"
+      d.attributes[at].name = name_id(d, "definitionURL")
+    let bare = get(p.foreign_attributes, old, 0)
+    if bare > 0
+      d.attributes[at].name = bare
+      d.attributes[at].space = Space.xlink
+      if starts_with(d.names[old], "xml:")
+        d.attributes[at].space = Space.xml
+      else if starts_with(d.names[old], "xmlns")
+        d.attributes[at].space = Space.xmlns
+    at = d.attributes[at].next
+  open_element(p, d, name, space, p.attributes)
+
+fn fill_foreign_names(p: Parser, d: Document)
+  let tags = true
+  for line in lines(embed("foreign.txt"))
+    if line == ""
+      tags = false
+    for name in split(line)
+      let small = name_id(d, small_letters(name))
+      if tags
+        p.svg_tags[small] = name_id(d, name)
+      else
+        p.svg_attributes[small] = name_id(d, name)
+  for name in split("actuate arcrole href role show title type")
+    p.foreign_attributes[name_id(d, "xlink:" + name)] = name_id(d, name)
+  p.foreign_attributes[name_id(d, "xml:lang")] = name_id(d, "lang")
+  p.foreign_attributes[name_id(d, "xml:space")] = name_id(d, "space")
+  p.foreign_attributes[name_id(d, "xmlns")] = name_id(d, "xmlns")
+  p.foreign_attributes[name_id(d, "xmlns:xlink")] = name_id(d, "xlink")
