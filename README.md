@@ -4,7 +4,7 @@
 
 An open-source web engine, made for AI first and written in [Noira](https://github.com/Noiraverse/Noira).
 
-**Status:** early. Nonion shows simple pages with text, tables, pictures and flexible boxes in a window. It has no scripts, no internet, no grids and no text boxes yet, so most websites don't look right. Names can still change.
+**Status:** early. Nonion shows simple pages with text, tables, pictures and flexible boxes in a window. It shows form fields too, but you can't type into them yet. It has no scripts, no internet and no grids, so most websites don't look right. Names can still change.
 
 <p align="center"><img src="https://raw.githubusercontent.com/Noiraverse/Nonion/main/assets/article.png" alt="An article about onions in a Nonion window, with a picture at the side, lists, a table and a piece of code" width="560"></p>
 
@@ -46,7 +46,7 @@ All nodes are in the list `page.nodes`. Each one has `kind`, `parent`, `first`, 
 
 Nonion never opens a file or the internet itself. When a page wants a style sheet from somewhere else, its address is in `looks.missing` after `dress`. Get the sheet, put it into `looks.files` of new looks under that address, and call `dress` again. `main.na` shows how.
 
-It doesn't draw or read fonts either. After `make_plan`, the program says how large the letters of each font in `plan.faces` are, how wide each word in `plan.words` is and how large each picture in `plan.pictures` is. Then come `lay_out` and `paint`. `view.na` does all of it in about 300 lines, most of them to find the fonts of the system.
+It doesn't draw or read fonts either. After `make_plan`, the program says how large the letters of each font in `plan.faces` are and how wide they are on average, how wide each word in `plan.words` is and how large each picture in `plan.pictures` is. Then come `lay_out` and `paint`. `view.na` does all of it in about 300 lines, most of them to find the fonts of the system.
 
 ## Try it
 
@@ -86,7 +86,7 @@ Of the 10 trees, six need a script to run, and four need a `select` that copies 
 
 The colors that are left out are `currentcolor`, which depends on the element.
 
-There is no public collection for whole pages that works without scripts, so we compared Nonion with Chrome 159. We took 54 pages with random style sheets and five long ones with Bootstrap, Bulma and the style sheet of GitHub's documents. Of 6 million values, 449 were different. More than half of these come from one rule of Bulma with `:has()`, which Nonion doesn't know yet. Most others are about the smallest size of letters, `svg` pictures, pictures that couldn't load and form elements. In a few places, Firefox agrees with Nonion.
+There is no public collection for whole pages that works without scripts, so we compared Nonion with Chrome 159. We took 54 pages with random style sheets and five long ones with Bootstrap, Bulma and the style sheet of GitHub's documents. Of 6 million values, 214 were different. Eight more pages with random `:has()` rules had 522,135 values, all the same. Most of the 214 are about the smallest size of letters, `svg` pictures, pictures that couldn't load and form elements. In a few places, Firefox agrees with Nonion.
 
 ## How well it lays out pages
 
@@ -99,6 +99,7 @@ We made random pages and asked Chrome 159 where every element is. An element cou
 | Only tables | 1,932 | 98% |
 | Everything, also boxes with a place of their own | 2,908 | 67% |
 | Flexible boxes in each other | 1,588 | 94% |
+| Form fields, on 400 pages | 9,870 | 98% |
 
 One wrong line moves everything below it, so a single mistake often makes half of a page count as wrong. The pages also mix things that nobody would write. In the picture of the article above, 1.5% of the dots are clearly different from Chrome, but the two look the same at a glance.
 
@@ -135,7 +136,7 @@ And this is how long styles and layout take together when the page and its fonts
 | Firefox 153 | 45 ms | 39 ms | 48 ms |
 | WebKitGTK 2.52 | 80 ms | 71 ms | 155 ms |
 
-These are other pages than above. The first two are made of menus, cards and columns, and about a third and half of their elements are flexible boxes. On the page with Bootstrap, every element is where Chrome puts it, with the same test font as above. On the one with Bulma, a single rule with `:has()` is missing, which leaves too much room under some titles. Without that rule, everything is in its place there too.
+These are other pages than above. The first two are made of menus, cards and columns, and about a third and half of their elements are flexible boxes. On both of them, every element is where Chrome puts it, with the same test font as above.
 
 This still isn't the same work. The browsers know more properties, such as shadows. Nonion's time includes the list of what to draw, and theirs doesn't.
 
@@ -158,15 +159,15 @@ On Windows, put `-c core.autocrlf=false` behind the `git` words that clone, beca
 - Pages that arrive bit by bit. The parser wants the whole source at once
 - `template` elements that make a shadow tree (`shadowrootmode`) or change another part of the page (`for`)
 - Elements more than 512 deep go next to each other instead of into each other, as in Chrome and Safari
-- `:has()`, `color-mix()`, `@container`, `@scope` and `@property`
+- `color-mix()`, `@container`, `@scope` and `@property`
 - Grids are laid out as plain blocks
 - Properties for shadows, movement and pictures in the background. They are left out, as in a browser that doesn't know them
-- Text boxes, choices and other form elements are only plain boxes
+- Form fields only show what the page puts in. You can't type, tick or choose anything yet, and calendars and clocks show their words in English
 - Text that goes from right to left, `::first-letter`, `::first-line`, shadows and columns
 - Links that do something when you click them
 - `ex` and `ch` are always half of the size of the letters
 
-The first goal was a simple article that looks right, without scripts or the internet. Flexible boxes are in now, because nearly every website uses them. Text boxes, `:has()` and grids come next.
+The first goal was a simple article that looks right, without scripts or the internet. Flexible boxes and form fields are in now, because nearly every website uses them. Grids come next.
 
 ## Sponsor
 

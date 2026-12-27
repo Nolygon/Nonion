@@ -1,10 +1,10 @@
 # Reads selectors such as `main > p.note:first-child`, and says which elements they fit: https://www.w3.org/TR/selectors-4/
 
-enum Check any tag id class attribute nth nth_last nth_type nth_last_type is unless root empty link enabled disabled checked lang never always below child next later
+enum Check any tag id class attribute nth nth_last nth_type nth_last_type is unless has anchor root empty link enabled disabled checked lang never always below child next later
 
 # One step of a selector. They stand from the last element to the first one, because most elements already differ in the last.
 #   name     of a tag, a class, an id or an attribute, in small letters. `other` is the name as it was written, or the selectors
-#            of `is`, `not` and `nth` as a place in `sets`
+#            of `is`, `not`, `has` and `nth` as a place in `sets`
 #   a, b     the numbers of `nth`, or for an attribute the letter of its operator and whether capitals don't matter
 record Part
   check=Check.any
@@ -15,7 +15,7 @@ record Part
   a:int32
   b:int32
 
-# `pseudo` is 1 for `::before`, 2 for `::after`, 4 for `::marker` and 3 for the ones that Nonion doesn't draw.
+# `pseudo` is 1 for `::before`, 2 for `::after`, 4 for `::marker`, 5 for `::placeholder` and 3 for the ones that Nonion doesn't draw.
 record Selector
   from:int32
   to:int32
@@ -37,6 +37,8 @@ record Selecting
   saw_parent=false
   pseudo=0
   depth=0
+  # Inside of `:has()`, where every selector begins at the element that is asked about, the `anchor`.
+  has=false
 
 # The bits of all names above an element are in one int. A selector that needs one that isn't there can't fit, and most selectors
 # with a space in them already end here.
@@ -112,12 +114,15 @@ fn read_selector(l: Looks, d: Document, from: int, end: int, how: Selecting, ins
   let first_link = combinator_at(l, at, to)
   if inside and first_link != Check.any
     push(now, Part(check=first_link))
-    push(now, Part(check=Check.is, other=how.parent))
+    if how.has
+      push(now, Part(check=Check.anchor))
+    else
+      push(now, Part(check=Check.is, other=how.parent))
+      weight = add_weight(weight, l.sets[how.parent].weight)
+      how.saw_parent = true
     add_steps(now, steps)
     steps = now
     now = []
-    weight = add_weight(weight, l.sets[how.parent].weight)
-    how.saw_parent = true
     at = after_space(l, at + 1, to)
   while not how.bad
     let start = at
@@ -150,7 +155,10 @@ fn read_selector(l: Looks, d: Document, from: int, end: int, how: Selecting, ins
     let before = [Part(check=link)]
     add_steps(before, steps)
     steps = before
-  if inside and not how.saw_parent and not how.bad
+  if inside and how.has
+    if first_link == Check.any
+      push(steps, Part(check=Check.below), Part(check=Check.anchor))
+  else if inside and not how.saw_parent and not how.bad
     push(steps, Part(check=Check.below), Part(check=Check.is, other=how.parent))
     weight = add_weight(weight, l.sets[how.parent].weight)
   how.saw_parent = saw or how.saw_parent
@@ -397,7 +405,20 @@ fn read_pseudo(l: Looks, d: Document, start: int, to: int, how: Selecting, steps
     push(steps, part)
     return out
   else if name == "has"
-    # Fits nothing yet.
+    part.check = Check.has
+    if how.has
+      how.bad = true
+      return start
+    how.has = true
+    how.depth += 1
+    part.other = read_selectors(l, d, from, end, how, false, true)
+    how.depth -= 1
+    how.has = false
+    if part.other < 0 or how.pseudo > 0
+      how.bad = true
+      return start
+    l.step_weight = l.sets[part.other].weight
+    l.asks_has = true
     push(steps, part)
     return out
   else
@@ -457,6 +478,8 @@ fn read_pseudo_element(l: Looks, at: int, how: Selecting, name: text) -> int
       how.pseudo = 2
     else if name == "marker"
       how.pseudo = 4
+    else if name == "placeholder" or name == "-webkit-input-placeholder"
+      how.pseudo = 5
     else if not contains(other_pseudos, " " + name + " ") and not starts_with(name, "-webkit-")
       how.bad = true
   else if name != "slotted" and name != "part" and name != "highlight" and name != "cue"
@@ -624,6 +647,8 @@ fn fits_part(l: Looks, d: Document, part: Part, node: int) -> bool
       return fits_set(l, d, part.other, node)
     Check.unless
       return not fits_set(l, d, part.other, node)
+    Check.has
+      return fits_has(l, d, part.other, node)
     Check.attribute
       return fits_attribute(l, d, part, node)
     Check.root
@@ -713,6 +738,50 @@ fn nth_in_set(l: Looks, d: Document, part: Part, node: int, from_end: bool) -> b
   if from_end
     place = l.counted[key + parent] + 1 - place
   return fits_nth(place, part.a, part.b)
+
+# The first question about a `:has()` finds all elements that fit it at once. From each element that fits the last step of what is
+# inside, this goes back to where the selector begins. `has_marks` also remembers where it was, so that no way is gone twice.
+fn fits_has(l: Looks, d: Document, set: int, node: int) -> bool
+  let key = set * 4294967296
+  if not contains(l.has_marks, key)
+    l.has_marks[key] = 0
+    for i in l.sets[set].from..l.sets[set].to
+      let selector = l.members[i]
+      let from = int(l.selectors[selector].from)
+      let to = int(l.selectors[selector].to)
+      let at = next_node(d, 0, 0)
+      while at > 0
+        if d.nodes[at].kind == Kind.element
+          mark_has(l, d, from, to, at, key)
+        at = next_node(d, at, 0)
+  return contains(l.has_marks, key + node)
+
+fn mark_has(l: Looks, d: Document, from: int, to: int, node: int, key: int)
+  for i in from..to
+    let check = l.parts[i].check
+    if check == Check.anchor
+      l.has_marks[key + node] = 1
+      return
+    if not is_link(check)
+      if not fits_part(l, d, l.parts[i], node)
+        return
+      continue
+    let at = node
+    while true
+      if check == Check.child or check == Check.below
+        at = element_above(d, at)
+      else
+        at = element_before(d, at)
+      if at == 0
+        return
+      # Steps have places of their own, so this is one number for each step and element.
+      let place = -1 - (i * 4294967296 + at)
+      if contains(l.has_marks, place)
+        return
+      l.has_marks[place] = 1
+      mark_has(l, d, i + 1, to, at, key)
+      if check == Check.child or check == Check.next
+        return
 
 # Counts all children of the parent at once, so that a long list of them is only walked through one time.
 fn count_children(l: Looks, d: Document, node: int)

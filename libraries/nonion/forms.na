@@ -1,0 +1,435 @@
+# Form fields as they stand before anybody touches them: https://html.spec.whatwg.org/multipage/rendering.html#form-controls
+# Their sizes and colors are the ones of Chrome on Linux.
+
+# What an element is for somebody who fills in a form.
+#   text     one line to write in, and `area` many
+#   choice   a menu that is closed, and `list` one that shows several choices
+enum Field nothing text area button check radio choice list range color file progress meter
+
+# `letters` is how many of them fit in, `rows` how many lines, and `part` how much of a bar is full. `words` are places in `words` of
+# the plan: the choices of a menu, or the two texts of a field for files. `native` says that the page left its look alone.
+record Control
+  field=Field.nothing
+  letters=20
+  rows=1
+  # The least height of its line, and how much room there is behind its words instead of `letters`.
+  least=0.0
+  behind=0.0
+  part=0.0
+  color=0
+  checked=false
+  disabled=false
+  shaped=false
+  native=false
+  words:[int]
+
+fn field_of(d: Document, node: int) -> Field
+  if d.nodes[node].space != Space.html
+    return Field.nothing
+  let name = d.nodes[node].name
+  if name == n_button
+    return Field.button
+  if name == n_textarea
+    return Field.area
+  if name == n_select
+    let size = count_said(d, node, "size", 0)
+    if has_attribute(d, node, "multiple") or size > 1
+      return Field.list
+    return Field.choice
+  if name != n_input
+    if name > n_none and d.names[name] == "progress"
+      return Field.progress
+    if name > n_none and d.names[name] == "meter"
+      return Field.meter
+    return Field.nothing
+  let type = small_letters(attribute(d, node, "type"))
+  if type == "checkbox"
+    return Field.check
+  else if type == "radio"
+    return Field.radio
+  else if type == "submit" or type == "reset" or type == "button"
+    return Field.button
+  else if type == "range"
+    return Field.range
+  else if type == "color"
+    return Field.color
+  else if type == "file"
+    return Field.file
+  return Field.text
+
+fn number_said(d: Document, node: int, name: text, other: number) -> number
+  let what = trim(attribute(d, node, name))
+  if what == ""
+    return other
+  let value = number(what) else other
+  return clamp(value, -1000000000.0, 1000000000.0)
+
+# Gives a field what it shows. Buttons and lists keep what is in them.
+fn grow_field(d: Document, l: Looks, g: Plan, box: int, node: int, field: Field)
+  let style = int(g.boxes[box].style)
+  let s = l.styles[style]
+  let one = Control(field=field, disabled=is_disabled(d, node))
+  let shape = word_in(s, p_appearance)
+  one.shaped = shape != w_none
+  one.native = one.shaped and (not s.dressed or field == Field.check or field == Field.radio or field == Field.range or field == Field.progress or field == Field.meter)
+  g.boxes[box].alone = true
+  let what = ""
+  let hint = false
+  let is_input = d.nodes[node].name == n_input
+  match field
+    Field.text
+      one.letters = clamp(count_said(d, node, "size", 20), 1, 100000)
+      what = shown_value(d, node)
+      let type = small_letters(attribute(d, node, "type"))
+      if type == "date" or type == "time" or type == "datetime-local" or type == "month" or type == "week"
+        one.least = 17.328125
+        one.behind = 40.0
+        if type == "time"
+          one.least = 20.0
+          one.behind = 35.0
+        one.words = [word_id(g, what, face_of(l, g, style))]
+      if what == ""
+        what = attribute(d, node, "placeholder")
+        hint = true
+      what = replace(replace(what, "\r", ""), "\n", "")
+    Field.area
+      one.letters = clamp(count_said(d, node, "cols", 20), 1, 100000)
+      one.rows = clamp(count_said(d, node, "rows", 2), 1, 100000)
+      what = replace(inner_text(d, node), "\r", "")
+      if what == ""
+        what = attribute(d, node, "placeholder")
+        hint = true
+    Field.button
+      if is_input
+        what = attribute(d, node, "value")
+        if not has_attribute(d, node, "value")
+          let type = small_letters(attribute(d, node, "type"))
+          if type == "submit"
+            what = "Submit"
+          else if type == "reset"
+            what = "Reset"
+    Field.choice
+      let face = face_of(l, g, style)
+      let first = true
+      for option in options_of(d, node)
+        let label = option_label(d, option)
+        if d.nodes[d.nodes[option].parent].name == n_optgroup
+          # Those of a group stand further in.
+          push(one.words, word_id(g, "    " + label, face))
+        else
+          push(one.words, word_id(g, label, face))
+        let selected = has_attribute(d, option, "selected")
+        if first and not has_attribute(d, option, "disabled") or selected
+          what = label
+          first = false
+    Field.list
+      one.rows = clamp(count_said(d, node, "size", 4), 1, 100000)
+    Field.file
+      let face = face_of(l, g, style)
+      one.words = [word_id(g, "Choose File", face), word_id(g, "No file chosen", face)]
+      if has_attribute(d, node, "multiple")
+        one.words = [word_id(g, "Choose Files", face), word_id(g, "No file chosen", face)]
+      push(one.words, word_id(g, "0", face))
+    Field.check
+      one.checked = has_attribute(d, node, "checked")
+    Field.radio
+      one.checked = has_attribute(d, node, "checked")
+    Field.range
+      let least = number_said(d, node, "min", 0.0)
+      let most = max(number_said(d, node, "max", 100.0), least)
+      let value = clamp(number_said(d, node, "value", (least + most) / 2.0), least, most)
+      if most > least
+        one.part = (value - least) / (most - least)
+    Field.progress
+      # Without a value, nobody knows how far it is. Chrome moves a short bar then.
+      one.part = 0.2
+      if has_attribute(d, node, "value")
+        one.part = clamp(number_said(d, node, "value", 0.0) / max(number_said(d, node, "max", 1.0), 0.000001), 0.0, 1.0)
+    Field.meter
+      let least = number_said(d, node, "min", 0.0)
+      let most = max(number_said(d, node, "max", 1.0), least)
+      if most > least
+        one.part = clamp((number_said(d, node, "value", 0.0) - least) / (most - least), 0.0, 1.0)
+    Field.color
+      let value = small_letters(trim(attribute(d, node, "value")))
+      one.color = 4278190080
+      if length(value) == 7 and value[0] == 35
+        one.color = hex_dots(slice(value, 1, 7))
+    else
+      what = ""
+  g.boxes[box].control = length(g.controls)
+  push(g.controls, one)
+  if field == Field.button and not is_input or field == Field.list
+    grow_children(d, l, g, box, node)
+    settle_children(d, l, g, box)
+    return
+  if field == Field.progress or field == Field.meter or what == ""
+    return
+  let look = style
+  if hint
+    look = get(l.hint_of, node, style)
+  let words = add_box(g, Shape.words, node, look)
+  g.boxes[words].from = -1 - length(g.texts)
+  push(g.texts, what)
+  join_box(g, box, words)
+  make_lines(d, l, g, box)
+
+fn hex_dots(what: text) -> int
+  let out = 255
+  for i in 0..length(what)
+    let letter = what[i]
+    let value = 0
+    if is_digit(letter)
+      value = letter - 48
+    else if letter >= 97 and letter <= 102
+      value = letter - 87
+    else
+      return 4278190080
+    out = out * 16 + value
+  return out
+
+# The text in a field of one line.
+fn shown_value(d: Document, node: int) -> text
+  let type = small_letters(attribute(d, node, "type"))
+  let value = attribute(d, node, "value")
+  if type == "password"
+    let out = ""
+    for i in 0..min(count_letters(value), 1000)
+      out += from_bytes([226, 128, 162])
+    return out
+  if type == "number"
+    let digits = number(trim(value)) else no_base
+    if digits == no_base
+      return ""
+    return trim(value)
+  if type == "date"
+    let parts = split(value, "-")
+    if length(parts) == 3
+      return parts[1] + "/" + parts[2] + "/" + parts[0]
+    return "mm/dd/yyyy"
+  if type == "time" and value == ""
+    return "--:-- --"
+  if type == "datetime-local" and value == ""
+    return "mm/dd/yyyy, --:-- --"
+  if type == "month" and value == ""
+    return "--------- ----"
+  if type == "week" and value == ""
+    return "Week --, ----"
+  return value
+
+fn options_of(d: Document, node: int) -> [int]
+  let out: [int] = []
+  let at = next_node(d, node, node)
+  while at > 0
+    if d.nodes[at].kind == Kind.element and d.nodes[at].name == n_option
+      push(out, at)
+    at = next_node(d, at, node)
+  return out
+
+fn all_text(d: Document, node: int) -> text
+  let out = ""
+  let at = next_node(d, node, node)
+  while at > 0
+    if d.nodes[at].kind == Kind.words
+      out += words_of(d, at)
+    at = next_node(d, at, node)
+  return out
+
+fn option_label(d: Document, node: int) -> text
+  let out = attribute(d, node, "label")
+  if out == ""
+    out = join(split(all_text(d, node)), " ")
+  return out
+
+# How wide and high a field is by itself, with the room that belongs to its look but without its lines and its room inside.
+fn field_size(l: Looks, g: Plan, box: int) -> Size
+  let one = g.controls[g.boxes[box].control]
+  let ink = copy(ink_of(l, g, g.boxes[box].style))
+  let line = ink.line_up + ink.line_down
+  let face = copy(g.faces[ink.face])
+  if one.field == Field.text
+    # Never lower than its letters.
+    line = max(line, ink.up + ink.down + round(face.gap * ink.size))
+  let average = face.average * ink.size
+  average = max(average, round(average))
+  match one.field
+    Field.text
+      if length(one.words) > 0
+        return Size(w=word_wide(g, ink, one.words[0]) + one.behind, h=max(line, one.least))
+      return Size(w=ceiling(average * number(one.letters) + max(round(face.widest * ink.size) - average, 0.0)), h=line)
+    Field.area
+      return Size(w=ceiling(average * number(one.letters)) + 15.0, h=line * number(one.rows))
+    Field.button
+      return Size(h=line)
+    Field.choice
+      let widest = 0.0
+      for word in one.words
+        widest = max(widest, word_wide(g, ink, word))
+      if one.shaped
+        return Size(w=ceiling(widest) + 20.0, h=line + 2.0)
+      return Size(w=ceiling(widest), h=line)
+    Field.list
+      # As high as the highest choice, for each line.
+      let high = highest_choice(l, g, box)
+      if high == 0.0
+        high = ink.up + ink.down + round(face.gap * ink.size) + 1.0
+      return Size(h=number(one.rows) * high)
+    Field.check
+      if one.shaped
+        return Size(w=13.0, h=13.0)
+    Field.radio
+      if one.shaped
+        return Size(w=13.0, h=13.0)
+    Field.range
+      return Size(w=129.0, h=16.0)
+    Field.file
+      return Size(w=ceiling(word_wide(g, ink, one.words[2]) * 34.0), h=line + 6.0)
+    else
+      return Size()
+  return Size()
+
+fn highest_choice(l: Looks, g: Plan, box: int) -> number
+  let out = 0.0
+  let child = g.boxes[box].first
+  while child > 0
+    if word_in(style_in(l, g, child), p_display) != w_none
+      if g.boxes[child].control == 0 and g.boxes[child].first > 0 and not g.boxes[child].lines
+        out = max(out, highest_choice(l, g, child))
+      else
+        out = max(out, g.boxes[child].h)
+    child = g.boxes[child].next
+  return out
+
+fn ceiling(value: number) -> number
+  return -floor(-value)
+
+# Whether a field is as wide as what is in it, like any other box in a line.
+fn keeps_content(g: Plan, box: int) -> bool
+  let field = g.controls[g.boxes[box].control].field
+  return field == Field.button or field == Field.list
+
+fn is_list(g: Plan, box: int) -> bool
+  return g.controls[g.boxes[box].control].field == Field.list
+
+# Whether what is in a field stands in the middle when there is more room.
+fn is_centered(g: Plan, box: int) -> bool
+  let field = g.controls[g.boxes[box].control].field
+  return field == Field.text or field == Field.button or field == Field.choice
+
+# Drawing.
+
+const field_line = 4285953654
+const field_blue = 4278220287
+const field_grey = 4291546059
+
+# A field that the page didn't change. Says whether that is all of it.
+fn paint_field(l: Looks, g: Plan, box: int) -> bool
+  let one = g.controls[g.boxes[box].control]
+  let b = copy(g.boxes[box])
+  let s = style_in(l, g, box)
+  let x = round(b.left)
+  let y = round(b.top)
+  let w = round(b.left + b.w) - x
+  let h = round(b.top + b.h) - y
+  if not one.native or w <= 0.0 or h <= 0.0
+    return false
+  let line = field_line
+  let full = field_blue
+  if one.disabled
+    # The same at 30%.
+    line = 1299605110
+    full = field_grey
+  match one.field
+    Field.check
+      paint_dot(g, x, y, w, h, 2.0, one, line, full)
+      if one.checked
+        show(g, Drawing(kind=Draw.tick, left=x, top=y, w=w, h=h, thick=min(w, h) * 0.13, color=4294967295))
+      return true
+    Field.radio
+      let radius = min(w, h) / 2.0
+      show(g, Drawing(kind=Draw.box, left=x, top=y, w=w, h=h, radius=radius, color=4294967295))
+      if one.checked
+        line = full
+      show(g, Drawing(kind=Draw.frame, left=x, top=y, w=w, h=h, radius=radius, thick=1.0, color=line))
+      if one.checked
+        let size = round(min(w, h) * 0.62)
+        show(g, Drawing(kind=Draw.box, left=x + (w - size) / 2.0, top=y + (h - size) / 2.0, w=size, h=size, radius=size / 2.0, color=full))
+      return true
+    Field.range
+      let middle = x + 8.0 + (w - 16.0) * one.part
+      paint_bar(g, x, y, w, h, middle - x, full, 4289901234)
+      show(g, Drawing(kind=Draw.box, left=middle - 8.0, top=y + h / 2.0 - 8.0, w=16.0, h=16.0, radius=8.0, color=full))
+      return true
+    Field.progress
+      paint_bar(g, x, y, w, h, w * one.part, full, 4289901234)
+      return true
+    Field.meter
+      paint_bar(g, x, y, w, h, w * one.part, 4279270416, 4291546059)
+      return true
+    Field.file
+      return true
+    else
+      let back = color_in(s, p_background_color)
+      if one.field == Field.choice
+        back = 4294967295
+      let radius = min(2.0, h / 2.0)
+      if one.field == Field.button
+        radius = min(3.0, h / 2.0)
+      show(g, Drawing(kind=Draw.box, left=x, top=y, w=w, h=h, radius=radius, color=back))
+      show(g, Drawing(kind=Draw.frame, left=x, top=y, w=w, h=h, radius=radius, thick=1.0, color=line))
+      return true
+
+fn paint_dot(g: Plan, x: number, y: number, w: number, h: number, radius: number, one: Control, line: int, full: int)
+  if one.checked
+    show(g, Drawing(kind=Draw.box, left=x, top=y, w=w, h=h, radius=radius, color=full))
+  else
+    show(g, Drawing(kind=Draw.box, left=x, top=y, w=w, h=h, radius=radius, color=4294967295))
+    show(g, Drawing(kind=Draw.frame, left=x, top=y, w=w, h=h, radius=radius, thick=1.0, color=line))
+
+fn paint_bar(g: Plan, x: number, y: number, w: number, h: number, filled: number, full: int, line: int)
+  let top = round(y + h / 2.0 - 4.0)
+  show(g, Drawing(kind=Draw.box, left=x, top=top, w=w, h=8.0, radius=4.0, color=4293914607))
+  show(g, Drawing(kind=Draw.frame, left=x, top=top, w=w, h=8.0, radius=4.0, thick=1.0, color=line))
+  if filled > 0.0
+    show(g, Drawing(kind=Draw.cut, left=x, top=top, w=round(filled), h=8.0))
+    show(g, Drawing(kind=Draw.box, left=x, top=top, w=w, h=8.0, radius=4.0, color=full))
+    show(g, Drawing(kind=Draw.uncut))
+
+# What stands on a field besides its text.
+fn paint_over_field(l: Looks, g: Plan, box: int)
+  let one = g.controls[g.boxes[box].control]
+  let b = copy(g.boxes[box])
+  let s = style_in(l, g, box)
+  let ink = copy(ink_of(l, g, b.style))
+  if one.field == Field.choice and one.shaped
+    let right = b.left + b.w - edge_right(l, s, b.w)
+    show(g, Drawing(kind=Draw.chevron, left=round(right - 12.0), top=round(b.top + b.h / 2.0 - 2.0), w=8.0, h=4.0, thick=2.0, color=word_in(s, p_color)))
+  else if one.field == Field.text and length(one.words) > 0 and one.shaped
+    # A sheet of a calendar, or a clock.
+    let left = round(b.left + b.w - edge_right(l, s, b.w) - 17.0)
+    let top = round(b.top + b.h / 2.0 - 5.0)
+    let color = word_in(s, p_color)
+    if one.behind == 35.0
+      show(g, Drawing(kind=Draw.frame, left=left, top=top - 1.0, w=12.0, h=12.0, radius=6.0, thick=1.0, color=color))
+      show(g, Drawing(kind=Draw.box, left=left + 5.0, top=top + 1.0, w=1.0, h=5.0, color=color))
+      show(g, Drawing(kind=Draw.box, left=left + 5.0, top=top + 5.0, w=4.0, h=1.0, color=color))
+    else
+      show(g, Drawing(kind=Draw.frame, left=left, top=top, w=11.0, h=11.0, thick=1.0, color=color))
+      show(g, Drawing(kind=Draw.box, left=left, top=top, w=11.0, h=3.0, color=color))
+  else if one.field == Field.color
+    let left = round(b.left + edge_left(l, s, b.w)) + 2.0
+    let top = round(b.top + edge_top(l, s, b.w)) + 4.0
+    let w = round(b.left + b.w - edge_right(l, s, b.w)) - 2.0 - left
+    let h = round(b.top + b.h - edge_bottom(l, s, b.w)) - 4.0 - top
+    if w > 2.0 and h > 2.0
+      show(g, Drawing(kind=Draw.box, left=left, top=top, w=w, h=h, color=one.color))
+      show(g, Drawing(kind=Draw.frame, left=left, top=top, w=w, h=h, thick=1.0, color=4286019447))
+  else if one.field == Field.file
+    let left = b.left + edge_left(l, s, b.w)
+    let top = b.top + edge_top(l, s, b.w)
+    let wide = word_wide(g, ink, one.words[0])
+    let high = ink.line_up + ink.line_down + 6.0
+    show(g, Drawing(kind=Draw.box, left=round(left), top=round(top), w=round(wide + 16.0), h=high, radius=3.0, color=4293914607))
+    show(g, Drawing(kind=Draw.frame, left=round(left), top=round(top), w=round(wide + 16.0), h=high, radius=3.0, thick=1.0, color=field_line))
+    show(g, Drawing(kind=Draw.word, which=one.words[0], left=left + 8.0, top=top + 3.0 + ink.line_up, size=ink.size, color=4278190080, w=wide))
+    show(g, Drawing(kind=Draw.word, which=one.words[1], left=left + wide + 20.0, top=top + 3.0 + ink.line_up, size=ink.size, color=word_in(s, p_color), w=word_wide(g, ink, one.words[1])))

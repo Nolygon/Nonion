@@ -120,6 +120,11 @@ fn cuts_off(l: Looks, g: Plan, box: int) -> bool
 fn cut_to(l: Looks, g: Plan, box: int)
   let s = style_in(l, g, box)
   let b = g.boxes[box]
+  if b.control > 0 and g.controls[b.control].field == Field.text
+    # Words don't reach into the room around them.
+    let from = round(b.left + edge_left(l, s, b.w))
+    show(g, Drawing(kind=Draw.cut, left=from, top=round(b.top), w=max(round(b.left + b.w - edge_right(l, s, b.w)) - from, 0.0), h=round(b.top + b.h) - round(b.top)))
+    return
   let left = round(b.left + line_wide(s, 3))
   let top = round(b.top + line_wide(s, 0))
   show(g, Drawing(kind=Draw.cut, left=left, top=top, w=max(round(b.left + b.w - line_wide(s, 1)) - left, 0.0), h=max(round(b.top + b.h - line_wide(s, 2)) - top, 0.0)))
@@ -254,7 +259,38 @@ fn paint_back(l: Looks, g: Plan, box: int)
   if b.shape == Shape.row or b.shape == Shape.column
     show_plain(g, color_in(s, p_background_color), b.left, b.top, b.w, b.h)
     return
+  if b.control > 0
+    if not paint_field(l, g, box)
+      paint_box(l, g, s, b.left, b.top, b.w, b.h, true, true, false)
+    paint_over_field(l, g, box)
+    return
+  if b.legend > 0
+    paint_titled(l, g, box, s)
+    return
   paint_box(l, g, s, b.left, b.top, b.w, b.h, true, true, box == g.canvas)
+
+# A frame that has a title in its upper line. The line isn't there behind the title.
+fn paint_titled(l: Looks, g: Plan, box: int, s: Style)
+  let b = copy(g.boxes[box])
+  let title = copy(g.boxes[b.legend])
+  let top = b.top + b.drop
+  let high = b.h - b.drop
+  let lower = round(title.top + title.h)
+  let left = round(b.left)
+  let right = round(b.left + b.w)
+  let ends = round(title.left + title.w)
+  let bottom = round(b.top + b.h)
+  for part in 0..3
+    if part == 0
+      show(g, Drawing(kind=Draw.cut, left=left, top=round(b.top), w=max(round(title.left) - left, 0.0), h=lower - round(b.top)))
+    else if part == 1
+      show(g, Drawing(kind=Draw.cut, left=ends, top=round(b.top), w=max(right - ends, 0.0), h=lower - round(b.top)))
+    else
+      show(g, Drawing(kind=Draw.cut, left=left, top=lower, w=right - left, h=max(bottom - lower, 0.0)))
+    paint_box(l, g, s, b.left, top, b.w, high, true, true, false)
+    show(g, Drawing(kind=Draw.uncut))
+  let back = color_in(s, p_background_color)
+  show(g, Drawing(kind=Draw.box, left=round(title.left), top=round(top), w=ends - round(title.left), h=max(lower - round(top), 0.0), color=back))
 
 # The lines that cells share, over the backgrounds of all of them. The middle of a line is where two cells meet.
 fn paint_joined(l: Looks, g: Plan)
@@ -332,6 +368,20 @@ fn paint_side(g: Plan, s: Style, side: int, left: number, top: number, w: number
   let across = side == 0 or side == 2
   let thick = pick(across, h, w)
   let long = pick(across, w, h)
+  if (line == w_groove or line == w_ridge) and thick >= 2.0
+    # Two lines, as if it was cut into the page or stood out of it.
+    let half = floor(thick / 2.0)
+    let own = color_in(s, p_border_top_color + side)
+    # On every side, the dark one of a groove is further up or left.
+    let first = lit(own, line == w_ridge)
+    let second = lit(own, line == w_groove)
+    if across
+      show(g, Drawing(kind=Draw.box, left=left, top=top, w=w, h=half, color=first))
+      show(g, Drawing(kind=Draw.box, left=left, top=top + half, w=w, h=h - half, color=second))
+    else
+      show(g, Drawing(kind=Draw.box, left=left, top=top, w=half, h=h, color=first))
+      show(g, Drawing(kind=Draw.box, left=left + half, top=top, w=w - half, h=h, color=second))
+    return
   if line == w_double and thick >= 3.0
     let part = round(thick / 3.0)
     if across

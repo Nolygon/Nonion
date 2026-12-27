@@ -166,7 +166,12 @@ fn upper_gap(d: Document, l: Looks, g: Plan, box: int, base: number, gap: Gap)
 fn block_width(l: Looks, g: Plan, box: int, s: Style, base: number) -> number
   let edges = sum_edges_across(l, s, base)
   let out = said_size(l, s, p_width, base, edges)
-  if out < 0.0
+  if out < 0.0 and g.boxes[box].control > 0
+    # Fields are as wide as they need, also when they stand alone.
+    out = g.boxes[box].wide + edges - sum_edges_across(l, s, 0.0)
+    if keeps_content(g, box)
+      out = min(out, max(base - margin_of(l, s, 1, base) - margin_of(l, s, 3, base), g.boxes[box].narrow))
+  else if out < 0.0
     out = base - margin_of(l, s, 1, base) - margin_of(l, s, 3, base)
   return within(l, s, out, p_min_width, p_max_width, base, edges)
 
@@ -219,6 +224,9 @@ fn lay_block(d: Document, l: Looks, g: Plan, box: int, base: number, high: numbe
     return
   let edges = sum_edges_down(l, s, base)
   let w = wide
+  let control = int(g.boxes[box].control)
+  if control > 0
+    measure_box(d, l, g, box)
   if w < 0.0
     w = block_width(l, g, box, s, base)
   let x = left
@@ -243,6 +251,24 @@ fn lay_block(d: Document, l: Looks, g: Plan, box: int, base: number, high: numbe
     inner_high = within(l, s, said, p_min_height, p_max_height, high, edges) - edges
     if forced >= 0.0
       inner_high = max(forced - edges, 0.0)
+  let full_w = inner_w
+  if control > 0 and g.controls[control].field == Field.choice and g.controls[control].shaped
+    inner_left += 4.0
+    inner_top += 1.0
+    inner_w = max(inner_w - 20.0, 0.0)
+  if g.boxes[box].legend > 0
+    # The title stands where the upper line is, and the rest under it.
+    let title = int(g.boxes[box].legend)
+    let own = style_in(l, g, title)
+    lay_alone(d, l, g, title, inner_w, inner_w, inner_left, top)
+    let place = block_left(l, g, title, own, inner_left, inner_w, g.boxes[title].w)
+    move_box(g, title, place - g.boxes[title].left, 0.0)
+    let line = line_wide(s, 0)
+    let high_of = g.boxes[title].h
+    g.boxes[box].drop = max((high_of - line) / 2.0, 0.0)
+    if line > high_of
+      move_box(g, title, 0.0, (line - high_of) / 2.0)
+    inner_top += max(high_of + margin_of(l, own, 2, inner_w) - line, 0.0)
   # Margins of the first children are part of the ones above this box, unless something keeps them apart.
   let flow = Flow(y=inner_top, begins=not g.boxes[box].alone and edge_top(l, s, base) == 0.0)
   let bottom = 0.0
@@ -260,13 +286,42 @@ fn lay_block(d: Document, l: Looks, g: Plan, box: int, base: number, high: numbe
   else
     lay_content(d, l, g, box, inner_left, inner_w, inner_high, f, flow)
     bottom = flow.y
+  if control > 0
+    let natural = field_size(l, g, box)
+    if g.controls[control].field == Field.button and g.boxes[box].node > 0 and d.nodes[g.boxes[box].node].name == n_button
+      natural.h = 0.0
+    else if is_centered(g, box) and g.boxes[box].base == no_base
+      let ink = copy(ink_of(l, g, g.boxes[box].style))
+      g.boxes[box].base = inner_top + ink.line_up
+    else if g.controls[control].field == Field.file
+      let ink = copy(ink_of(l, g, g.boxes[box].style))
+      g.boxes[box].base = inner_top + 3.0 + ink.line_up
+    else if g.controls[control].field == Field.color
+      g.boxes[box].base = inner_top + inner_high - 4.0
+    if g.boxes[box].first_base == no_base
+      g.boxes[box].first_base = g.boxes[box].base
+    flow.y = max(flow_top(flow), inner_top)
+    if not keeps_content(g, box) or g.controls[control].field == Field.list
+      flow.y = inner_top
+    flow.up = 0.0
+    flow.down = 0.0
+    let begins = inner_top
+    if full_w > inner_w and g.controls[control].field == Field.choice
+      begins -= 1.0
+    if g.boxes[box].flexible
+      bottom = max(bottom, begins + natural.h)
+    else
+      bottom = begins + natural.h
+      if keeps_content(g, box)
+        bottom = max(bottom, flow.y)
   let gap = Gap(up=flow.up, down=flow.down)
   let ends = edge_bottom(l, s, base) == 0.0 and said < 0.0 and not g.boxes[box].alone
   if not ends
-    if not g.boxes[box].alone and not g.boxes[box].flexible
+    if not g.boxes[box].alone and not g.boxes[box].flexible and control == 0
       bottom = flow_top(flow)
     gap = Gap()
   let size = bottom - top + edge_bottom(l, s, base)
+  let size_by_content = size
   if said >= 0.0
     size = said
     if shape == Shape.cell
@@ -280,6 +335,30 @@ fn lay_block(d: Document, l: Looks, g: Plan, box: int, base: number, high: numbe
   if ends and abs(full - size) > 0.01
     gap = Gap()
   g.boxes[box].h = full
+  if control > 0 and (g.controls[control].shaped or g.controls[control].field == Field.range)
+    let field = g.controls[control].field
+    if field == Field.check or field == Field.radio or field == Field.range
+      # It stands on the line itself, and its margin reaches under it.
+      g.boxes[box].base = top + full
+      g.boxes[box].first_base = top + full
+  if control > 0 and is_centered(g, box) and not g.boxes[box].flexible and (full != size_by_content or g.controls[control].least > 0.0)
+    # What is in it stands in the middle.
+    let shift = (full - size_by_content) / 2.0
+    if g.controls[control].field == Field.text
+      let ink = copy(ink_of(l, g, g.boxes[box].style))
+      let room = full - edges
+      if room >= ink.line_up + ink.line_down
+        # Then only the letters count, not the height of the line.
+        let gap_of_face = round(g.faces[ink.face].gap * ink.size)
+        shift = inner_top + (room - ink.up - ink.down - gap_of_face) / 2.0 + ink.up + floor(gap_of_face / 2.0) - g.boxes[box].base
+    if d.nodes[g.boxes[box].node].name == n_button
+      shift = max(shift, 0.0)
+    move_box(g, box, 0.0, shift)
+    g.boxes[box].top -= shift
+  if control > 0 and g.controls[control].field == Field.button and g.boxes[box].first == 0 and g.boxes[box].node > 0 and d.nodes[g.boxes[box].node].name == n_button
+    # Words beside an empty one stand on its lower edge.
+    g.boxes[box].base = top + full - edge_bottom(l, s, base)
+    g.boxes[box].first_base = g.boxes[box].base
   g.boxes[box].up = gap.up
   g.boxes[box].down = gap.down
   place_mark(l, g, box, inner_left, inner_top, edge_bottom(l, s, base))
@@ -305,6 +384,8 @@ fn lay_children(d: Document, l: Looks, g: Plan, box: int, left: number, wide: nu
   while child > 0
     let here = child
     child = g.boxes[child].next
+    if here == g.boxes[box].legend
+      continue
     if g.boxes[here].apart
       g.boxes[here].left = left
       g.boxes[here].top = flow_top(flow)
@@ -367,6 +448,8 @@ fn lay_beside(d: Document, l: Looks, g: Plan, box: int, left: number, wide: numb
   else if need < 0.0
     # It gets as narrow as it has to.
     need = edges
+    if g.boxes[box].control > 0
+      need = wide_of(d, l, g, box)
   need = within(l, s, need, p_min_width, p_max_width, wide, edges) + margins
   while true
     let from = free_left(f, top, 1.0, left)
@@ -377,7 +460,7 @@ fn lay_beside(d: Document, l: Looks, g: Plan, box: int, left: number, wide: numb
       let before = margin_of(l, s, 3, wide)
       let x = max(left, from - before)
       let room = max(min(left + wide, to + margin_of(l, s, 1, wide)) - x, 0.0)
-      if g.boxes[box].shape == Shape.block and is_auto(s, p_width)
+      if g.boxes[box].shape == Shape.block and is_auto(s, p_width) and g.boxes[box].control == 0
         let w = within(l, s, room - margins, p_min_width, p_max_width, wide, edges)
         lay_block(d, l, g, box, wide, high, x + before, top, f, w)
       else
@@ -447,7 +530,10 @@ fn measure_box(d: Document, l: Looks, g: Plan, box: int)
       g.boxes[box].narrow += t.gap_x * 2.0
       g.boxes[box].wide += t.gap_x * 2.0
     return
-  if g.boxes[box].flexible
+  if g.boxes[box].control > 0 and not keeps_content(g, box)
+    narrow = field_size(l, g, box).w
+    wide = narrow
+  else if g.boxes[box].flexible
     let both = measure_flex(d, l, g, box)
     narrow = both.up
     wide = both.down
@@ -482,6 +568,9 @@ fn outer_widths(d: Document, l: Looks, g: Plan, box: int) -> Gap
   let edges = sum_edges_across(l, s, 0.0)
   let narrow = g.boxes[box].narrow
   let wide = g.boxes[box].wide
+  if g.boxes[box].control > 0 and (in_percent(s, p_width) or in_percent(s, p_max_width))
+    # As small as it has to.
+    narrow = edges
   if g.boxes[box].shape != Shape.picture
     let said = said_size(l, s, p_width, -1.0, edges)
     if said >= 0.0 and g.boxes[box].shape != Shape.cell

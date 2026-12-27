@@ -26,6 +26,10 @@ record Style
   even=false
   # Whether the size of the letters comes from one that the page has in px, which stays as it is then.
   fixed=false
+  # Whether the page itself says something about its background or its lines.
+  dressed=false
+  # Whether it was a block before its place out of the flow made it one.
+  was_block=false
   # Its elements are out of the usual flow, or have a box around lines although they said they had none.
   next:int32=-1
 
@@ -212,6 +216,8 @@ fn try_list(l: Looks, d: Document, first: int, node: int, above: int, out: [int]
           add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, before)
         else if pseudo == 2
           add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, behind)
+        else if pseudo == 5
+          add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, l.hint_ranks)
         else
           add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, l.mark_ranks)
     at = l.spots[at].next
@@ -231,6 +237,7 @@ fn style_all(l: Looks, d: Document)
   l.before = {}
   l.behind = {}
   l.mark_of = {}
+  l.hint_of = {}
   l.styles = []
   l.shared = {}
   # Style 0 is what the whole page begins with.
@@ -244,6 +251,10 @@ fn style_all(l: Looks, d: Document)
   let ranks: [int] = []
   let before: [int] = []
   let behind: [int] = []
+  if l.asks_has
+    # It also looks at elements that come later.
+    for node in elements(d)
+      read_classes(l, d, node)
   let node = next_node(d, 0, 0)
   while node > 0
     if d.nodes[node].kind == Kind.element
@@ -251,6 +262,7 @@ fn style_all(l: Looks, d: Document)
       clear(before)
       clear(behind)
       clear(l.mark_ranks)
+      clear(l.hint_ranks)
       read_classes(l, d, node)
       let id = l.id_of[node]
       let name = d.nodes[node].name
@@ -290,6 +302,9 @@ fn style_all(l: Looks, d: Document)
         l.before[node] = shared_style(l, d, style, before)
       if length(behind) > 0
         l.behind[node] = shared_style(l, d, style, behind)
+      if length(l.hint_ranks) > 0
+        let hints = copy(l.hint_ranks)
+        l.hint_of[node] = shared_style(l, d, style, hints)
       if length(l.mark_ranks) > 0
         let marks = copy(l.mark_ranks)
         l.mark_of[node] = shared_style(l, d, style, marks)
@@ -365,6 +380,12 @@ fn make_style(l: Looks, d: Document, above: int, ranks: [int]) -> Style
       else
         for part in parts_of(property)
           chosen[part] = i
+  if length(plain) > 0
+    for i in p_border_top_width..p_border_bottom_left_radius + 1
+      if chosen[i] != plain[i]
+        s.dressed = true
+    if chosen[p_background_color] != plain[p_background_color]
+      s.dressed = true
   if length(own) > 0
     add_customs(l, d, s, own)
   let found: {int: int} = {}
@@ -396,6 +417,16 @@ fn make_style(l: Looks, d: Document, above: int, ranks: [int]) -> Style
     else if i >= p_border_top_width and i <= p_border_left_width
       s.values[i] = Value(size=3.0)
   settle(l, s, parent)
+  # Menus and simple buttons that look like the system's have lines as high as their letters.
+  let looks = s.values[p_appearance].word
+  if looks == w_checkbox or looks == w_radio
+    for side in 0..4
+      s.values[p_padding_top + side] = Value()
+      s.values[p_border_top_width + side] = Value()
+      s.values[p_border_top_style + side] = Value(word=w_none)
+      s.values[p_border_top_color + side] = copy(s.values[p_color])
+  if looks == w_menulist or looks == w_button and not s.dressed
+    s.values[p_line_height] = Value(word=w_normal)
   return s
 
 # Letters that are all equally wide are smaller, unless the page says their size in px.
@@ -612,6 +643,8 @@ fn settle(l: Looks, s: Style, parent: Style)
   let position = s.values[p_position].word
   if position == w_absolute or position == w_fixed
     s.values[p_float] = Value(word=w_none)
+  let shown = s.values[p_display].word
+  s.was_block = shown == block_like(shown) and shown != w_table
   if s.values[p_float].word != w_none or position == w_absolute or position == w_fixed or s.above == 0
     s.values[p_display].word = block_like(s.values[p_display].word)
   let above = parent.values[p_display].word
