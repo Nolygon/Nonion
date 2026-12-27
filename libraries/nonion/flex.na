@@ -36,6 +36,12 @@ record Item
   known_room=0.0
   known_high=0.0
   known_stands=0.0
+  # In a grid: its columns and rows, and how far it goes down to share a line with others.
+  column:int32
+  columns:int32
+  row:int32
+  rows:int32
+  shim=0.0
   laid=false
   laid_wide=0.0
   laid_base=0.0
@@ -231,7 +237,7 @@ fn column_wide(d: Document, l: Looks, g: Plan, i: int, wide: number, stretches: 
   let out = asked_wide(d, l, g, box, s, p_width, wide, edges)
   if g.boxes[box].shape == Shape.table
     if out < 0.0 and stretches
-      return max(room, content_wide(d, l, g, box, s, wide, false))
+      return max(within(l, s, room, p_min_width, p_max_width, wide, edges), content_wide(d, l, g, box, s, wide, false))
     return table_width(d, l, g, box, wide, room)
   if out < 0.0
     out = room
@@ -397,6 +403,8 @@ fn limit_item(g: Plan, i: int, size: number) -> number
 # `outer` are what percentages of its own sizes mean, and `loose` says that they mean nothing in its items.
 fn lay_flex(d: Document, l: Looks, g: Plan, box: int, base: number, outer: number, left: number, top: number, wide: number, high: number, loose: bool) -> number
   let s = style_in(l, g, box)
+  if is_grid(s)
+    return lay_grid(d, l, g, box, base, outer, left, top, wide, high)
   let across = runs_across(s)
   let way = word_in(s, p_flex_direction)
   let turned = way == w_row_reverse or way == w_column_reverse
@@ -572,7 +580,7 @@ fn ready_item(d: Document, l: Looks, g: Plan, i: int, around: Style, across: boo
       basis = content_wide(d, l, g, box, s, wide, true)
     if least < 0.0
       least = edges
-      if shows
+      if shows and not (g.boxes[box].control > 0 and in_percent(s, p_width) and not keeps_content(g, box))
         least = content_wide(d, l, g, box, s, wide, false)
         if shape == Shape.picture
           least = own_wide(d, l, g, box, s, wide, part)
@@ -741,6 +749,8 @@ fn ask_basis(d: Document, l: Looks, g: Plan, box: int, one: Gap, many: bool)
 # The widths of a flexible box: in a row those of all items, and in a column the one of the widest.
 fn measure_flex(d: Document, l: Looks, g: Plan, box: int) -> Gap
   let s = style_in(l, g, box)
+  if is_grid(s)
+    return measure_grid(d, l, g, box)
   let across = runs_across(s)
   let many = word_in(s, p_flex_wrap) != w_nowrap
   let gap = gap_of(l, s, p_column_gap, 0.0)

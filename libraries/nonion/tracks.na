@@ -1,0 +1,515 @@
+# Reads what CSS says about the columns and rows of a grid: https://www.w3.org/TR/css-grid-1/#grid-definition
+
+# The columns or the rows that a grid names. A line stands before each of them and one behind the last, and lines count from 0 here.
+#   sizes        two values for each: how small and how large it can be. `w_flex` is a part of the room that is left, such as `1fr`
+#   lines        lines that have a name, and `names` which one
+#   many_from    where the part begins that is repeated as often as it fits, and `many` how long it is. It's there once.
+#                `inner_lines` and `inner_names` are the names in it
+#   fits         whether repeated ones without anything in them go away, as `auto-fit` says
+record Tracks
+  sizes:[Value]
+  lines:[int]
+  names:[int]
+  many_from=0
+  many=0
+  fits=false
+  inner_lines:[int]
+  inner_names:[int]
+  wrong=false
+
+# The parts of a grid that have names, such as `"head head" "side main"`. `cells` goes row by row, and 0 has no name.
+record Areas columns=0 rows=0 cells:[int]
+
+# One side of a box in a grid: a line, or with `spans` how many columns or rows it takes. No name and no count is `auto`.
+record Side name=0 count=0 spans=false
+
+# More of them than this make no sense on a page, and a page could fill the memory with them.
+const most_tracks = 5000
+
+# A number for the name of a line or an area.
+fn line_name(l: Looks, name: text) -> int
+  let known = get(l.line_names, name, 0)
+  if known == 0
+    known = length(l.line_texts)
+    push(l.line_texts, copy(name))
+    l.line_names[name] = known
+  return known
+
+fn is_tracks(property: int) -> bool
+  return property == p_grid_template_columns or property == p_grid_template_rows or property == p_grid_auto_columns or property == p_grid_auto_rows
+
+# Reads sizes like `[a] 100px repeat(2, 1fr) [b]`. With texts between them, which name the areas of a row, each text begins a row, and
+# a row without a size is `auto`. `real` says that the lengths are for an element and will be kept. `plain` leaves out `repeat()`.
+fn read_tracks(l: Looks, from: int, to: int, m: Measures, real: bool, plain: bool) -> Tracks
+  let out = Tracks(many_from=-1)
+  let at = after_space(l, from, to)
+  let open_row = false
+  let row_names = 0
+  let drawn = has_words(l, at, to)
+  plain = plain or drawn
+  let named = false
+  while at < to
+    let sign = l.cuts[at].sign
+    let end = after(l, at)
+    if sign == Sign.open_square
+      if named and not drawn
+        out.wrong = true
+        return out
+      named = true
+      let word = after_space(l, at + 1, l.cuts[at].close)
+      while word < l.cuts[at].close
+        if l.cuts[word].sign != Sign.ident or not can_name(l, word)
+          out.wrong = true
+          return out
+        push(out.lines, length(out.sizes) // 2)
+        push(out.names, line_name(l, cut_text(l, word)))
+        word = after_space(l, word + 1, l.cuts[at].close)
+      at = after_space(l, end, to)
+      continue
+    if sign == Sign.words
+      if open_row
+        push_auto(out)
+        # The names between were read before this row was there.
+        lift_names(out, row_names)
+      open_row = true
+      row_names = length(out.lines)
+      named = false
+      at = after_space(l, end, to)
+      continue
+    named = false
+    if drawn and not open_row
+      out.wrong = true
+      return out
+    if sign == Sign.function and small_letters(cut_text(l, at)) == "repeat"
+      if plain or not read_repeat(l, at, m, real, out)
+        out.wrong = true
+        return out
+    else if not read_track(l, at, m, real, out)
+      out.wrong = true
+      return out
+    open_row = false
+    at = after_space(l, end, to)
+  if open_row
+    push_auto(out)
+    lift_names(out, row_names)
+  if length(out.sizes) == 0
+    out.wrong = true
+  if out.many > 0
+    # The others need a size too, or nobody knows how often it fits.
+    for i in 0..length(out.sizes) // 2
+      let low = out.sizes[i * 2].word
+      let high = out.sizes[i * 2 + 1].word
+      if low > 0 and high > 0
+        out.wrong = true
+  return out
+
+fn push_auto(out: Tracks)
+  push(out.sizes, Value(word=w_auto))
+  push(out.sizes, Value(word=w_auto))
+
+# Names after a text and before the next one stand behind the row of the first, whose size nobody said. They begin at `from`.
+fn lift_names(out: Tracks, from: int)
+  let last = length(out.sizes) // 2
+  for i in from..length(out.lines)
+    out.lines[i] = last
+
+fn can_name(l: Looks, at: int) -> bool
+  let name = small_letters(cut_text(l, at))
+  return name != "span" and name != "auto" and wide_word(l, at) == Worth.nothing
+
+fn read_repeat(l: Looks, at: int, m: Measures, real: bool, out: Tracks) -> bool
+  let end = l.cuts[at].close
+  let first = after_space(l, at + 1, end)
+  let comma = after_space(l, first + 1, end)
+  if first >= end or comma >= end or l.cuts[comma].sign != Sign.comma
+    return false
+  let part = read_tracks(l, comma + 1, end, m, real, true)
+  if part.wrong
+    return false
+  let size = length(part.sizes) // 2
+  let here = length(out.sizes) // 2
+  if l.cuts[first].sign == Sign.ident
+    let word = small_letters(cut_text(l, first))
+    if out.many > 0 or word != "auto-fill" and word != "auto-fit"
+      return false
+    out.fits = word == "auto-fit"
+    out.many_from = here
+    out.many = size
+    out.inner_lines = copy(part.lines)
+    out.inner_names = copy(part.names)
+    for value in part.sizes
+      push(out.sizes, copy(value))
+    return true
+  let count = int(clamp(number(l.cuts[first].value), 0.0, number(most_tracks)))
+  if l.cuts[first].sign != Sign.digits or bit_and(l.cuts[first].mark, whole_number) == 0 or count < 1
+    return false
+  for turn in 0..count
+    if length(out.sizes) // 2 + size > most_tracks and turn > 0
+      break
+    let begin = length(out.sizes) // 2
+    for i, line in part.lines
+      push(out.lines, begin + line)
+      push(out.names, part.names[i])
+    for value in part.sizes
+      push(out.sizes, copy(value))
+  return true
+
+fn read_track(l: Looks, at: int, m: Measures, real: bool, out: Tracks) -> bool
+  if l.cuts[at].sign == Sign.function
+    let name = small_letters(cut_text(l, at))
+    let end = l.cuts[at].close
+    let first = after_space(l, at + 1, end)
+    if name == "minmax"
+      if first >= end
+        return false
+      let comma = after_space(l, after(l, first), end)
+      if comma >= end or l.cuts[comma].sign != Sign.comma
+        return false
+      let second = after_space(l, comma + 1, end)
+      if second >= end or after_space(l, after(l, second), end) < end
+        return false
+      let low = track_size(l, first, m, real)
+      let high = track_size(l, second, m, real)
+      if low.word == w_none or low.word == w_flex or high.word == w_none
+        return false
+      push(out.sizes, low)
+      push(out.sizes, high)
+      return true
+    if name == "fit-content"
+      if first >= end or after_space(l, after(l, first), end) < end
+        return false
+      let high = track_size(l, first, m, real)
+      if high.word > 0
+        return false
+      if high.word < 0
+        # A sum that depends on the room. Nobody writes these here.
+        high = Value(part=100.0)
+      high.word = w_fit_content
+      push(out.sizes, Value(word=w_auto))
+      push(out.sizes, high)
+      return true
+  let both = track_size(l, at, m, real)
+  if both.word == w_none
+    return false
+  if both.word == w_flex
+    push(out.sizes, Value(word=w_auto))
+  else
+    push(out.sizes, copy(both))
+  push(out.sizes, both)
+  return true
+
+# One size, or `w_none` when it makes no sense.
+fn track_size(l: Looks, at: int, m: Measures, real: bool) -> Value
+  let value = number(l.cuts[at].value)
+  let wrong = Value(word=w_none)
+  match l.cuts[at].sign
+    Sign.ident
+      let word = word_at(l, at)
+      if word == w_auto or word == w_min_content or word == w_max_content
+        return Value(word=word)
+    Sign.digits
+      if value == 0.0
+        return Value()
+    Sign.percent
+      if value >= 0.0
+        return Value(part=value)
+    Sign.measure
+      if value < 0.0
+        return wrong
+      if small_letters(cut_text(l, at)) == "fr"
+        return Value(word=w_flex, size=value)
+      let unit = unit_id(l, at)
+      if unit == 0
+        return Value(size=value)
+      if unit > 0
+        return Value(size=value * unit_size(m, unit))
+    Sign.function
+      let end = after(l, at)
+      let sum = add_up(l, at, end, m)
+      if sum.kind == Worth.nothing or sum.kind == Worth.digits
+        return wrong
+      if sum.bent
+        if not real
+          return Value(word=first_bend - 1)
+        push(l.bends, Bend(from=at, to=end, em=m.em, rem=m.rem, line=m.line, root_line=m.root_line, positive=true))
+        return Value(word=first_bend - length(l.bends))
+      if sum.part == 0.0
+        return Value(size=max(sum.size, 0.0))
+      return Value(size=sum.size, part=sum.part)
+    else
+      return wrong
+  return wrong
+
+# The names of areas, one text for each row. Other tokens between them are the sizes of rows, which `read_tracks` reads.
+fn read_areas(l: Looks, from: int, to: int, mixed: bool) -> bool
+  let out = Areas()
+  let at = from
+  while at < to
+    if l.cuts[at].sign == Sign.words
+      let count = 0
+      let row = cut_text(l, at)
+      let i = 0
+      while i < length(row)
+        let from_letter = i
+        if row[i] <= 32
+          i += 1
+          continue
+        if row[i] == dot
+          while i < length(row) and row[i] == dot
+            i += 1
+          push(out.cells, 0)
+        else
+          while i < length(row) and in_name(row[i])
+            i += 1
+          if i == from_letter
+            return false
+          push(out.cells, line_name(l, slice(row, from_letter, i)))
+        count += 1
+      if count == 0 or out.rows > 0 and count != out.columns or out.rows >= most_tracks
+        return false
+      out.columns = count
+      out.rows += 1
+    else if not mixed
+      return false
+    at = after_space(l, after(l, at), to)
+  if out.rows == 0 or not are_boxes(out)
+    return false
+  push(l.areas, out)
+  return say(l, p_grid_template_areas, Worth.plain, own_text + length(l.areas) - 1, 0.0)
+
+# Whether all cells with the same name make a box together.
+fn are_boxes(areas: Areas) -> bool
+  let found: {int: int} = {}
+  for at, name in areas.cells
+    if name == 0 or contains(found, name)
+      continue
+    let box = area_of(areas, at)
+    found[name] = 1
+    let cells = (box.right - box.left) * (box.bottom - box.top)
+    for row in box.top..box.bottom
+      for column in box.left..box.right
+        if areas.cells[row * areas.columns + column] != name
+          return false
+    for i in at..length(areas.cells)
+      if areas.cells[i] == name
+        cells -= 1
+    if cells != 0
+      return false
+  return true
+
+record Block left=0 top=0 right=0 bottom=0
+
+# The box of cells with the same name as the one at `at`, which is the first of them.
+fn area_of(areas: Areas, at: int) -> Block
+  let name = areas.cells[at]
+  let out = Block(left=at % areas.columns, top=at // areas.columns)
+  out.right = out.left + 1
+  while out.right < areas.columns and areas.cells[out.top * areas.columns + out.right] == name
+    out.right += 1
+  out.bottom = out.top + 1
+  while out.bottom < areas.rows and areas.cells[out.bottom * areas.columns + out.left] == name
+    out.bottom += 1
+  return out
+
+fn read_edge(l: Looks, property: int, from: int, to: int) -> bool
+  let one = Side()
+  let at = from
+  if to == from + 1 and word_at(l, at) == w_auto
+    return say(l, property, Worth.plain, w_auto, 0.0)
+  while at < to
+    if l.cuts[at].sign == Sign.ident
+      if small_letters(cut_text(l, at)) == "span"
+        if one.spans or at > from and after_space(l, at + 1, to) < to
+          return false
+        one.spans = true
+      else
+        if one.name > 0 or not can_name(l, at)
+          return false
+        one.name = line_name(l, cut_text(l, at))
+    else if l.cuts[at].sign == Sign.digits
+      let count = clamp(number(l.cuts[at].value), -100000.0, 100000.0)
+      if bit_and(l.cuts[at].mark, whole_number) == 0 or count == 0.0 or one.count != 0
+        return false
+      one.count = int(count)
+    else if l.cuts[at].sign == Sign.function and one.count == 0
+      let sum = add_up(l, at, after(l, at), Measures())
+      if sum.kind != Worth.digits
+        return false
+      one.count = int(clamp(floor(sum.size + 0.5), -100000.0, 100000.0))
+      if one.count == 0
+        one.count = 1
+    else
+      return false
+    at = after_space(l, after(l, at), to)
+  if one.name == 0 and one.count == 0 or one.spans and one.count < 0
+    return false
+  push(l.edges, one)
+  return say(l, property, Worth.plain, own_text + length(l.edges) - 1, 0.0)
+
+# `grid-row: 1 / 3` and `grid-area: a`: the lines between the slashes. A name alone counts for the other side too.
+fn read_edges(l: Looks, property: int, from: int, to: int) -> bool
+  let sides = parts_of(property)
+  let begins: [int] = []
+  let ends: [int] = []
+  let at = from
+  while true
+    let end = at
+    while end < to and not is_mark(l, end, to, slash)
+      end += 1
+    let last = before_space(l, at, end)
+    if last <= at
+      return false
+    push(begins, at)
+    push(ends, last)
+    if end >= to
+      break
+    at = after_space(l, end + 1, to)
+  if length(begins) > length(sides)
+    return false
+  for i, side in sides
+    let which = i
+    if i >= length(begins)
+      # The start of the rows says it for all others, and the start of the columns for their end.
+      which = 0
+      if i == 3 and length(begins) > 1
+        which = 1
+      let alone = ends[which] == begins[which] + 1 and l.cuts[begins[which]].sign == Sign.ident
+      if not alone
+        say(l, side, Worth.plain, w_auto, 0.0)
+        continue
+    if not read_edge(l, side, begins[which], ends[which])
+      return false
+  return true
+
+fn read_flow(l: Looks, from: int, to: int) -> bool
+  let across = false
+  let down = false
+  let dense = false
+  let at = from
+  while at < to
+    let word = word_at(l, at)
+    if word == w_row and not across and not down
+      across = true
+    else if word == w_column and not across and not down
+      down = true
+    else if word == w_dense and not dense
+      dense = true
+    else
+      return false
+    at = after_space(l, after(l, at), to)
+  let out = pick_word(down, w_column, w_row)
+  if dense
+    out = pick_word(down, w_column_dense, w_row_dense)
+  return say(l, p_grid_auto_flow, Worth.plain, out, 0.0)
+
+fn read_track_list(l: Looks, property: int, from: int, to: int, plain: bool) -> bool
+  if to == from + 1
+    let word = word_at(l, from)
+    if word == w_none and (property == p_grid_template_columns or property == p_grid_template_rows)
+      return say(l, property, Worth.plain, w_none, 0.0)
+  let tried = read_tracks(l, from, to, Measures(), false, plain)
+  if tried.wrong or has_words(l, from, to) and not plain
+    return false
+  if (property == p_grid_auto_columns or property == p_grid_auto_rows) and (length(tried.lines) > 0 or tried.many > 0)
+    return false
+  push(l.declared, Declared(property=property, worth=Worth.tracks, from=from, to=to))
+  return true
+
+fn has_words(l: Looks, from: int, to: int) -> bool
+  let at = from
+  while at < to
+    if l.cuts[at].sign == Sign.words
+      return true
+    at = after(l, at)
+  return false
+
+fn slash_at(l: Looks, from: int, to: int) -> int
+  let at = from
+  while at < to
+    if is_mark(l, at, to, slash)
+      return at
+    at = after(l, at)
+  return -1
+
+# `grid-template`: rows and columns with a slash between them, or a picture of the areas with sizes in it.
+fn read_grid_template(l: Looks, from: int, to: int) -> bool
+  if to == from + 1 and word_at(l, from) == w_none
+    return say(l, p_grid_template_columns, Worth.plain, w_none, 0.0) and say(l, p_grid_template_rows, Worth.plain, w_none, 0.0) and say(l, p_grid_template_areas, Worth.plain, w_none, 0.0)
+  let cut = slash_at(l, from, to)
+  let end = to
+  if cut >= 0
+    end = before_space(l, from, cut)
+  let drawn = has_words(l, from, end)
+  if cut < 0 and not drawn or end <= from
+    return false
+  if drawn
+    if not read_areas(l, from, end, true)
+      return false
+  else
+    say(l, p_grid_template_areas, Worth.plain, w_none, 0.0)
+  if cut < 0
+    say(l, p_grid_template_columns, Worth.plain, w_none, 0.0)
+  else
+    let second = after_space(l, cut + 1, to)
+    if second >= to or has_words(l, second, to) or not read_track_list(l, p_grid_template_columns, second, to, drawn)
+      return false
+  return read_track_list(l, p_grid_template_rows, from, end, drawn)
+
+# `grid`: the same, or `auto-flow` on one side of the slash.
+fn read_whole_grid(l: Looks, from: int, to: int) -> bool
+  let cut = slash_at(l, from, to)
+  let flow = -1
+  let at = from
+  while at < to
+    if is_word(l, at, to, "auto-flow")
+      flow = at
+    at = after(l, at)
+  if flow < 0
+    if not read_grid_template(l, from, to)
+      return false
+    say(l, p_grid_auto_flow, Worth.plain, w_row, 0.0)
+    say(l, p_grid_auto_columns, Worth.plain, w_auto, 0.0)
+    return say(l, p_grid_auto_rows, Worth.plain, w_auto, 0.0)
+  if cut < 0
+    return false
+  let down = flow > cut
+  let begin = pick_word(down, after_space(l, cut + 1, to), from)
+  let end = pick_word(down, to, before_space(l, from, cut))
+  # `dense` stands on one of the sides of `auto-flow`.
+  let dense = false
+  at = begin
+  let rest = end
+  while at < end
+    if is_word(l, at, end, "dense") and not dense
+      dense = true
+    else if at != flow
+      rest = at
+      break
+    at = after_space(l, after(l, at), end)
+  let sized = p_grid_auto_rows
+  let other = p_grid_auto_columns
+  let named = p_grid_template_columns
+  let unnamed = p_grid_template_rows
+  let first = after_space(l, cut + 1, to)
+  let last = to
+  let word = pick_word(dense, w_row_dense, w_row)
+  if down
+    sized = p_grid_auto_columns
+    other = p_grid_auto_rows
+    named = p_grid_template_rows
+    unnamed = p_grid_template_columns
+    first = from
+    last = before_space(l, from, cut)
+    word = pick_word(dense, w_column_dense, w_column)
+  if has_words(l, from, to)
+    return false
+  if rest < end
+    if not read_track_list(l, sized, rest, end, true)
+      return false
+  else
+    say(l, sized, Worth.plain, w_auto, 0.0)
+  say(l, other, Worth.plain, w_auto, 0.0)
+  say(l, unnamed, Worth.plain, w_none, 0.0)
+  say(l, p_grid_template_areas, Worth.plain, w_none, 0.0)
+  say(l, p_grid_auto_flow, Worth.plain, word, 0.0)
+  return first < last and read_track_list(l, named, first, last, false)

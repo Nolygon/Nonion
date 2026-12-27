@@ -2,7 +2,7 @@
 # each of them. properties.txt says for every property whether it's inherited, what it is at first and what it can be.
 
 # What kind of value a declaration has. `pending` waits for the custom properties of the element, and `current` is its color.
-enum Worth nothing plain current length percent digits sum pending custom inherit initial unset revert
+enum Worth nothing plain current length percent digits sum tracks pending custom inherit initial unset revert
 
 # `word` is the value itself for `plain`, the unit for `length`, and the name for `custom`. `from` and `to` are tokens.
 record Declared
@@ -144,9 +144,19 @@ fn parts_of(property: int) -> [int]
   else if property == s_place_content
     return [p_align_content, p_justify_content]
   else if property == s_place_items
-    return [p_align_items]
+    return [p_align_items, p_justify_items]
   else if property == s_place_self
-    return [p_align_self]
+    return [p_align_self, p_justify_self]
+  else if property == s_grid_row
+    return [p_grid_row_start, p_grid_row_end]
+  else if property == s_grid_column
+    return [p_grid_column_start, p_grid_column_end]
+  else if property == s_grid_area
+    return [p_grid_row_start, p_grid_column_start, p_grid_row_end, p_grid_column_end]
+  else if property == s_grid_template
+    return [p_grid_template_rows, p_grid_template_columns, p_grid_template_areas]
+  else if property == s_grid
+    return [p_grid_template_rows, p_grid_template_columns, p_grid_template_areas, p_grid_auto_rows, p_grid_auto_columns, p_grid_auto_flow]
   else if property == s_border_top
     return [p_border_top_width, p_border_top_style, p_border_top_color]
   else if property == s_border_right
@@ -245,13 +255,23 @@ fn read_one(l: Looks, property: int, from: int, to: int) -> bool
       lines = bit_or(lines, line)
       at = after_space(l, at + 1, to)
     return say(l, property, Worth.plain, lines, 0.0)
-  else if property == p_justify_content or property == p_align_content or property == p_align_items or property == p_align_self
+  else if property == p_justify_content or property == p_align_content or property == p_align_items or property == p_align_self or property == p_justify_items or property == p_justify_self
     let words: [int] = []
     let at = from
     while at < to
       push(words, at)
       at = after_space(l, after(l, at), to)
     return read_stand(l, property, words, 0, length(words))
+  else if is_tracks(property)
+    return read_track_list(l, property, from, to, property == p_grid_auto_columns or property == p_grid_auto_rows)
+  else if property == p_grid_template_areas
+    if to == from + 1 and l.cuts[from].sign == Sign.ident
+      return read_single(l, property, from)
+    return read_areas(l, from, to, false)
+  else if property == p_grid_auto_flow
+    return read_flow(l, from, to)
+  else if property >= p_grid_row_start and property <= p_grid_column_end
+    return read_edge(l, property, from, to)
   else if property == p_quotes
     if to == from + 1 and l.cuts[from].sign == Sign.ident
       return read_single(l, property, from)
@@ -422,6 +442,12 @@ fn read_several(l: Looks, property: int, parts: [int], from: int, to: int) -> bo
     return read_flex_flow(l, parts)
   else if property == s_place_content or property == s_place_items or property == s_place_self
     return read_place(l, property, parts)
+  else if property == s_grid_row or property == s_grid_column or property == s_grid_area
+    return read_edges(l, property, from, to)
+  else if property == s_grid_template
+    return read_grid_template(l, from, to)
+  else if property == s_grid
+    return read_whole_grid(l, from, to)
   else if property == s_border_radius
     let slashes = 0
     while slashes < count and not is_mark(l, parts[slashes], to, slash)
@@ -591,6 +617,10 @@ fn read_stand(l: Looks, property: int, parts: [int], from: int, to: int) -> bool
     return false
   let first = word_at(l, parts[from])
   let second = word_at(l, parts[from + 1])
+  if property == p_justify_items and (first == w_legacy or second == w_legacy)
+    # As old pages with `align=center` have it.
+    let side = first + second - w_legacy
+    return (side == w_left or side == w_right or side == w_center) and say(l, property, Worth.plain, side, 0.0)
   if second == w_baseline and property != p_justify_content
     if first == w_first
       return say(l, property, Worth.plain, w_baseline, 0.0)
@@ -611,14 +641,12 @@ fn read_place(l: Looks, property: int, parts: [int]) -> bool
     first = 2
   if first > count or not read_stand(l, down, parts, 0, first)
     return false
-  if property == s_place_content
-    let from = first
-    if first == count
-      if word_at(l, parts[count - 1]) == w_baseline
-        return say(l, p_justify_content, Worth.plain, w_start, 0.0)
-      from = 0
-    return read_stand(l, p_justify_content, parts, from, count)
-  return count <= first + 2
+  let from = first
+  if first == count
+    if property == s_place_content and word_at(l, parts[count - 1]) == w_baseline
+      return say(l, p_justify_content, Worth.plain, w_start, 0.0)
+    from = 0
+  return read_stand(l, parts_of(property)[1], parts, from, count)
 
 const font_words = " normal small-caps ultra-condensed extra-condensed condensed semi-condensed semi-expanded expanded extra-expanded ultra-expanded "
 

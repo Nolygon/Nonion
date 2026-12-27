@@ -196,6 +196,20 @@ fn block_left(l: Looks, g: Plan, box: int, s: Style, left: number, base: number,
       return left + before + room
   return left + before
 
+fn edges_of_parts(l: Looks, s: Style, base: number) -> number
+  return sum_edges_across(l, s, base) - sum_edges_across(l, s, 0.0)
+
+# Blocks can also ask for a side or for the middle: `justify-self` of their own or `justify-items` around them. 0 is none of this.
+fn stand_in_block(l: Looks, g: Plan, box: int) -> int
+  if g.boxes[box].node == 0
+    return 0
+  let word = word_in(style_in(l, g, box), p_justify_self)
+  if word == w_auto
+    word = word_in(style_in(l, g, g.boxes[box].parent), p_justify_items)
+  if word == w_normal or word == w_stretch or word == w_legacy or word == w_auto or word == w_baseline
+    return 0
+  return word
+
 # Lays out a block whose upper edge is at `top`. The margins there are done already. `base` and `high` are the width and the height
 # that its percentages mean, and `high` is below 0 when there is none. With `wide` of 0 and more, that is its width.
 fn lay_block(d: Document, l: Looks, g: Plan, box: int, base: number, high: number, left: number, top: number, f: Floats, wide: number)
@@ -227,11 +241,20 @@ fn lay_block(d: Document, l: Looks, g: Plan, box: int, base: number, high: numbe
   let control = int(g.boxes[box].control)
   if control > 0
     measure_box(d, l, g, box)
+  let stands = 0
+  if wide < 0.0 and g.boxes[box].parent > 0
+    stands = stand_in_block(l, g, box)
   if w < 0.0
     w = block_width(l, g, box, s, base)
+    if stands > 0 and control == 0 and is_auto(s, p_width)
+      # Only as wide as its content, to stand at a side or in the middle.
+      let parts = edges_of_parts(l, s, base)
+      w = within(l, s, min(max(narrow_of(d, l, g, box) + parts, w), wide_of(d, l, g, box) + parts), p_min_width, p_max_width, base, sum_edges_across(l, s, base))
   let x = left
   if wide < 0.0
     x = block_left(l, g, box, s, left, base, w)
+    if stands > 0 and not is_auto(s, p_margin_left) and not is_auto(s, p_margin_right)
+      x = left + margin_of(l, s, 3, base) + stand_shift(stands, base - w - margin_of(l, s, 1, base) - margin_of(l, s, 3, base), false)
   g.boxes[box].left = x
   g.boxes[box].top = top
   g.boxes[box].w = w
@@ -272,6 +295,9 @@ fn lay_block(d: Document, l: Looks, g: Plan, box: int, base: number, high: numbe
   # Margins of the first children are part of the ones above this box, unless something keeps them apart.
   let flow = Flow(y=inner_top, begins=not g.boxes[box].alone and edge_top(l, s, base) == 0.0)
   let bottom = 0.0
+  g.boxes[box].inside = inner_high
+  if loose
+    g.boxes[box].inside = -1.0
   if g.boxes[box].flexible
     # Boxes with a place of their own ask for this later.
     g.boxes[box].over = inner_w
@@ -359,6 +385,12 @@ fn lay_block(d: Document, l: Looks, g: Plan, box: int, base: number, high: numbe
     # Words beside an empty one stand on its lower edge.
     g.boxes[box].base = top + full - edge_bottom(l, s, base)
     g.boxes[box].first_base = g.boxes[box].base
+  if shape == Shape.block and control == 0 and not g.boxes[box].flexible and g.boxes[box].node > 0 and full > size_by_content
+    let stand = word_in(s, p_align_content)
+    if stand != w_normal
+      let shift = spread_out(stand, full - size_by_content, 1, false).up
+      move_box(g, box, 0.0, shift)
+      g.boxes[box].top -= shift
   g.boxes[box].up = gap.up
   g.boxes[box].down = gap.down
   place_mark(l, g, box, inner_left, inner_top, edge_bottom(l, s, base))
@@ -475,8 +507,15 @@ fn lay_alone(d: Document, l: Looks, g: Plan, box: int, base: number, room: numbe
   let s = style_in(l, g, box)
   let shape = g.boxes[box].shape
   let f = Floats()
+  # The height that its own percentages mean.
+  let around = int(g.boxes[box].parent)
+  while around > 0 and (g.boxes[around].shape == Shape.inline or g.boxes[around].node == 0 and g.boxes[around].item == 0 and g.boxes[around].parent > 0)
+    around = g.boxes[around].parent
+  let high = -1.0
+  if around > 0
+    high = g.boxes[around].inside
   if shape == Shape.picture
-    lay_block(d, l, g, box, base, -1.0, left, top, f, -1.0)
+    lay_block(d, l, g, box, base, high, left, top, f, -1.0)
     g.boxes[box].left = left
     return
   let edges = sum_edges_across(l, s, base)
@@ -494,7 +533,7 @@ fn lay_alone(d: Document, l: Looks, g: Plan, box: int, base: number, room: numbe
       wide = wide_of(d, l, g, box)
   if shape != Shape.table
     wide = within(l, s, wide, p_min_width, p_max_width, base, edges)
-  lay_block(d, l, g, box, base, -1.0, left, top, f, wide)
+  lay_block(d, l, g, box, base, high, left, top, f, wide)
 
 # How wide the content of a box is at least and at most, with its own lines and room but without its margins.
 
@@ -568,7 +607,7 @@ fn outer_widths(d: Document, l: Looks, g: Plan, box: int) -> Gap
   let edges = sum_edges_across(l, s, 0.0)
   let narrow = g.boxes[box].narrow
   let wide = g.boxes[box].wide
-  if g.boxes[box].control > 0 and (in_percent(s, p_width) or in_percent(s, p_max_width))
+  if g.boxes[box].control > 0 and not keeps_content(g, box) and (in_percent(s, p_width) or in_percent(s, p_max_width))
     # As small as it has to.
     narrow = edges
   if g.boxes[box].shape != Shape.picture
@@ -877,7 +916,17 @@ fn lay_apart(d: Document, l: Looks, g: Plan, box: int, left: number, top: number
     if not across and (along == w_left or along == w_right)
       along = w_start
     let over = stand_of(l, g, box, own)
-    if across
+    if is_grid(own)
+      if word_in(own, p_position) != w_static
+        # Its own area then goes to the lines around the grid.
+        let own_wide = g.boxes[around].w
+        usual_left -= length_of(l, own.values[p_padding_left], own_wide)
+        usual_top -= length_of(l, own.values[p_padding_top], own_wide)
+        free_x += length_of(l, own.values[p_padding_left], own_wide) + length_of(l, own.values[p_padding_right], own_wide)
+        free_y += length_of(l, own.values[p_padding_top], own_wide) + length_of(l, own.values[p_padding_bottom], own_wide)
+      usual_left += stand_shift(stand_in(l, g, box, own, p_justify_self, p_justify_items), free_x, false)
+      usual_top += stand_shift(stand_in(l, g, box, own, p_align_self, p_align_items), free_y, false)
+    else if across
       usual_left += alone_shift(along, free_x, turned)
       usual_top += alone_shift(over, free_y, flipped)
     else

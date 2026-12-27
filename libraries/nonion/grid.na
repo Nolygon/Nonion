@@ -1,0 +1,1049 @@
+# Grids: https://www.w3.org/TR/css-grid-1/#layout-algorithm
+#
+# First every box gets its columns and rows. Then the columns get their widths, then the rows their heights, and at last everything
+# goes to its place. The steps are the same for columns and rows, so most of this knows only bands, which are one or the other.
+
+# How a size is told: in px, by what is in it, or as a part of the room that is left. `cap` is `fit-content()`.
+enum Told fixed least most auto cap part
+
+# A column or a row while its size is worked out.
+#   low, high, flex     what the page says, with a size for `fixed` and `cap`
+#   base, limit         how large it is and can get. `endless` means that there is no limit yet
+#   plan, more_of       what is added to it in the end by the items of one step, and by one of these items
+#   lead                the gap in front of it
+#   at                  where it begins
+record Band
+  low=Told.auto
+  high=Told.auto
+  low_size=0.0
+  high_size=0.0
+  flex=0.0
+  base=0.0
+  limit=0.0
+  endless=false
+  growing=false
+  touched=false
+  plan=0.0
+  more_of=0.0
+  lead=0.0
+  at=0.0
+  empty=false
+
+# What an item asks of the bands `from` to `to`: at least, and by its narrowest and its widest content.
+record Want from=0 to=0 size=0 least=0.0 narrow=0.0 wide=0.0
+
+# The columns or the rows that a grid names, with the repeated ones as often as they fit. `before` bands come in front of them, for
+# items that ask for it, and there are `count` in all.
+record Axis
+  sizes:[Value]
+  lines:[int]
+  names:[int]
+  others:[Value]
+  named=0
+  before=0
+  count=0
+  # The repeated ones that go away when they are empty.
+  fit_from=0
+  fit_to=0
+  in_parts=false
+  # The lines of the names that somebody asked for.
+  found:{int: [int]}
+
+# Where an item stands on an axis. Without `known`, it only says how many bands it takes.
+record Seat known=false at=0 size=1
+
+# For what an item finds its place: the cells that are taken, by their numbers.
+record Cells taken:{int: int} work=0
+
+const most_spans = 1000
+const most_work = 5000000
+
+fn is_grid(s: Style) -> bool
+  let display = word_in(s, p_display)
+  return display == w_grid or display == w_inline_grid
+
+fn added_size(l: Looks, value: Value, room: number) -> number
+  return max(length_of(l, value, room), 0.0)
+
+# Whether a size is a length here. Parts of a room that nobody knows aren't.
+fn is_length(value: Value, room: number) -> bool
+  return value.word <= 0 and (room >= 0.0 or value.part == 0.0 and value.word > first_bend)
+
+# Reads what a grid says about an axis. `room` is how much there is, or below 0, and then `most` and `least` can say how often
+# something is repeated.
+fn read_axis(l: Looks, s: Style, across: bool, room: number, gap: number, least: number, most: number) -> Axis
+  let a = Axis()
+  let property = p_grid_template_rows
+  let auto = p_grid_auto_rows
+  if across
+    property = p_grid_template_columns
+    auto = p_grid_auto_columns
+  let others = word_in(s, auto)
+  if others >= own_text
+    a.others = copy(l.tracks[others - own_text].sizes)
+  else
+    a.others = [Value(word=w_auto), Value(word=w_auto)]
+  let word = word_in(s, property)
+  if word >= own_text
+    let t = l.tracks[word - own_text]
+    let count = length(t.sizes) // 2
+    let turns = 1
+    if t.many > 0
+      let rest = room
+      if room < 0.0
+        rest = most
+        if most < 0.0
+          rest = least
+      if rest >= 0.0
+        let once = 0.0
+        let whole = rest
+        for i in 0..count
+          let size = 0.0
+          let low = t.sizes[i * 2]
+          let high = t.sizes[i * 2 + 1]
+          if is_length(low, whole)
+            size = added_size(l, low, whole)
+          if is_length(high, whole)
+            size = max(added_size(l, high, whole), size)
+          if i >= t.many_from and i < t.many_from + t.many
+            once += max(size, 1.0) + gap
+          else
+            rest -= size + gap
+        let fits = (rest + gap) / once
+        turns = int(clamp(floor(fits + 0.0001), 1.0, number(max(most_tracks // t.many, 1))))
+        if room < 0.0 and most < 0.0
+          turns = int(clamp(-floor(0.0001 - fits), 1.0, number(max(most_tracks // t.many, 1))))
+      if t.fits
+        a.fit_from = t.many_from
+        a.fit_to = t.many_from + t.many * turns
+    let added = (turns - 1) * t.many
+    for i, line in t.lines
+      if t.many > 0 and line > t.many_from
+        push(a.lines, line + added)
+      else
+        push(a.lines, line)
+      push(a.names, t.names[i])
+    for i in 0..count
+      if t.many > 0 and i == t.many_from
+        for turn in 0..turns
+          for k in i * 2..(i + t.many) * 2
+            push(a.sizes, copy(t.sizes[k]))
+          for k, line in t.inner_lines
+            push(a.lines, i + turn * t.many + line)
+            push(a.names, t.inner_names[k])
+      else if t.many == 0 or i < t.many_from or i >= t.many_from + t.many
+        push(a.sizes, copy(t.sizes[i * 2]))
+        push(a.sizes, copy(t.sizes[i * 2 + 1]))
+  a.named = length(a.sizes) // 2
+  let drawn = word_in(s, p_grid_template_areas)
+  if drawn >= own_text
+    let areas = l.areas[drawn - own_text]
+    let seen: {int: int} = {}
+    for at, name in areas.cells
+      if name > 0 and not contains(seen, name)
+        seen[name] = 1
+        let box = area_of(areas, at)
+        let from = box.top
+        let to = box.bottom
+        if across
+          from = box.left
+          to = box.right
+        push(a.lines, from)
+        push(a.names, line_name(l, l.line_texts[name] + "-start"))
+        push(a.lines, to)
+        push(a.names, line_name(l, l.line_texts[name] + "-end"))
+    if across
+      a.named = max(a.named, areas.columns)
+    else
+      a.named = max(a.named, areas.rows)
+  for value in a.sizes
+    if value.part != 0.0 or value.word <= first_bend
+      a.in_parts = true
+  for value in a.others
+    if value.part != 0.0 or value.word <= first_bend
+      a.in_parts = true
+  return a
+
+fn lines_named(a: Axis, name: int) -> [int]
+  if contains(a.found, name)
+    return copy(a.found[name])
+  let all: [int] = []
+  for i, one in a.names
+    if one == name
+      push(all, a.lines[i])
+  sort(all)
+  let out: [int] = []
+  for line in all
+    if length(out) == 0 or out[length(out) - 1] != line
+      push(out, line)
+  a.found[name] = copy(out)
+  return out
+
+# The line that a side of an item asks for.
+fn line_for(l: Looks, a: Axis, edge: Side, last: bool) -> int
+  let count = edge.count
+  if edge.name == 0
+    if count > 0
+      return count - 1
+    return a.named + 1 + count
+  if count == 0
+    let more_of = "-start"
+    if last
+      more_of = "-end"
+    let area = lines_named(a, line_name(l, l.line_texts[edge.name] + more_of))
+    if length(area) > 0
+      return area[0]
+    count = 1
+  let found = lines_named(a, edge.name)
+  # All lines outside of the grid have every name.
+  if count > 0
+    if count <= length(found)
+      return found[count - 1]
+    return a.named + count - length(found)
+  if -count <= length(found)
+    return found[length(found) + count]
+  return count + length(found)
+
+fn side_said(l: Looks, s: Style, property: int) -> Side
+  let word = word_in(s, property)
+  if word < own_text
+    return Side()
+  return copy(l.edges[word - own_text])
+
+# Which bands an item asks for. `property` is the one of its first side.
+fn seat_of(l: Looks, a: Axis, s: Style, property: int) -> Seat
+  let first = side_said(l, s, property)
+  let second = side_said(l, s, property + 2)
+  let first_auto = first.name == 0 and first.count == 0
+  let second_auto = second.name == 0 and second.count == 0
+  let out = Seat()
+  if (first_auto or first.spans) and (second_auto or second.spans)
+    let one = first
+    if first_auto
+      one = second
+    # A name says nothing without a line to count from.
+    if one.name == 0 and one.count > 0
+      out.size = min(one.count, most_spans)
+    return out
+  out.known = true
+  let from = 0
+  let to = 0
+  if first_auto or first.spans
+    to = line_for(l, a, second, true)
+    from = to - max(first.count, 1)
+    if first.name > 0
+      from = to
+      let left = max(first.count, 1)
+      let found = lines_named(a, first.name)
+      let i = length(found) - 1
+      while i >= 0 and left > 0
+        if found[i] < to
+          from = found[i]
+          left -= 1
+        i -= 1
+      if left > 0
+        from = min(from, 0) - left
+  else
+    from = line_for(l, a, first, false)
+    if second_auto
+      to = from + 1
+    else if second.spans
+      to = from + max(second.count, 1)
+      if second.name > 0
+        let left = max(second.count, 1)
+        for line in lines_named(a, second.name)
+          if line > from and left > 0
+            to = line
+            left -= 1
+        if left > 0
+          to = max(a.named, from) + left
+    else
+      to = line_for(l, a, second, true)
+  if to < from
+    let other = to
+    to = from
+    from = other
+  if to == from
+    to = from + 1
+  out.at = clamp(from, -most_tracks, most_tracks)
+  out.size = clamp(to - from, 1, most_spans)
+  return out
+
+# Gives every item its columns and rows, and says how many there are.
+fn place_items(l: Looks, g: Plan, s: Style, items: [int], columns: Axis, rows: Axis)
+  let flow = word_in(s, p_grid_auto_flow)
+  let dense = flow == w_row_dense or flow == w_column_dense
+  let by_row = flow == w_row or flow == w_row_dense
+  # The boxes are put one after another along lines. These are rows, unless the page says something else.
+  let along: [Seat] = []
+  let over: [Seat] = []
+  let long = columns
+  let wide = rows
+  if not by_row
+    long = rows
+    wide = columns
+  let first = 0
+  let end = long.named
+  let first_over = 0
+  if long.named == 0
+    end = -most_tracks * 2
+  let widest = 0
+  for i in items
+    let own = style_in(l, g, g.items[i].box)
+    if g.boxes[g.items[i].box].node == 0
+      push(along, Seat())
+      push(over, Seat())
+      widest = max(widest, 1)
+      continue
+    let one = seat_of(l, columns, own, p_grid_column_start)
+    let two = seat_of(l, rows, own, p_grid_row_start)
+    if not by_row
+      let other = copy(one)
+      one = copy(two)
+      two = other
+    widest = max(widest, one.size)
+    if one.known
+      end = max(end, one.at + one.size)
+      first = min(first, one.at)
+    if two.known
+      first_over = min(first_over, two.at)
+    push(along, one)
+    push(over, two)
+  # Where nobody named a grid, it ends with its last item.
+  end = max(end, first + widest)
+  let f = Cells()
+  for k in 0..length(items)
+    if along[k].known and over[k].known
+      take_cells(f, over[k], along[k])
+  # Then those that know their line but not their place on it.
+  let next: {int: int} = {}
+  for k in 0..length(items)
+    if over[k].known and not along[k].known
+      let at = first
+      if not dense
+        at = get(next, over[k].at, first)
+      while true
+        along[k].at = at
+        let taken = taken_until(f, over[k], along[k])
+        if taken < at
+          break
+        at = taken + 1
+      next[over[k].at] = at + along[k].size
+      end = max(end, at + along[k].size)
+      take_cells(f, over[k], along[k])
+  let line = first_over
+  let at = first
+  for k in 0..length(items)
+    if over[k].known
+      continue
+    if dense and f.work < most_work
+      line = first_over
+      at = first
+    if along[k].known
+      if along[k].at < at
+        line += 1
+      at = along[k].at
+      while true
+        over[k].at = line
+        if taken_until(f, over[k], along[k]) < at
+          break
+        line += 1
+    else
+      while true
+        if at + along[k].size > end
+          at = first
+          line += 1
+        over[k].at = line
+        along[k].at = at
+        let taken = taken_until(f, over[k], along[k])
+        if taken < at
+          break
+        at = taken + 1
+    take_cells(f, over[k], along[k])
+  let last = wide.named
+  if last == 0
+    last = first_over
+  for k in 0..length(items)
+    last = max(last, over[k].at + over[k].size)
+  long.before = -first
+  long.count = end - first
+  wide.before = -first_over
+  wide.count = last - first_over
+  for k, i in items
+    let one = along[k]
+    let two = over[k]
+    if not by_row
+      one = over[k]
+      two = along[k]
+    g.items[i].column = one.at + columns.before
+    g.items[i].columns = one.size
+    g.items[i].row = two.at + rows.before
+    g.items[i].rows = two.size
+
+fn cell_number(line: int, at: int) -> int
+  return (line + 100000) * 16777216 + at + 100000
+
+fn take_cells(f: Cells, over: Seat, along: Seat)
+  if f.work > most_work
+    return
+  f.work += over.size * along.size
+  for line in over.at..over.at + over.size
+    for at in along.at..along.at + along.size
+      f.taken[cell_number(line, at)] = 1
+
+# The last cell on the way that something else has, or one before the first when all are free.
+fn taken_until(f: Cells, over: Seat, along: Seat) -> int
+  if length(f.taken) == 0
+    return along.at - 1
+  for line in over.at..over.at + over.size
+    let at = along.at + along.size - 1
+    while at >= along.at
+      if contains(f.taken, cell_number(line, at))
+        f.work += 1
+        return at
+      at -= 1
+  return along.at - 1
+
+fn make_bands(l: Looks, a: Axis, room: number, gap: number, filled_bands: [bool]) -> [Band]
+  let out: [Band] = []
+  let sized = length(a.sizes) // 2
+  let other = length(a.others) // 2
+  let some = false
+  for i in 0..a.count
+    let at = i - a.before
+    let b = Band()
+    let low = Value()
+    let high = Value()
+    if at >= 0 and at < sized
+      low = copy(a.sizes[at * 2])
+      high = copy(a.sizes[at * 2 + 1])
+    else
+      let which = at % other
+      if at >= sized
+        which = (at - sized) % other
+      if which < 0
+        which += other
+      low = copy(a.others[which * 2])
+      high = copy(a.others[which * 2 + 1])
+    if at >= a.fit_from and at < a.fit_to and not filled_bands[i]
+      b.empty = true
+      b.low = Told.fixed
+      b.high = Told.fixed
+      push(out, b)
+      continue
+    if some
+      b.lead = gap
+    some = true
+    if is_length(low, room)
+      b.low = Told.fixed
+      b.low_size = added_size(l, low, room)
+    else if low.word == w_min_content
+      b.low = Told.least
+    else if low.word == w_max_content
+      b.low = Told.most
+    if is_length(high, room)
+      b.high = Told.fixed
+      b.high_size = added_size(l, high, room)
+    else if high.word == w_min_content
+      b.high = Told.least
+    else if high.word == w_max_content
+      b.high = Told.most
+    else if high.word == w_flex
+      b.high = Told.part
+      b.flex = high.size
+    else if high.word == w_fit_content
+      if room >= 0.0 or high.part == 0.0
+        b.high = Told.cap
+        b.high_size = max(high.size + high.part * max(room, 0.0) / 100.0, 0.0)
+    push(out, b)
+  return out
+
+fn band_sum(bands: [Band], from: int, to: int) -> number
+  let out = 0.0
+  for i in from..to
+    out += bands[i].base
+    if i > from
+      out += bands[i].lead
+  return out
+
+# What a step looks at, and what it changes. The first three make the bands larger, and the last two their limits.
+enum Step least narrow wide limit_narrow limit_wide
+
+fn is_asked(b: Band, step: Step) -> bool
+  match step
+    Step.least
+      return b.low != Told.fixed
+    Step.narrow
+      return b.low == Told.least or b.low == Told.most
+    Step.wide
+      return b.low == Told.most
+    Step.limit_narrow
+      return b.high != Told.fixed and b.high != Told.part
+    Step.limit_wide
+      return b.high == Told.most or b.high == Told.auto or b.high == Told.cap
+
+fn wants_of(w: Want, step: Step) -> number
+  match step
+    Step.least
+      return w.least
+    Step.narrow
+      return w.narrow
+    Step.wide
+      return w.wide
+    Step.limit_narrow
+      return w.narrow
+    Step.limit_wide
+      return w.wide
+
+fn of_limits(step: Step) -> bool
+  return step == Step.limit_narrow or step == Step.limit_wide
+
+# Shares what an item needs beyond its bands among those that a step is for. `parts` is for items with flexible bands, and only
+# these get something then.
+fn share_out(bands: [Band], w: Want, step: Step, parts: bool)
+  let limits = of_limits(step)
+  let rest = wants_of(w, step)
+  let some: [int] = []
+  let factors = 0.0
+  for i in w.from..w.to
+    let size = bands[i].base
+    if limits and not bands[i].endless
+      size = bands[i].limit
+    rest -= size
+    if i > w.from
+      rest -= bands[i].lead
+    bands[i].more_of = 0.0
+    if is_asked(bands[i], step) and (not parts or bands[i].high == Told.part)
+      push(some, i)
+      bands[i].touched = true
+      factors += bands[i].flex
+  if rest <= 0.0 or length(some) == 0
+    return
+  if parts and factors > 0.0
+    for i in some
+      bands[i].plan = max(bands[i].plan, rest * bands[i].flex / factors)
+    return
+  # In equal parts first, up to the limit of each.
+  let open = copy(some)
+  while length(open) > 0 and rest > 0.001
+    let share = rest / number(length(open))
+    let next: [int] = []
+    for i in open
+      let cap = rest
+      if limits
+        if not bands[i].endless and not bands[i].growing
+          cap = 0.0
+        if bands[i].high == Told.cap and step == Step.limit_wide
+          let have = pick(bands[i].endless, bands[i].base, bands[i].limit)
+          cap = max(bands[i].high_size - have - bands[i].more_of, 0.0)
+      else if not bands[i].endless
+        cap = max(bands[i].limit - bands[i].base - bands[i].more_of, 0.0)
+        if bands[i].high == Told.cap
+          cap = min(cap, max(bands[i].high_size - bands[i].base - bands[i].more_of, 0.0))
+      let part = min(share, cap)
+      bands[i].more_of += part
+      rest -= part
+      if cap > share
+        push(next, i)
+    if length(next) == length(open)
+      break
+    open = next
+  if rest > 0.001
+    # And then beyond the limits.
+    let beyond: [int] = []
+    for i in some
+      if limits
+        if bands[i].high != Told.cap or step == Step.limit_narrow
+          push(beyond, i)
+      else if step == Step.wide
+        if bands[i].high == Told.most or bands[i].high == Told.auto
+          push(beyond, i)
+      else if bands[i].high != Told.fixed
+        push(beyond, i)
+    if length(beyond) == 0 and not limits
+      beyond = copy(some)
+    for i in beyond
+      bands[i].more_of += rest / number(length(beyond))
+  for i in some
+    bands[i].plan = max(bands[i].plan, bands[i].more_of)
+
+fn use_plans(bands: [Band], step: Step)
+  let limits = of_limits(step)
+  for b in bands
+    if b.touched
+      if not limits
+        b.base += b.plan
+      else if b.endless
+        b.limit = b.base + b.plan
+        b.endless = false
+        if step == Step.limit_narrow
+          b.growing = true
+      else
+        b.limit += b.plan
+    b.touched = false
+    b.plan = 0.0
+    if not limits and not b.endless
+      b.limit = max(b.limit, b.base)
+    if step == Step.limit_wide
+      b.growing = false
+
+fn has_part(bands: [Band], w: Want) -> bool
+  for i in w.from..w.to
+    if bands[i].high == Told.part
+      return true
+  return false
+
+# How large one `fr` is when bands fill `room`.
+fn part_size(bands: [Band], from: int, to: int, room: number) -> number
+  let still = filled(to - from, false)
+  while true
+    let rest = room
+    let factors = 0.0
+    for i in from..to
+      if i > from
+        rest -= bands[i].lead
+      if bands[i].high == Told.part and not still[i - from]
+        factors += bands[i].flex
+      else
+        rest -= bands[i].base
+    let out = max(rest, 0.0) / max(factors, 1.0)
+    let again = false
+    for i in from..to
+      if bands[i].high == Told.part and not still[i - from] and bands[i].base > out * bands[i].flex + 0.0001
+        still[i - from] = true
+        again = true
+    if not again
+      return out
+
+record Room at=0 size=0.0
+
+# Works out how large all bands are. `ask` is 0 for the real sizes, 1 for the narrowest and 2 for the widest that the grid can be. `room`
+# is below 0 when nobody knows it, and then `least` and `most` can still say how small and large the grid is allowed to be.
+fn size_bands(bands: [Band], wants: [Want], room: number, ask: int, stretches: bool, least: number, most: number)
+  let gaps = 0.0
+  for b in bands
+    gaps += b.lead
+    b.base = 0.0
+    if b.low == Told.fixed
+      b.base = b.low_size
+    b.endless = b.high != Told.fixed
+    b.limit = max(b.high_size, b.base)
+  # Items in one band.
+  let grown = filled(length(bands), -1.0)
+  let longer: [Want] = []
+  let flexible: [Want] = []
+  for w in wants
+    if has_part(bands, w)
+      push(flexible, copy(w))
+      continue
+    if w.size > 1
+      push(longer, copy(w))
+      continue
+    let b = bands[w.from]
+    if b.low == Told.least
+      b.base = max(b.base, w.narrow)
+    else if b.low == Told.most
+      b.base = max(b.base, w.wide)
+    else if b.low == Told.auto
+      b.base = max(b.base, w.least)
+    if b.high == Told.least
+      grown[w.from] = max(grown[w.from], w.narrow)
+    else if b.high == Told.most or b.high == Told.auto
+      grown[w.from] = max(grown[w.from], w.wide)
+    else if b.high == Told.cap
+      grown[w.from] = max(grown[w.from], min(w.wide, b.high_size))
+  for i, b in bands
+    if grown[i] >= 0.0
+      b.limit = grown[i]
+      b.endless = false
+    if not b.endless
+      b.limit = max(b.limit, b.base)
+  # Then those in two, in three, and so on.
+  sort(longer, by=size)
+  let from = 0
+  while from < length(longer)
+    let to = from + 1
+    while to < length(longer) and longer[to].size == longer[from].size
+      to += 1
+    for step in [Step.least, Step.narrow, Step.wide, Step.limit_narrow, Step.limit_wide]
+      for k in from..to
+        share_out(bands, longer[k], step, false)
+      use_plans(bands, step)
+    from = to
+  if length(flexible) > 0
+    for step in [Step.least, Step.narrow, Step.wide]
+      for w in flexible
+        share_out(bands, w, step, true)
+      use_plans(bands, step)
+  let sum = gaps
+  let whole = gaps
+  let flex = 0.0
+  for b in bands
+    if b.endless
+      b.limit = b.base
+      b.endless = false
+    sum += b.base
+    whole += b.limit
+    if b.high == Told.part
+      flex += max(b.flex, 0.000001)
+  # What is left goes to those that aren't at their limit.
+  let rest = room - sum
+  if room < 0.0
+    rest = whole - sum
+    if ask == 1
+      rest = 0.0
+  if rest > 0.0
+    let open: [Room] = []
+    for i, b in bands
+      if b.limit > b.base
+        push(open, Room(at=i, size=b.limit - b.base))
+    sort(open, by=size)
+    for k, one in open
+      let share = min(even_size(rest / number(length(open) - k)), one.size)
+      bands[one.at].base += share
+      rest -= share
+  if flex > 0.0
+    let part = 0.0
+    if room >= 0.0
+      part = part_size(bands, 0, length(bands), room)
+    else if ask != 1
+      for b in bands
+        if b.high == Told.part
+          part = max(part, b.base / max(b.flex, 1.0))
+      for w in flexible
+        part = max(part, part_size(bands, w.from, w.to, w.wide))
+      if ask == 0
+        let all = gaps
+        for b in bands
+          all += max(b.base, pick(b.high == Told.part, part * b.flex, 0.0))
+        if most >= 0.0 and all > most
+          part = part_size(bands, 0, length(bands), most)
+          all = most
+        if all < least
+          part = part_size(bands, 0, length(bands), least)
+    let left = 0.0
+    for b in bands
+      if b.high == Told.part
+        let exact = part * b.flex + left
+        let size = even_size(exact + 0.0005)
+        if size >= b.base
+          b.base = size
+          left = max(exact - size, 0.0)
+  if stretches and ask == 0
+    let all = room
+    if room < 0.0
+      all = least
+    let count = 0
+    for b in bands
+      all -= b.base + b.lead
+      if b.high == Told.auto
+        count += 1
+    if count > 0 and all > 0.0
+      for b in bands
+        if b.high == Told.auto
+          let share = even_size(all / number(count))
+          b.base += share
+          all -= share
+          count -= 1
+
+# Says where each band begins.
+fn line_up(bands: [Band], word: int, room: number)
+  let count = 0
+  let sum = 0.0
+  for b in bands
+    sum += b.base + b.lead
+    if not b.empty
+      count += 1
+  let packs = word
+  if packs == w_baseline
+    packs = w_start
+  let spread = spread_out(packs, room - sum, count, false)
+  let at = spread.up
+  let first = true
+  for b in bands
+    if not b.empty and not first
+      b.lead += spread.down
+    if not b.empty
+      first = false
+    at += b.lead
+    b.at = at
+    at += b.base
+
+# How an item stands in its area: what it says itself, or else what the grid says for all.
+fn stand_in(l: Looks, g: Plan, box: int, s: Style, own: int, all: int) -> int
+  let out = w_auto
+  if g.boxes[box].node > 0
+    out = word_in(style_in(l, g, box), own)
+  if out == w_auto
+    out = word_in(s, all)
+  if out == w_normal or out == w_legacy
+    if g.boxes[box].shape == Shape.picture
+      return w_start
+    return w_stretch
+  return out
+
+# What an item needs when its size comes from its content or from parts of the area, which nobody knows yet.
+fn least_want(l: Looks, s: Style, fields: bool, bands: [Band], w: Want, across: bool, edges: number, margins: number) -> number
+  let size = p_height
+  let least = p_min_height
+  if across
+    size = p_width
+    least = p_min_width
+  if not is_auto_like(s, size)
+    return w.narrow
+  if not is_auto_like(s, least)
+    return max(said_size(l, s, least, -1.0, edges), edges) + margins
+  let shows = word_in(s, p_overflow_x) == w_visible or word_in(s, p_overflow_x) == w_clip
+  # Text boxes never scroll as a whole.
+  shows = shows or fields
+  let some = false
+  let parts = false
+  let fixed = 0.0
+  let all_fixed = true
+  for i in w.from..w.to
+    if bands[i].low == Told.auto
+      some = true
+    if bands[i].high == Told.part
+      parts = true
+    if bands[i].high == Told.fixed
+      fixed += bands[i].high_size
+    else
+      all_fixed = false
+    if i > w.from
+      fixed += bands[i].lead
+  if not shows or not some or parts and w.size > 1
+    return edges + margins
+  let out = w.narrow
+  if all_fixed
+    out = min(out, max(fixed, edges + margins))
+  return out
+
+fn is_field(g: Plan, box: int) -> bool
+  let field = g.controls[g.boxes[box].control].field
+  return field == Field.text or field == Field.choice
+
+fn is_auto_like(s: Style, property: int) -> bool
+  return word_in(s, property) > 0 or in_percent(s, property)
+
+fn column_wants(d: Document, l: Looks, g: Plan, items: [int], bands: [Band]) -> [Want]
+  let out: [Want] = []
+  for i in items
+    let box = g.items[i].box
+    let s = style_in(l, g, box)
+    let both = outer_widths(d, l, g, box)
+    let w = Want(from=g.items[i].column, to=g.items[i].column + g.items[i].columns, size=g.items[i].columns, narrow=both.up, wide=both.down)
+    let margins = s.values[p_margin_left].size + s.values[p_margin_right].size
+    w.least = max(least_want(l, s, is_field(g, box), bands, w, true, sum_edges_across(l, s, 0.0), margins), 0.0)
+    push(out, w)
+  return out
+
+# Where the columns of an item begin and how wide they are together.
+fn stretch_of(bands: [Band], from: int, count: int) -> Room
+  let last = bands[from + count - 1]
+  return Room(size=last.at + last.base - bands[from].at)
+
+fn ready_cell(l: Looks, g: Plan, i: int, s: Style, wide: number)
+  let box = g.items[i].box
+  let own = style_in(l, g, box)
+  # As in a column of flexible boxes, `above` and `below` are the margins at the left and the right.
+  g.items[i].above = margin_of(l, own, 3, wide)
+  g.items[i].below = margin_of(l, own, 1, wide)
+  g.items[i].before = margin_of(l, own, 0, wide)
+  g.items[i].behind = margin_of(l, own, 2, wide)
+  g.items[i].auto_above = is_auto(own, p_margin_left)
+  g.items[i].auto_below = is_auto(own, p_margin_right)
+  g.items[i].auto_before = is_auto(own, p_margin_top)
+  g.items[i].auto_behind = is_auto(own, p_margin_bottom)
+
+fn flow_items(g: Plan, box: int) -> [int]
+  let items: [int] = []
+  let child = g.boxes[box].first
+  while child > 0
+    if not g.boxes[child].apart
+      push(items, int(g.boxes[child].item))
+    child = g.boxes[child].next
+  return items
+
+fn filled_columns(g: Plan, items: [int], count: int) -> [bool]
+  let out = filled(count, false)
+  for i in items
+    for k in g.items[i].column..g.items[i].column + g.items[i].columns
+      out[k] = true
+  return out
+
+fn filled_rows(g: Plan, items: [int], count: int) -> [bool]
+  let out = filled(count, false)
+  for i in items
+    for k in g.items[i].row..g.items[i].row + g.items[i].rows
+      out[k] = true
+  return out
+
+fn limit_inside(l: Looks, s: Style, property: int, base: number, edges: number) -> number
+  let out = said_size(l, s, property, base, edges)
+  if out < 0.0
+    return -1.0
+  return max(out - edges, 0.0)
+
+# Lays out what is in a grid, like `lay_flex`, and says how high it is.
+fn lay_grid(d: Document, l: Looks, g: Plan, box: int, base: number, outer: number, left: number, top: number, wide: number, high: number) -> number
+  let s = style_in(l, g, box)
+  let edges = sum_edges_down(l, s, base)
+  let items = flow_items(g, box)
+  let child = g.boxes[box].first
+  while child > 0
+    if g.boxes[child].apart
+      g.boxes[child].left = left
+      g.boxes[child].top = top
+      wait_for(l, g, child)
+    child = g.boxes[child].next
+  let least = limit_inside(l, s, p_min_height, outer, edges)
+  let most = limit_inside(l, s, p_max_height, outer, edges)
+  let gap = gap_of(l, s, p_column_gap, wide)
+  let row_gap = gap_of(l, s, p_row_gap, high)
+  let columns = read_axis(l, s, true, wide, gap, -1.0, -1.0)
+  let rows = read_axis(l, s, false, high, row_gap, least, most)
+  place_items(l, g, s, items, columns, rows)
+  let across = make_bands(l, columns, wide, gap, filled_columns(g, items, columns.count))
+  let packs = word_in(s, p_justify_content)
+  size_bands(across, column_wants(d, l, g, items, across), wide, 0, packs == w_normal or packs == w_stretch, -1.0, -1.0)
+  line_up(across, packs, wide)
+  let widths: [number] = []
+  let stands: [int] = []
+  for i in items
+    let one = g.items[i].box
+    let area = stretch_of(across, g.items[i].column, g.items[i].columns).size
+    ready_cell(l, g, i, s, area)
+    let stand = stand_in(l, g, one, s, p_justify_self, p_justify_items)
+    push(stands, stand)
+    push(widths, column_wide(d, l, g, i, area, stand == w_stretch and not g.items[i].auto_above and not g.items[i].auto_below))
+    g.items[i].stand = stand_in(l, g, one, s, p_align_self, p_align_items)
+  let packs_down = word_in(s, p_align_content)
+  let stretches = packs_down == w_normal or packs_down == w_stretch
+  let filled_ones = filled_rows(g, items, rows.count)
+  let down = make_bands(l, rows, high, row_gap, filled_ones)
+  let wants = row_wants(d, l, g, items, widths, across, down)
+  size_bands(down, wants, high, 0, stretches, least, most)
+  let sum = 0.0
+  # A row of less than `1fr` leaves some room, which it gets another part of once the height is known.
+  let small = false
+  for b in down
+    sum += b.base + b.lead
+    small = small or b.high == Told.part and b.flex < 1.0
+  let full = high
+  if high < 0.0
+    full = within(l, s, sum + edges, p_min_height, p_max_height, outer, edges) - edges
+    if small or rows.in_parts or in_percent(s, p_row_gap)
+      # Now that the height is known, parts of it are too.
+      row_gap = gap_of(l, s, p_row_gap, full)
+      down = make_bands(l, rows, full, row_gap, filled_ones)
+      wants = row_wants(d, l, g, items, widths, across, down)
+      size_bands(down, wants, full, 0, stretches, least, most)
+  line_up(down, packs_down, full)
+  # The first item, or one that stands on a line in the first row, says where the words around the grid stand.
+  let base_item = -1
+  for k, i in items
+    let one = int(g.items[i].box)
+    let own = style_in(l, g, one)
+    let area = stretch_of(across, g.items[i].column, g.items[i].columns).size
+    let area_high = stretch_of(down, g.items[i].row, g.items[i].rows).size
+    let h = -1.0
+    let free_auto = g.items[i].auto_before or g.items[i].auto_behind
+    if g.items[i].stand == w_stretch and is_auto(own, p_height) and not free_auto
+      h = within(l, own, area_high - g.items[i].before - g.items[i].behind, p_min_height, p_max_height, area_high, sum_edges_down(l, own, area))
+    lay_item(d, l, g, i, area, area_high, widths[k], h, false)
+    let rest = area - widths[k] - g.items[i].above - g.items[i].below
+    if g.boxes[one].shape == Shape.table
+      rest = area - g.boxes[one].w - g.items[i].above - g.items[i].below
+    let x = left + across[g.items[i].column].at + g.items[i].above
+    x += free_shift(stands[k], rest, g.items[i].auto_above, g.items[i].auto_below)
+    let y = top + down[g.items[i].row].at + g.items[i].before
+    if g.items[i].stand == w_baseline and not free_auto
+      y += g.items[i].shim
+    else
+      y += free_shift(g.items[i].stand, area_high - g.boxes[one].h - g.items[i].before - g.items[i].behind, g.items[i].auto_before, g.items[i].auto_behind)
+    move_box(g, one, even_size(x) - g.boxes[one].left, even_size(y) - g.boxes[one].top)
+    if base_item < 0 or is_ahead(g, i, base_item)
+      base_item = i
+  let base_line = no_base
+  if base_item >= 0
+    let one = g.items[base_item].box
+    base_line = g.boxes[one].first_base
+    if base_line <= no_base
+      base_line = g.boxes[one].top + g.boxes[one].h
+  g.boxes[box].base = base_line
+  g.boxes[box].first_base = base_line
+  return full
+
+# Whether the words around a grid rather stand with the first of two items.
+fn is_ahead(g: Plan, i: int, other: int) -> bool
+  if g.items[i].row != g.items[other].row
+    return g.items[i].row < g.items[other].row
+  let one = g.items[i].stand == w_baseline
+  let two = g.items[other].stand == w_baseline
+  if one != two
+    return one
+  return g.items[i].column < g.items[other].column
+
+fn free_shift(word: int, rest: number, before: bool, behind: bool) -> number
+  if before or behind
+    if rest <= 0.0 or not before
+      return 0.0
+    return pick(behind, rest / 2.0, rest)
+  return stand_shift(word, rest, false)
+
+# How high the items are at the width of their columns.
+fn row_wants(d: Document, l: Looks, g: Plan, items: [int], widths: [number], across: [Band], down: [Band]) -> [Want]
+  let highs: [number] = []
+  # Items that share a line begin in the same row.
+  let ups = filled(length(down), 0.0)
+  for k, i in items
+    let area = stretch_of(across, g.items[i].column, g.items[i].columns).size
+    let room = 0.0
+    for r in g.items[i].row..g.items[i].row + g.items[i].rows
+      if down[r].low != Told.fixed or down[r].high != Told.fixed
+        room = -1.0
+      if room >= 0.0
+        room += max(down[r].low_size, down[r].high_size)
+        if r > g.items[i].row
+          room += down[r].lead
+    let h = item_high(d, l, g, i, area, room, widths[k], -1.0)
+    push(highs, h)
+    g.items[i].shim = 0.0
+    if g.items[i].stand == w_baseline and not g.items[i].auto_before and not g.items[i].auto_behind
+      let row = g.items[i].row
+      ups[row] = max(ups[row], g.items[i].before + g.items[i].known_stands)
+  let out: [Want] = []
+  for k, i in items
+    let s = style_in(l, g, g.items[i].box)
+    if g.items[i].stand == w_baseline and not g.items[i].auto_before and not g.items[i].auto_behind
+      g.items[i].shim = ups[g.items[i].row] - g.items[i].before - g.items[i].known_stands
+    let margins = g.items[i].before + g.items[i].behind + g.items[i].shim
+    let size = max(highs[k] + margins, 0.0)
+    let area = stretch_of(across, g.items[i].column, g.items[i].columns).size
+    let w = Want(from=g.items[i].row, to=g.items[i].row + g.items[i].rows, size=g.items[i].rows, narrow=size, wide=size)
+    w.least = max(least_want(l, s, is_field(g, int(g.items[i].box)), down, w, false, sum_edges_down(l, s, area), margins), 0.0)
+    push(out, w)
+  return out
+
+# The narrowest and the widest that a grid can be.
+fn measure_grid(d: Document, l: Looks, g: Plan, box: int) -> Gap
+  let s = style_in(l, g, box)
+  let items = flow_items(g, box)
+  let edges = sum_edges_across(l, s, 0.0)
+  let gap = gap_of(l, s, p_column_gap, 0.0)
+  let least = limit_inside(l, s, p_min_width, -1.0, edges)
+  let most = limit_inside(l, s, p_max_width, -1.0, edges)
+  let columns = read_axis(l, s, true, -1.0, gap, least, most)
+  let rows = read_axis(l, s, false, -1.0, 0.0, -1.0, -1.0)
+  place_items(l, g, s, items, columns, rows)
+  let across = make_bands(l, columns, -1.0, gap, filled_columns(g, items, columns.count))
+  let wants = column_wants(d, l, g, items, across)
+  size_bands(across, wants, -1.0, 1, false, -1.0, -1.0)
+  let out = Gap()
+  for b in across
+    out.up += b.base + b.lead
+  size_bands(across, wants, -1.0, 2, false, -1.0, -1.0)
+  for b in across
+    out.down += b.base + b.lead
+  out.down = max(out.down, out.up)
+  return out
