@@ -1,0 +1,180 @@
+# Which certificates of websites were withdrawn before their time: https://blog.mozilla.org/security/tag/crlite/
+#
+# Mozilla reads the lists of all authorities several times a day and packs them into one file of a few MB, with small ones for what came
+# after it. They hold sums, and two questions to such a file say whether a certificate is in it. So this computer finds out by itself, and
+# nobody learns which website is opened. https://github.com/mozilla/clubcard explains the arithmetic. Nothing here trusts a file: one that
+# is damaged counts as none.
+use hash
+use parts
+
+# Where a row of words with 64 bits begins and how many there are. Then such a file: `at` is where it's read right now, and `small_first` is
+# true for files of the third kind, whose numbers mostly have 8 bytes with the lowest first.
+record ClubColumn at=0 count=0
+record Club b:bytes at=0 broke=false small_first=false logs:{text: int} issuers:{text: int} columns:[ClubColumn]
+
+fn club_number(r: Club, size: int) -> int
+  if r.broke or r.at + size > length(r.b)
+    r.broke = true
+    return 0
+  let out = 0
+  for i in 0..size
+    let one = get_byte(r.b, r.at + i)
+    if r.small_first
+      out = bit_or(out, shift_left(one, i * 8))
+    else
+      out = bit_or(shift_left(out, 8), one)
+  r.at += size
+  return out
+
+# A number that says how many there are. `size` is for files of the fourth kind.
+fn club_count(r: Club, size: int) -> int
+  let out = 0
+  if r.small_first
+    out = club_number(r, 8)
+  else
+    out = club_number(r, size)
+  if out < 0 or out > length(r.b)
+    r.broke = true
+    return 0
+  return out
+
+fn club_text(r: Club, size: int) -> text
+  if r.broke or size > length(r.b) - r.at
+    r.broke = true
+    return ""
+  r.at += size
+  return text_of(r.b, r.at - size, r.at)
+
+fn club_column(r: Club) -> ClubColumn
+  let count = club_count(r, 4)
+  let out = ClubColumn(at=r.at, count=count)
+  if r.broke or count > (length(r.b) - r.at) // 8
+    r.broke = true
+    return out
+  r.at += count * 8
+  return out
+
+# What is known about the certificates of one authority.
+record ClubEntry approx=0 exact=0 rank=0 approx_at=0 exact_at=0 inverted=false numbers:[text]
+
+fn club_entry(r: Club) -> ClubEntry
+  let out = ClubEntry()
+  if r.small_first
+    out.approx = club_number(r, 8)
+    out.exact = club_number(r, 8)
+    out.rank = club_number(r, 8)
+    out.approx_at = club_number(r, 8)
+    out.exact_at = club_number(r, 8)
+  else
+    out.approx = club_number(r, 4)
+    out.rank = club_number(r, 1)
+    out.approx_at = club_number(r, 4)
+    out.exact = club_number(r, 4)
+    out.exact_at = club_number(r, 4)
+  if out.approx < 0 or out.exact < 0 or out.rank < 0 or min(out.approx_at, out.exact_at) < 0 or max(max(out.approx, out.exact), max(out.approx_at, out.exact_at)) > 4294967296
+    r.broke = true
+  out.inverted = club_number(r, 1) != 0
+  for i in 0..club_count(r, 2)
+    push(out.numbers, club_text(r, club_count(r, 1)))
+    if r.broke
+      break
+  return out
+
+# Reads such a file, or gives none when it isn't one.
+fn read_club(take b: bytes) -> Club?
+  if length(b) < 2 or get_byte(b, 0) != 3 and get_byte(b, 0) != 4 or get_byte(b, 1) != 0
+    return none
+  let small = get_byte(b, 0) == 3
+  let c = Club(b=b, at=2, small_first=small)
+  for i in 0..club_count(c, 2)
+    let log = club_text(c, 32)
+    c.logs[log] = c.at
+    club_text(c, 16)
+    if c.broke
+      return none
+  for i in 0..club_count(c, 4)
+    if small and club_count(c, 8) != 32
+      return none
+    let issuer = club_text(c, 32)
+    c.issuers[issuer] = c.at
+    club_entry(c)
+    if c.broke
+      return none
+  for i in 0..club_count(c, 1)
+    push(c.columns, club_column(c))
+    if c.broke
+      return none
+  # The last one is for the second question.
+  push(c.columns, club_column(c))
+  if c.broke or c.at != length(c.b)
+    return none
+  return c
+
+enum ClubSays nothing fine withdrawn
+
+fn club_word(c: Club, column: ClubColumn, i: int) -> int
+  if i < 0 or i >= column.count
+    return 0
+  let at = column.at + i * 8
+  let out = 0
+  if c.small_first
+    for k in 0..8
+      out = bit_or(out, shift_left(get_byte(c.b, at + k), k * 8))
+  else
+    for k in 0..8
+      out = bit_or(shift_left(out, 8), get_byte(c.b, at + k))
+  return out
+
+# Whether the sum of all bits of the column that `key` picks from place `from` on is even.
+fn club_is_even(c: Club, column: ClubColumn, key: [int], from: int) -> bool
+  let first = from // 64
+  let by = from % 64
+  let all = 0
+  for i in 0..4
+    let word = club_word(c, column, first + i)
+    if by != 0
+      word = bit_or(unsigned_shift_right(word, by), shift_left(club_word(c, column, first + i + 1), 64 - by))
+    all = bit_xor(all, bit_and(word, key[i]))
+  return count_ones(all) % 2 == 0
+
+fn club_has(c: Club, e: ClubEntry, number: text, key: [int], place: int) -> bool
+  if e.approx == 0 or e.rank >= length(c.columns)
+    return false
+  for i in 0..e.rank
+    if not club_is_even(c, c.columns[i], key, e.approx_at + unsigned_rem(place, e.approx))
+      return false
+  if not club_is_even(c, c.columns[length(c.columns) - 1], key, e.exact_at + unsigned_rem(place, max(e.exact, 1)))
+    return false
+  return not contains(e.numbers, number)
+
+# What this file says about the certificate `number` of an authority. `issuer` is the SHA-256 of the authority's key, and `stamps` says for
+# each public log that has the certificate when that wrote it down, in milliseconds. The file only knows some times of some logs.
+fn club_says(c: Club, issuer: text, number: text, stamps: {text: int}) -> ClubSays
+  if not contains(c.issuers, issuer)
+    return ClubSays.nothing
+  let knows = false
+  for log, time in stamps
+    if contains(c.logs, log)
+      c.at = c.logs[log]
+      let low = club_number(c, 8)
+      let high = club_number(c, 8)
+      knows = knows or not unsigned_less(time, low) and not unsigned_less(high, time)
+  if not knows
+    return ClubSays.nothing
+  let sum = hash_of(256, bytes_of(issuer + number))
+  let key: [int] = []
+  for i in 0..4
+    push(key, eight_of(sum, i * 8))
+  let place = key[3]
+  key[0] = bit_or(key[0], 1)
+  c.at = c.issuers[issuer]
+  let e = club_entry(c)
+  if club_has(c, e, number, key, place) != e.inverted
+    return ClubSays.withdrawn
+  return ClubSays.fine
+
+fn eight_of(b: bytes, at: int) -> int
+  let out = 0
+  for k in 0..8
+    out = bit_or(out, shift_left(get_byte(b, at + k), k * 8))
+  return out

@@ -99,6 +99,7 @@ It needs the folder `libraries/nonion` next to it, for the addresses. `get.na` i
 | `page_text(page)` | The page as UTF-8. It knows UTF-8, UTF-16 and Windows-1252 |
 | `clear_cookies(web)`, `close(web)` | Forgets all cookies and which websites only want encryption, and ends everything |
 | `save_sealed_file(path, what)`, `read_sealed_file(path)` | For files that nobody else may read. On Windows only the same account on the same computer can open them, and cookies are kept that way too |
+| `keep_withdrawn(web, folder)` | Gets the lists of withdrawn certificates that Firefox uses, looks for newer ones every six hours, and keeps them in this folder. `count_withdrawn(web)` says how many are here |
 | `trust(web, certificates)` | Trusts more authorities, such as the one of a company |
 
 What `look` gives has the `address` where it came from in the end, the `status`, the `type`, the `body`, how many bytes came (`got`) and are `expected`, and whether the website wants it saved as a file (`saves`, `name`). When nothing came, `problem` says why in plain words, and `distrusts` is true when it was about the certificate.
@@ -107,10 +108,11 @@ What it takes:
 
 - TLS 1.3 and 1.2 with AES-GCM or ChaCha20-Poly1305, and keys from X25519, P-256 or P-384. Nothing older or weaker
 - Certificates with RSA keys of at least 2048 bits, P-256 or P-384, from authorities that the computer trusts. On Windows the list of Mozilla is added, because Windows only gets most of its own when it needs them
+- With `keep_withdrawn`, no certificate that Mozilla's lists ([CRLite](https://github.com/mozilla/crlite)) know as withdrawn. This computer looks it up by itself, so nobody learns which website is opened. A certificate that is newer than the lists, or from an authority that they don't cover, counts as fine
 
 What it doesn't do yet:
 
-- It doesn't ask whether a certificate was taken back before its time. Dates that Mozilla and Windows set for an authority do count, and so do the certificates that Windows refuses
+- Without `keep_withdrawn` it only knows Mozilla's short list of certificates that were taken back before their time. Dates that Mozilla and Windows set for an authority do count, and so do the certificates that Windows refuses
 - No keys that are safe from quantum computers
 - No HTTP/2 or HTTP/3, no Brotli, and no proxies
 - Names under which everybody can have a website, such as `co.uk` and `github.io`, come from the [Public Suffix List](https://publicsuffix.org) of December 2026. A newer list needs a newer Nonion

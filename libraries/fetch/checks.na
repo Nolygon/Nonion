@@ -9,6 +9,7 @@ use names
 use net
 use parts
 use pipe
+use revoked
 use roots
 use tls
 use unpack
@@ -412,3 +413,39 @@ fn test_sealed_files()
   try write_file("build/sealed.txt", "plain")
   expect(read_sealed("build/sealed.txt") == "plain")
   try delete_file("build/sealed.txt")
+
+fn test_withdrawn_lists()
+  # Mozilla's own tool made both files, with 4,000 certificates each for three authorities. The first 400, 3,000 and 0 of them are withdrawn.
+  for name in ["small", "big"]
+    let all = bytes_of(try read_file("tests/fetch/club." + name))
+    let c = read_club(copy(all))
+    expect(c != none)
+    if c
+      let log = from_bytes(repeated(7, 32))
+      for i, count in [400, 3000, 0]
+        let issuer = from_bytes(repeated(i, 32))
+        for j in 0..4000
+          let says = club_says(c, issuer, from_bytes([0, 0, j // 256, j % 256]), {log: 1500})
+          expect(says == ClubSays.withdrawn and j < count or says == ClubSays.fine and j >= count)
+        # Nobody knows a certificate of another time or log, or one that says neither.
+        for time in [1099, 3001, -1]
+          expect(club_says(c, issuer, from_bytes([0, 0, 0, 1]), {log: time}) == ClubSays.nothing)
+        expect(club_says(c, issuer, from_bytes([0, 0, 0, 1]), {issuer: 1500}) == ClubSays.nothing)
+        expect(club_says(c, issuer, from_bytes([0, 0, 0, 1]), {}) == ClubSays.nothing)
+      expect(club_says(c, from_bytes(repeated(9, 32)), from_bytes([0, 0, 0, 1]), {log: 1500}) == ClubSays.nothing)
+    # Damaged ones end without a mistake of the program.
+    for size in 0..400
+      expect(read_club(part_of(all, 0, size)) == none)
+    for i in 0..500
+      let other = copy(all)
+      put_byte(other, i, bit_xor(get_byte(all, i), shift_left(1, i % 8)))
+      let bad = read_club(other)
+      if bad
+        for k in 0..3
+          club_says(bad, from_bytes(repeated(k, 32)), from_bytes([0, 0, 1, k]), {from_bytes(repeated(7, 32)): 1500})
+
+fn repeated(one: int, count: int) -> [int]
+  let out: [int] = []
+  for i in 0..count
+    push(out, one)
+  return out

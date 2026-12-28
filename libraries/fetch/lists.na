@@ -1,0 +1,201 @@
+# Gets the files of revoked.na from Mozilla, the same ones that Firefox uses, and keeps them in a folder.
+use fetch
+use hash
+use keeper
+use net
+use parts
+use revoked
+
+const lists_from = "https://firefox.settings.services.mozilla.com/v1/buckets/security-state/collections/cert-revocations/records"
+const files_from = "https://firefox-settings-attachments.cdn.mozilla.net/"
+
+# How often to look for newer ones, and when to try again after something went wrong, in seconds.
+const lists_every = 21600
+const lists_again = 1800
+
+# One file has all, and each of the others what came later.
+record ListFile sum="" place="" size=0 has_all=false
+
+# `next` is when to look again. `wanted` is what Mozilla names, `load` what is on its way, for `coming` or for the names when that is -1.
+# `had` are the sums of the files in `Roots.clubs`, and `fresh` those that came since then.
+record ListKeeper from=lists_from files=files_from folder="" next=0 load=0 coming=-1 wanted:[ListFile] had:[text] fresh:[Club] fresh_sums:[text]
+
+# What stands in an object of JSON, also in the objects inside it, without the quotes. Enough for this list, where no two names are the same.
+fn flat_json(what: text, from: int, end: int) -> {text: text}
+  let out: {text: text} = {}
+  let name = ""
+  let is_value = false
+  let i = from
+  while i < end
+    let c = what[i]
+    if c == 34
+      let start = i + 1
+      i += 1
+      while i < end and what[i] != 34
+        if what[i] == 92
+          i += 1
+        i += 1
+      let word = slice(what, start, min(i, end))
+      if is_value
+        out[name] = word
+        is_value = false
+      else
+        name = word
+    else if c == 58
+      is_value = true
+    else if c == 123
+      is_value = false
+    else if is_value and c != 32 and c != 10
+      let start = i
+      while i < end and what[i] != 44 and what[i] != 125 and what[i] != 93
+        i += 1
+      out[name] = slice(what, start, i)
+      is_value = false
+      continue
+    i += 1
+  return out
+
+# The files that Mozilla names, the one with all first, or none when the answer makes no sense.
+fn files_in(what: text) -> [ListFile]
+  let out: [ListFile] = []
+  let depth = 0
+  let start = 0
+  let i = 0
+  while i < length(what)
+    let c = what[i]
+    if c == 34
+      i += 1
+      while i < length(what) and what[i] != 34
+        if what[i] == 92
+          i += 1
+        i += 1
+    else if c == 123
+      depth += 1
+      if depth == 2
+        start = i
+    else if c == 125
+      depth -= 1
+      if depth == 1
+        let one = flat_json(what, start, i + 1)
+        let channel = get(one, "channel", "default")
+        let sum = get(one, "hash", "")
+        if channel == "default" and contains(one, "incremental") and length(sum) == 64 and unhex_text(sum) != "" and contains(one, "location")
+          let f = ListFile(sum=sum, place=one["location"], size=count_in(get(one, "size", "")), has_all=one["incremental"] == "false")
+          if f.has_all
+            insert(out, 0, f)
+          else
+            push(out, f)
+    i += 1
+  let full = 0
+  for f in out
+    if f.has_all
+      full += 1
+  if full != 1 or length(out) > 1000
+    clear(out)
+  return out
+
+fn path_of_list(k: ListKeeper, sum: text) -> text
+  return k.folder + "/" + sum + ".club"
+
+fn list_sum(b: bytes) -> text
+  return hex_text(hash_of(256, b), 32)
+
+# What is in the folder from the last time.
+fn read_lists(k: ListKeeper, r: Roots)
+  let words = read_file(k.folder + "/list.txt") else ""
+  let all = lines(words)
+  if length(all) == 0
+    return
+  k.next = count_in(all[0]) + lists_every
+  for i, sum in all
+    if i == 0 or length(sum) != 64 or unhex_text(sum) == ""
+      continue
+    let inside = read_file(path_of_list(k, sum)) else ""
+    let b = bytes_of(inside)
+    let c: Club? = none
+    if list_sum(b) == sum
+      c = read_club(b)
+    if c
+      push(k.had, sum)
+      push(r.clubs, c)
+    else
+      # It gets lost sometimes, so ask for it right away.
+      k.next = 0
+
+fn step_lists(w: Web, k: ListKeeper, r: Roots)
+  # Only a test takes them from somewhere else.
+  let is_safe = starts_with(k.from, "https:")
+  if k.load == 0
+    if seconds_now() < k.next
+      return
+    k.coming = -1
+    k.load = begin(w, Request(address=k.from, opens=false, cookies="none", accepts="application/json", redirects="error", only_https=is_safe, most=4000000))
+    return
+  if not is_done(w, k.load)
+    return
+  let status = 0
+  let b = bytes(0)
+  let l = look(w, k.load)
+  if l
+    if l.problem == ""
+      status = l.status
+      b = take l.body
+  stop(w, k.load)
+  k.load = 0
+  if k.coming < 0
+    k.wanted = files_in(text_of(b, 0, length(b)))
+    clear(k.fresh)
+    clear(k.fresh_sums)
+    if status != 200 or length(k.wanted) == 0
+      k.next = seconds_now() + lists_again
+      return
+  else
+    let c: Club? = none
+    if status == 200 and list_sum(b) == k.wanted[k.coming].sum
+      c = read_club(copy(b))
+    if c
+      let sum = k.wanted[k.coming].sum
+      push(k.fresh, c)
+      push(k.fresh_sums, sum)
+      create_folder(k.folder) else problem
+        k.next = 0
+      write_file(path_of_list(k, sum), text_of(b, 0, length(b))) else problem
+        k.next = 0
+    else if k.wanted[k.coming].has_all
+      # Without that one, the others say little.
+      k.next = seconds_now() + lists_again
+      return
+  # The next one that isn't here yet.
+  k.coming += 1
+  while k.coming < length(k.wanted) and contains(k.had, k.wanted[k.coming].sum)
+    k.coming += 1
+  if k.coming < length(k.wanted)
+    k.load = begin(w, Request(address=k.files + k.wanted[k.coming].place, opens=false, cookies="none", redirects="error", only_https=is_safe, most=64000000))
+    return
+  end_lists(k, r)
+
+# Everything is here. What Mozilla doesn't name any more goes.
+fn end_lists(k: ListKeeper, r: Roots)
+  let i = length(k.had) - 1
+  while i >= 0
+    let stays = false
+    for f in k.wanted
+      stays = stays or f.sum == k.had[i]
+    if not stays
+      delete_file(path_of_list(k, k.had[i])) else problem
+        k.next = 0
+      remove(k.had, i)
+      remove(r.clubs, i)
+    i -= 1
+  for take c in k.fresh
+    push(r.clubs, c)
+  k.fresh = []
+  for sum in k.fresh_sums
+    push(k.had, sum)
+  clear(k.fresh_sums)
+  clear(k.wanted)
+  let now = seconds_now()
+  k.next = now + lists_every
+  save_privately(k.folder + "/list.txt", f"{now}\n" + join(k.had, "\n") + "\n") else problem
+    # It's asked for again the next time that the program starts.
+    k.next = now + lists_every

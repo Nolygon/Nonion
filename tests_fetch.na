@@ -4,6 +4,7 @@
 #   tests_fetch servers           connections to servers that the program openssl makes, good ones and bad ones
 #   tests_fetch line ADDRESS      a server for `WebSocket` that sends back what it hears
 #   tests_fetch internet          a few real websites
+#   tests_fetch withdrawn         the lists of withdrawn certificates, from Mozilla
 use fetch
 use json
 
@@ -365,6 +366,46 @@ fn internet() -> bool
   print(f"internet: {s.right} right, {s.wrong} wrong")
   return s.wrong == 0
 
+# Mozilla's lists of withdrawn certificates, and what they say about a few websites. The first of these have one that was withdrawn.
+fn withdrawn() -> bool
+  let s = Score()
+  let w = fetch.new_web("", "en")
+  fetch.keep_withdrawn(w, "build/lists")
+  let begun = clock()
+  while fetch.count_withdrawn(w) == 0 and clock() - begun < 120000000
+    fetch.work(w, 20)
+    fetch.rest(w, 100)
+  print(f"{fetch.count_withdrawn(w)} lists after {(clock() - begun) // 1000} ms")
+  if fetch.count_withdrawn(w) == 0
+    # Mozilla's server isn't there, or no internet.
+    return true
+  begun = clock()
+  let again = fetch.new_web("", "en")
+  fetch.keep_withdrawn(again, "build/lists")
+  print(f"{fetch.count_withdrawn(again)} lists read again in {(clock() - begun) // 1000} ms")
+  count(s, fetch.count_withdrawn(again) == fetch.count_withdrawn(w), "not all lists are in the folder")
+  fetch.close(again)
+  let bad = ["revoked.badssl.com", "revoked-isrgrootx1.letsencrypt.org", "revoked.x1.test-certs.letsencrypt.org", "digicert-tls-ecc-p384-root-g5-revoked.chain-demos.digicert.com"]
+  let good = ["valid-isrgrootx1.letsencrypt.org", "valid.x1.test-certs.letsencrypt.org", "pypi.org", "github.com", "www.google.com", "www.microsoft.com", "www.amazon.com", "www.wikipedia.org", "www.cloudflare.com", "www.mozilla.org"]
+  for i in 0..length(bad) + length(good)
+    let name = ""
+    if i < length(bad)
+      name = bad[i]
+    else
+      name = good[i - length(bad)]
+    let id = fetch.begin(w, fetch.Request(address="https://" + name + "/", public=true, redirects="manual"))
+    while not fetch.is_done(w, id)
+      fetch.work(w, 20)
+      fetch.rest(w, 100)
+    let l = fetch.look(w, id)
+    if l
+      print(f"{name}: {l.status} {l.problem}")
+      count(s, i < length(bad) and l.status == 0 or i >= length(bad) and not contains(l.problem, "withdrawn"), name)
+    fetch.stop(w, id)
+  fetch.close(w)
+  print(f"withdrawn certificates: {s.right} right, {s.wrong} wrong")
+  return s.wrong == 0
+
 fn main()
   let ok = true
   let words = args()
@@ -384,6 +425,8 @@ fn main()
       i += 1
     else if one == "servers"
       ok = try servers() and ok
+    else if one == "withdrawn"
+      ok = withdrawn() and ok
     else if one == "internet"
       ok = internet() and ok
     else

@@ -13,11 +13,13 @@ use hash
 use keeper
 use keyforms
 use line
+use lists
 use names
 use net
 use nonion
 use parts
 use pipe
+use revoked
 use roots
 use rsa
 use seal
@@ -128,7 +130,7 @@ record Load
 # get there, and `quiet` how many connections said nothing before this one.
 record Wire key="" socket=-1 tries:[int] homes:[bool] places:[text] place="" near=false next=0 began=0 used=false secure=false tls:Tls out:Pipe into:Pipe gone=false since=0 took=0 quiet=0
 
-record House names:Names jar:Jar roots:Roots idle:[Wire] open:{text: int} room:bytes language="en" silent:{text: bool}
+record House names:Names jar:Jar roots:Roots idle:[Wire] open:{text: int} room:bytes language="en" silent:{text: bool} lists:ListKeeper
 
 # How long a server can say nothing at the beginning of a safe connection before another one of the same website is tried, and how long at
 # least when it took the connection quickly. Then how many connections are tried, and after how many of them each gets more time.
@@ -313,6 +315,8 @@ fn work(w: Web, time: int) -> bool
   let end = clock() + time * 1000
   if w.house
     let h = w.house
+    if h.lists and h.roots
+      step_lists(w, h.lists, h.roots)
     for l in w.loads
       if not l.done
         let before = l.got
@@ -400,6 +404,25 @@ fn trust(w: Web, all: text)
       let r = h.roots
       for one in from_text(all)
         add_root(r, read_certificate(one))
+
+# Keeps Mozilla's lists of withdrawn certificates in this folder and gets newer ones every few hours, about 10 MB the first time. Every website
+# is looked up in them from then on, on this computer. `work` does the rest. Without this call, only the short list counts that Nonion brings.
+fn keep_withdrawn(w: Web, folder: text)
+  if w.house and folder != ""
+    let h = w.house
+    if not h.roots
+      h.roots = read_roots()
+    h.lists = ListKeeper(folder=folder + "/withdrawn")
+    if h.lists and h.roots
+      read_lists(h.lists, h.roots)
+
+# How many of these lists are here. 0 means that none came yet.
+fn count_withdrawn(w: Web) -> int
+  if w.house
+    let h = w.house
+    if h.roots
+      return length(h.roots.clubs)
+  return 0
 
 # Forgets all cookies, also in the folder.
 fn clear_cookies(w: Web)
