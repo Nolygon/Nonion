@@ -1,0 +1,183 @@
+# The tracks with words of a film, for subtitles: https://html.spec.whatwg.org/multipage/media.html#timed-text-tracks. Players keep their
+# cues here and ask which of them belong to this moment. Nothing shows them yet, and the file of a `<track>` isn't loaded.
+#
+# What a TextTrackList, a TextTrack and a TextTrackCueList keep:
+#   TextTrackList      0 how many there are, which are also its properties 0, 1, 2 and so on
+#   TextTrack          0 the TextTrackCueList, 1 its film or undefined
+#   TextTrackCueList   0 how many there are, as above
+
+fn all_in(e: Engine, list: int) -> [int]
+  let out: [int] = []
+  for i in 0..field_int(e, list, 0)
+    push(out, get_from(e, list, place_key(e, i), list))
+  return out
+
+fn new_track(e: Engine, p: Page, film: int, kind: text, label: text, language: text, mode: text) -> int
+  let out = new_thing(e, p, "TextTrack", 2)
+  keep(e, out)
+  let cues = new_thing(e, p, "TextTrackCueList", 1)
+  set_field(e, cues, 0, whole_0)
+  set_field(e, out, 0, cues)
+  set_field(e, out, 1, film)
+  put_named(e, out, "kind", text_value(e, kind), all_flags)
+  put_named(e, out, "label", text_value(e, label), all_flags)
+  put_named(e, out, "language", text_value(e, language), all_flags)
+  put_named(e, out, "id", text_value(e, ""), all_flags)
+  put_named(e, out, "mode", text_value(e, mode), all_flags)
+  return out
+
+# The tracks of a film: those that scripts made, and those of the `<track>` elements in it.
+fn tracks_of(e: Engine, p: Page, d: nonion.Document, o: int, n: int) -> int
+  let list = extra(e, o, Extra.tracks)
+  if list == undefined
+    list = new_thing(e, p, "TextTrackList", 1)
+    set_field(e, list, 0, whole_0)
+    set_extra(e, o, Extra.tracks, list)
+  let all = all_in(e, list)
+  let more = false
+  let at = int(d.nodes[n].first)
+  while at > 0
+    if is_html(d, at, "track")
+      let one = track_of_element(e, p, d, object_of(e, p, at), at)
+      if not contains(all, one)
+        set_field(e, one, 1, o)
+        push(all, one)
+        more = true
+    at = int(d.nodes[at].next)
+  if more
+    list_items(e, list, all)
+  return list
+
+fn track_of_element(e: Engine, p: Page, d: nonion.Document, o: int, n: int) -> int
+  let there = extra(e, o, Extra.tracks)
+  if there != undefined
+    return there
+  let kind = lower_ascii(nonion.attribute(d, n, "kind"))
+  if not contains(["subtitles", "captions", "descriptions", "chapters", "metadata"], kind)
+    kind = "subtitles"
+  let mode = "disabled"
+  if nonion.has_attribute(d, n, "default")
+    mode = "showing"
+  let out = new_track(e, p, undefined, kind, nonion.attribute(d, n, "label"), nonion.attribute(d, n, "srclang"), mode)
+  set_extra(e, o, Extra.tracks, out)
+  return out
+
+fn cue_number(e: Engine, o: int, name: text) -> number64
+  let v = get_named_text(e, o, name)
+  if e.thrown
+    return 0.0
+  return to_number(e, v)
+
+fn track_do(e: Engine, p: Page, d: nonion.Document, what: FilmDo, o: int, n: int, f: int) -> int
+  match what
+    FilmDo.textTracks
+      return tracks_of(e, p, d, o, n)
+    FilmDo.addTextTrack
+      let words: [text] = []
+      for i in 0..3
+        let one = arg(e, f, i)
+        if i > 0 and one == undefined
+          push(words, "")
+        else
+          push(words, text_from(e, to_text(e, one)))
+        if e.thrown
+          return undefined
+      if not contains(["subtitles", "captions", "descriptions", "chapters", "metadata"], words[0])
+        throw_type(e, "a track of a film can't be of the kind " + words[0])
+        return undefined
+      let list = tracks_of(e, p, d, o, n)
+      let out = new_track(e, p, o, words[0], words[1], words[2], "hidden")
+      let all = all_in(e, list)
+      push(all, out)
+      list_items(e, list, all)
+      fire_later(e, p, list, "addtrack")
+      return out
+    FilmDo.trackOfElement
+      return track_of_element(e, p, d, o, n)
+    FilmDo.trackCues, FilmDo.trackActive
+      let mode = get_named_text(e, o, "mode")
+      if e.thrown or is_string(mode) and text_from(e, mode) == "disabled"
+        return null_value
+      let list = field(e, o, 0)
+      if what == FilmDo.trackCues
+        return list
+      let now: number64 = -1.0
+      let film = field(e, o, 1)
+      if is_object(film)
+        now = cue_number(e, film, "currentTime")
+      let out = new_thing(e, p, "TextTrackCueList", 1)
+      keep(e, out)
+      set_field(e, out, 0, whole_0)
+      let all: [int] = []
+      for one in all_in(e, list)
+        let from = cue_number(e, one, "startTime")
+        let to = cue_number(e, one, "endTime")
+        if e.thrown
+          return undefined
+        if from <= now and now < to
+          push(all, one)
+      list_items(e, out, all)
+      return out
+    FilmDo.trackAdd, FilmDo.trackRemove
+      let one = arg(e, f, 0)
+      if not is_object(one) or not is_named(e, p, one, "VTTCue")
+        throw_type(e, "this isn't a cue")
+        return undefined
+      let list = field(e, o, 0)
+      let all = all_in(e, list)
+      let place = find(all, one)
+      if place >= 0
+        remove(all, place)
+      else if what == FilmDo.trackRemove
+        throw_dom(e, p, "NotFoundError", "this cue isn't in the track")
+        return undefined
+      if what == FilmDo.trackAdd
+        # They stand in the order of their times.
+        let from = cue_number(e, one, "startTime")
+        place = length(all)
+        while place > 0 and cue_number(e, all[place - 1], "startTime") > from
+          place -= 1
+        if e.thrown
+          return undefined
+        insert(all, place, one)
+        put_named(e, one, "track", o, all_flags)
+      else
+        put_named(e, one, "track", null_value, all_flags)
+      list_items(e, list, all)
+      return undefined
+    else
+      let wanted = to_text(e, arg(e, f, 0))
+      if e.thrown
+        return undefined
+      let name = text_from(e, wanted)
+      for one in all_in(e, o)
+        let id = get_named_text(e, one, "id")
+        if is_string(id) and name != "" and text_from(e, id) == name
+          return one
+      return null_value
+
+fn make_cue(e: Engine, p: Page, f: int) -> int
+  let from = to_number(e, arg(e, f, 0))
+  let to = to_number(e, arg(e, f, 1))
+  let what = to_text(e, arg(e, f, 2))
+  if e.thrown
+    return undefined
+  keep(e, what)
+  let out = new_thing(e, p, "VTTCue", 1)
+  keep(e, out)
+  put_named(e, out, "startTime", number_value(from), all_flags)
+  put_named(e, out, "endTime", number_value(to), all_flags)
+  put_named(e, out, "text", what, all_flags)
+  put_named(e, out, "id", text_value(e, ""), all_flags)
+  put_named(e, out, "track", null_value, all_flags)
+  put_named(e, out, "pauseOnExit", false_value, all_flags)
+  put_named(e, out, "region", null_value, all_flags)
+  put_named(e, out, "vertical", text_value(e, ""), all_flags)
+  put_named(e, out, "snapToLines", true_value, all_flags)
+  put_named(e, out, "line", text_value(e, "auto"), all_flags)
+  put_named(e, out, "lineAlign", text_value(e, "start"), all_flags)
+  put_named(e, out, "position", text_value(e, "auto"), all_flags)
+  put_named(e, out, "positionAlign", text_value(e, "auto"), all_flags)
+  put_named(e, out, "size", whole_0 + 100, all_flags)
+  put_named(e, out, "align", text_value(e, "center"), all_flags)
+  return out
