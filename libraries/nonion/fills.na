@@ -384,11 +384,12 @@ fn paint_fills(l: Looks, g: Plan, s: Style, left: number, top: number, w: number
       room = copy(inner)
     if says_word(l, clip, "content-box")
       room = copy(content)
+    let round = inner_corners(corners, room.top - top, left + w - room.right, top + h - room.bottom, room.left - left)
     let address = picture_named(l, row.from[i])
     if address == ""
       let sized = length(tokens_for(l, s, p_background_size, i)) > 0
       if not sized
-        paint_slow_change(l, g, s, row.from[i], room, corners)
+        paint_slow_change(l, g, s, row.from[i], room, round)
         continue
       if l.cuts[row.from[i]].sign != Sign.function
         continue
@@ -399,7 +400,7 @@ fn paint_fills(l: Looks, g: Plan, s: Style, left: number, top: number, w: number
       let slow = read_slow(l, s, row.from[i], tile.w, tile.h)
       if length(slow.stops) == 0 or not slow.linear and not slow.round
         continue
-      let which = picture_of_change(g, slow, tile.w, tile.h)
+      let which = picture_of_change(g, slow, tile.w, tile.h, false)
       if which < 0
         continue
       # It has no size of its own, so it's as large as it has to be.
@@ -410,7 +411,7 @@ fn paint_fills(l: Looks, g: Plan, s: Style, left: number, top: number, w: number
     let down = tokens_for(l, s, p_background_position_y, i)
     let alone = s.values[p_background_position_x].word >= own_text and l.rows[s.values[p_background_position_x].word - own_text].alone
     let alone_down = s.values[p_background_position_y].word >= own_text and l.rows[s.values[p_background_position_y].word - own_text].alone
-    paint_tiles(l, g, s, address, area, room, tokens_for(l, s, p_background_size, i), across, down, alone, tokens_for(l, s, p_background_repeat, i), -1, alone_down, corners)
+    paint_tiles(l, g, s, address, area, room, tokens_for(l, s, p_background_size, i), across, down, alone, tokens_for(l, s, p_background_repeat, i), -1, alone_down, round)
 
 fn paint_tiles(l: Looks, g: Plan, s: Style, address: text, area: Target, room: Target, size: [int], across: [int], down: [int], alone: bool, again: [int], color: int, alone_down: bool, corners: [number])
   let which = get(g.picture_at, address, -1)
@@ -675,8 +676,8 @@ fn middle_color(stops: [Stop]) -> int
 # How many stripes a slow change has at most.
 const most_stripes = 96
 
-# A change from one color to the next. Straight across or down it is made of stripes. At other angles, in circles and in boxes with
-# round corners it's a small picture. What neither can do gets one color, the one in the middle.
+# A change from one color to the next. It's a small picture, which is made larger. Straight across or down, with colors that
+# meet without a change between them, it is made of stripes, whose edges stay sharp. What neither can do gets one color, the one in the middle.
 fn paint_slow_change(l: Looks, g: Plan, s: Style, at: int, room: Target, corners: [number])
   if l.cuts[at].sign != Sign.function
     return
@@ -688,8 +689,8 @@ fn paint_slow_change(l: Looks, g: Plan, s: Style, at: int, room: Target, corners
   if length(slow.stops) == 0
     return
   let straight = slow.linear and (abs(sin(slow.turn * 0.01745329)) * min(w, h) < 0.5 or abs(cos(slow.turn * 0.01745329)) * min(w, h) < 0.5)
-  if (slow.linear or slow.round) and (is_round(corners) or slow.repeats or not straight)
-    let which = picture_of_change(g, slow, w, h)
+  if (slow.linear or slow.round) and (is_round(corners) or not straight or not is_sharp(slow) or slow.repeats)
+    let which = picture_of_change(g, slow, w, h, true)
     if which >= 0
       show_round(g, Drawing(kind=Draw.picture, left=room.left, top=room.top, w=w, h=h, which=which, color=4294967295), corners)
       return

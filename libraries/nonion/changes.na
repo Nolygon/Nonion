@@ -11,23 +11,34 @@ const slow_kind = "data:image/bmp;slow"
 # How large such a picture is at most, and with colors that meet without a change between them, which have to stay sharp.
 const most_soft = 96
 const most_sharp = 256
+# Those that go straight across or down are only one dot wide, so they can be longer.
+const most_long = 256
 
 # How many a page can have, and how many colors one can have.
 const most_changes = 400
 const most_stops = 64
 
-# The number of the picture for a box of this size, or -1.
-fn picture_of_change(g: Plan, slow: Slow, w: number, h: number) -> int
+# Whether two of its colors meet without a change between them, or nearly so.
+fn is_sharp(slow: Slow) -> bool
+  for i in 1..length(slow.stops)
+    if slow.stops[i].at - slow.stops[i - 1].at < 0.02
+      return true
+  return false
+
+# The number of the picture for a box of this size, or -1. With `thin`, one that goes straight across or
+# down can be a single row of dots.
+fn picture_of_change(g: Plan, slow: Slow, w: number, h: number, thin: bool) -> int
   let count = length(slow.stops)
   if count > most_stops
     return -1
-  let sharp = slow.repeats
-  for i in 1..count
-    if slow.stops[i].at - slow.stops[i - 1].at < 0.02
-      sharp = true
-  let most = number(pick_word(sharp, most_sharp, most_soft))
+  let most = number(pick_word(slow.repeats or is_sharp(slow), most_sharp, most_soft))
   # Each value is a whole number, in thousandths where it's a part of something.
   let parts: [text] = [text(int(clamp(ceiling(w), 1.0, most))), text(int(clamp(ceiling(h), 1.0, most)))]
+  if thin and slow.linear and not slow.repeats and not is_sharp(slow)
+    if abs(sin(slow.turn * 0.01745329)) * w < 0.5
+      parts = ["1", text(int(clamp(ceiling(h), 1.0, number(most_long))))]
+    else if abs(cos(slow.turn * 0.01745329)) * h < 0.5
+      parts = [text(int(clamp(ceiling(w), 1.0, number(most_long)))), "1"]
   push(parts, text(pick_word(slow.repeats, 1, 0)))
   # How far along each dot is, as a line: x * a + y * b + c. In a circle, the two parts of its distance.
   let line: [number] = []
