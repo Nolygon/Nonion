@@ -22,8 +22,9 @@ use unpack
 use x25519
 
 # What to get. `from` is the address of the page that asks, and "" when a person typed the address. `opens` is true for a page that takes
-# the place of another one, and false for its pictures and style sheets. `type` and `body` are for forms.
-record Request address="" from="" opens=true method="GET" type="" body="" accepts="*/*"
+# the place of another one, and false for its pictures and style sheets. `type` and `body` are for forms. `public` is for pages from the
+# internet: nothing is taken from this computer or its network then, whatever name leads there and wherever a website sends us.
+record Request address="" from="" opens=true method="GET" type="" body="" accepts="*/*" public=false
 
 enum Stage waiting naming connecting securing answering finished
 
@@ -47,6 +48,8 @@ record Load
   expected=-1
   # True when it came over https and the website never said that this was all, so someone may have cut off the end.
   cut=false
+  # True when the answer came from this computer or its network, and not from the internet.
+  near=false
   # Whether the website wants it saved as a file, and the name for that.
   saves=false
   name=""
@@ -70,8 +73,9 @@ record Load
   raw:Pipe
   since=0
 
-# A connection. Before it stands, `tries` has all sockets that are on their way.
-record Wire key="" socket=-1 tries:[int] next=0 began=0 used=false secure=false tls:Tls out:Pipe into:Pipe gone=false since=0
+# A connection. Before it stands, `tries` has all sockets that are on their way, and `homes` whether each goes to a place that isn't on
+# the internet.
+record Wire key="" socket=-1 tries:[int] homes:[bool] near=false next=0 began=0 used=false secure=false tls:Tls out:Pipe into:Pipe gone=false since=0
 
 record House names:Names jar:Jar roots:Roots idle:[Wire] open:{text: int} room:bytes language="en"
 
@@ -338,6 +342,7 @@ fn go_to(l: Load, address: text)
   l.got = 0
   l.expected = -1
   l.cut = false
+  l.near = false
   l.status = 0
   l.raw = new_pipe()
   clear(l.said)
@@ -435,15 +440,19 @@ fn take_wire(l: Load, h: House) -> bool
     l.port = 443
     l.address = "https" + slice(l.address, 4, length(l.address))
   let key = wire_key(l)
+  let far_only = false
+  if l.asks
+    far_only = l.asks.public
   if not l.fresh and l.asks and l.asks.method == "GET"
     for i in 0..length(h.idle)
-      if h.idle[i].key == key
+      if h.idle[i].key == key and not (far_only and h.idle[i].near)
         l.wire = copy(h.idle[i])
         remove(h.idle, i)
         count_open(h, key, 1)
         l.stage = Stage.answering
         l.since = clock()
         if l.wire
+          l.near = l.wire.near
           ask(l, l.wire, h)
         return true
   if contains(h.open, key) and h.open[key] >= 6
@@ -479,6 +488,7 @@ fn close_wire(w: Wire)
   for s in w.tries
     close_socket(s)
   clear(w.tries)
+  clear(w.homes)
 
 # This place counts as free again. A wire without a key isn't in use.
 fn give_back(w: Wire, h: House)
@@ -507,9 +517,24 @@ fn find_place(l: Load, h: House) -> bool
       hang_up(l, h)
       fail_load(l, why)
       return false
+    if l.asks and l.asks.public
+      let far: [text] = []
+      for place in one.places
+        if not is_home_place(place)
+          push(far, place)
+      if length(far) == 0
+        hang_up(l, h)
+        fail_load(l, l.host + " is in the network at home, and pages from the internet can't look there")
+        return false
+      one.places = far
     l.stage = Stage.connecting
     return true
   return false
+
+# Whether an address such as "192.168.1.1" or "fe80::1" is one on the internet.
+fn is_public(address: text) -> bool
+  let place = number_address(address)
+  return place != "" and not is_home_place(place)
 
 # Tries one address after the other, each a moment after the last one, and takes the first that answers.
 fn connect_wire(l: Load, w: Wire, h: House) -> bool
@@ -520,7 +545,9 @@ fn connect_wire(l: Load, w: Wire, h: House) -> bool
       i += 1
       continue
     let s = w.tries[i]
+    let near = w.homes[i]
     remove(w.tries, i)
+    remove(w.homes, i)
     if there < 0
       close_socket(s)
       w.began = 0
@@ -528,17 +555,23 @@ fn connect_wire(l: Load, w: Wire, h: House) -> bool
     for other in w.tries
       close_socket(other)
     clear(w.tries)
+    clear(w.homes)
     w.socket = s
+    w.near = near
+    l.near = near
     return begin_talk(l, w, h)
   let more = false
   if l.asked
     more = w.next < length(l.asked.places)
     if more and (length(w.tries) == 0 or clock() - w.began > 300000)
-      let s = open_socket(l.asked.places[w.next], l.port, 1)
+      let place = l.asked.places[w.next]
+      let near = is_home_place(place)
+      let s = open_socket(place, l.port, 1)
       w.next += 1
       w.began = clock()
       if s >= 0
         push(w.tries, s)
+        push(w.homes, near)
       return s < 0
   if not more and length(w.tries) == 0
     hang_up(l, h)

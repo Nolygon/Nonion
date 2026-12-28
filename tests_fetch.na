@@ -214,11 +214,11 @@ fn make_certificate(name: text, kind: text, by: text, host: text, more: text, da
   openssl(["x509", "-req", "-in", "build/" + name + ".csr", "-CA", "build/" + by + ".pem", "-CAkey", "build/" + by + ".key", "-set_serial", "7", "-days", days, "-extfile", "build/leaf.ext", "-out", "build/" + name + ".pem"])
 
 # Gets one address and gives what came.
-fn get_one(address: text, trusted: text) -> fetch.Load
+fn get_one(address: text, trusted: text, public: bool) -> fetch.Load
   let w = fetch.new_web("", "en")
   if trusted != ""
     fetch.trust(w, trusted)
-  let id = fetch.begin(w, fetch.Request(address=address))
+  let id = fetch.begin(w, fetch.Request(address=address, public=public))
   while not fetch.is_done(w, id)
     fetch.work(w, 20)
     fetch.rest(w, 100)
@@ -242,7 +242,18 @@ fn make_old(name: text, by: text) or mistake
 
 record Case name="" words:[text] good=true
 
+# Addresses that pages from the internet can't read from, and some right beside them that they can.
+fn homes() -> bool
+  let s = Score()
+  for one in ["0.0.0.0", "10.0.0.1", "10.255.255.255", "100.64.0.1", "100.127.255.255", "127.0.0.1", "127.9.9.9", "169.254.169.254", "172.16.0.1", "172.31.255.255", "192.168.1.1", "192.0.0.8", "198.18.0.1", "224.0.0.251", "239.255.255.250", "255.255.255.255", "::", "::1", "::127.0.0.1", "::ffff:192.168.1.1", "::ffff:7f00:1", "::ffff:0:10.0.0.1", "64:ff9b::10.0.0.1", "64:ff9b:1::8.8.8.8", "2002:c0a8:101::1", "fc00::1", "fd12:3456::1", "fe80::1", "febf::1", "fec0::1", "ff02::fb", "", "example.com"]
+    count(s, not fetch.is_public(one), one + " counts as public")
+  for one in ["1.1.1.1", "9.255.255.255", "11.0.0.1", "100.63.255.255", "100.128.0.1", "126.0.0.1", "128.0.0.1", "169.253.0.1", "172.15.0.1", "172.32.0.1", "192.167.0.1", "192.169.0.1", "223.255.255.255", "::ffff:8.8.8.8", "64:ff9b::8.8.8.8", "2002:808:808::1", "2001:4860:4860::8888", "2606:4700::1111", "fbff::1"]
+    count(s, fetch.is_public(one), one + " doesn't count as public")
+  print(f"addresses at home: {s.right} right, {s.wrong} wrong")
+  return s.wrong == 0
+
 fn servers() -> bool or mistake
+  let known = homes()
   try create_folder("build")
   try make_authority("ca")
   try make_authority("stranger")
@@ -284,23 +295,28 @@ fn servers() -> bool or mistake
     # The server needs a moment until it listens.
     while contains(l.problem, "doesn't take connections") and tries < 100
       sleep(50000)
-      l = get_one(f"https://localhost:{port}/", trusted)
+      l = get_one(f"https://localhost:{port}/", trusted, false)
       tries += 1
+    if l.status == 200
+      count(s, l.near, one.name + " isn't seen as this computer")
+      l = get_one(f"https://localhost:{port}/", trusted, true)
+      count(s, l.status == 0 and contains(l.problem, "network at home"), one.name + " can be read by pages from the internet: " + l.problem)
+      l.status = 200
     kill(job)
     count(s, (l.status == 200) == one.good and l.distrusts == contains(["name", "unknown", "client", "old"], one.name), one.name + " " + join(one.words, " ") + ": " + l.problem)
   print(f"servers: {s.right} right, {s.wrong} wrong")
-  return s.wrong == 0
+  return s.wrong == 0 and known
 
 fn internet() -> bool
   let s = Score()
   for address in ["https://pypi.org/", "https://registry.npmjs.org/left-pad", "https://index.crates.io/se/rd/serde", "http://pypi.org/"]
-    let l = get_one(address, "")
+    let l = get_one(address, "", true)
     if l.status != 200
       # A lost connection isn't a mistake here.
-      l = get_one(address, "")
+      l = get_one(address, "", true)
     count(s, l.status == 200 and starts_with(l.address, "https://") and length(l.body) > 1000, address + ": " + l.problem)
   # Nobody whom only this test trusts stands behind a real website.
-  let l = get_one("https://nosuch.invalid/", "")
+  let l = get_one("https://nosuch.invalid/", "", false)
   count(s, l.status == 0 and contains(l.problem, "no website"), "a name that isn't there: " + l.problem)
   print(f"internet: {s.right} right, {s.wrong} wrong")
   return s.wrong == 0
