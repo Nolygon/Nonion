@@ -25,7 +25,7 @@ fn clone_value(e: Engine, p: Page, v: int, moved: int) -> int
       let fine = is_object(one) and not contains(seen, one)
       if fine
         seen[one] = one
-        fine = is_class(e, one, buffer_class) and own_cell(e, one, 0) != undefined or is_named(e, p, one, "MessagePort") and field(e, one, 3) != true_value or is_named(e, p, one, "ImageBitmap") and field(e, one, 0) != true_value and contains(e.pages[page_of(e, one)].bitmaps, one)
+        fine = is_class(e, one, buffer_class) and own_cell(e, one, 0) != undefined and own_cell(e, one, 3) != true_value or is_named(e, p, one, "MessagePort") and field(e, one, 3) != true_value or is_named(e, p, one, "ImageBitmap") and field(e, one, 0) != true_value and contains(e.pages[page_of(e, one)].bitmaps, one)
       if not fine
         throw_dom(e, p, "DataCloneError", "this can't be handed over")
         return undefined
@@ -138,6 +138,14 @@ fn clone_part(e: Engine, p: Page, v: int, seen: {int: int}, depth: int) -> int
     return out
   if class == buffer_class
     out = buffer_of(e, bytes_seen(e, v))
+    seen[v] = out
+    return out
+  if class == wasm_class
+    if not is_wasm(e, v, WasmKind.module)
+      throw_dom(e, p, "DataCloneError", "of WebAssembly, only a module can be copied")
+      return undefined
+    let bytes = copy(e.wasm_modules[whole_of(own_cell(e, v, 1))].bytes)
+    out = new_wasm_module(e, bytes, wasm_kind_proto(e, WasmKind.module))
     seen[v] = out
     return out
   if class == typed_class or class == view_class

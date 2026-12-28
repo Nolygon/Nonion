@@ -1,0 +1,1313 @@
+# Runs the steps of WebAssembly that `wasm_weave.na` makes.
+#
+# Numbers lie in a stack of their own, `Engine.wasm_stack`, as 64 bits: 32-bit ints without a sign, 32-bit numbers as the bits that they have in
+# memory. The memory of a module is the block of its `ArrayBuffer`, so scripts and WebAssembly look at the same bytes. Everything that a
+# module has is held by objects of scripts, which `wasm.na` describes, so `clean_up` finds what is still used.
+#
+# A reference to a function is the number of its instance, from 1 on, times 2 to the 32nd, and the number of the function there. Other
+# references are values of scripts. `Engine.wasm_kept` holds on to those that a running function may have.
+
+record WasmInstance
+  # Its place in `Engine.wasm_modules`.
+  module = 0
+  # For each function a reference, for each table and memory its object, and for each global the cell with its value.
+  functions: [int]
+  tables: [int]
+  memory = -1
+  globals: [int]
+  # Which parts for tables and which data are gone.
+  no_parts: {int: bool}
+  no_data: {int: bool}
+  # The object that holds everything, and where the functions of scripts lie that it takes from outside.
+  anchor = -1
+
+# How many values the stack can have, and how many calls can be inside each other.
+const most_wasm = 1000000
+const most_wasm_calls = 60000
+const first_wasm = 8192
+
+const low_32 = 4294967295
+const sign_32 = 2147483648
+# 2 to the 63rd and 64th, and the number below the lowest int.
+const two_63: number64 = 9007199254740992.0 * 1024.0
+const two_64: number64 = 9007199254740992.0 * 2048.0
+const low_64: number64 = -9007199254740994.0 * 1024.0
+
+fn wasm_trap(e: Engine, message: text)
+  if not e.thrown
+    throw_value(e, new_error(e, Built.wasm_runtime_proto, message))
+
+fn wasm_signature(m: WasmModule, i: int) -> WasmSignature
+  return m.signatures[m.functions[i]]
+
+# Where the steps of a function begin. They are made now if this is its first call.
+fn wasm_begin(e: Engine, m: WasmModule, i: int) -> int
+  if m.begins[i] == 0
+    let r = WasmReader(s=m.bytes)
+    weave(e, r, m, i, true)
+    if r.wrong != ""
+      wasm_trap(e, r.wrong)
+      return 0
+  return m.begins[i]
+
+# Calls a function with what lies at `base` in the stack, and leaves what it gives there.
+fn run_wasm(e: Engine, target: int, base: int)
+  if e.depth > deepest
+    throw_range(e, "too many calls are inside each other")
+    return
+  e.depth += 1
+  e.wasm_depth += 1
+  if length(e.wasm_stack) == 0
+    push_all(e.wasm_stack, filled(first_wasm, 0))
+  let top = e.wasm_top
+  let first = length(e.wasm_frames)
+  wasm_loop(e, target, base)
+  while length(e.wasm_frames) > first
+    pop(e.wasm_frames)
+  e.wasm_top = top
+  e.wasm_depth -= 1
+  e.depth -= 1
+  if e.wasm_depth == 0 and length(e.wasm_kept) > 0
+    e.wasm_kept = {}
+
+# Makes room up to `top`.
+fn wasm_room(e: Engine, top: int) -> bool
+  let there = length(e.wasm_stack)
+  if top + 1000 <= there
+    return true
+  if top + 1000 > most_wasm
+    throw_range(e, "too many calls are inside each other")
+    return false
+  push_all(e.wasm_stack, filled(min(most_wasm, max(there * 2, top + 2000)) - there, 0))
+  return true
+
+fn wasm_loop(e: Engine, target: int, base: int)
+  let stack = e.wasm_stack
+  let cells = e.cells
+  let frames = e.wasm_frames
+  let mark = e.fresh_at
+  let first = length(frames)
+  let left = min(e.ticks, most_ticks)
+  let b = base
+  let pc = -1
+  let at = 0
+  let wanted = target
+  let to = base
+  # Whether the wanted function takes the place of the one that runs.
+  let is_last = false
+  while true
+    if wanted > 0
+      let whose = shift_right(wanted, 32) - 1
+      let i = bit_and(wanted, low_32)
+      wanted = 0
+      let its = e.wasm_modules[e.wasm_instances[whose].module]
+      if i < its.outside
+        call_outside(e, whose, i, to)
+        if e.thrown
+          return
+        e.fresh_at = mark
+        if e.used > e.used_most
+          clean_up(e)
+        if is_last or pc < 0
+          is_last = false
+          if to != b
+            for k in 0..length(wasm_signature(its, i).results)
+              stack[b + k] = stack[to + k]
+          if length(frames) == first
+            return
+          at = pop(frames)
+          b = pop(frames)
+          pc = pop(frames)
+          if pc < 0
+            return
+      else
+        if not is_last
+          push(frames, pc, b, at)
+          b = to
+        is_last = false
+        if length(frames) > most_wasm_calls * 3
+          throw_range(e, "too many calls are inside each other")
+          return
+        at = whose
+        pc = wasm_begin(e, its, i)
+        if e.thrown
+          return
+    let n = e.wasm_instances[at]
+    let m = e.wasm_modules[n.module]
+    let steps = m.steps
+    let begins = m.begins
+    let outside = m.outside
+    let globals = n.globals
+    let mem = 0
+    let size = 0
+    if n.memory != undefined
+      let buffer = own_cell(e, n.memory, 1)
+      mem = own_cell(e, buffer, 0) - block_0 + 1
+      size = own_cell(e, buffer, 1) - whole_0
+    while true
+      let w = steps[pc]
+      pc += 1
+      let a = b + bit_and(shift_right(w, 10), 262143)
+      match Wasm(bit_and(w, 1023))
+        Wasm.move
+          stack[a] = stack[b + bit_and(shift_right(w, 28), 262143)]
+        Wasm.small
+          stack[a] = shift_right(w, 28)
+        Wasm.wide
+          stack[a] = steps[pc]
+          pc += 1
+        Wasm.jump
+          pc += shift_right(w, 28)
+        Wasm.jump_if
+          if stack[a] != 0
+            pc += shift_right(w, 28)
+        Wasm.jump_not
+          if stack[a] == 0
+            pc += shift_right(w, 28)
+        Wasm.jump_same
+          if stack[a] == stack[b + bit_and(shift_right(w, 28), 262143)]
+            pc += shift_right(w, 46)
+        Wasm.jump_other
+          if stack[a] != stack[b + bit_and(shift_right(w, 28), 262143)]
+            pc += shift_right(w, 46)
+        Wasm.jump_less
+          if bit_xor(stack[a], sign_32) < bit_xor(stack[b + bit_and(shift_right(w, 28), 262143)], sign_32)
+            pc += shift_right(w, 46)
+        Wasm.jump_most
+          if bit_xor(stack[a], sign_32) <= bit_xor(stack[b + bit_and(shift_right(w, 28), 262143)], sign_32)
+            pc += shift_right(w, 46)
+        Wasm.jump_less_plain
+          if stack[a] < stack[b + bit_and(shift_right(w, 28), 262143)]
+            pc += shift_right(w, 46)
+        Wasm.jump_most_plain
+          if stack[a] <= stack[b + bit_and(shift_right(w, 28), 262143)]
+            pc += shift_right(w, 46)
+        Wasm.tick
+          left -= 1
+          if left <= 0
+            left = look_at_clock(e)
+            if e.thrown
+              return
+            if e.used > e.used_most
+              e.fresh_at = mark
+              clean_up(e)
+        Wasm.enter
+          let from = b + bit_and(shift_right(w, 10), 262143)
+          let end = b + bit_and(shift_right(w, 28), 262143)
+          if b + shift_right(w, 46) + 1000 > length(stack)
+            if not wasm_room(e, b + shift_right(w, 46))
+              return
+          for i in from..end
+            stack[i] = 0
+          left -= 1
+          if left <= 0
+            left = look_at_clock(e)
+            if e.thrown
+              return
+        Wasm.call
+          let i = shift_right(w, 28)
+          if i >= outside
+            let start = int(begins[i])
+            if start == 0
+              start = wasm_begin(e, m, i)
+              if e.thrown
+                return
+            if length(frames) > most_wasm_calls * 3
+              throw_range(e, "too many calls are inside each other")
+              return
+            push(frames, pc, b, at)
+            b = a
+            pc = start
+          else
+            wanted = n.functions[i]
+            to = a
+            break
+        Wasm.last_call
+          for k in 0..bit_and(shift_right(w, 28), 262143)
+            stack[b + k] = stack[a + k]
+          let i = steps[pc]
+          left -= 1
+          if i >= outside
+            pc = wasm_begin(e, m, i)
+            if e.thrown
+              return
+          else
+            wanted = n.functions[i]
+            to = b
+            is_last = true
+            break
+        Wasm.call_table, Wasm.last_table
+          wanted = wasm_table_call(e, n, shift_right(w, 46), stack[b + bit_and(shift_right(w, 28), 262143)], bit_and(steps[pc], low_32))
+          if e.thrown
+            return
+          to = a
+          if Wasm(bit_and(w, 1023)) == Wasm.last_table
+            for k in 0..shift_right(steps[pc], 32)
+              stack[b + k] = stack[a + k]
+            to = b
+            is_last = true
+            left -= 1
+          pc += 1
+          break
+        Wasm.table_jump
+          pc += steps[pc + min(stack[a], shift_right(w, 46))]
+        Wasm.give
+          at = pop(frames)
+          b = pop(frames)
+          pc = pop(frames)
+          if pc < 0
+            return
+          if n.anchor != e.wasm_instances[at].anchor
+            break
+        Wasm.stop
+          wasm_trap(e, "unreachable")
+          return
+        Wasm.choose
+          if stack[b + steps[pc]] != 0
+            stack[a] = stack[b + bit_and(shift_right(w, 28), 262143)]
+          else
+            stack[a] = stack[b + shift_right(w, 46)]
+          pc += 1
+        Wasm.get_global
+          let v = cells[globals[shift_right(w, 28)]]
+          stack[a] = v
+          if v < 0 and is_wasm_reference(m.globals[shift_right(w, 28)].type)
+            e.wasm_kept[v] = true
+        Wasm.set_global
+          let i = shift_right(w, 28)
+          cells[globals[i]] = stack[a]
+          if m.globals[i].type == func_type
+            hold_function(e, globals[i], stack[a])
+        Wasm.far
+          stack[a] = stack[b + bit_and(shift_right(w, 28), 262143)] + steps[pc]
+          pc += 1
+        Wasm.load8
+          let i = stack[b + bit_and(shift_right(w, 28), 262143)] + shift_right(w, 46)
+          if i + 1 > size
+            wasm_trap(e, "memory access out of bounds")
+            return
+          let v = bit_and(shift_right(cells[mem + shift_right(i, 3)], shift_left(bit_and(i, 7), 3)), 255)
+          stack[a] = v
+        Wasm.load8_i32
+          let i = stack[b + bit_and(shift_right(w, 28), 262143)] + shift_right(w, 46)
+          if i + 1 > size
+            wasm_trap(e, "memory access out of bounds")
+            return
+          let v = bit_and(shift_right(cells[mem + shift_right(i, 3)], shift_left(bit_and(i, 7), 3)), 255)
+          stack[a] = bit_and(shift_right(shift_left(v, 56), 56), low_32)
+        Wasm.load8_i64
+          let i = stack[b + bit_and(shift_right(w, 28), 262143)] + shift_right(w, 46)
+          if i + 1 > size
+            wasm_trap(e, "memory access out of bounds")
+            return
+          let v = bit_and(shift_right(cells[mem + shift_right(i, 3)], shift_left(bit_and(i, 7), 3)), 255)
+          stack[a] = shift_right(shift_left(v, 56), 56)
+        Wasm.load16
+          let i = stack[b + bit_and(shift_right(w, 28), 262143)] + shift_right(w, 46)
+          if i + 2 > size
+            wasm_trap(e, "memory access out of bounds")
+            return
+          let by = shift_left(bit_and(i, 7), 3)
+          let v = cells[mem + shift_right(i, 3)]
+          if by <= 48
+            v = bit_and(shift_right(v, by), 65535)
+          else
+            v = bit_and(bit_or(unsigned_shift_right(v, by), shift_left(cells[mem + shift_right(i, 3) + 1], 64 - by)), 65535)
+          stack[a] = v
+        Wasm.load16_i32
+          let i = stack[b + bit_and(shift_right(w, 28), 262143)] + shift_right(w, 46)
+          if i + 2 > size
+            wasm_trap(e, "memory access out of bounds")
+            return
+          let by = shift_left(bit_and(i, 7), 3)
+          let v = cells[mem + shift_right(i, 3)]
+          if by <= 48
+            v = bit_and(shift_right(v, by), 65535)
+          else
+            v = bit_and(bit_or(unsigned_shift_right(v, by), shift_left(cells[mem + shift_right(i, 3) + 1], 64 - by)), 65535)
+          stack[a] = bit_and(shift_right(shift_left(v, 48), 48), low_32)
+        Wasm.load16_i64
+          let i = stack[b + bit_and(shift_right(w, 28), 262143)] + shift_right(w, 46)
+          if i + 2 > size
+            wasm_trap(e, "memory access out of bounds")
+            return
+          let by = shift_left(bit_and(i, 7), 3)
+          let v = cells[mem + shift_right(i, 3)]
+          if by <= 48
+            v = bit_and(shift_right(v, by), 65535)
+          else
+            v = bit_and(bit_or(unsigned_shift_right(v, by), shift_left(cells[mem + shift_right(i, 3) + 1], 64 - by)), 65535)
+          stack[a] = shift_right(shift_left(v, 48), 48)
+        Wasm.load32
+          let i = stack[b + bit_and(shift_right(w, 28), 262143)] + shift_right(w, 46)
+          if i + 4 > size
+            wasm_trap(e, "memory access out of bounds")
+            return
+          let by = shift_left(bit_and(i, 7), 3)
+          let v = cells[mem + shift_right(i, 3)]
+          if by <= 32
+            v = bit_and(shift_right(v, by), 4294967295)
+          else
+            v = bit_and(bit_or(unsigned_shift_right(v, by), shift_left(cells[mem + shift_right(i, 3) + 1], 64 - by)), 4294967295)
+          stack[a] = v
+        Wasm.load32_i64
+          let i = stack[b + bit_and(shift_right(w, 28), 262143)] + shift_right(w, 46)
+          if i + 4 > size
+            wasm_trap(e, "memory access out of bounds")
+            return
+          let by = shift_left(bit_and(i, 7), 3)
+          let v = cells[mem + shift_right(i, 3)]
+          if by <= 32
+            v = bit_and(shift_right(v, by), 4294967295)
+          else
+            v = bit_and(bit_or(unsigned_shift_right(v, by), shift_left(cells[mem + shift_right(i, 3) + 1], 64 - by)), 4294967295)
+          stack[a] = shift_right(shift_left(v, 32), 32)
+        Wasm.load64
+          let i = stack[b + bit_and(shift_right(w, 28), 262143)] + shift_right(w, 46)
+          if i + 8 > size
+            wasm_trap(e, "memory access out of bounds")
+            return
+          let by = shift_left(bit_and(i, 7), 3)
+          let v = cells[mem + shift_right(i, 3)]
+          if by > 0
+            v = bit_or(unsigned_shift_right(v, by), shift_left(cells[mem + shift_right(i, 3) + 1], 64 - by))
+          stack[a] = v
+        Wasm.store8
+          let i = stack[b + bit_and(shift_right(w, 28), 262143)] + shift_right(w, 46)
+          if i + 1 > size
+            wasm_trap(e, "memory access out of bounds")
+            return
+          let by = shift_left(bit_and(i, 7), 3)
+          let place = mem + shift_right(i, 3)
+          cells[place] = bit_or(bit_and(cells[place], bit_xor(shift_left(255, by), -1)), shift_left(bit_and(stack[a], 255), by))
+        Wasm.store16
+          let i = stack[b + bit_and(shift_right(w, 28), 262143)] + shift_right(w, 46)
+          if i + 2 > size
+            wasm_trap(e, "memory access out of bounds")
+            return
+          let by = shift_left(bit_and(i, 7), 3)
+          if by <= 48
+            let place = mem + shift_right(i, 3)
+            cells[place] = bit_or(bit_and(cells[place], bit_xor(shift_left(65535, by), -1)), shift_left(bit_and(stack[a], 65535), by))
+          else
+            write_bits(e, mem - 1, i, 2, stack[a])
+        Wasm.store32
+          let i = stack[b + bit_and(shift_right(w, 28), 262143)] + shift_right(w, 46)
+          if i + 4 > size
+            wasm_trap(e, "memory access out of bounds")
+            return
+          let by = shift_left(bit_and(i, 7), 3)
+          if by <= 32
+            let place = mem + shift_right(i, 3)
+            cells[place] = bit_or(bit_and(cells[place], bit_xor(shift_left(4294967295, by), -1)), shift_left(bit_and(stack[a], 4294967295), by))
+          else
+            write_bits(e, mem - 1, i, 4, stack[a])
+        Wasm.store64
+          let i = stack[b + bit_and(shift_right(w, 28), 262143)] + shift_right(w, 46)
+          if i + 8 > size
+            wasm_trap(e, "memory access out of bounds")
+            return
+          if bit_and(i, 7) == 0
+            cells[mem + shift_right(i, 3)] = stack[a]
+          else
+            write_bits(e, mem - 1, i, 8, stack[a])
+        Wasm.is_nothing
+          stack[a] = 0
+          if stack[b + bit_and(shift_right(w, 28), 262143)] == null_value
+            stack[a] = 1
+        Wasm.function_at
+          stack[a] = n.functions[shift_right(w, 28)]
+        Wasm.memory_size
+          stack[a] = size // 65536
+        Wasm.memory_grow
+          stack[a] = bit_and(grow_memory(e, n.memory, stack[b + bit_and(shift_right(w, 28), 262143)]), low_32)
+          break
+        Wasm.memory_copy, Wasm.memory_fill, Wasm.memory_init, Wasm.data_drop
+          let what = Wasm(bit_and(w, 1023))
+          wasm_block(e, n, what, stack[a], stack[b + bit_and(shift_right(w, 28), 262143)], stack[b + shift_right(w, 46)], steps[pc])
+          pc += 1
+          if e.thrown
+            return
+        Wasm.table_get
+          let v = table_item(e, n.tables[shift_right(w, 46)], stack[b + bit_and(shift_right(w, 28), 262143)])
+          if e.thrown
+            return
+          if v < 0
+            e.wasm_kept[v] = true
+          stack[a] = v
+        Wasm.table_set
+          set_table_item(e, n.tables[shift_right(w, 46)], stack[a], stack[b + bit_and(shift_right(w, 28), 262143)])
+          if e.thrown
+            return
+        Wasm.table_size
+          stack[a] = table_count(e, n.tables[shift_right(w, 46)])
+        Wasm.table_grow
+          stack[a] = bit_and(grow_table(e, n.tables[steps[pc]], stack[b + shift_right(w, 46)], stack[b + bit_and(shift_right(w, 28), 262143)]), low_32)
+          pc += 1
+        Wasm.table_fill, Wasm.table_copy, Wasm.table_init, Wasm.part_drop
+          let what = Wasm(bit_and(w, 1023))
+          wasm_tables(e, n, what, stack[a], stack[b + bit_and(shift_right(w, 28), 262143)], stack[b + shift_right(w, 46)], steps[pc])
+          pc += 1
+          if e.thrown
+            return
+        Wasm.i32_zero
+          let v = 0
+          if stack[b + bit_and(shift_right(w, 28), 262143)] == 0
+            v = 1
+          stack[a] = v
+        Wasm.i32_same
+          let v = 0
+          if stack[b + bit_and(shift_right(w, 28), 262143)] == stack[b + shift_right(w, 46)]
+            v = 1
+          stack[a] = v
+        Wasm.i32_other
+          let v = 0
+          if stack[b + bit_and(shift_right(w, 28), 262143)] != stack[b + shift_right(w, 46)]
+            v = 1
+          stack[a] = v
+        Wasm.i32_less
+          let v = 0
+          if bit_xor(stack[b + bit_and(shift_right(w, 28), 262143)], sign_32) < bit_xor(stack[b + shift_right(w, 46)], sign_32)
+            v = 1
+          stack[a] = v
+        Wasm.i32_less_plain
+          let v = 0
+          if stack[b + bit_and(shift_right(w, 28), 262143)] < stack[b + shift_right(w, 46)]
+            v = 1
+          stack[a] = v
+        Wasm.i32_more
+          let v = 0
+          if bit_xor(stack[b + bit_and(shift_right(w, 28), 262143)], sign_32) > bit_xor(stack[b + shift_right(w, 46)], sign_32)
+            v = 1
+          stack[a] = v
+        Wasm.i32_more_plain
+          let v = 0
+          if stack[b + bit_and(shift_right(w, 28), 262143)] > stack[b + shift_right(w, 46)]
+            v = 1
+          stack[a] = v
+        Wasm.i32_most
+          let v = 0
+          if bit_xor(stack[b + bit_and(shift_right(w, 28), 262143)], sign_32) <= bit_xor(stack[b + shift_right(w, 46)], sign_32)
+            v = 1
+          stack[a] = v
+        Wasm.i32_most_plain
+          let v = 0
+          if stack[b + bit_and(shift_right(w, 28), 262143)] <= stack[b + shift_right(w, 46)]
+            v = 1
+          stack[a] = v
+        Wasm.i32_least
+          let v = 0
+          if bit_xor(stack[b + bit_and(shift_right(w, 28), 262143)], sign_32) >= bit_xor(stack[b + shift_right(w, 46)], sign_32)
+            v = 1
+          stack[a] = v
+        Wasm.i32_least_plain
+          let v = 0
+          if stack[b + bit_and(shift_right(w, 28), 262143)] >= stack[b + shift_right(w, 46)]
+            v = 1
+          stack[a] = v
+        Wasm.i64_zero
+          let v = 0
+          if stack[b + bit_and(shift_right(w, 28), 262143)] == 0
+            v = 1
+          stack[a] = v
+        Wasm.i64_same
+          let v = 0
+          if stack[b + bit_and(shift_right(w, 28), 262143)] == stack[b + shift_right(w, 46)]
+            v = 1
+          stack[a] = v
+        Wasm.i64_other
+          let v = 0
+          if stack[b + bit_and(shift_right(w, 28), 262143)] != stack[b + shift_right(w, 46)]
+            v = 1
+          stack[a] = v
+        Wasm.i64_less
+          let v = 0
+          if stack[b + bit_and(shift_right(w, 28), 262143)] < stack[b + shift_right(w, 46)]
+            v = 1
+          stack[a] = v
+        Wasm.i64_more
+          let v = 0
+          if stack[b + bit_and(shift_right(w, 28), 262143)] > stack[b + shift_right(w, 46)]
+            v = 1
+          stack[a] = v
+        Wasm.i64_most
+          let v = 0
+          if stack[b + bit_and(shift_right(w, 28), 262143)] <= stack[b + shift_right(w, 46)]
+            v = 1
+          stack[a] = v
+        Wasm.i64_least
+          let v = 0
+          if stack[b + bit_and(shift_right(w, 28), 262143)] >= stack[b + shift_right(w, 46)]
+            v = 1
+          stack[a] = v
+        Wasm.i64_less_plain
+          let v = 0
+          if unsigned_less(stack[b + bit_and(shift_right(w, 28), 262143)], stack[b + shift_right(w, 46)])
+            v = 1
+          stack[a] = v
+        Wasm.i64_more_plain
+          let v = 0
+          if unsigned_less(stack[b + shift_right(w, 46)], stack[b + bit_and(shift_right(w, 28), 262143)])
+            v = 1
+          stack[a] = v
+        Wasm.i64_most_plain
+          let v = 0
+          if not unsigned_less(stack[b + shift_right(w, 46)], stack[b + bit_and(shift_right(w, 28), 262143)])
+            v = 1
+          stack[a] = v
+        Wasm.i64_least_plain
+          let v = 0
+          if not unsigned_less(stack[b + bit_and(shift_right(w, 28), 262143)], stack[b + shift_right(w, 46)])
+            v = 1
+          stack[a] = v
+        Wasm.f32_same
+          let v = 0
+          if double_of(e, stack[b + bit_and(shift_right(w, 28), 262143)]) == double_of(e, stack[b + shift_right(w, 46)])
+            v = 1
+          stack[a] = v
+        Wasm.f32_other
+          let v = 0
+          if double_of(e, stack[b + bit_and(shift_right(w, 28), 262143)]) != double_of(e, stack[b + shift_right(w, 46)])
+            v = 1
+          stack[a] = v
+        Wasm.f32_less
+          let v = 0
+          if double_of(e, stack[b + bit_and(shift_right(w, 28), 262143)]) < double_of(e, stack[b + shift_right(w, 46)])
+            v = 1
+          stack[a] = v
+        Wasm.f32_more
+          let v = 0
+          if double_of(e, stack[b + bit_and(shift_right(w, 28), 262143)]) > double_of(e, stack[b + shift_right(w, 46)])
+            v = 1
+          stack[a] = v
+        Wasm.f32_most
+          let v = 0
+          if double_of(e, stack[b + bit_and(shift_right(w, 28), 262143)]) <= double_of(e, stack[b + shift_right(w, 46)])
+            v = 1
+          stack[a] = v
+        Wasm.f32_least
+          let v = 0
+          if double_of(e, stack[b + bit_and(shift_right(w, 28), 262143)]) >= double_of(e, stack[b + shift_right(w, 46)])
+            v = 1
+          stack[a] = v
+        Wasm.f64_same
+          let v = 0
+          if number64_of_bits(stack[b + bit_and(shift_right(w, 28), 262143)]) == number64_of_bits(stack[b + shift_right(w, 46)])
+            v = 1
+          stack[a] = v
+        Wasm.f64_other
+          let v = 0
+          if number64_of_bits(stack[b + bit_and(shift_right(w, 28), 262143)]) != number64_of_bits(stack[b + shift_right(w, 46)])
+            v = 1
+          stack[a] = v
+        Wasm.f64_less
+          let v = 0
+          if number64_of_bits(stack[b + bit_and(shift_right(w, 28), 262143)]) < number64_of_bits(stack[b + shift_right(w, 46)])
+            v = 1
+          stack[a] = v
+        Wasm.f64_more
+          let v = 0
+          if number64_of_bits(stack[b + bit_and(shift_right(w, 28), 262143)]) > number64_of_bits(stack[b + shift_right(w, 46)])
+            v = 1
+          stack[a] = v
+        Wasm.f64_most
+          let v = 0
+          if number64_of_bits(stack[b + bit_and(shift_right(w, 28), 262143)]) <= number64_of_bits(stack[b + shift_right(w, 46)])
+            v = 1
+          stack[a] = v
+        Wasm.f64_least
+          let v = 0
+          if number64_of_bits(stack[b + bit_and(shift_right(w, 28), 262143)]) >= number64_of_bits(stack[b + shift_right(w, 46)])
+            v = 1
+          stack[a] = v
+        Wasm.i32_add
+          stack[a] = bit_and(stack[b + bit_and(shift_right(w, 28), 262143)] + stack[b + shift_right(w, 46)], low_32)
+        Wasm.i32_subtract
+          stack[a] = bit_and(stack[b + bit_and(shift_right(w, 28), 262143)] - stack[b + shift_right(w, 46)], low_32)
+        Wasm.i32_multiply
+          stack[a] = bit_and(wrapping_mul(stack[b + bit_and(shift_right(w, 28), 262143)], stack[b + shift_right(w, 46)]), low_32)
+        Wasm.i64_add
+          stack[a] = wrapping_add(stack[b + bit_and(shift_right(w, 28), 262143)], stack[b + shift_right(w, 46)])
+        Wasm.i64_subtract
+          stack[a] = wrapping_sub(stack[b + bit_and(shift_right(w, 28), 262143)], stack[b + shift_right(w, 46)])
+        Wasm.i64_multiply
+          stack[a] = wrapping_mul(stack[b + bit_and(shift_right(w, 28), 262143)], stack[b + shift_right(w, 46)])
+        Wasm.i32_and, Wasm.i64_and
+          stack[a] = bit_and(stack[b + bit_and(shift_right(w, 28), 262143)], stack[b + shift_right(w, 46)])
+        Wasm.i32_or, Wasm.i64_or
+          stack[a] = bit_or(stack[b + bit_and(shift_right(w, 28), 262143)], stack[b + shift_right(w, 46)])
+        Wasm.i32_xor, Wasm.i64_xor
+          stack[a] = bit_xor(stack[b + bit_and(shift_right(w, 28), 262143)], stack[b + shift_right(w, 46)])
+        Wasm.i32_left
+          stack[a] = bit_and(shift_left(stack[b + bit_and(shift_right(w, 28), 262143)], bit_and(stack[b + shift_right(w, 46)], 31)), low_32)
+        Wasm.i32_right
+          stack[a] = bit_and(shift_right(shift_right(shift_left(stack[b + bit_and(shift_right(w, 28), 262143)], 32), 32), bit_and(stack[b + shift_right(w, 46)], 31)), low_32)
+        Wasm.i32_right_plain
+          stack[a] = shift_right(stack[b + bit_and(shift_right(w, 28), 262143)], bit_and(stack[b + shift_right(w, 46)], 31))
+        Wasm.i64_left
+          stack[a] = shift_left(stack[b + bit_and(shift_right(w, 28), 262143)], bit_and(stack[b + shift_right(w, 46)], 63))
+        Wasm.i64_right
+          stack[a] = shift_right(stack[b + bit_and(shift_right(w, 28), 262143)], bit_and(stack[b + shift_right(w, 46)], 63))
+        Wasm.i64_right_plain
+          stack[a] = unsigned_shift_right(stack[b + bit_and(shift_right(w, 28), 262143)], bit_and(stack[b + shift_right(w, 46)], 63))
+        Wasm.i32_add_small
+          stack[a] = bit_and(stack[b + bit_and(shift_right(w, 28), 262143)] + shift_right(w, 46), low_32)
+        Wasm.i64_add_small
+          stack[a] = wrapping_add(stack[b + bit_and(shift_right(w, 28), 262143)], shift_right(w, 46))
+        Wasm.i32_and_small
+          stack[a] = bit_and(stack[b + bit_and(shift_right(w, 28), 262143)], shift_right(w, 46))
+        Wasm.i32_left_small
+          stack[a] = bit_and(shift_left(stack[b + bit_and(shift_right(w, 28), 262143)], shift_right(w, 46)), low_32)
+        Wasm.i32_right_small
+          stack[a] = bit_and(shift_right(shift_right(shift_left(stack[b + bit_and(shift_right(w, 28), 262143)], 32), 32), shift_right(w, 46)), low_32)
+        Wasm.i32_right_plain_small
+          stack[a] = shift_right(stack[b + bit_and(shift_right(w, 28), 262143)], shift_right(w, 46))
+        Wasm.f64_add
+          stack[a] = number64_bits(number64_of_bits(stack[b + bit_and(shift_right(w, 28), 262143)]) + number64_of_bits(stack[b + shift_right(w, 46)]))
+        Wasm.f32_add
+          stack[a] = single_bits(e, double_of(e, stack[b + bit_and(shift_right(w, 28), 262143)]) + double_of(e, stack[b + shift_right(w, 46)]))
+        Wasm.f64_subtract
+          stack[a] = number64_bits(number64_of_bits(stack[b + bit_and(shift_right(w, 28), 262143)]) - number64_of_bits(stack[b + shift_right(w, 46)]))
+        Wasm.f32_subtract
+          stack[a] = single_bits(e, double_of(e, stack[b + bit_and(shift_right(w, 28), 262143)]) - double_of(e, stack[b + shift_right(w, 46)]))
+        Wasm.f64_multiply
+          stack[a] = number64_bits(number64_of_bits(stack[b + bit_and(shift_right(w, 28), 262143)]) * number64_of_bits(stack[b + shift_right(w, 46)]))
+        Wasm.f32_multiply
+          stack[a] = single_bits(e, double_of(e, stack[b + bit_and(shift_right(w, 28), 262143)]) * double_of(e, stack[b + shift_right(w, 46)]))
+        Wasm.f64_divide
+          stack[a] = number64_bits(number64_of_bits(stack[b + bit_and(shift_right(w, 28), 262143)]) / number64_of_bits(stack[b + shift_right(w, 46)]))
+        Wasm.f32_divide
+          stack[a] = single_bits(e, double_of(e, stack[b + bit_and(shift_right(w, 28), 262143)]) / double_of(e, stack[b + shift_right(w, 46)]))
+        Wasm.i64_to_i32
+          stack[a] = bit_and(stack[b + bit_and(shift_right(w, 28), 262143)], low_32)
+        Wasm.i32_to_i64
+          stack[a] = shift_right(shift_left(stack[b + bit_and(shift_right(w, 28), 262143)], 32), 32)
+        Wasm.i32_to_i64_plain
+          stack[a] = stack[b + bit_and(shift_right(w, 28), 262143)]
+        Wasm.i32_to_f64
+          stack[a] = number64_bits(number64(shift_right(shift_left(stack[b + bit_and(shift_right(w, 28), 262143)], 32), 32)))
+        Wasm.i32_to_f64_plain
+          stack[a] = number64_bits(number64(stack[b + bit_and(shift_right(w, 28), 262143)]))
+        Wasm.f32_to_f64
+          stack[a] = number64_bits(double_of(e, stack[b + bit_and(shift_right(w, 28), 262143)]))
+        Wasm.i32_of_f32, Wasm.i64_of_f64, Wasm.f32_of_i32, Wasm.f64_of_i64
+          stack[a] = stack[b + bit_and(shift_right(w, 28), 262143)]
+        else
+          let x = stack[b + bit_and(shift_right(w, 28), 262143)]
+          stack[a] = wasm_number(e, Wasm(bit_and(w, 1023)), x, stack[b + shift_right(w, 46)])
+          if e.thrown
+            return
+
+# What else there is of numbers.
+fn wasm_number(e: Engine, op: Wasm, x: int, y: int) -> int
+  match op
+    Wasm.i32_leading
+      return leading_zeros(x) - 32
+    Wasm.i32_trailing
+      return min(first_one(x), 32)
+    Wasm.i32_ones, Wasm.i64_ones
+      return count_ones(x)
+    Wasm.i32_divide, Wasm.i32_rest
+      let p = signed_32(x)
+      let q = signed_32(y)
+      if q == 0
+        wasm_trap(e, "divide by zero")
+        return 0
+      if op == Wasm.i32_divide
+        if p == -sign_32 and q == -1
+          wasm_trap(e, "divide result unrepresentable")
+          return 0
+        return bit_and(cut_quotient(p, q), low_32)
+      return bit_and(p - cut_quotient(p, q) * q, low_32)
+    Wasm.i32_divide_plain, Wasm.i32_rest_plain
+      if y == 0
+        wasm_trap(e, "divide by zero")
+        return 0
+      if op == Wasm.i32_divide_plain
+        return x // y
+      return x % y
+    Wasm.i32_turn_left
+      return rotate_right(x, bit_and(32 - bit_and(y, 31), 31))
+    Wasm.i32_turn_right
+      return rotate_right(x, bit_and(y, 31))
+    Wasm.i64_leading
+      return leading_zeros(x)
+    Wasm.i64_trailing
+      return first_one(x)
+    Wasm.i64_divide, Wasm.i64_rest
+      if y == 0
+        wasm_trap(e, "divide by zero")
+        return 0
+      if y == -1
+        if op == Wasm.i64_rest
+          return 0
+        if x != 0 and x == wrapping_sub(0, x)
+          wasm_trap(e, "divide result unrepresentable")
+          return 0
+        return wrapping_sub(0, x)
+      if op == Wasm.i64_divide
+        return cut_quotient(x, y)
+      return wrapping_sub(x, wrapping_mul(cut_quotient(x, y), y))
+    Wasm.i64_divide_plain, Wasm.i64_rest_plain
+      if y == 0
+        wasm_trap(e, "divide by zero")
+        return 0
+      if op == Wasm.i64_divide_plain
+        return unsigned_div(x, y)
+      return unsigned_rem(x, y)
+    Wasm.i64_turn_left
+      return spun_left(x, bit_and(y, 63))
+    Wasm.i64_turn_right
+      return spun_left(x, bit_and(64 - bit_and(y, 63), 63))
+    Wasm.f32_abs
+      return bit_and(x, 2147483647)
+    Wasm.f32_negate
+      return bit_xor(x, sign_32)
+    Wasm.f32_sign
+      return bit_or(bit_and(x, 2147483647), bit_and(y, sign_32))
+    Wasm.f64_abs
+      return bit_and(x, 9223372036854775807)
+    Wasm.f64_negate
+      return bit_xor(x, shift_left(1, 63))
+    Wasm.f64_sign
+      return bit_or(bit_and(x, 9223372036854775807), bit_and(y, shift_left(1, 63)))
+    Wasm.f32_ceil, Wasm.f32_floor, Wasm.f32_cut, Wasm.f32_nearest
+      let v = double_of(e, x)
+      if v != v
+        return bit_or(x, 4194304)
+      return single_bits(e, rounded_for(op, v))
+    Wasm.f64_ceil, Wasm.f64_floor, Wasm.f64_cut, Wasm.f64_nearest
+      let v = number64_of_bits(x)
+      if v != v
+        return bit_or(x, 2251799813685248)
+      return number64_bits(rounded_for(op, v))
+    Wasm.f32_root
+      return single_bits(e, sqrt(double_of(e, x)))
+    Wasm.f64_root
+      return number64_bits(sqrt(number64_of_bits(x)))
+    Wasm.f32_min, Wasm.f32_max
+      let v = double_of(e, x)
+      let u = double_of(e, y)
+      if v != v or u != u
+        return single_bits(e, v + u)
+      if v == u
+        if op == Wasm.f32_min
+          return bit_or(x, y)
+        return bit_and(x, y)
+      if (v < u) == (op == Wasm.f32_min)
+        return x
+      return y
+    Wasm.f64_min, Wasm.f64_max
+      let v = number64_of_bits(x)
+      let u = number64_of_bits(y)
+      if v != v or u != u
+        return number64_bits(v + u)
+      if v == u
+        if op == Wasm.f64_min
+          return bit_or(x, y)
+        return bit_and(x, y)
+      if (v < u) == (op == Wasm.f64_min)
+        return x
+      return y
+    Wasm.f32_to_i32
+      return bit_and(cut_to_int(e, double_of(e, x), -2147483649.0, 2147483648.0), low_32)
+    Wasm.f64_to_i32
+      return bit_and(cut_to_int(e, number64_of_bits(x), -2147483649.0, 2147483648.0), low_32)
+    Wasm.f32_to_i32_plain
+      return cut_to_int(e, double_of(e, x), -1.0, 4294967296.0)
+    Wasm.f64_to_i32_plain
+      return cut_to_int(e, number64_of_bits(x), -1.0, 4294967296.0)
+    Wasm.f32_to_i64
+      return cut_to_int(e, double_of(e, x), low_64, two_63)
+    Wasm.f64_to_i64
+      return cut_to_int(e, number64_of_bits(x), low_64, two_63)
+    Wasm.f32_to_i64_plain
+      return cut_to_int(e, double_of(e, x), -1.0, two_64)
+    Wasm.f64_to_i64_plain
+      return cut_to_int(e, number64_of_bits(x), -1.0, two_64)
+    Wasm.f32_near_i32
+      return bit_and(near_int(double_of(e, x), -2147483648, 2147483647), low_32)
+    Wasm.f64_near_i32
+      return bit_and(near_int(number64_of_bits(x), -2147483648, 2147483647), low_32)
+    Wasm.f32_near_i32_plain
+      return near_int(double_of(e, x), 0, low_32)
+    Wasm.f64_near_i32_plain
+      return near_int(number64_of_bits(x), 0, low_32)
+    Wasm.f32_near_i64
+      return near_int(double_of(e, x), shift_left(1, 63), 9223372036854775807)
+    Wasm.f64_near_i64
+      return near_int(number64_of_bits(x), shift_left(1, 63), 9223372036854775807)
+    Wasm.f32_near_i64_plain
+      return near_int(double_of(e, x), 0, -1)
+    Wasm.f64_near_i64_plain
+      return near_int(number64_of_bits(x), 0, -1)
+    Wasm.i32_to_f32
+      return single_bits(e, number64(signed_32(x)))
+    Wasm.i32_to_f32_plain
+      return single_bits(e, number64(x))
+    Wasm.i64_to_f32
+      return bits_of_int(x, x < 0, 24)
+    Wasm.i64_to_f32_plain
+      return bits_of_int(x, false, 24)
+    Wasm.f64_to_f32
+      let v = number64_of_bits(x)
+      if v != v
+        return bit_or(2143289344, bit_and(unsigned_shift_right(x, 32), sign_32))
+      return single_bits(e, v)
+    Wasm.i64_to_f64
+      return number64_bits(number64(x))
+    Wasm.i64_to_f64_plain
+      return bits_of_int(x, false, 53)
+    Wasm.i32_widen8
+      return bit_and(shift_right(shift_left(x, 56), 56), low_32)
+    Wasm.i32_widen16
+      return bit_and(shift_right(shift_left(x, 48), 48), low_32)
+    Wasm.i64_widen8
+      return shift_right(shift_left(x, 56), 56)
+    Wasm.i64_widen16
+      return shift_right(shift_left(x, 48), 48)
+    Wasm.i64_widen32
+      return signed_32(x)
+    else
+      wasm_trap(e, "this step isn't known")
+      return 0
+
+fn signed_32(x: int) -> int
+  return shift_right(shift_left(x, 32), 32)
+
+# Towards zero, unlike `//`.
+fn cut_quotient(a: int, b: int) -> int
+  let p = a
+  let q = b
+  if a < 0
+    p = wrapping_sub(0, a)
+  if b < 0
+    q = wrapping_sub(0, b)
+  let out = unsigned_div(p, q)
+  if (a < 0) != (b < 0)
+    return wrapping_sub(0, out)
+  return out
+
+fn leading_zeros(x: int) -> int
+  let n = x
+  for by in [1, 2, 4, 8, 16, 32]
+    n = bit_or(n, unsigned_shift_right(n, by))
+  return 64 - count_ones(n)
+
+fn spun_left(x: int, by: int) -> int
+  if by == 0
+    return x
+  return bit_or(shift_left(x, by), unsigned_shift_right(x, 64 - by))
+
+# A 32-bit number from its bits, and the other way round.
+fn double_of(e: Engine, bits: int) -> number64
+  put_int32(e.wasm_bits, 0, signed_32(bits))
+  return number64(get_number(e.wasm_bits, 0))
+
+fn single_bits(e: Engine, x: number64) -> int
+  put_number(e.wasm_bits, 0, number(x))
+  return bit_and(get_int32(e.wasm_bits, 0), low_32)
+
+fn rounded_for(op: Wasm, x: number64) -> number64
+  # From here on, every number is whole.
+  if x >= 4503599627370496.0 or x <= -4503599627370496.0
+    return x
+  let out = floor(x)
+  if op == Wasm.f32_ceil or op == Wasm.f64_ceil
+    out = -floor(-x)
+  else if op == Wasm.f32_cut or op == Wasm.f64_cut
+    if x < 0.0
+      out = -floor(-x)
+  else if op == Wasm.f32_nearest or op == Wasm.f64_nearest
+    let over = x - out
+    if over > 0.5 or over == 0.5 and int(out) % 2 != 0
+      out += 1.0
+  # Zero keeps the sign.
+  return number64_of_bits(bit_or(bit_and(number64_bits(out), 9223372036854775807), bit_and(number64_bits(x), shift_left(1, 63))))
+
+# Without the fraction, when that lies between two numbers. An int without a sign can be above the largest one here, and has its bits then.
+fn cut_to_int(e: Engine, x: number64, low: number64, high: number64) -> int
+  if x != x
+    wasm_trap(e, "float unrepresentable in integer range")
+    return 0
+  if x <= low or x >= high
+    wasm_trap(e, "float unrepresentable in integer range")
+    return 0
+  if x >= two_63
+    return wrapping_add(int(x - two_63), shift_left(1, 63))
+  return int(cut_off(x))
+
+# The same, with the nearest int that there is for all others. `most` is -1 for all 64 bits.
+fn near_int(x: number64, least: int, most: int) -> int
+  if x != x
+    return 0
+  let high = number64(most)
+  if most == -1
+    high = two_64
+  if x >= high
+    return most
+  if x <= number64(least)
+    return least
+  if x >= two_63
+    return wrapping_add(int(x - two_63), shift_left(1, 63))
+  return int(cut_off(x))
+
+# An int as a number with 24 or 53 bits, rounded once. Gives its bits.
+fn bits_of_int(x: int, minus: bool, places: int) -> int
+  if x == 0
+    return 0
+  let n = x
+  if minus
+    n = wrapping_sub(0, x)
+  let size = 64 - leading_zeros(n)
+  let power = size - 1
+  if size > places
+    let away = size - places
+    let rest = bit_and(n, shift_left(1, away) - 1)
+    let half = shift_left(1, away - 1)
+    n = unsigned_shift_right(n, away)
+    if rest > half or rest == half and bit_and(n, 1) == 1
+      n += 1
+      if n == shift_left(1, places)
+        n = shift_left(1, places - 1)
+        power += 1
+  else
+    n = shift_left(n, places - size)
+  let part = n - shift_left(1, places - 1)
+  if places == 24
+    let out = shift_left(power + 127, 23) + part
+    if minus
+      return out + sign_32
+    return out
+  return shift_left(power + 1023, 52) + part
+
+# The function in a table that a call wants, if it has the right signature.
+fn wasm_table_call(e: Engine, n: WasmInstance, table: int, i: int, known: int) -> int
+  let block = own_cell(e, n.tables[table], 1) - block_0
+  if i >= e.cells[block + 2]
+    wasm_trap(e, "table index is out of bounds")
+    return 0
+  let v = e.cells[block + 5 + i]
+  if v == null_value
+    wasm_trap(e, "there is no function at this place of the table")
+    return 0
+  let m = e.wasm_modules[e.wasm_instances[shift_right(v, 32) - 1].module]
+  if m.known[m.functions[bit_and(v, low_32)]] != known
+    wasm_trap(e, "null function or function signature mismatch")
+    return 0
+  return v
+
+# Calls a function of a script, or another one that is built in.
+fn call_outside(e: Engine, whose: int, i: int, at: int)
+  let n = e.wasm_instances[whose]
+  let its = wasm_signature(e.wasm_modules[n.module], i)
+  let f = e.cells[own_cell(e, n.anchor, 2) - block_0 + 1 + length(n.functions) + i]
+  let top = e.wasm_top
+  e.wasm_top = at + max(length(its.params), length(its.results)) + 1
+  if not wasm_room(e, e.wasm_top)
+    return
+  let args: [int] = []
+  for k, type in its.params
+    push(args, value_from_wasm(e, type, e.wasm_stack[at + k]))
+  let out = call(e, f, undefined, args)
+  if not e.thrown and length(its.results) == 1
+    let bits = value_to_wasm(e, its.results[0], out)
+    e.wasm_stack[at] = bits
+  else if not e.thrown and length(its.results) > 1
+    if not need_object(e, out, "a function with several results")
+      return
+    let list = list_from_walk(e, out)
+    if not e.thrown and own_cell(e, list, 0) != length(its.results)
+      throw_type(e, "the function gave another number of values than it should")
+    let all: [int] = []
+    for k, type in its.results
+      if e.thrown
+        return
+      push(all, value_to_wasm(e, type, quick_item(e, list - object_0, k)))
+    if not e.thrown
+      for k, bits in all
+        e.wasm_stack[at + k] = bits
+  e.wasm_top = top
+
+# A value of WebAssembly as one of a script.
+fn value_from_wasm(e: Engine, type: int, bits: int) -> int
+  if type == i32_type
+    return whole_0 + signed_32(bits)
+  if type == f64_type
+    return value_of_bits(e, int(Item.float64), bits)
+  if type == f32_type
+    return value_of_bits(e, int(Item.float32), bits)
+  if type == i64_type
+    return value_of_bits(e, int(Item.big_int64), bits)
+  if type == func_type and bits != null_value
+    return function_of(e, bits)
+  return bits
+
+fn value_to_wasm(e: Engine, type: int, v: int) -> int
+  if type == i32_type
+    if is_whole(v)
+      return bit_and(v - whole_0, low_32)
+    return bit_and(to_int32(e, v), low_32)
+  if type == f64_type or type == f32_type
+    let n = to_number(e, v)
+    if e.thrown
+      return 0
+    if n != n
+      if type == f64_type
+        return 9221120237041090560
+      return 2143289344
+    if type == f64_type
+      return number64_bits(n)
+    return single_bits(e, n)
+  if type == i64_type
+    let n = to_big(e, v)
+    if e.thrown
+      return 0
+    return item_bits(e, int(Item.big_int64), n)
+  if type == func_type
+    if v == null_value
+      return v
+    let out = reference_to(e, v)
+    if out == 0
+      throw_type(e, "this needs a function of WebAssembly or null, not " + shown_simple(e, v))
+    else
+      e.wasm_kept[v] = true
+    return out
+  e.wasm_kept[v] = true
+  return v
+
+# Memory.
+
+# Makes a memory larger by some pages of 64 KB. Gives how many it had before, or -1 when that doesn't work.
+fn grow_memory(e: Engine, memory: int, by: int) -> int
+  let old = own_cell(e, memory, 1)
+  let count = own_cell(e, old, 1) - whole_0
+  let pages = count // 65536
+  let most = own_cell(e, memory, 2)
+  # Not more than 1 GB, because all pages together have to fit into the PC.
+  if by > most_pages or pages + by > 16384 or is_whole(most) and pages + by > most - whole_0
+    return -1
+  let out = new_object(e, built(e, Built.buffer_proto), buffer_class)
+  let from = own_cell(e, old, 0) - block_0
+  let wanted = (pages + by) * 65536
+  let to = from
+  if wanted // 8 + 1 > size_at(e, from)
+    # Some more than wanted, so that a memory that grows page by page isn't copied each time.
+    let room = wanted + min(wanted // 4, 16777216)
+    if is_whole(most)
+      room = min(room, (most - whole_0) * 65536)
+    keep(e, out)
+    to = new_bytes(e, max(room, wanted)) - block_0
+    move_bytes(e, from, 0, to, 0, count)
+  set_own_cell(e, out, 0, to + block_0)
+  set_own_cell(e, out, 1, whole_0 + wanted)
+  set_own_cell(e, out, 2, undefined)
+  set_own_cell(e, out, 3, true_value)
+  detach(e, old)
+  set_own_cell(e, memory, 1, out)
+  return pages
+
+fn wasm_block(e: Engine, n: WasmInstance, what: Wasm, x: int, y: int, z: int, more: int)
+  if what == Wasm.data_drop
+    n.no_data[more] = true
+    return
+  let buffer = own_cell(e, n.memory, 1)
+  let at = own_cell(e, buffer, 0) - block_0
+  let size = own_cell(e, buffer, 1) - whole_0
+  if x + z > size or what == Wasm.memory_copy and y + z > size
+    wasm_trap(e, "memory access out of bounds")
+    return
+  if what == Wasm.memory_copy
+    move_bytes(e, at, y, at, x, z)
+  else if what == Wasm.memory_fill
+    let b = bit_and(y, 255)
+    let whole = wrapping_mul(b, 72340172838076673)
+    let i = x
+    let end = x + z
+    while i < end
+      if bit_and(i, 7) == 0 and i + 8 <= end
+        e.cells[at + 1 + shift_right(i, 3)] = whole
+        i += 8
+      else
+        write_bits(e, at, i, 1, b)
+        i += 1
+  else
+    put_data(e, n, more, at, x, y, z)
+
+# Copies data of the module into its memory. `at` is the block, and there is room.
+fn put_data(e: Engine, n: WasmInstance, which: int, at: int, x: int, y: int, count: int)
+  let m = e.wasm_modules[n.module]
+  let one = m.data[which]
+  let there = one.size
+  if contains(n.no_data, which)
+    there = 0
+  if y + count > there
+    wasm_trap(e, "memory access out of bounds")
+    return
+  let from = one.from + y
+  let i = 0
+  while i < count
+    if bit_and(x + i, 7) == 0 and i + 8 <= count
+      e.cells[at + 1 + shift_right(x + i, 3)] = eight_bytes(m.bytes, from + i)
+      i += 8
+    else
+      write_bits(e, at, x + i, 1, m.bytes[from + i])
+      i += 1
+
+# Tables. The second cell of the object is a block: 1 the type, 2 how many items there are, 3 how many there can be or undefined, 4 a list of the
+# instances whose functions were ever in it, and then the items.
+
+fn new_table_block(e: Engine, type: int, count: int, most: int, v: int) -> int
+  let block = new_values(e, count + 5, v)
+  e.cells[block + 1] = type
+  e.cells[block + 2] = count
+  e.cells[block + 3] = most
+  e.cells[block + 4] = undefined
+  return block
+
+fn table_count(e: Engine, table: int) -> int
+  return e.cells[own_cell(e, table, 1) - block_0 + 2]
+
+fn table_item(e: Engine, table: int, i: int) -> int
+  let block = own_cell(e, table, 1) - block_0
+  if i < 0 or i >= e.cells[block + 2]
+    wasm_trap(e, "table index is out of bounds")
+    return null_value
+  return e.cells[block + 5 + i]
+
+fn set_table_item(e: Engine, table: int, i: int, v: int)
+  let block = own_cell(e, table, 1) - block_0
+  if i < 0 or i >= e.cells[block + 2]
+    wasm_trap(e, "table index is out of bounds")
+    return
+  e.cells[block + 5 + i] = v
+  if v > 0
+    hold_in_table(e, block, v)
+
+# Whoever has a function has to hold its instance.
+fn hold_in_table(e: Engine, block: int, v: int)
+  let anchor = e.wasm_instances[shift_right(v, 32) - 1].anchor
+  let list = e.cells[block + 4]
+  let size = 1
+  if list != undefined
+    size = size_at(e, list - block_0)
+    for i in 1..size
+      if e.cells[list - block_0 + i] == anchor
+        return
+  let more = new_values(e, size + 1, anchor)
+  for i in 1..size
+    e.cells[more + i] = e.cells[list - block_0 + i]
+  e.cells[block + 4] = more + block_0
+
+# The same for a global, whose block has the instance behind the value.
+fn hold_function(e: Engine, cell: int, v: int)
+  if v > 0
+    e.wasm_kept[e.cells[cell + 1]] = true
+    e.cells[cell + 1] = e.wasm_instances[shift_right(v, 32) - 1].anchor
+
+fn grow_table(e: Engine, table: int, by: int, v: int) -> int
+  let block = own_cell(e, table, 1) - block_0
+  let count = e.cells[block + 2]
+  let most = e.cells[block + 3]
+  if by > most_table or count + by > most_table or most != undefined and count + by > most
+    return -1
+  let to = block
+  if count + by + 5 > size_at(e, block)
+    to = new_table_block(e, e.cells[block + 1], count + by + min(count // 2, 10000), most, null_value)
+    e.cells[to + 4] = e.cells[block + 4]
+    for i in 0..count
+      e.cells[to + 5 + i] = e.cells[block + 5 + i]
+    set_own_cell(e, table, 1, to + block_0)
+  e.cells[to + 2] = count + by
+  for i in count..count + by
+    e.cells[to + 5 + i] = v
+  if v > 0
+    hold_in_table(e, to, v)
+  return count
+
+fn wasm_tables(e: Engine, n: WasmInstance, what: Wasm, x: int, y: int, z: int, more: int)
+  if what == Wasm.part_drop
+    n.no_parts[more] = true
+    return
+  if what == Wasm.table_fill
+    let table = n.tables[more]
+    let block = own_cell(e, table, 1) - block_0
+    if x + z > e.cells[block + 2]
+      wasm_trap(e, "table index is out of bounds")
+      return
+    for i in x..x + z
+      e.cells[block + 5 + i] = y
+    if y > 0
+      hold_in_table(e, block, y)
+    return
+  let table = n.tables[shift_right(more, 32)]
+  if what == Wasm.table_init
+    fill_table(e, n, bit_and(more, low_32), table, x, y, z)
+    return
+  let to = own_cell(e, table, 1) - block_0
+  let from = own_cell(e, n.tables[bit_and(more, low_32)], 1) - block_0
+  if x + z > e.cells[to + 2] or y + z > e.cells[from + 2]
+    wasm_trap(e, "table index is out of bounds")
+    return
+  if x <= y
+    for i in 0..z
+      e.cells[to + 5 + x + i] = e.cells[from + 5 + y + i]
+  else
+    let i = z - 1
+    while i >= 0
+      e.cells[to + 5 + x + i] = e.cells[from + 5 + y + i]
+      i -= 1
+  if to != from and e.cells[from + 4] != undefined
+    let list = e.cells[from + 4] - block_0
+    for i in 1..size_at(e, list)
+      let one = e.cells[list + i]
+      hold_in_table(e, to, shift_left(whole_of(own_cell(e, one, 1)) + 1, 32))
+
+# Puts items of a part of the module into a table.
+fn fill_table(e: Engine, n: WasmInstance, which: int, table: int, x: int, y: int, count: int)
+  let one = e.wasm_modules[n.module].parts[which]
+  let there = length(one.items)
+  if contains(n.no_parts, which)
+    there = 0
+  let block = own_cell(e, table, 1) - block_0
+  if x + count > e.cells[block + 2] or y + count > there
+    wasm_trap(e, "table index is out of bounds")
+    return
+  let held = -1
+  for i in 0..count
+    let v = constant_of(e, n, one.items[y + i])
+    e.cells[block + 5 + x + i] = v
+    if v > 0 and shift_right(v, 32) != held
+      held = shift_right(v, 32)
+      hold_in_table(e, block, v)
+
+fn constant_of(e: Engine, n: WasmInstance, c: WasmConstant) -> int
+  let out: [int] = []
+  for i in 0..length(c.steps) // 2
+    let v = c.steps[i * 2 + 1]
+    match Constant(c.steps[i * 2])
+      Constant.value
+        push(out, v)
+      Constant.global
+        push(out, e.cells[n.globals[v]])
+      Constant.function
+        push(out, n.functions[v])
+      Constant.nothing
+        push(out, null_value)
+      else
+        let b = pop(out)
+        let a = pop(out)
+        match Constant(c.steps[i * 2])
+          Constant.add32
+            push(out, bit_and(a + b, low_32))
+          Constant.subtract32
+            push(out, bit_and(a - b, low_32))
+          Constant.multiply32
+            push(out, bit_and(wrapping_mul(a, b), low_32))
+          Constant.add64
+            push(out, wrapping_add(a, b))
+          Constant.subtract64
+            push(out, wrapping_sub(a, b))
+          else
+            push(out, wrapping_mul(a, b))
+  return out[0]

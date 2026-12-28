@@ -69,6 +69,11 @@ fn pack_object(e: Engine, p: Page, v: int, out: Packer)
   else if class == buffer_class
     push(out.parts, "B")
     pack_text(out, text_from(e, bytes_seen(e, v)))
+  else if class == wasm_class and not out.stays and is_wasm(e, v, WasmKind.module)
+    push(out.parts, "W")
+    pack_text(out, e.wasm_modules[whole_of(own_cell(e, v, 1))].bytes)
+  else if class == wasm_class
+    throw_dom(e, p, "DataCloneError", "this part of WebAssembly can't be copied")
   else if class == typed_class
     push(out.parts, f"T{kind_of_items(e, v)};{whole_of(own_cell(e, v, 1))};{typed_length(e, v)};")
     pack_part(e, p, own_cell(e, v, 0), out)
@@ -276,6 +281,15 @@ fn unpack_one(e: Engine, p: Page, r: Unpacker) -> int
       r.broke = true
       return undefined
     out = buffer_of(e, bytes)
+  else if kind == 87 and not r.stays
+    # W, WebAssembly
+    let bytes = unpack_text(r)
+    if r.broke
+      return undefined
+    out = new_wasm_module(e, bytes, wasm_kind_proto(e, WasmKind.module))
+    if e.thrown
+      r.broke = true
+      return undefined
   else if kind == 84 or kind == 86
     # T V
     let item = 0

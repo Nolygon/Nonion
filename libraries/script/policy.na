@@ -446,12 +446,13 @@ fn may_say(e: Engine, p: Page, d: nonion.Document, one: Asked, words: text) -> b
 
 # Whether words may become a script. Throws when not.
 fn may_eval(e: Engine, words: text) -> bool
-  let out = lets_eval(e, words)
+  let out = lets_eval(e, words, false)
   if not out and not e.thrown
     throw_value(e, new_error(e, Built.eval_error_proto, "the policy of this page doesn't let texts run as scripts"))
   return out
 
-fn lets_eval(e: Engine, words: text) -> bool
+# `is_wasm` is for bytes of WebAssembly, which have a word of their own.
+fn lets_eval(e: Engine, words: text, is_wasm: bool) -> bool
   if e.realm >= length(e.pages) or length(e.pages) == 0
     return true
   let p = e.pages[e.realm]
@@ -459,11 +460,14 @@ fn lets_eval(e: Engine, words: text) -> bool
   let out = true
   for i in 0..length(p.policies)
     let name = directive_of(p.policies[i], "script-src")
-    if name == "" or lists_word(p.policies[i].directives[name], "'unsafe-eval'")
+    if name == "" or lists_word(p.policies[i].directives[name], "'unsafe-eval'") or is_wasm and lists_word(p.policies[i].directives[name], "'wasm-unsafe-eval'")
       continue
     if not p.policies[i].only_tells
       out = false
-    tell_refused(e, p, p.documents[0], p.policies[i], Asked(kind="script-src", sample=sample_of(words, 40)), name, "eval")
+    let what = "eval"
+    if is_wasm
+      what = "wasm-eval"
+    tell_refused(e, p, p.documents[0], p.policies[i], Asked(kind="script-src", sample=sample_of(words, 40)), name, what)
   return out
 
 fn sample_of(what: text, count: int) -> text

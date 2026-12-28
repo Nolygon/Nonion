@@ -1,0 +1,837 @@
+# `WebAssembly` for scripts: https://webassembly.github.io/spec/js-api/
+#
+# Each object has its kind in its first own cell. A module has 1 its number in `Engine.wasm_modules`. An instance has 1 its anchor and 2 its exports.
+# A memory has 1 its `ArrayBuffer` and 2 how many pages it can have, or undefined. A table has 1 a block that `wasm_run.na` describes. 3 says for
+# both whether their addresses have 64 bits. A global has 1 a block with its value, 2 its type, and 3 whether it changes.
+#
+# No script ever sees an anchor. It has 1 its number in `Engine.wasm_instances`, 2 a block with everything that the instance needs, and 3 its module.
+# The block begins with the functions as scripts see them, or undefined for those that no script saw, and then the ones from outside.
+
+enum WasmKind module instance memory table global anchor
+
+enum WasmDo
+  compile_error link_error run_error
+  module_maker instance_maker memory_maker table_maker global_maker
+  validate compile instantiate
+  module_exports module_imports module_customs
+  exports
+  buffer memory_grow
+  length table_get table_set table_grow
+  value set_value value_of
+  compile_stream instantiate_stream
+  # These belong to one promise or function and have no name.
+  exported got_answer got_bytes got_module got_own_module went_wrong
+
+fn set_up_wasm(e: Engine)
+  let space = new_object(e, built(e, Built.object_proto), plain_class)
+  keep(e, space)
+  set_tag(e, space, "WebAssembly")
+  let global = e.global
+  # Makers become properties of the space instead.
+  e.global = space
+  let names = ["CompileError", "LinkError", "RuntimeError"]
+  for i, name in names
+    let proto = new_proto(e, Built(int(Built.wasm_compile_proto) + i), Built.error_proto)
+    let maker = add_maker(e, Group.wasm, i, name, 1, proto)
+    give_proto(e, maker - object_0, built(e, Built.error_maker))
+    put(e, proto, built(e, Built.key_name), text_value(e, name), hidden_flags)
+    put(e, proto, built(e, Built.key_message), built(e, Built.word_empty), hidden_flags)
+  let kinds = ["Module", "Instance", "Memory", "Table", "Global"]
+  for i, name in kinds
+    let proto = new_proto(e, Built(int(Built.wasm_module_proto) + i), Built.object_proto)
+    let maker = add_maker(e, Group.wasm, int(WasmDo.module_maker) + i, name, 1, proto)
+    set_tag(e, proto, "WebAssembly." + name)
+    if i == 0
+      install(e, maker, Group.wasm, int(WasmDo.module_exports), "exports:1 imports:1 customSections:2")
+  e.global = global
+  install(e, space, Group.wasm, int(WasmDo.validate), "validate:1 compile:1 instantiate:1")
+  if uses(begin_page)
+    install(e, space, Group.wasm, int(WasmDo.compile_stream), "compileStreaming:1 instantiateStreaming:1")
+  install(e, built(e, Built.wasm_instance_proto), Group.wasm, int(WasmDo.exports), "get=exports:0")
+  install(e, built(e, Built.wasm_memory_proto), Group.wasm, int(WasmDo.buffer), "get=buffer:0 grow:1")
+  install(e, built(e, Built.wasm_table_proto), Group.wasm, int(WasmDo.length), "get=length:0 get:1 set:1 grow:1")
+  install(e, built(e, Built.wasm_global_proto), Group.wasm, int(WasmDo.value), "get=value:0 set=value:1 valueOf:0")
+  describe_native(e, native_id(Group.wasm, int(WasmDo.exported)), "", 0)
+  put_named(e, e.global, "WebAssembly", space, hidden_flags)
+  # Unlike in the language itself, `for` and `Object.keys` see these.
+  show_all(e, space, "validate compile instantiate compileStreaming instantiateStreaming")
+  show_all(e, get_named_text(e, space, "Module"), "exports imports customSections")
+  show_all(e, built(e, Built.wasm_instance_proto), "exports")
+  show_all(e, built(e, Built.wasm_memory_proto), "buffer grow")
+  show_all(e, built(e, Built.wasm_table_proto), "length get set grow")
+  show_all(e, built(e, Built.wasm_global_proto), "value valueOf")
+
+fn show_all(e: Engine, o: int, names: text)
+  for name in split(names)
+    let f = Found()
+    if find_own(e, o, named(e, name), f)
+      define_or_throw(e, o, named(e, name), Found(flags=can_see, given=can_see * 16))
+
+fn wasm_object(e: Engine, kind: WasmKind, proto: int) -> int
+  let o = new_object(e, proto, wasm_class)
+  keep(e, o)
+  set_own_cell(e, o, 0, whole_0 + int(kind))
+  return o
+
+fn wasm_kind_proto(e: Engine, kind: WasmKind) -> int
+  return built(e, Built(int(Built.wasm_module_proto) + int(kind)))
+
+fn is_wasm(e: Engine, v: int, kind: WasmKind) -> bool
+  return is_class(e, v, wasm_class) and own_cell(e, v, 0) == whole_0 + int(kind)
+
+fn need_wasm(e: Engine, v: int, kind: WasmKind) -> bool
+  if is_wasm(e, v, kind)
+    return true
+  throw_type(e, "this only works for a `WebAssembly` " + text(kind))
+  return false
+
+fn wasm_call(e: Engine, i: int, f: int) -> int
+  let what = WasmDo(i)
+  let this = this_of(e, f)
+  let v = arg(e, f, 0)
+  match what
+    WasmDo.compile_error, WasmDo.link_error, WasmDo.run_error
+      let o = made_object(e, f, Built(int(Built.wasm_compile_proto) + i), error_class)
+      if e.thrown
+        return undefined
+      return dress_error(e, o, v, arg(e, f, 1))
+    WasmDo.module_maker, WasmDo.instance_maker, WasmDo.memory_maker, WasmDo.table_maker, WasmDo.global_maker
+      if not need_new(e, f, "WebAssembly." + ["Module", "Instance", "Memory", "Table", "Global"][i - int(WasmDo.module_maker)])
+        return undefined
+      return make_wasm(e, f, WasmKind(i - int(WasmDo.module_maker)), v)
+    WasmDo.validate
+      let s = wasm_bytes(e, v)
+      if e.thrown
+        return undefined
+      let r = WasmReader(s=s, end=length(s))
+      read_wasm(e, WasmModule(bytes=s), r)
+      return truth(r.wrong == "")
+    WasmDo.compile
+      return promised_wasm(e, v, undefined, false)
+    WasmDo.instantiate
+      return promised_wasm(e, v, arg(e, f, 1), true)
+    WasmDo.module_exports, WasmDo.module_imports, WasmDo.module_customs
+      if not need_wasm(e, v, WasmKind.module)
+        return undefined
+      return parts_of_module(e, e.wasm_modules[whole_of(own_cell(e, v, 1))], what, arg(e, f, 1), arg_count(e, f))
+    WasmDo.exports
+      if not need_wasm(e, this, WasmKind.instance)
+        return undefined
+      return own_cell(e, this, 2)
+    WasmDo.buffer, WasmDo.memory_grow
+      if not need_wasm(e, this, WasmKind.memory)
+        return undefined
+      if what == WasmDo.buffer
+        return own_cell(e, this, 1)
+      let by = wasm_count_of(e, v, "how many pages to add", own_cell(e, this, 3) == true_value)
+      if e.thrown
+        return undefined
+      let out = grow_memory(e, this, by)
+      if out < 0
+        throw_range(e, "the memory can't grow this much")
+        return undefined
+      return count_value(e, out, own_cell(e, this, 3) == true_value)
+    WasmDo.length, WasmDo.table_get, WasmDo.table_set, WasmDo.table_grow
+      if not need_wasm(e, this, WasmKind.table)
+        return undefined
+      return table_do(e, this, what, f)
+    WasmDo.value, WasmDo.set_value, WasmDo.value_of
+      if not need_wasm(e, this, WasmKind.global)
+        return undefined
+      let cell = own_cell(e, this, 1) - block_0 + 1
+      let type = whole_of(own_cell(e, this, 2))
+      if what != WasmDo.set_value
+        return value_from_wasm(e, type, e.cells[cell])
+      if own_cell(e, this, 3) != true_value
+        throw_type(e, "this global can't change")
+        return undefined
+      let bits = value_to_wasm(e, type, v)
+      if not e.thrown
+        e.cells[cell] = bits
+        if type == func_type
+          hold_function(e, cell, bits)
+      return undefined
+    WasmDo.compile_stream, WasmDo.instantiate_stream
+      let p = new_promise(e)
+      keep(e, p)
+      let source = promise_for(e, built(e, Built.promise_maker), v)
+      if e.thrown
+        e.thrown = false
+        reject_promise(e, p, e.error)
+        return p
+      let how = truth(what == WasmDo.instantiate_stream)
+      let next = native_with(e, Group.wasm, int(WasmDo.got_answer), p, how, arg(e, f, 1))
+      call(e, built(e, Built.promise_then), source, [next, native_with(e, Group.wasm, int(WasmDo.went_wrong), p, undefined, undefined)])
+      return p
+    WasmDo.got_answer
+      let p = kept_value(e, f, 1)
+      let bytes = bytes_of_answer(e, v)
+      if e.thrown
+        if not e.stopped
+          e.thrown = false
+          reject_promise(e, p, e.error)
+        return undefined
+      let next = native_with(e, Group.wasm, int(WasmDo.got_bytes), p, kept_value(e, f, 2), kept_value(e, f, 3))
+      call(e, built(e, Built.promise_then), bytes, [next, native_with(e, Group.wasm, int(WasmDo.went_wrong), p, undefined, undefined)])
+      return undefined
+    WasmDo.got_bytes
+      finish_wasm(e, kept_value(e, f, 1), v, kept_value(e, f, 3), kept_value(e, f, 2) == true_value)
+      return undefined
+    WasmDo.got_module, WasmDo.got_own_module
+      let module = kept_value(e, f, 2)
+      let out = new_wasm_instance(e, module, kept_value(e, f, 3), wasm_kind_proto(e, WasmKind.instance))
+      if not e.thrown and what == WasmDo.got_module
+        let both = plain_object(e)
+        keep(e, both)
+        put_named(e, both, "module", module, all_flags)
+        put_named(e, both, "instance", out, all_flags)
+        out = both
+      settle_wasm(e, kept_value(e, f, 1), out)
+      return undefined
+    WasmDo.went_wrong
+      reject_promise(e, kept_value(e, f, 1), v)
+      return undefined
+    WasmDo.exported
+      return call_exported(e, f)
+
+# The message and the cause of a mistake that a script makes itself.
+fn dress_error(e: Engine, o: int, message: int, more: int) -> int
+  if message != undefined
+    let words = to_text(e, message)
+    if e.thrown
+      return undefined
+    put(e, o, built(e, Built.key_message), words, hidden_flags)
+  if is_object(more)
+    let there = has_key(e, more, built(e, Built.key_cause))
+    if there and not e.thrown
+      put(e, o, built(e, Built.key_cause), get_named(e, more, Built.key_cause), hidden_flags)
+    if e.thrown
+      return undefined
+  add_stack(e, o, true)
+  return o
+
+fn make_wasm(e: Engine, f: int, kind: WasmKind, v: int) -> int
+  let proto = wasm_kind_proto(e, kind)
+  if is_object(e.stack[f + 3]) and e.stack[f + 3] != e.stack[f]
+    proto = proto_from(e, e.stack[f + 3], Built(int(Built.wasm_module_proto) + int(kind)))
+    if e.thrown
+      return undefined
+    keep(e, proto)
+  match kind
+    WasmKind.module
+      let s = wasm_bytes(e, v)
+      if e.thrown
+        return undefined
+      return new_wasm_module(e, s, proto)
+    WasmKind.instance
+      if need_wasm(e, v, WasmKind.module)
+        return new_wasm_instance(e, v, arg(e, f, 1), proto)
+      return undefined
+    else
+      if not need_object(e, v, "`WebAssembly." + text(kind) + "`")
+        return undefined
+  if kind == WasmKind.global
+    return global_from(e, v, arg(e, f, 1), arg_count(e, f) > 1, proto)
+  let type = func_type
+  if kind == WasmKind.table
+    let element = to_text(e, get_any(e, v, named(e, "element")))
+    if e.thrown
+      return undefined
+    let name = text_from(e, element)
+    if name == "externref"
+      type = extern_type
+    else if name != "anyfunc" and name != "funcref"
+      throw_type(e, "a table can't have `" + name + "` in it")
+      return undefined
+  let wide = false
+  let address = get_any(e, v, named(e, "address"))
+  if address != undefined and not e.thrown
+    let word = text_from(e, to_text(e, address))
+    wide = word == "i64"
+    if not wide and word != "i32" and not e.thrown
+      throw_type(e, "`address` can only be `i32` or `i64`")
+  if e.thrown
+    return undefined
+  let low = get_any(e, v, named(e, "initial"))
+  if e.thrown
+    return undefined
+  if low == undefined
+    low = get_any(e, v, named(e, "minimum"))
+    if low == undefined and not e.thrown
+      throw_type(e, "`initial` is missing")
+  else if get_any(e, v, named(e, "minimum")) != undefined and not e.thrown
+    throw_type(e, "`initial` and `minimum` are the same, so only one of them can be there")
+  if e.thrown
+    return undefined
+  let count = wasm_count_of(e, low, "`initial`", wide)
+  if e.thrown
+    return undefined
+  let most = get_any(e, v, named(e, "maximum"))
+  if e.thrown
+    return undefined
+  if most != undefined
+    most = whole_0 + wasm_count_of(e, most, "`maximum`", wide)
+    if e.thrown
+      return undefined
+    if most - whole_0 < count
+      throw_range(e, "`maximum` is less than `initial`")
+      return undefined
+  if kind == WasmKind.memory
+    if count > most_pages or most != undefined and most - whole_0 > most_pages
+      throw_range(e, "a memory can't have this many pages")
+      return undefined
+    if to_bool(e, get_any(e, v, named(e, "shared")))
+      throw_type(e, "shared memory isn't supported")
+    if e.thrown
+      return undefined
+    let out = new_wasm_memory(e, count, most, proto)
+    if not e.thrown
+      set_own_cell(e, out, 3, truth(wide))
+    return out
+  if count > most_table
+    throw_range(e, "a table can't have this many places")
+    return undefined
+  let first = null_value
+  let init = arg(e, f, 1)
+  if init != undefined or type == extern_type and arg_count(e, f) > 1
+    first = value_to_wasm(e, type, init)
+    if e.thrown
+      return undefined
+  else if type == extern_type
+    first = undefined
+  if most != undefined
+    most -= whole_0
+  let out = new_wasm_table(e, type, count, most, first, proto)
+  set_own_cell(e, out, 3, truth(wide))
+  return out
+
+fn count_value(e: Engine, n: int, wide: bool) -> int
+  if wide
+    return big_from_int(e, n)
+  return whole_0 + n
+
+# A number of pages or places, which has to be whole and fit into 32 bits. `wide` is for tables and memories with addresses of 64 bits, which
+# scripts can make and use, but no module here can have.
+fn wasm_count_of(e: Engine, v: int, what: text, wide: bool) -> int
+  if wide
+    let big = to_big(e, v)
+    if e.thrown
+      return 0
+    if is_below_zero(e, big) or length(pieces_of(e, big)) > 2
+      throw_type(e, what + " is too large, or less than 0")
+      return 0
+    return item_bits(e, int(Item.big_int64), big)
+  let n = to_number(e, v)
+  if e.thrown
+    return 0
+  if n != n or n <= -1.0 or n >= 4294967296.0
+    throw_type(e, what + " has to be a number from 0 to 4294967295")
+    return 0
+  return int(cut_off(n))
+
+fn wasm_bytes(e: Engine, v: int) -> text
+  let there = bytes_seen(e, v)
+  if there == -1
+    throw_type(e, "`WebAssembly` needs the bytes of a module, not " + shown_simple(e, v))
+    return ""
+  return bytes_out(e, there)
+
+fn new_wasm_module(e: Engine, s: text, proto: int) -> int
+  if uses(begin_page) and not lets_eval(e, "", true)
+    if not e.thrown
+      throw_value(e, new_error(e, Built.wasm_compile_proto, "the policy of this page doesn't let WebAssembly run"))
+    return undefined
+  let at = length(e.wasm_modules)
+  push(e.wasm_modules, WasmModule())
+  push(e.wasm_module_objects, undefined)
+  let m = e.wasm_modules[at]
+  m.bytes = s
+  let r = WasmReader(s=s, end=length(s))
+  read_wasm(e, m, r)
+  if r.wrong != ""
+    empty_module(m)
+    throw_value(e, new_error(e, Built.wasm_compile_proto, f"{r.wrong} (at byte {r.wrong_at})"))
+    return undefined
+  clear(m.export_names)
+  let o = wasm_object(e, WasmKind.module, proto)
+  e.wasm_module_objects[at] = o
+  set_own_cell(e, o, 1, whole_0 + at)
+  return o
+
+fn new_wasm_memory(e: Engine, count: int, most: int, proto: int) -> int
+  let o = wasm_object(e, WasmKind.memory, proto)
+  if count > 16384
+    throw_range(e, "there isn't this much memory")
+    return undefined
+  let buffer = new_buffer(e, count * 65536)
+  if e.thrown
+    return undefined
+  set_own_cell(e, buffer, 3, true_value)
+  set_own_cell(e, o, 1, buffer)
+  set_own_cell(e, o, 2, most)
+  return o
+
+fn new_wasm_table(e: Engine, type: int, count: int, most: int, v: int, proto: int) -> int
+  let o = wasm_object(e, WasmKind.table, proto)
+  let block = new_table_block(e, type, count, most, v)
+  set_own_cell(e, o, 1, block + block_0)
+  if v > 0
+    hold_in_table(e, block, v)
+  return o
+
+fn new_wasm_global(e: Engine, type: int, changes: bool, bits: int, proto: int) -> int
+  let o = wasm_object(e, WasmKind.global, proto)
+  let block = 0
+  if is_wasm_reference(type)
+    block = new_values(e, 3, undefined)
+  else
+    block = new_block(e, plain_kind, 2)
+  e.cells[block + 1] = bits
+  set_own_cell(e, o, 1, block + block_0)
+  set_own_cell(e, o, 2, whole_0 + type)
+  set_own_cell(e, o, 3, truth(changes))
+  if type == func_type
+    hold_function(e, block + 1, bits)
+  return o
+
+fn global_from(e: Engine, how: int, v: int, is_given: bool, proto: int) -> int
+  let changes = to_bool(e, get_any(e, how, named(e, "mutable")))
+  if e.thrown
+    return undefined
+  let word = to_text(e, get_any(e, how, named(e, "value")))
+  if e.thrown
+    return undefined
+  let types = {"i32": i32_type, "i64": i64_type, "f32": f32_type, "f64": f64_type, "externref": extern_type, "anyfunc": func_type, "funcref": func_type}
+  let type = get(types, text_from(e, word), 0)
+  if type == 0
+    throw_type(e, "a global can't have the type `" + text_from(e, word) + "`")
+    return undefined
+  let bits = 0
+  if v == undefined and (type != extern_type or not is_given)
+    if type == extern_type
+      bits = undefined
+    else if type == func_type
+      bits = null_value
+  else
+    bits = value_to_wasm(e, type, v)
+    if e.thrown
+      return undefined
+  return new_wasm_global(e, type, changes, bits, proto)
+
+fn table_do(e: Engine, this: int, what: WasmDo, f: int) -> int
+  let type = e.cells[own_cell(e, this, 1) - block_0 + 1]
+  let wide = own_cell(e, this, 3) == true_value
+  if what == WasmDo.length
+    return count_value(e, table_count(e, this), wide)
+  let i = wasm_count_of(e, arg(e, f, 0), "the place in a table", wide)
+  if e.thrown
+    return undefined
+  if what == WasmDo.table_get
+    if i >= table_count(e, this)
+      throw_range(e, "the table has no such place")
+      return undefined
+    return value_from_wasm(e, type, table_item(e, this, i))
+  let v = arg(e, f, 1)
+  let bits = null_value
+  if arg_count(e, f) > 1
+    bits = value_to_wasm(e, type, v)
+    if e.thrown
+      return undefined
+  else if type == extern_type
+    bits = undefined
+  if what == WasmDo.table_set
+    if i >= table_count(e, this)
+      throw_range(e, "the table has no such place")
+      return undefined
+    set_table_item(e, this, i, bits)
+    return undefined
+  let out = grow_table(e, this, i, bits)
+  if out < 0
+    throw_range(e, "the table can't grow this much")
+    return undefined
+  return count_value(e, out, wide)
+
+fn wasm_type_word(type: int) -> text
+  match type
+    i32_type
+      return "i32"
+    i64_type
+      return "i64"
+    f32_type
+      return "f32"
+    f64_type
+      return "f64"
+    extern_type
+      return "externref"
+    else
+      return "funcref"
+
+fn parts_of_module(e: Engine, m: WasmModule, what: WasmDo, name: int, count: int) -> int
+  let out: [int] = []
+  if what == WasmDo.module_customs
+    if count < 2 or name == undefined
+      throw_type(e, "the name of a section is missing")
+      return undefined
+    let wanted = text_from(e, to_text(e, name))
+    if e.thrown
+      return undefined
+    for i, one in m.custom_names
+      if one == wanted
+        let s = slice(m.bytes, m.custom_from[i], m.custom_to[i])
+        let buffer = new_buffer(e, length(s))
+        let to = own_cell(e, buffer, 0) - block_0
+        for k in 0..length(s)
+          write_bits(e, to, k, 1, s[k])
+        push(out, buffer)
+    return new_list_object(e, out)
+  let words = ["function", "table", "memory", "global", "tag"]
+  if what == WasmDo.module_imports
+    for one in m.imports
+      let o = plain_object(e)
+      put_named(e, o, "module", text_value(e, one.from), all_flags)
+      put_named(e, o, "name", text_value(e, one.name), all_flags)
+      put_named(e, o, "kind", text_value(e, words[one.kind]), all_flags)
+      push(out, o)
+  else
+    for one in m.exports
+      let o = plain_object(e)
+      put_named(e, o, "name", text_value(e, one.name), all_flags)
+      put_named(e, o, "kind", text_value(e, words[one.kind]), all_flags)
+      push(out, o)
+  return new_list_object(e, out)
+
+# Promises.
+
+fn promised_wasm(e: Engine, v: int, imports: int, starts: bool) -> int
+  let p = new_promise(e)
+  keep(e, p)
+  if starts and is_wasm(e, v, WasmKind.module)
+    if imports == undefined or need_object(e, imports, "`WebAssembly.instantiate`")
+      start_later(e, WasmDo.got_own_module, p, v, imports)
+    else
+      settle_wasm(e, p, undefined)
+    return p
+  finish_wasm(e, p, v, imports, starts)
+  return p
+
+fn settle_wasm(e: Engine, p: int, v: int)
+  if not e.thrown
+    resolve_promise(e, p, v)
+  else if not e.stopped
+    e.thrown = false
+    reject_promise(e, p, e.error)
+
+fn finish_wasm(e: Engine, p: int, bytes: int, imports: int, starts: bool)
+  let s = wasm_bytes(e, bytes)
+  let out = undefined
+  if not e.thrown and starts and imports != undefined
+    need_object(e, imports, "`WebAssembly.instantiate`")
+  if not e.thrown
+    out = new_wasm_module(e, s, wasm_kind_proto(e, WasmKind.module))
+  if not e.thrown and starts
+    start_later(e, WasmDo.got_module, p, out, imports)
+  else
+    settle_wasm(e, p, out)
+
+# The instance begins after what runs now, as if the module had been read meanwhile.
+fn start_later(e: Engine, what: WasmDo, p: int, module: int, imports: int)
+  let done = new_promise(e)
+  keep(e, done)
+  resolve_promise(e, done, undefined)
+  let next = native_with(e, Group.wasm, int(what), p, module, imports)
+  call(e, built(e, Built.promise_then), done, [next])
+
+# The promise for the bytes of a `Response`, which has to say that it's WebAssembly.
+fn bytes_of_answer(e: Engine, v: int) -> int
+  if uses(begin_page)
+    let p = e.pages[e.realm]
+    if not is_object(v) or not contains(p.numbers, "Response") or not is_a(e, p, v, p.numbers["Response"])
+      throw_type(e, "this needs a `Response`")
+      return undefined
+    let headers = get_any(e, v, named(e, "headers"))
+    let type = call(e, get_any(e, headers, named(e, "get")), headers, [text_value(e, "content-type")])
+    if e.thrown
+      return undefined
+    if not is_string(type) or lower_ascii(trim(text_from(e, type))) != "application/wasm"
+      throw_type(e, "the answer doesn't have the type `application/wasm`")
+      return undefined
+    if not to_bool(e, get_any(e, v, named(e, "ok")))
+      throw_type(e, "the server didn't give the module")
+      return undefined
+    return call(e, get_any(e, v, named(e, "arrayBuffer")), v, [])
+  return undefined
+
+# Instances.
+
+# The function of a script for a reference. The same reference always gives the same one.
+fn function_of(e: Engine, v: int) -> int
+  let i = bit_and(v, low_32)
+  let n = e.wasm_instances[shift_right(v, 32) - 1]
+  let place = own_cell(e, n.anchor, 2) - block_0 + 1 + i
+  if e.cells[place] != undefined
+    return e.cells[place]
+  let f = native_with(e, Group.wasm, int(WasmDo.exported), n.anchor, whole_0 + i, undefined)
+  keep(e, f)
+  dress_function(e, f)
+  put(e, f, built(e, Built.key_length), whole_0 + length(wasm_signature(e.wasm_modules[n.module], i).params), can_change)
+  put(e, f, built(e, Built.key_name), text_value(e, text(i)), can_change)
+  e.cells[place] = f
+  return f
+
+# The reference for a function that is from WebAssembly, or 0.
+fn reference_to(e: Engine, v: int) -> int
+  if not is_class(e, v, native_class) or bit_and(own_cell(e, v, 0), low_32) != native_id(Group.wasm, int(WasmDo.exported))
+    return 0
+  return shift_left(whole_of(own_cell(e, own_cell(e, v, 1), 1)) + 1, 32) + whole_of(own_cell(e, v, 2))
+
+fn call_exported(e: Engine, f: int) -> int
+  let me = e.stack[f]
+  let whose = whole_of(own_cell(e, own_cell(e, me, 1), 1))
+  let i = whole_of(own_cell(e, me, 2))
+  let its = wasm_signature(e.wasm_modules[e.wasm_instances[whose].module], i)
+  # Making numbers of the values can run other scripts, so nothing goes on the stack before that is done.
+  let given: [int] = []
+  e.wasm_depth += 1
+  for k, type in its.params
+    if not e.thrown
+      push(given, value_to_wasm(e, type, arg(e, f, k)))
+  let base = e.wasm_top
+  if not e.thrown and wasm_room(e, base + max(length(given), length(its.results)))
+    for k, bits in given
+      e.wasm_stack[base + k] = bits
+    run_wasm(e, shift_left(whose + 1, 32) + i, base)
+  let out = undefined
+  if not e.thrown and length(its.results) == 1
+    out = value_from_wasm(e, its.results[0], e.wasm_stack[base])
+  else if not e.thrown and length(its.results) > 1
+    let all: [int] = []
+    for k, type in its.results
+      let v = value_from_wasm(e, type, e.wasm_stack[base + k])
+      keep(e, v)
+      push(all, v)
+    out = new_list_object(e, all)
+  e.wasm_depth -= 1
+  if e.wasm_depth == 0 and length(e.wasm_kept) > 0
+    keep(e, out)
+    e.wasm_kept = {}
+  return out
+
+fn link_fails(e: Engine, one: WasmEntry, what: text)
+  if not e.thrown
+    throw_value(e, new_error(e, Built.wasm_link_proto, "the import `" + one.from + "." + one.name + "` " + what))
+
+fn new_wasm_instance(e: Engine, module: int, imports: int, proto: int) -> int
+  let its_module = whole_of(own_cell(e, module, 1))
+  let m = e.wasm_modules[its_module]
+  if imports != undefined and not need_object(e, imports, "`WebAssembly.Instance`")
+    return undefined
+  if length(m.imports) > 0 and imports == undefined
+    throw_type(e, "this module needs an object with its imports")
+    return undefined
+  let anchor = wasm_object(e, WasmKind.anchor, null_value)
+  let at = -1
+  for i, there in e.wasm_instances
+    if there.anchor == undefined
+      at = i
+      break
+  if at < 0
+    at = length(e.wasm_instances)
+    push(e.wasm_instances, WasmInstance())
+  let n = e.wasm_instances[at]
+  n.anchor = anchor
+  n.module = its_module
+  let count = length(m.functions)
+  let held = count + m.outside + 1
+  let block = new_values(e, held + length(m.tables) + length(m.memories) + length(m.globals), undefined)
+  set_own_cell(e, anchor, 1, whole_0 + at)
+  set_own_cell(e, anchor, 2, block + block_0)
+  set_own_cell(e, anchor, 3, module)
+  let globals: [int] = []
+  for one in m.imports
+    let from = get_any(e, imports, to_key(e, text_value(e, one.from)))
+    if e.thrown
+      return undefined
+    if not need_object(e, from, "the import `" + one.from + "`")
+      return undefined
+    let v = get_any(e, from, to_key(e, text_value(e, one.name)))
+    if e.thrown
+      return undefined
+    keep(e, v)
+    if one.kind == 0
+      let i = length(n.functions)
+      if not is_function(e, v)
+        link_fails(e, one, "has to be a function")
+        return undefined
+      let there = reference_to(e, v)
+      if there != 0
+        let other = e.wasm_modules[e.wasm_instances[shift_right(there, 32) - 1].module]
+        if other.known[other.functions[bit_and(there, low_32)]] != m.known[one.type]
+          link_fails(e, one, "is a function with another signature")
+          return undefined
+        e.cells[block + 1 + i] = v
+        push(n.functions, there)
+      else
+        push(n.functions, shift_left(at + 1, 32) + i)
+      e.cells[block + 1 + count + i] = v
+    else if one.kind == 1
+      if not is_wasm(e, v, WasmKind.table) or own_cell(e, v, 3) == true_value
+        link_fails(e, one, "has to be a `WebAssembly.Table`")
+        return undefined
+      let its = own_cell(e, v, 1) - block_0
+      if e.cells[its + 1] != one.type or not fits_limits(one, e.cells[its + 2], e.cells[its + 3])
+        link_fails(e, one, "is a table with another type or size")
+        return undefined
+      push(n.tables, v)
+    else if one.kind == 2
+      if not is_wasm(e, v, WasmKind.memory) or own_cell(e, v, 3) == true_value
+        link_fails(e, one, "has to be a `WebAssembly.Memory`")
+        return undefined
+      let most = own_cell(e, v, 2)
+      if is_whole(most)
+        most = whole_of(most)
+      if not fits_limits(one, bytes_in(e, own_cell(e, v, 1)) // 65536, most)
+        link_fails(e, one, "is a memory with another size")
+        return undefined
+      n.memory = v
+    else if one.kind == 3
+      let o = global_for_import(e, one, v)
+      if e.thrown
+        return undefined
+      push(globals, o)
+      push(n.globals, own_cell(e, o, 1) - block_0 + 1)
+    else
+      link_fails(e, one, "isn't supported")
+      return undefined
+  while length(n.functions) < count
+    push(n.functions, shift_left(at + 1, 32) + length(n.functions))
+  for i in length(globals)..length(m.globals)
+    let type = m.globals[i].type
+    let o = new_wasm_global(e, type, m.globals[i].changes, constant_of(e, n, m.values[i]), wasm_kind_proto(e, WasmKind.global))
+    push(globals, o)
+    push(n.globals, own_cell(e, o, 1) - block_0 + 1)
+  for i in length(n.tables)..length(m.tables)
+    let its = m.tables[i]
+    let v = null_value
+    if contains(m.fillings, i)
+      v = constant_of(e, n, m.fillings[i])
+    let most = its.high
+    if its.low > most_table
+      throw_range(e, "a table can't have this many places")
+      return undefined
+    push(n.tables, new_wasm_table(e, its.type, its.low, most, v, wasm_kind_proto(e, WasmKind.table)))
+  if n.memory == undefined and length(m.memories) > 0
+    let most = m.memories[0].high
+    if most >= 0
+      most += whole_0
+    n.memory = new_wasm_memory(e, m.memories[0].low, most, wasm_kind_proto(e, WasmKind.memory))
+    if e.thrown
+      return undefined
+  for o in n.tables
+    e.cells[block + held] = o
+    held += 1
+  if n.memory != undefined
+    e.cells[block + held] = n.memory
+    held += 1
+  for o in globals
+    e.cells[block + held] = o
+    held += 1
+  let out = wasm_object(e, WasmKind.instance, proto)
+  set_own_cell(e, out, 1, anchor)
+  let exports = new_object(e, null_value, plain_class)
+  keep(e, exports)
+  set_own_cell(e, out, 2, exports)
+  for one in m.exports
+    let v = undefined
+    if one.kind == 0
+      v = function_of(e, n.functions[one.type])
+    else if one.kind == 1
+      v = n.tables[one.type]
+    else if one.kind == 2
+      v = n.memory
+    else if one.kind == 3
+      v = globals[one.type]
+    put(e, exports, to_key(e, text_value(e, one.name)), v, can_see)
+  close(e, exports)
+  for i, part in m.parts
+    if part.mode == 1
+      fill_table(e, n, i, n.tables[part.place], constant_of(e, n, part.offset[0]), 0, length(part.items))
+      if e.thrown
+        return undefined
+    if part.mode > 0
+      n.no_parts[i] = true
+  for i, part in m.data
+    if part.mode == 1
+      let to = constant_of(e, n, part.offset[0])
+      let buffer = own_cell(e, n.memory, 1)
+      if to + part.size > bytes_in(e, buffer)
+        wasm_trap(e, "data doesn't fit into the memory")
+        return undefined
+      put_data(e, n, i, own_cell(e, buffer, 0) - block_0, to, 0, part.size)
+      n.no_data[i] = true
+  if m.start >= 0
+    run_wasm(e, n.functions[m.start], e.wasm_top)
+    if e.thrown
+      return undefined
+  return out
+
+fn fits_limits(one: WasmEntry, count: int, most: int) -> bool
+  if count < one.low
+    return false
+  return one.high < 0 or most >= 0 and most <= one.high
+
+fn global_for_import(e: Engine, one: WasmEntry, v: int) -> int
+  let proto = wasm_kind_proto(e, WasmKind.global)
+  if is_wasm(e, v, WasmKind.global)
+    if whole_of(own_cell(e, v, 2)) != one.type or (own_cell(e, v, 3) == true_value) != one.changes
+      link_fails(e, one, "is a global with another type")
+      return undefined
+    return v
+  if one.changes
+    link_fails(e, one, "has to be a `WebAssembly.Global`")
+    return undefined
+  if one.type == i64_type and not is_big(v) or one.type != i64_type and not is_wasm_reference(one.type) and not is_numeric(v)
+    link_fails(e, one, "has to be a number of the right type")
+    return undefined
+  if one.type == func_type and v != null_value and reference_to(e, v) == 0
+    link_fails(e, one, "has to be a function of WebAssembly or null")
+    return undefined
+  return new_wasm_global(e, one.type, false, value_to_wasm(e, one.type, v), proto)
+
+# While memory is cleaned: what still counts, and then what is gone.
+
+fn mark_wasm(e: Engine)
+  for v, there in e.wasm_kept
+    mark_value(e, v)
+
+fn sweep_wasm(e: Engine)
+  for i in 0..length(e.wasm_instances)
+    let anchor = e.wasm_instances[i].anchor
+    if anchor != undefined and not is_alive(e, anchor)
+      let n = e.wasm_instances[i]
+      clear(n.functions)
+      clear(n.tables)
+      clear(n.globals)
+      clear(n.no_parts)
+      clear(n.no_data)
+      n.memory = undefined
+      n.anchor = undefined
+  for i in 0..length(e.wasm_modules)
+    let o = e.wasm_module_objects[i]
+    if o != undefined and not is_alive(e, o)
+      empty_module(e.wasm_modules[i])
+      e.wasm_module_objects[i] = undefined
+
+# Lets go of what takes the most room. The rest only goes in `tidy_wasm`, because something may still run now that looks at modules.
+fn empty_module(m: WasmModule)
+  m.bytes = ""
+  clear(m.steps)
+  clear(m.begins)
+
+# While nothing runs: really forgets the modules that are gone.
+fn tidy_wasm(e: Engine)
+  while length(e.wasm_modules) > 0 and e.wasm_module_objects[length(e.wasm_modules) - 1] == undefined
+    pop(e.wasm_modules)
+    pop(e.wasm_module_objects)
+  for i in 0..length(e.wasm_modules)
+    if e.wasm_module_objects[i] == undefined and length(e.wasm_modules[i].functions) > 0
+      e.wasm_modules[i] = WasmModule()

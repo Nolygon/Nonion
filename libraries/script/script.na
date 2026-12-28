@@ -44,6 +44,10 @@ use buffers
 use typed
 use proxies
 use disposers
+use wasm
+use wasm_read
+use wasm_weave
+use wasm_run
 use modules
 use tester
 use page
@@ -274,6 +278,20 @@ record Engine
   fresh_deals=false
   base_lists: [BaseList]
   base_asks=0
+  # What WebAssembly has, see `wasm.na` and `wasm_run.na`.
+  wasm_modules: [WasmModule]
+  wasm_module_objects: [int]
+  wasm_instances: [WasmInstance]
+  # The number of each signature, so that all modules have the same ones.
+  wasm_signatures: {text: int}
+  wasm_stack: [int]
+  # Where a call from outside begins on the stack, how deep they are, and where the calls inside go back to.
+  wasm_top = 0
+  wasm_depth = 0
+  wasm_frames: [int]
+  # Values that running functions may have, which `clean_up` doesn't see on their stack.
+  wasm_kept: {int: bool}
+  wasm_bits: bytes
   # How often somebody who listened threw something.
   heard_mistakes=0
   socket_count = 0
@@ -1132,6 +1150,7 @@ fn tidy(e: Engine)
     for d in p.documents
       nonion.rest_page(d)
   tidy_cells(e)
+  tidy_wasm(e)
   if e.depth == 0 and e.top == 0 and length(e.stack) > first_stack
     e.stack = filled(first_stack, 0)
 

@@ -1,0 +1,1059 @@
+# Checks one function of a WebAssembly module, and makes its steps. See `wasm_read.na` for what a step is.
+# https://webassembly.github.io/spec/core/appendix/algorithm.html
+
+# The first ones have the order of WebAssembly itself, from 69 on.
+enum Wasm
+  i32_zero i32_same i32_other i32_less i32_less_plain i32_more i32_more_plain i32_most i32_most_plain i32_least i32_least_plain
+  i64_zero i64_same i64_other i64_less i64_less_plain i64_more i64_more_plain i64_most i64_most_plain i64_least i64_least_plain
+  f32_same f32_other f32_less f32_more f32_most f32_least f64_same f64_other f64_less f64_more f64_most f64_least
+  i32_leading i32_trailing i32_ones i32_add i32_subtract i32_multiply i32_divide i32_divide_plain i32_rest i32_rest_plain
+  i32_and i32_or i32_xor i32_left i32_right i32_right_plain i32_turn_left i32_turn_right
+  i64_leading i64_trailing i64_ones i64_add i64_subtract i64_multiply i64_divide i64_divide_plain i64_rest i64_rest_plain
+  i64_and i64_or i64_xor i64_left i64_right i64_right_plain i64_turn_left i64_turn_right
+  f32_abs f32_negate f32_ceil f32_floor f32_cut f32_nearest f32_root f32_add f32_subtract f32_multiply f32_divide f32_min f32_max f32_sign
+  f64_abs f64_negate f64_ceil f64_floor f64_cut f64_nearest f64_root f64_add f64_subtract f64_multiply f64_divide f64_min f64_max f64_sign
+  i64_to_i32 f32_to_i32 f32_to_i32_plain f64_to_i32 f64_to_i32_plain i32_to_i64 i32_to_i64_plain
+  f32_to_i64 f32_to_i64_plain f64_to_i64 f64_to_i64_plain
+  i32_to_f32 i32_to_f32_plain i64_to_f32 i64_to_f32_plain f64_to_f32
+  i32_to_f64 i32_to_f64_plain i64_to_f64 i64_to_f64_plain f32_to_f64
+  i32_of_f32 i64_of_f64 f32_of_i32 f64_of_i64
+  i32_widen8 i32_widen16 i64_widen8 i64_widen16 i64_widen32
+  f32_near_i32 f32_near_i32_plain f64_near_i32 f64_near_i32_plain f32_near_i64 f32_near_i64_plain f64_near_i64 f64_near_i64_plain
+  # What is only here. The places are `a`, `b` and `c`, and `n` is what `b` and `c` are together.
+  #   move         a gets b                          small, wide   a gets n, or the next step
+  #   jump         n steps on                        jump_if       when a isn't 0, and jump_not when it is
+  #   jump_same    c steps on when a is b            enter         a places for what it takes, b with its variables and c in all
+  #   call         the function n with its frame at a, and last_call instead of this one, with b values at a and the function c
+  #   call_table   the frame at a, which function in b, and then a step with its type and its table
+  #   table_jump   c places in the next steps, by a  choose        a gets b, or c when the next step's place is 0
+  move small wide jump jump_if jump_not jump_same jump_other jump_less jump_most jump_less_plain jump_most_plain
+  nothing_here enter tick call last_call call_table last_table table_jump give stop choose
+  get_global set_global
+  load8 load16 load32 load64 load8_i32 load16_i32 load8_i64 load16_i64 load32_i64 store8 store16 store32 store64 far
+  memory_size memory_grow memory_copy memory_fill memory_init data_drop
+  table_get table_set table_size table_grow table_fill table_copy table_init part_drop
+  is_nothing function_at i32_add_small i64_add_small i32_and_small i32_left_small i32_right_small i32_right_plain_small
+
+# A block that is open. `height` is how many values were on the stack around it, and `ends` are the jumps to its end.
+record WasmBlock
+  kind = 0
+  params: [int]
+  results: [int]
+  height = 0
+  begin = 0
+  dead = false
+  # Whether nothing reaches the block itself.
+  silent = false
+  ends: [int]
+  # The jump behind the condition of an `if`, or -1.
+  otherwise = -1
+
+record Weaver
+  steps: [int]
+  keeps = false
+  # Whether the function is so short that every jump in it has room beside two places.
+  short = false
+  # Whether that turned out wrong.
+  too_far = false
+  # The types of all variables, and of all values on the stack. `places` says where such a value is: a place in the frame, or -1 for a
+  # constant in `numbers`. Those below `settled` are all at their own height.
+  locals: [int]
+  types: [int]
+  places: [int]
+  numbers: [int]
+  settled = 0
+  blocks: [WasmBlock]
+  most = 0
+  # The step that made the value on top, when its place can still change.
+  maker = -1
+
+const block_kind = 2
+const loop_kind = 3
+const if_kind = 4
+const else_kind = 5
+
+fn wasm_step(op: Wasm, a: int, b: int, c: int) -> int
+  return int(op) + shift_left(a, 10) + shift_left(b, 28) + shift_left(c, 46)
+
+fn wasm_long(op: Wasm, a: int, n: int) -> int
+  return int(op) + shift_left(a, 10) + shift_left(n, 28)
+
+fn is_dead(w: Weaver) -> bool
+  let block = w.blocks[length(w.blocks) - 1]
+  return block.dead or block.silent
+
+fn lay(w: Weaver, step: int)
+  if w.keeps and not is_dead(w)
+    push(w.steps, step)
+  w.maker = -1
+
+fn lay_op(w: Weaver, op: Wasm, a: int, b: int, c: int)
+  lay(w, wasm_step(op, a, b, c))
+
+# A step that makes a new value on top.
+fn lay_value(w: Weaver, op: Wasm, type: int, b: int, c: int)
+  let to = own_height(w, length(w.types))
+  lay(w, wasm_step(op, to, b, c))
+  push_type(w, type)
+  w.maker = length(w.steps) - 1
+
+fn own_height(w: Weaver, i: int) -> int
+  return length(w.locals) + i
+
+fn push_type(w: Weaver, type: int)
+  push(w.types, type)
+  push(w.places, own_height(w, length(w.types) - 1))
+  push(w.numbers, 0)
+  w.most = max(w.most, length(w.types))
+  w.maker = -1
+
+fn push_types(w: Weaver, types: [int])
+  for type in types
+    push_type(w, type)
+
+fn push_number(w: Weaver, type: int, n: int)
+  push_type(w, type)
+  w.places[length(w.places) - 1] = -1
+  w.numbers[length(w.numbers) - 1] = n
+
+# Moves a value of the stack to its own height.
+fn settle_value(w: Weaver, i: int)
+  let to = own_height(w, i)
+  if w.places[i] == to
+    return
+  if w.places[i] < 0
+    lay_number(w, to, w.numbers[i])
+  else
+    lay_op(w, Wasm.move, to, w.places[i], 0)
+  w.places[i] = to
+
+fn lay_number(w: Weaver, to: int, n: int)
+  if n >= -34359738368 and n < 34359738368
+    lay(w, wasm_long(Wasm.small, to, n))
+  else
+    lay(w, wasm_long(Wasm.wide, to, 0))
+    if w.keeps and not is_dead(w)
+      push(w.steps, n)
+
+fn settle_all(w: Weaver)
+  for i in w.settled..length(w.types)
+    settle_value(w, i)
+  w.settled = length(w.types)
+  w.maker = -1
+
+# Takes the value on top, and gives its type. Anything fits in code that nothing reaches.
+fn pop_type(r: WasmReader, w: Weaver, want: int) -> int
+  let block = w.blocks[length(w.blocks) - 1]
+  if length(w.types) == block.height
+    if not block.dead
+      wasm_fail(r, "there is no value for this")
+    return want
+  let type = pop(w.types)
+  pop(w.places)
+  pop(w.numbers)
+  w.settled = min(w.settled, length(w.types))
+  if type != want and type != any_type and want != any_type
+    wasm_fail(r, "a value has the wrong type")
+  if type == any_type
+    return want
+  return type
+
+# The same, and says where it is. A constant gets to its own height for that.
+fn pop_place(r: WasmReader, w: Weaver, want: int) -> int
+  let i = length(w.types) - 1
+  let place = own_height(w, max(i, 0))
+  if i >= w.blocks[length(w.blocks) - 1].height
+    if w.places[i] < 0
+      settle_value(w, i)
+    place = w.places[i]
+  pop_type(r, w, want)
+  return place
+
+fn pop_types(r: WasmReader, w: Weaver, types: [int])
+  w.maker = -1
+  for i in 0..length(types)
+    pop_type(r, w, types[length(types) - 1 - i])
+
+# The constant on top, or -999999 when there is none that fits into a step.
+fn small_on_top(w: Weaver) -> int
+  let i = length(w.types) - 1
+  if i < w.blocks[length(w.blocks) - 1].height or w.places[i] >= 0
+    return -999999
+  let n = w.numbers[i]
+  if w.types[i] == i32_type
+    n = shift_right(shift_left(n, 32), 32)
+  if n > -131000 and n < 131000
+    return n
+  return -999999
+
+fn mark_dead(w: Weaver)
+  let block = w.blocks[length(w.blocks) - 1]
+  while length(w.types) > block.height
+    pop(w.types)
+    pop(w.places)
+    pop(w.numbers)
+  w.settled = min(w.settled, length(w.types))
+  block.dead = true
+  w.maker = -1
+
+fn open_block(w: Weaver, kind: int, params: [int], results: [int])
+  let silent = false
+  if length(w.blocks) > 0
+    silent = is_dead(w)
+  push(w.blocks, WasmBlock(kind=kind, params=copy(params), results=copy(results), height=length(w.types), begin=length(w.steps), silent=silent))
+
+# What a jump to a block takes along.
+fn taken_by(block: WasmBlock) -> [int]
+  if block.kind == loop_kind
+    return block.params
+  return block.results
+
+fn block_at(r: WasmReader, w: Weaver, depth: int) -> WasmBlock
+  if depth >= length(w.blocks)
+    wasm_fail(r, "there is no block so far outside")
+    return w.blocks[0]
+  return w.blocks[length(w.blocks) - 1 - depth]
+
+# Whether what a jump takes along isn't yet where the block wants it.
+fn has_to_move(w: Weaver, block: WasmBlock) -> bool
+  let count = length(taken_by(block))
+  let from = length(w.types) - count
+  for i in 0..count
+    if from + i >= 0 and w.places[from + i] != own_height(w, block.height + i)
+      return true
+  return false
+
+# Moves the values on top to where a block wants them, from the lowest one on, so that none lies in the way.
+fn move_along(w: Weaver, block: WasmBlock, count: int)
+  let from = length(w.types) - count
+  if from < 0
+    return
+  for i in 0..count
+    let to = own_height(w, block.height + i)
+    if w.places[from + i] < 0
+      lay_number(w, to, w.numbers[from + i])
+    else if w.places[from + i] != to
+      lay_op(w, Wasm.move, to, w.places[from + i], 0)
+
+fn aim(w: Weaver, at: int, target: int)
+  if not w.keeps or at < 0 or at >= length(w.steps)
+    return
+  let step = w.steps[at]
+  let op = Wasm(bit_and(step, 1023))
+  if op == Wasm.jump or op == Wasm.jump_if or op == Wasm.jump_not
+    w.steps[at] = bit_and(step, 268435455) + shift_left(target - at - 1, 28)
+  else if op == Wasm.nothing_here
+    # One of the places of a `table_jump`, which count from the first of them. It says where that is.
+    w.steps[at] = target - shift_right(step, 10)
+  else if target - at > 131000 or at - target > 131000
+    w.too_far = true
+  else
+    w.steps[at] = bit_and(step, 70368744177663) + shift_left(target - at - 1, 46)
+
+# Lets a jump go to a block. Its place is only known once the block ends, or now for a loop.
+fn go_to_block(w: Weaver, block: WasmBlock, at: int)
+  if not w.keeps or is_dead(w)
+    return
+  if block.kind == loop_kind
+    aim(w, at, block.begin)
+  else
+    push(block.ends, at)
+
+fn jump_to(w: Weaver, block: WasmBlock)
+  move_along(w, block, length(taken_by(block)))
+  lay_op(w, Wasm.jump, 0, 0, 0)
+  go_to_block(w, block, length(w.steps) - 1)
+
+# A jump that only happens when the value on top isn't 0, or is with `turned`. Gives back where it is. A comparison right before it
+# becomes a part of it.
+fn lay_condition(r: WasmReader, w: Weaver, turned: bool) -> int
+  let maker = w.maker
+  let place = pop_place(r, w, i32_type)
+  if w.keeps and not is_dead(w) and maker == length(w.steps) - 1 and maker >= 0
+    let step = w.steps[maker]
+    let op = Wasm(bit_and(step, 1023))
+    let a = bit_and(shift_right(step, 28), 262143)
+    let b = shift_right(step, 46)
+    if op == Wasm.i32_zero
+      pop(w.steps)
+      if turned
+        lay_op(w, Wasm.jump_if, a, 0, 0)
+      else
+        lay_op(w, Wasm.jump_not, a, 0, 0)
+      return length(w.steps) - 1
+    # These have less room for how far they go.
+    if w.short
+      let swaps = false
+      let out = Wasm.move
+      if op == Wasm.i32_same
+        out = pick(turned, Wasm.jump_other, Wasm.jump_same)
+      else if op == Wasm.i32_other
+        out = pick(turned, Wasm.jump_same, Wasm.jump_other)
+      else if op == Wasm.i32_less or op == Wasm.i32_least
+        swaps = turned
+        out = pick((op == Wasm.i32_less) == turned, Wasm.jump_most, Wasm.jump_less)
+        if op == Wasm.i32_least
+          swaps = not turned
+      else if op == Wasm.i32_more or op == Wasm.i32_most
+        swaps = not turned
+        out = pick((op == Wasm.i32_more) == turned, Wasm.jump_most, Wasm.jump_less)
+        if op == Wasm.i32_most
+          swaps = turned
+      else if op == Wasm.i32_less_plain or op == Wasm.i32_least_plain
+        swaps = turned
+        out = pick((op == Wasm.i32_less_plain) == turned, Wasm.jump_most_plain, Wasm.jump_less_plain)
+        if op == Wasm.i32_least_plain
+          swaps = not turned
+      else if op == Wasm.i32_more_plain or op == Wasm.i32_most_plain
+        swaps = not turned
+        out = pick((op == Wasm.i32_more_plain) == turned, Wasm.jump_most_plain, Wasm.jump_less_plain)
+        if op == Wasm.i32_most_plain
+          swaps = turned
+      if out != Wasm.move
+        pop(w.steps)
+        if swaps
+          lay_op(w, out, b, a, 0)
+        else
+          lay_op(w, out, a, b, 0)
+        return length(w.steps) - 1
+  if turned
+    lay_op(w, Wasm.jump_not, place, 0, 0)
+  else
+    lay_op(w, Wasm.jump_if, place, 0, 0)
+  return length(w.steps) - 1
+
+fn pick(first: bool, a: Wasm, b: Wasm) -> Wasm
+  if first
+    return a
+  return b
+
+# Gives a value to a variable. Others on the stack that are still this variable have to move away before.
+fn set_local(r: WasmReader, w: Weaver, x: int, stays: bool)
+  let maker = w.maker
+  let i = length(w.types) - 1
+  let type = w.locals[x]
+  let there = i >= w.blocks[length(w.blocks) - 1].height
+  let place = -1
+  let number_there = 0
+  if there
+    place = w.places[i]
+    number_there = w.numbers[i]
+  pop_type(r, w, type)
+  let before = length(w.steps)
+  for k in w.settled..length(w.types)
+    if w.places[k] == x
+      settle_value(w, k)
+  if there
+    if place < 0
+      lay_number(w, x, number_there)
+    else if place == own_height(w, i) and maker >= 0 and maker == before - 1 and length(w.steps) == before and w.keeps and not is_dead(w)
+      # The step that made it writes to the variable instead.
+      w.steps[maker] = w.steps[maker] - shift_left(place, 10) + shift_left(x, 10)
+      w.maker = -1
+    else if place != x
+      lay_op(w, Wasm.move, x, place, 0)
+  if stays
+    push_type(w, type)
+    if there
+      w.places[length(w.places) - 1] = x
+
+# Reads what a block takes and gives: nothing, one type, or the number of a signature.
+fn block_signature(r: WasmReader, m: WasmModule, params: [int], results: [int])
+  if r.at < r.end
+    let b = r.s[r.at]
+    if b == 64
+      r.at += 1
+      return
+    if b > 64 and b < 128
+      push(results, wasm_type(r))
+      return
+  let i = wasm_signed(r, 33)
+  if i < 0 or i >= length(m.signatures)
+    wasm_fail(r, "there is no such type")
+    return
+  push_all(params, m.signatures[i].params)
+  push_all(results, m.signatures[i].results)
+
+fn close_block(r: WasmReader, w: Weaver)
+  let block = w.blocks[length(w.blocks) - 1]
+  pop_types(r, w, block.results)
+  if length(w.types) != block.height
+    wasm_fail(r, "there are values left at the end of a block")
+
+# Checks the function `f`. With `keeps`, its steps are put behind the others of the module.
+fn weave(e: Engine, r: WasmReader, m: WasmModule, f: int, keeps: bool)
+  if not weave_with(e, r, m, f, keeps, m.to[f] - m.from[f] < 40000)
+    weave_with(e, r, m, f, keeps, false)
+
+# `short` says that every jump is short. Gives false when one wasn't.
+fn weave_with(e: Engine, r: WasmReader, m: WasmModule, f: int, keeps: bool, short: bool) -> bool
+  r.at = int(m.from[f])
+  r.end = int(m.to[f])
+  let its = m.signatures[m.functions[f]]
+  let w = Weaver(keeps=keeps, short=short)
+  push_all(w.locals, its.params)
+  let groups = wasm_size(r)
+  for i in 0..groups
+    if r.wrong != ""
+      return true
+    let count = wasm_size(r)
+    let type = wasm_type(r)
+    if length(w.locals) + count > 50000
+      wasm_fail(r, "this function has too many variables")
+      return true
+    for k in 0..count
+      push(w.locals, type)
+  if keeps
+    push(w.steps, wasm_step(Wasm.enter, 0, 0, 0))
+  open_block(w, block_kind, [], its.results)
+  for i in length(its.params)..length(w.locals)
+    if is_wasm_reference(w.locals[i])
+      lay_number(w, i, null_value)
+  while length(w.blocks) > 0 and r.wrong == ""
+    weave_one(e, r, m, w)
+  if r.wrong == "" and r.at != r.end
+    wasm_fail(r, "a function goes on behind its end")
+  if own_height(w, w.most) > 100000
+    wasm_fail(r, "this function needs too much room")
+  if w.too_far
+    return false
+  if keeps and r.wrong == ""
+    w.steps[0] = wasm_step(Wasm.enter, length(its.params), length(w.locals), own_height(w, w.most) + 1)
+    m.begins[f] = length(m.steps)
+    push_all(m.steps, w.steps)
+  return true
+
+fn lay_give(w: Weaver, results: [int])
+  # The results go to where the function got its values. More than one could overwrite another there, so they go to their own height first.
+  let from = length(w.types) - length(results)
+  if from < 0
+    lay_op(w, Wasm.give, 0, 0, 0)
+    return
+  if length(results) == 1
+    if w.places[from] < 0
+      lay_number(w, 0, w.numbers[from])
+    else if w.places[from] > 0
+      lay_op(w, Wasm.move, 0, w.places[from], 0)
+  else
+    for i in from..length(w.types)
+      settle_value(w, i)
+    for i in 0..length(results)
+      lay_op(w, Wasm.move, i, w.places[from + i], 0)
+  lay_op(w, Wasm.give, 0, 0, 0)
+
+# Which types a plain operation takes, as letters: `i`, `I`, `f` and `F` for 32 and 64 bits, and what it gives at the end.
+fn plain_shape(op: int) -> text
+  if op == 69
+    return "ii"
+  if op <= 79
+    return "iii"
+  if op == 80
+    return "Ii"
+  if op <= 90
+    return "IIi"
+  if op <= 96
+    return "ffi"
+  if op <= 102
+    return "FFi"
+  if op <= 105
+    return "ii"
+  if op <= 120
+    return "iii"
+  if op <= 123
+    return "II"
+  if op <= 138
+    return "III"
+  if op <= 145
+    return "ff"
+  if op <= 152
+    return "fff"
+  if op <= 159
+    return "FF"
+  if op <= 166
+    return "FFF"
+  return ["Ii", "fi", "fi", "Fi", "Fi", "iI", "iI", "fI", "fI", "FI", "FI", "if", "if", "If", "If", "Ff", "iF", "iF", "IF", "IF", "fF", "fi", "FI", "if", "IF", "ii", "ii", "II", "II", "II", "fi", "fi", "Fi", "Fi", "fI", "fI", "FI", "FI"][op - 167]
+
+fn type_of_letter(c: int) -> int
+  if c == 105
+    return i32_type
+  if c == 73
+    return i64_type
+  if c == 102
+    return f32_type
+  return f64_type
+
+fn weave_plain(r: WasmReader, w: Weaver, op: int)
+  let shape = plain_shape(op)
+  let gives = type_of_letter(shape[length(shape) - 1])
+  if length(shape) == 2
+    let a = pop_place(r, w, type_of_letter(shape[0]))
+    lay_value(w, Wasm(op - 69), gives, a, 0)
+    return
+  let type = type_of_letter(shape[0])
+  let n = small_on_top(w)
+  if n != -999999
+    let what = Wasm(op - 69)
+    let small = Wasm.move
+    if what == Wasm.i32_add
+      small = Wasm.i32_add_small
+    else if what == Wasm.i32_subtract
+      small = Wasm.i32_add_small
+      n = -n
+    else if what == Wasm.i64_add
+      small = Wasm.i64_add_small
+    else if what == Wasm.i64_subtract
+      small = Wasm.i64_add_small
+      n = -n
+    else if what == Wasm.i32_and
+      small = Wasm.i32_and_small
+    else if what == Wasm.i32_left
+      small = Wasm.i32_left_small
+      n = bit_and(n, 31)
+    else if what == Wasm.i32_right
+      small = Wasm.i32_right_small
+      n = bit_and(n, 31)
+    else if what == Wasm.i32_right_plain
+      small = Wasm.i32_right_plain_small
+      n = bit_and(n, 31)
+    if small != Wasm.move
+      pop_type(r, w, type)
+      let a = pop_place(r, w, type)
+      lay_value(w, small, gives, a, n)
+      return
+  let b = pop_place(r, w, type)
+  let a = pop_place(r, w, type)
+  lay_value(w, Wasm(op - 69), gives, a, b)
+
+# The place in the memory: how it is lined up, which nobody has to follow, and how far behind the address.
+fn memory_offset(r: WasmReader, m: WasmModule, most: int) -> int
+  let line = wasm_size(r)
+  if line > most
+    wasm_fail(r, "this can't be lined up so far")
+  if length(m.memories) == 0
+    wasm_fail(r, "there is no memory")
+  return wasm_size(r)
+
+# The address, when the offset has room in a step, or a sum of both.
+fn far_address(w: Weaver, address: int, offset: int) -> int
+  if offset < 131072
+    return address
+  let to = own_height(w, length(w.types))
+  lay_op(w, Wasm.far, to, address, 0)
+  if w.keeps and not is_dead(w)
+    push(w.steps, offset)
+  return to
+
+fn weave_load(r: WasmReader, m: WasmModule, w: Weaver, op: int)
+  let i = op - 40
+  let type = [i32_type, i64_type, f32_type, f64_type, i32_type, i32_type, i32_type, i32_type, i64_type, i64_type, i64_type, i64_type, i64_type, i64_type][i]
+  let line = [2, 3, 2, 3, 0, 0, 1, 1, 0, 0, 1, 1, 2, 2][i]
+  let what = [Wasm.load32, Wasm.load64, Wasm.load32, Wasm.load64, Wasm.load8_i32, Wasm.load8, Wasm.load16_i32, Wasm.load16, Wasm.load8_i64, Wasm.load8, Wasm.load16_i64, Wasm.load16, Wasm.load32_i64, Wasm.load32][i]
+  let offset = memory_offset(r, m, line)
+  let address = pop_place(r, w, i32_type)
+  let from = far_address(w, address, offset)
+  if offset >= 131072
+    offset = 0
+  lay_value(w, what, type, from, offset)
+
+fn weave_store(r: WasmReader, m: WasmModule, w: Weaver, op: int)
+  let i = op - 54
+  let type = [i32_type, i64_type, f32_type, f64_type, i32_type, i32_type, i64_type, i64_type, i64_type][i]
+  let line = [2, 3, 2, 3, 0, 1, 0, 1, 2][i]
+  let what = [Wasm.store32, Wasm.store64, Wasm.store32, Wasm.store64, Wasm.store8, Wasm.store16, Wasm.store8, Wasm.store16, Wasm.store32][i]
+  let offset = memory_offset(r, m, line)
+  # The value can lie in the place that a sum would get, so that one goes behind both.
+  let value = pop_place(r, w, type)
+  let address = pop_place(r, w, i32_type)
+  let from = address
+  if offset >= 131072
+    push_type(w, type)
+    push_type(w, type)
+    from = far_address(w, address, offset)
+    w.most = max(w.most, length(w.types) + 1)
+    drop_top(w)
+    drop_top(w)
+    offset = 0
+  lay_op(w, what, value, from, offset)
+
+fn drop_top(w: Weaver)
+  pop(w.types)
+  pop(w.places)
+  pop(w.numbers)
+
+fn weave_call(r: WasmReader, w: Weaver, its: WasmSignature) -> int
+  # What it gets has to lie one behind the other. The frame of the called function begins there.
+  let from = max(length(w.types) - length(its.params), 0)
+  for i in from..length(w.types)
+    settle_value(w, i)
+  pop_types(r, w, its.params)
+  return own_height(w, length(w.types))
+
+fn weave_one(e: Engine, r: WasmReader, m: WasmModule, w: Weaver)
+  let op = wasm_byte(r)
+  if op >= 69 and op <= 196
+    weave_plain(r, w, op)
+    return
+  if op >= 40 and op <= 53
+    weave_load(r, m, w, op)
+    return
+  if op >= 54 and op <= 62
+    weave_store(r, m, w, op)
+    return
+  if op == 32
+    let x = local_at(r, w)
+    if x < 0
+      return
+    let type = w.locals[x]
+    push_type(w, type)
+    w.places[length(w.places) - 1] = x
+  else if op == 33 or op == 34
+    let x = local_at(r, w)
+    if x >= 0
+      set_local(r, w, x, op == 34)
+  else if op == 65
+    push_number(w, i32_type, bit_and(wasm_signed(r, 32), 4294967295))
+  else if op == 66
+    push_number(w, i64_type, wasm_signed(r, 64))
+  else if op == 67
+    push_number(w, f32_type, wasm_fixed(r, 4))
+  else if op == 68
+    push_number(w, f64_type, wasm_fixed(r, 8))
+  else if op == 0
+    lay_op(w, Wasm.stop, 0, 0, 0)
+    mark_dead(w)
+  else if op == 1
+    return
+  else if op == block_kind or op == loop_kind or op == if_kind
+    weave_block(r, m, w, op)
+  else if op == else_kind
+    weave_else(r, w)
+  else if op == 11
+    weave_end(r, w)
+  else if op >= 12 and op <= 15
+    weave_jump(r, w, op)
+  else if op >= 16 and op <= 19
+    weave_calls(r, m, w, op)
+  else if op == 26
+    pop_type(r, w, any_type)
+    w.maker = -1
+  else if op == 27 or op == 28
+    weave_choose(r, w, op == 28)
+  else if op == 35 or op == 36
+    let i = wasm_size(r)
+    if i >= length(m.globals)
+      wasm_fail(r, "there is no such global")
+      return
+    if op == 35
+      lay(w, wasm_long(Wasm.get_global, own_height(w, length(w.types)), i))
+      push_type(w, m.globals[i].type)
+    else
+      if not m.globals[i].changes
+        wasm_fail(r, "this global can't change")
+      let v = pop_place(r, w, m.globals[i].type)
+      lay(w, wasm_long(Wasm.set_global, v, i))
+  else if op == 37 or op == 38
+    let i = table_at(r, m)
+    if op == 37
+      let at = pop_place(r, w, i32_type)
+      lay_value(w, Wasm.table_get, m.tables[i].type, at, i)
+    else
+      let v = pop_place(r, w, m.tables[i].type)
+      let at = pop_place(r, w, i32_type)
+      lay_op(w, Wasm.table_set, at, v, i)
+  else if op == 63 or op == 64
+    if wasm_byte(r) != 0
+      wasm_fail(r, "this can only be 0")
+    if length(m.memories) == 0
+      wasm_fail(r, "there is no memory")
+    if op == 63
+      lay_value(w, Wasm.memory_size, i32_type, 0, 0)
+    else
+      let n = pop_place(r, w, i32_type)
+      lay_value(w, Wasm.memory_grow, i32_type, n, 0)
+  else if op == 208
+    push_number(w, wasm_heap_type(r), null_value)
+  else if op == 209
+    let type = any_type
+    if length(w.types) > w.blocks[length(w.blocks) - 1].height
+      type = w.types[length(w.types) - 1]
+    if type != any_type and not is_wasm_reference(type)
+      wasm_fail(r, "this has to be a reference")
+    let v = pop_place(r, w, type)
+    lay_value(w, Wasm.is_nothing, i32_type, v, 0)
+  else if op == 210
+    let f = wasm_size(r)
+    if f >= length(m.functions)
+      wasm_fail(r, "there is no such function")
+      return
+    if not contains(m.named, f)
+      wasm_fail(r, "this function isn't named outside of the code")
+    lay(w, wasm_long(Wasm.function_at, own_height(w, length(w.types)), f))
+    push_type(w, func_type)
+  else if op == 252
+    weave_more(r, m, w)
+  else
+    wasm_fail(r, "this instruction isn't known")
+
+fn local_at(r: WasmReader, w: Weaver) -> int
+  let x = wasm_size(r)
+  if x >= length(w.locals)
+    wasm_fail(r, "there is no such variable")
+    return -1
+  return x
+
+fn table_at(r: WasmReader, m: WasmModule) -> int
+  let i = wasm_size(r)
+  if i >= length(m.tables)
+    wasm_fail(r, "there is no such table")
+    # Reading goes on for a moment, so there has to be one.
+    push(m.tables, WasmLimits(type=func_type))
+    return length(m.tables) - 1
+  return i
+
+fn weave_block(r: WasmReader, m: WasmModule, w: Weaver, op: int)
+  let params: [int] = []
+  let results: [int] = []
+  block_signature(r, m, params, results)
+  let condition = -1
+  if op == if_kind
+    # The condition isn't settled with the others, so that a comparison before it can be a part of the jump.
+    if length(w.types) > 0
+      let i = length(w.types) - 1
+      for k in w.settled..i
+        if w.places[k] != own_height(w, k)
+          w.maker = -1
+          settle_value(w, k)
+          w.maker = -1
+    condition = lay_condition(r, w, true)
+  settle_all(w)
+  pop_types(r, w, params)
+  open_block(w, op, params, results)
+  push_types(w, params)
+  w.settled = length(w.types)
+  let block = w.blocks[length(w.blocks) - 1]
+  block.otherwise = condition
+  if op == loop_kind
+    lay_op(w, Wasm.tick, 0, 0, 0)
+  w.maker = -1
+
+fn weave_else(r: WasmReader, w: Weaver)
+  let block = w.blocks[length(w.blocks) - 1]
+  if block.kind != if_kind
+    wasm_fail(r, "there is no `if` for this `else`")
+    return
+  if not block.dead
+    jump_to(w, block)
+  close_block(r, w)
+  block.kind = else_kind
+  block.dead = false
+  if not block.silent
+    aim(w, block.otherwise, length(w.steps))
+  block.otherwise = -1
+  push_types(w, block.params)
+  w.settled = length(w.types)
+  w.maker = -1
+
+fn weave_end(r: WasmReader, w: Weaver)
+  let block = w.blocks[length(w.blocks) - 1]
+  let is_whole_function = length(w.blocks) == 1
+  if not block.dead
+    if is_whole_function
+      lay_give_checked(r, w, block)
+    else
+      move_along(w, block, length(block.results))
+  if block.kind == if_kind
+    # Without an `else`, what it takes is what it gives.
+    let same = length(block.params) == length(block.results)
+    for i in 0..min(length(block.params), length(block.results))
+      same = same and block.params[i] == block.results[i]
+    if not same
+      wasm_fail(r, "an `if` without `else` can't give something else than it takes")
+  close_block(r, w)
+  if not block.silent
+    aim(w, block.otherwise, length(w.steps))
+    for at in block.ends
+      aim(w, at, length(w.steps))
+  let results = copy(block.results)
+  let ends = length(block.ends)
+  pop(w.blocks)
+  if is_whole_function
+    if w.keeps and ends > 0
+      # Jumps to the end of the function have left what it gives at its own height.
+      let from = length(w.locals)
+      for i in 0..length(results)
+        push(w.steps, wasm_step(Wasm.move, i, from + i, 0))
+      push(w.steps, wasm_step(Wasm.give, 0, 0, 0))
+    return
+  push_types(w, results)
+  w.settled = length(w.types)
+  w.maker = -1
+
+fn lay_give_checked(r: WasmReader, w: Weaver, block: WasmBlock)
+  if length(w.types) - length(block.results) >= block.height
+    lay_give(w, block.results)
+
+fn weave_jump(r: WasmReader, w: Weaver, op: int)
+  if op == 15
+    let block = w.blocks[0]
+    if length(w.types) - length(block.results) >= w.blocks[length(w.blocks) - 1].height
+      lay_give(w, block.results)
+    pop_types(r, w, block.results)
+    mark_dead(w)
+    return
+  if op == 14
+    weave_table_jump(r, w)
+    return
+  let block = block_at(r, w, wasm_size(r))
+  if r.wrong != ""
+    return
+  let its = taken_by(block)
+  if op == 12
+    jump_to(w, block)
+    pop_types(r, w, its)
+    mark_dead(w)
+    return
+  # A jump with a condition. When something has to move for it, that is only on its way.
+  let maker = w.maker
+  let count = length(w.types)
+  let top = -1
+  let number_there = 0
+  if count > 0
+    top = w.places[count - 1]
+    number_there = w.numbers[count - 1]
+  pop_type(r, w, i32_type)
+  let moves = has_to_move(w, block)
+  if count > 0 and length(w.types) < count
+    push_type(w, i32_type)
+    w.places[count - 1] = top
+    w.numbers[count - 1] = number_there
+  w.maker = maker
+  let at = lay_condition(r, w, moves)
+  if moves
+    jump_to(w, block)
+    aim_here(w, at)
+  else
+    go_to_block(w, block, at)
+  retake(r, w, its)
+  w.maker = -1
+
+# After a jump that may not happen, the same values are still there, and have the types that the block wants.
+fn retake(r: WasmReader, w: Weaver, types: [int])
+  check_top(r, w, types)
+  let from = length(w.types) - length(types)
+  if from >= w.blocks[length(w.blocks) - 1].height
+    for i in 0..length(types)
+      w.types[from + i] = types[i]
+  else
+    pop_types(r, w, types)
+    push_types(w, types)
+
+fn aim_here(w: Weaver, at: int)
+  if not is_dead(w)
+    aim(w, at, length(w.steps))
+
+fn weave_table_jump(r: WasmReader, w: Weaver)
+  let count = wasm_size(r)
+  if count > 65520 or count > r.end - r.at
+    wasm_fail(r, "this jump has too many places")
+    return
+  let depths: [int] = []
+  for i in 0..count + 1
+    push(depths, wasm_size(r))
+  if r.wrong != ""
+    return
+  let place = pop_place(r, w, i32_type)
+  let last = block_at(r, w, depths[count])
+  if r.wrong != ""
+    return
+  let many = length(taken_by(last))
+  for depth in depths
+    let block = block_at(r, w, depth)
+    if r.wrong != ""
+      return
+    let its = taken_by(block)
+    if length(its) != many
+      wasm_fail(r, "these places take different values")
+      return
+    # Looks whether the types fit, and puts them back.
+    check_top(r, w, its)
+  let quiet = not w.keeps or is_dead(w)
+  lay_op(w, Wasm.table_jump, place, 0, count)
+  if not quiet
+    let first = length(w.steps)
+    for i in 0..count + 1
+      push(w.steps, wasm_long(Wasm.nothing_here, 0, 0) + shift_left(first, 10))
+    # Those that have to move something first go through a few steps of their own.
+    let ways: {int: int} = {}
+    for i in 0..count + 1
+      let block = block_at(r, w, depths[i])
+      if not has_to_move(w, block)
+        go_to_block(w, block, first + i)
+      else
+        if not contains(ways, depths[i])
+          ways[depths[i]] = length(w.steps)
+          jump_to(w, block)
+        aim(w, first + i, ways[depths[i]])
+  pop_types(r, w, taken_by(last))
+  mark_dead(w)
+
+fn check_top(r: WasmReader, w: Weaver, types: [int])
+  let block = w.blocks[length(w.blocks) - 1]
+  let from = length(w.types) - length(types)
+  for i in 0..length(types)
+    if from + i < block.height
+      if not block.dead
+        wasm_fail(r, "there is no value for this")
+    else if w.types[from + i] != types[i] and w.types[from + i] != any_type
+      wasm_fail(r, "a value has the wrong type")
+
+fn weave_calls(r: WasmReader, m: WasmModule, w: Weaver, op: int)
+  let is_last = op >= 18
+  let which = 0
+  let f = 0
+  let table = 0
+  let place = 0
+  if op == 16 or op == 18
+    f = wasm_size(r)
+    if f >= length(m.functions)
+      wasm_fail(r, "there is no such function")
+      return
+    which = int(m.functions[f])
+  else
+    f = wasm_signature_at(r, m)
+    table = table_at(r, m)
+    if r.wrong != ""
+      return
+    if m.tables[table].type != func_type
+      wasm_fail(r, "this table has no functions")
+    which = f
+    place = pop_place(r, w, i32_type)
+  let its = m.signatures[which]
+  if is_last
+    let gives = w.blocks[0].results
+    let same = length(gives) == length(its.results)
+    for i in 0..min(length(gives), length(its.results))
+      same = same and gives[i] == its.results[i]
+    if not same
+      wasm_fail(r, "the last call gives something else than this function")
+  let base = weave_call(r, w, its)
+  if op == 16
+    lay(w, wasm_long(Wasm.call, base, f))
+  else if op == 18
+    lay(w, wasm_step(Wasm.last_call, base, length(its.params), 0))
+    lay_more(w, f)
+  else
+    if op == 17
+      lay_op(w, Wasm.call_table, base, place, table)
+    else
+      lay_op(w, Wasm.last_table, base, place, table)
+    lay_more(w, m.known[f] + shift_left(length(its.params), 32))
+  # The frame of what it calls lies above. Something built in needs room for what it gives.
+  w.most = max(w.most, length(w.types) + max(length(its.params), length(its.results)) + 1)
+  if is_last
+    mark_dead(w)
+  else
+    push_types(w, its.results)
+
+fn lay_more(w: Weaver, n: int)
+  if w.keeps and not is_dead(w)
+    push(w.steps, n)
+
+fn weave_choose(r: WasmReader, w: Weaver, says: bool)
+  let type = any_type
+  if says
+    if wasm_size(r) != 1
+      wasm_fail(r, "this has to choose from one type")
+      return
+    type = wasm_type(r)
+  let condition = pop_place(r, w, i32_type)
+  let height = w.blocks[length(w.blocks) - 1].height
+  if not says
+    if length(w.types) > height
+      type = w.types[length(w.types) - 1]
+    if type == any_type and length(w.types) > height + 1
+      type = w.types[length(w.types) - 2]
+    if is_wasm_reference(type)
+      wasm_fail(r, "this can't choose from references without their type")
+  let b = pop_place(r, w, type)
+  let a = pop_place(r, w, type)
+  let to = own_height(w, length(w.types))
+  lay_op(w, Wasm.choose, to, a, b)
+  lay_more(w, condition)
+  push_type(w, type)
+
+# What came later begins with 252.
+fn weave_more(r: WasmReader, m: WasmModule, w: Weaver)
+  let op = wasm_size(r)
+  if op < 8
+    weave_plain(r, w, op + 197)
+    return
+  if op == 9 or op == 13
+    let i = wasm_size(r)
+    if op == 9 and m.data_count < 0
+      wasm_fail(r, "the module has to say how much data it has")
+    if op == 9 and i >= m.data_count or op == 13 and i >= length(m.parts)
+      wasm_fail(r, "there is nothing like this")
+    lay_op(w, pick(op == 9, Wasm.data_drop, Wasm.part_drop), 0, 0, 0)
+    lay_more(w, i)
+    return
+  if op == 16
+    lay_value(w, Wasm.table_size, i32_type, 0, table_at(r, m))
+    return
+  if op == 15
+    let i = table_at(r, m)
+    let n = pop_place(r, w, i32_type)
+    let v = pop_place(r, w, m.tables[i].type)
+    let to = own_height(w, length(w.types))
+    lay_op(w, Wasm.table_grow, to, v, n)
+    lay_more(w, i)
+    push_type(w, i32_type)
+    return
+  # The others take three values.
+  let what = Wasm.memory_copy
+  let middle = i32_type
+  let more = 0
+  if op == 8
+    more = wasm_size(r)
+    if m.data_count < 0
+      wasm_fail(r, "the module has to say how much data it has")
+    if more >= m.data_count or wasm_byte(r) != 0
+      wasm_fail(r, "there is no such data")
+    what = Wasm.memory_init
+  else if op == 10
+    if wasm_byte(r) != 0 or wasm_byte(r) != 0
+      wasm_fail(r, "this can only be 0")
+  else if op == 11
+    if wasm_byte(r) != 0
+      wasm_fail(r, "this can only be 0")
+    what = Wasm.memory_fill
+  else if op == 12
+    more = wasm_size(r)
+    let table = table_at(r, m)
+    if more >= length(m.parts)
+      wasm_fail(r, "there is no such list of elements")
+      return
+    if m.parts[more].type != m.tables[table].type
+      wasm_fail(r, "the table has another type")
+    more += shift_left(table, 32)
+    what = Wasm.table_init
+  else if op == 14
+    let to = table_at(r, m)
+    let from = table_at(r, m)
+    if m.tables[to].type != m.tables[from].type
+      wasm_fail(r, "the tables have other types")
+    more = from + shift_left(to, 32)
+    what = Wasm.table_copy
+  else if op == 17
+    more = table_at(r, m)
+    middle = m.tables[more].type
+    what = Wasm.table_fill
+  else
+    wasm_fail(r, "this instruction isn't known")
+    return
+  if op <= 11 and length(m.memories) == 0
+    wasm_fail(r, "there is no memory")
+  let c = pop_place(r, w, i32_type)
+  let b = pop_place(r, w, middle)
+  let a = pop_place(r, w, i32_type)
+  lay_op(w, what, a, b, c)
+  lay_more(w, more)
