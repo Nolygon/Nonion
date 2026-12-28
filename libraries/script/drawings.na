@@ -1,0 +1,1195 @@
+# What scripts ask an SVG drawing in the page: sizes, matrices and the values behind its attributes: https://svgwg.org/svg2-draft/types.html
+# Nonion draws a whole `<svg>` as one picture, so the places of its parts are worked out here.
+use canvas
+
+enum DrawDo
+  getBBox getCTM getScreenCTM getTotalLength getPointAtLength isPointInFill isPointInStroke
+  createSVGNumber createSVGLength createSVGPoint createSVGMatrix createSVGRect createSVGTransform createSVGTransformFromMatrix
+  baseVal animVal
+  svgValue svgWords svgUnit svgInUnit newValueSpecifiedUnits convertToSpecifiedUnits
+  svgAlign svgMeet
+  svgType svgMatrixOf svgAngle setMatrix setTranslate setScale setRotate setSkewX setSkewY
+  svgCount svgItem svgClear svgStart svgInsert svgReplace svgRemove svgAppend svgConsolidate svgSetItems
+  currentScale currentTranslate textLengthNow textCount textPart
+  end_of_drawing
+
+# The letter of an attribute in `interfaces.txt`, and the class of what it gives.
+fn animated_name(kind: text) -> text
+  if kind == "s"
+    return "SVGAnimatedString"
+  if kind == "l"
+    return "SVGAnimatedLength"
+  if kind == "n"
+    return "SVGAnimatedNumber"
+  if kind == "i"
+    return "SVGAnimatedInteger"
+  if kind == "b"
+    return "SVGAnimatedBoolean"
+  if kind == "e"
+    return "SVGAnimatedEnumeration"
+  if kind == "r"
+    return "SVGAnimatedRect"
+  if kind == "a"
+    return "SVGAnimatedPreserveAspectRatio"
+  if kind == "t"
+    return "SVGAnimatedTransformList"
+  if kind == "L"
+    return "SVGAnimatedLengthList"
+  if kind == "N"
+    return "SVGAnimatedNumberList"
+  return ""
+
+# An attribute of an element as an object. `word` is its name, a comma and the letter of its kind.
+fn new_animated(e: Engine, p: Page, d: nonion.Document, o: int, n: int, word: text) -> int
+  let cut = split(word, ",")
+  if cut[1] == "P"
+    return value_list(e, p, d, "SVGPointList", o, cut[0])
+  if cut[1] == "S"
+    return value_list(e, p, d, "SVGStringList", o, cut[0])
+  let out = new_thing(e, p, animated_name(cut[1]), 3)
+  keep(e, out)
+  set_field(e, out, 0, o)
+  set_field(e, out, 1, text_value(e, cut[0]))
+  set_field(e, out, 2, text_value(e, cut[1]))
+  return out
+
+fn drawn_attribute(d: nonion.Document, n: int, name: text) -> text
+  let at = nonion.attribute_at(d, n, name, nonion.Space.plain)
+  if at == 0 and name == "href"
+    at = nonion.attribute_at(d, n, name, nonion.Space.xlink)
+  if at == 0
+    return ""
+  return nonion.attribute_value(d, at)
+
+const enum_words = "gradientUnits:userSpaceOnUse,objectBoundingBox patternUnits:userSpaceOnUse,objectBoundingBox patternContentUnits:userSpaceOnUse,objectBoundingBox clipPathUnits:userSpaceOnUse,objectBoundingBox maskUnits:userSpaceOnUse,objectBoundingBox maskContentUnits:userSpaceOnUse,objectBoundingBox filterUnits:userSpaceOnUse,objectBoundingBox primitiveUnits:userSpaceOnUse,objectBoundingBox spreadMethod:pad,reflect,repeat lengthAdjust:spacing,spacingAndGlyphs method:align,stretch spacing:auto,exact markerUnits:userSpaceOnUse,strokeWidth orient:auto,angle"
+const enum_first = "gradientUnits:2 patternUnits:2 patternContentUnits:1 clipPathUnits:1 maskUnits:2 maskContentUnits:1 filterUnits:2 primitiveUnits:1 spreadMethod:1 lengthAdjust:1 method:1 spacing:2 markerUnits:2 orient:2"
+
+fn enum_choices(name: text) -> [text]
+  for one in split(enum_words)
+    let cut = split(one, ":")
+    if cut[0] == name
+      return split(cut[1], ",")
+  return []
+
+fn enum_default(name: text) -> int
+  for one in split(enum_first)
+    let cut = split(one, ":")
+    if cut[0] == name
+      return int(cut[1]) else 0
+  return 0
+
+fn drawing_set(e: Engine, p: Page, d: nonion.Document, what: DrawDo, o: int, v: int)
+  match what
+    DrawDo.baseVal
+      let n = node_in(e, field(e, o, 0))
+      let name = text_from(e, field(e, o, 1))
+      let kind = text_from(e, field(e, o, 2))
+      if kind == "s"
+        let words = text_from(e, to_text(e, v))
+        if e.thrown
+          return
+        if name == "href" and nonion.attribute_at(d, n, name, nonion.Space.plain) == 0 and nonion.attribute_at(d, n, name, nonion.Space.xlink) > 0
+          change_attribute(e, p, d, n, name, nonion.Space.xlink, words)
+        else
+          change_attribute(e, p, d, n, name, nonion.Space.plain, words)
+      else if kind == "b"
+        change_attribute(e, p, d, n, name, nonion.Space.plain, text(to_bool(e, v)))
+      else if kind == "e"
+        let words = enum_choices(name)
+        let i = to_int(e, v)
+        if e.thrown
+          return
+        if i < 1 or i > length(words)
+          throw_type(e, "this value isn't one of those that there are")
+          return
+        change_attribute(e, p, d, n, name, nonion.Space.plain, words[i - 1])
+      else if kind == "n" or kind == "i"
+        let x = to_number(e, v)
+        if x != x or is_infinite(x)
+          if not e.thrown
+            throw_type(e, "this has to be a real number")
+        if not e.thrown
+          change_attribute(e, p, d, n, name, nonion.Space.plain, shown_number(x))
+    DrawDo.svgValue, DrawDo.svgInUnit
+      let x = to_number(e, v)
+      if e.thrown
+        return
+      if is_named(e, p, o, "SVGNumber")
+        set_field(e, o, 0, number_value(x))
+      else if what == DrawDo.svgInUnit
+        write_length(e, p, d, o, x, length_unit(length_words(e, d, o)))
+      else
+        let unit = length_unit(length_words(e, d, o))
+        let one = unit_size(e, p, d, o, unit)
+        if one == 0.0
+          write_length(e, p, d, o, x, "")
+        else
+          write_length(e, p, d, o, divided(x, one), unit)
+    DrawDo.svgWords
+      let words = trim(text_from(e, to_text(e, v)))
+      if e.thrown
+        return
+      if not is_length(words)
+        throw_dom(e, p, "SyntaxError", "`" + words + "` isn't a length")
+        return
+      put_length(e, p, d, o, words)
+    DrawDo.svgAlign, DrawDo.svgMeet
+      let i = to_int(e, v)
+      if e.thrown
+        return
+      let n = node_in(e, field(e, o, 0))
+      let name = text_from(e, field(e, o, 1))
+      let align = aspect_align(drawn_attribute(d, n, name))
+      let meet = aspect_meet(drawn_attribute(d, n, name))
+      if what == DrawDo.svgAlign
+        align = i
+      else
+        meet = i
+      if align < 1 or align > 10 or meet < 1 or meet > 2
+        throw_type(e, "this value isn't one of those that there are")
+        return
+      change_attribute(e, p, d, n, name, nonion.Space.plain, align_words()[align - 1] + " " + ["meet", "slice"][meet - 1])
+    DrawDo.currentScale
+      return
+    else
+      return
+
+fn drawing_do(e: Engine, p: Page, d: nonion.Document, what: DrawDo, o: int, n: int, f: int) -> int
+  match what
+    DrawDo.baseVal, DrawDo.animVal
+      return animated_value(e, p, d, o)
+    DrawDo.getBBox
+      let box = drawn_box(e, p, d, n, 0)
+      if length(box) == 0
+        return new_rect(e, p, 0.0, 0.0, 0.0, 0.0)
+      return new_rect(e, p, number(box[0]), number(box[1]), number(box[2] - box[0]), number(box[3] - box[1]))
+    DrawDo.getCTM
+      return new_matrix(e, p, "DOMMatrix", matrix_up(p, d, n, false), true)
+    DrawDo.getScreenCTM
+      return new_matrix(e, p, "DOMMatrix", matrix_up(p, d, n, true), true)
+    DrawDo.getTotalLength
+      return number_value(path_length(shape_path(p, d, n), -1.0, []))
+    DrawDo.getPointAtLength
+      let at = to_number(e, arg(e, f, 0))
+      if e.thrown
+        return undefined
+      let place: [number64] = [0.0, 0.0]
+      let path = shape_path(p, d, n)
+      path_length(path, max(at, 0.0), place)
+      return new_point(e, p, "DOMPoint", place[0], place[1], 0.0, 1.0)
+    DrawDo.isPointInFill, DrawDo.isPointInStroke
+      let given = point_given(e, p, "DOMPoint", arg(e, f, 0))
+      if e.thrown
+        return undefined
+      let x = number(as_number64(field(e, given, 0)))
+      let y = number(as_number64(field(e, given, 1)))
+      if what == DrawDo.isPointInFill
+        return truth(canvas.has_point(shape_path(p, d, n), canvas.same_place(), x, y, style_now(p, d, n, "fill-rule") == "evenodd" or nonion.attribute(d, n, "fill-rule") == "evenodd"))
+      return truth(on_edge(p, d, n, x, y))
+    DrawDo.createSVGPoint
+      return new_point(e, p, "DOMPoint", 0.0, 0.0, 0.0, 1.0)
+    DrawDo.createSVGRect
+      return new_rect(e, p, 0.0, 0.0, 0.0, 0.0)
+    DrawDo.createSVGMatrix
+      return new_matrix(e, p, "DOMMatrix", plain_matrix(), true)
+    DrawDo.createSVGNumber
+      let out = new_thing(e, p, "SVGNumber", 1)
+      set_field(e, out, 0, whole_0)
+      return out
+    DrawDo.createSVGLength
+      return new_length(e, p, "0")
+    DrawDo.createSVGTransform
+      return new_turn(e, p, 1, plain_matrix(), 0.0)
+    DrawDo.createSVGTransformFromMatrix
+      let given = matrix_given(e, arg(e, f, 0))
+      if e.thrown
+        return undefined
+      return new_turn(e, p, 1, given.matrix, 0.0)
+    DrawDo.svgValue
+      if is_named(e, p, o, "SVGNumber")
+        return field(e, o, 0)
+      let words = length_words(e, d, o)
+      return number_value(number64(number(length_number(words) * unit_size(e, p, d, o, length_unit(words)))))
+    DrawDo.svgInUnit
+      return number_value(length_number(length_words(e, d, o)))
+    DrawDo.svgWords
+      let words = length_words(e, d, o)
+      return text_value(e, shown_number(length_number(words)) + length_unit(words))
+    DrawDo.svgUnit
+      for i, unit in length_units()
+        if unit == length_unit(length_words(e, d, o))
+          return whole_0 + i + 1
+      return whole_0
+    DrawDo.newValueSpecifiedUnits, DrawDo.convertToSpecifiedUnits
+      let i = to_int(e, arg(e, f, 0))
+      if e.thrown
+        return undefined
+      if i < 1 or i > length(length_units())
+        throw_dom(e, p, "NotSupportedError", "there is no unit with this number")
+        return undefined
+      let unit = length_units()[i - 1]
+      if what == DrawDo.newValueSpecifiedUnits
+        let x = to_number(e, arg(e, f, 1))
+        if not e.thrown
+          write_length(e, p, d, o, x, unit)
+        return undefined
+      let words = length_words(e, d, o)
+      let one = unit_size(e, p, d, o, unit)
+      if one != 0.0
+        write_length(e, p, d, o, divided(length_number(words) * unit_size(e, p, d, o, length_unit(words)), one), unit)
+      return undefined
+    DrawDo.svgAlign
+      return whole_0 + aspect_align(drawn_attribute(d, node_in(e, field(e, o, 0)), text_from(e, field(e, o, 1))))
+    DrawDo.svgMeet
+      return whole_0 + aspect_meet(drawn_attribute(d, node_in(e, field(e, o, 0)), text_from(e, field(e, o, 1))))
+    DrawDo.svgType
+      return field(e, o, 0)
+    DrawDo.svgMatrixOf
+      return field(e, o, 1)
+    DrawDo.svgAngle
+      return field(e, o, 2)
+    DrawDo.setMatrix, DrawDo.setTranslate, DrawDo.setScale, DrawDo.setRotate, DrawDo.setSkewX, DrawDo.setSkewY
+      return change_turn(e, p, d, what, o, f)
+    DrawDo.svgCount
+      return field(e, o, 8)
+    DrawDo.svgItem, DrawDo.svgClear, DrawDo.svgStart, DrawDo.svgInsert, DrawDo.svgReplace, DrawDo.svgRemove, DrawDo.svgAppend, DrawDo.svgConsolidate
+      return change_values(e, p, d, what, o, f)
+    DrawDo.currentScale
+      return whole_0 + 1
+    DrawDo.currentTranslate
+      return new_point(e, p, "DOMPoint", 0.0, 0.0, 0.0, 1.0)
+    DrawDo.textCount
+      return whole_0 + shown_letters(nonion.text_inside(d, n))
+    DrawDo.textLengthNow
+      return number_value(number64(words_wide(p, d, n, nonion.text_inside(d, n))))
+    DrawDo.textPart
+      let words = nonion.text_inside(d, n)
+      let from = to_int(e, arg(e, f, 0))
+      let count = to_int(e, arg(e, f, 1))
+      if e.thrown
+        return undefined
+      if from < 0 or from >= max(length(words), 1) or count < 0
+        throw_dom(e, p, "IndexSizeError", "the text isn't this long")
+        return undefined
+      return number_value(number64(words_wide(p, d, n, slice(words, from, min(from + count, length(words))))))
+    else
+      return undefined
+
+fn shown_letters(words: text) -> int
+  let out = 0
+  for i in 0..length(words)
+    if words[i] < 128 or words[i] >= 192
+      out += 1
+      if words[i] >= 240
+        out += 1
+  return out
+
+# What `baseVal` gives.
+fn animated_value(e: Engine, p: Page, d: nonion.Document, o: int) -> int
+  let element = field(e, o, 0)
+  let n = node_in(e, element)
+  let name = text_from(e, field(e, o, 1))
+  let kind = text_from(e, field(e, o, 2))
+  let words = trim(drawn_attribute(d, n, name))
+  if kind == "s"
+    return text_value(e, drawn_attribute(d, n, name))
+  if kind == "b"
+    return truth(words == "true")
+  if kind == "e"
+    for i, one in enum_choices(name)
+      if one == words
+        return whole_0 + i + 1
+    return whole_0 + enum_default(name)
+  if kind == "n" or kind == "i"
+    if words == ""
+      return whole_0
+    return number_value(length_number(words))
+  if kind == "l"
+    let out = new_thing(e, p, "SVGLength", 3)
+    set_field(e, out, 0, element)
+    set_field(e, out, 1, field(e, o, 1))
+    set_field(e, out, 2, undefined)
+    return out
+  if kind == "a"
+    let out = new_thing(e, p, "SVGPreserveAspectRatio", 2)
+    set_field(e, out, 0, element)
+    set_field(e, out, 1, field(e, o, 1))
+    return out
+  if kind == "r"
+    let parts = numbers_of(words)
+    if length(parts) != 4
+      parts = [0.0, 0.0, 0.0, 0.0]
+    let out = new_thing(e, p, "DOMRect", 4)
+    for i in 0..4
+      set_field(e, out, i, number_value(parts[i]))
+    return out
+  let list = "SVGTransformList"
+  if kind == "L"
+    list = "SVGLengthList"
+  else if kind == "N"
+    list = "SVGNumberList"
+  return value_list(e, p, d, list, element, name)
+
+# Lengths. Fields: 0 the element, 1 the attribute, and 2 the words when no element has it.
+
+fn length_units() -> [text]
+  return ["", "%", "em", "ex", "px", "cm", "mm", "in", "pt", "pc"]
+
+fn new_length(e: Engine, p: Page, words: text) -> int
+  let out = new_thing(e, p, "SVGLength", 3)
+  keep(e, out)
+  set_field(e, out, 2, text_value(e, words))
+  return out
+
+fn length_words(e: Engine, d: nonion.Document, o: int) -> text
+  if field(e, o, 2) != undefined
+    return text_from(e, field(e, o, 2))
+  let name = text_from(e, field(e, o, 1))
+  let words = trim(drawn_attribute(d, node_in(e, field(e, o, 0)), name))
+  if words != "" and is_length(words)
+    return words
+  # What counts without the attribute: https://svgwg.org/svg2-draft/struct.html
+  let n = node_in(e, field(e, o, 0))
+  let element = d.names[d.nodes[n].name]
+  if element == "svg" and (name == "width" or name == "height")
+    return "100%"
+  if element == "mask" or element == "filter"
+    if name == "x" or name == "y"
+      return "-10%"
+    if name == "width" or name == "height"
+      return "120%"
+  if element == "linearGradient" and name == "x2"
+    return "100%"
+  if element == "radialGradient" and (name == "cx" or name == "cy" or name == "r")
+    return "50%"
+  if element == "marker" and (name == "markerWidth" or name == "markerHeight")
+    return "3"
+  return "0"
+
+fn length_unit(words: text) -> text
+  let at = length(words)
+  while at > 0 and (is_letter_byte(words[at - 1]) or words[at - 1] == 37)
+    at -= 1
+  return lower_ascii(slice(words, at, length(words)))
+
+fn length_number(words: text) -> number64
+  let n = read_plain_number(slice(words, 0, length(words) - length(length_unit(words))))
+  if n != n
+    return 0.0
+  return n
+
+fn is_length(words: text) -> bool
+  let unit = length_unit(words)
+  let front = slice(words, 0, length(words) - length(unit))
+  let n = read_plain_number(front)
+  return trim(front) == front and front != "" and n == n and (contains(length_units(), unit) or contains(["rem", "vw", "vh", "ch", "q"], unit))
+
+fn put_length(e: Engine, p: Page, d: nonion.Document, o: int, words: text)
+  if field(e, o, 2) != undefined
+    set_field(e, o, 2, text_value(e, words))
+  else
+    change_attribute(e, p, d, node_in(e, field(e, o, 0)), text_from(e, field(e, o, 1)), nonion.Space.plain, words)
+
+fn write_length(e: Engine, p: Page, d: nonion.Document, o: int, x: number64, unit: text)
+  if x != x or is_infinite(x)
+    throw_type(e, "a length has to be a real number")
+    return
+  put_length(e, p, d, o, shown_number(x) + unit)
+
+# How many units of the drawing one of these is.
+fn unit_size(e: Engine, p: Page, d: nonion.Document, o: int, unit: text) -> number64
+  let n = max(node_in(e, field(e, o, 0)), 0)
+  let name = ""
+  if n > 0
+    name = text_from(e, field(e, o, 1))
+  return size_of_unit(p, d, n, name, unit)
+
+fn size_of_unit(p: Page, d: nonion.Document, n: int, name: text, unit: text) -> number64
+  if unit == "" or unit == "px"
+    return 1.0
+  if unit == "%"
+    let room = room_around(p, d, n)
+    if n == 0
+      return 0.0
+    if contains(["x", "width", "cx", "dx", "x1", "x2", "rx", "fx", "refX", "markerWidth"], name)
+      return room[0] / 100.0
+    if contains(["y", "height", "cy", "dy", "y1", "y2", "ry", "fy", "refY", "markerHeight"], name)
+      return room[1] / 100.0
+    return sqrt((room[0] * room[0] + room[1] * room[1]) / 2.0) / 100.0
+  if unit == "vw"
+    return number64(p.looks[0].width) / 100.0
+  if unit == "vh"
+    return number64(p.looks[0].height) / 100.0
+  if unit == "em" or unit == "ex" or unit == "ch" or unit == "rem"
+    let of = n
+    if unit == "rem"
+      of = root_element(d, 0)
+    let size: number64 = 16.0
+    if of > 0
+      size = letter_size(p, d, of)
+    if unit == "ex" or unit == "ch"
+      return size / 2.0
+    return size
+  let bad: [int] = []
+  return long_of(1.0, unit, bad)
+
+fn letter_size(p: Page, d: nonion.Document, n: int) -> number64
+  let words = style_now(p, d, n, "font-size")
+  if words == ""
+    words = nonion.attribute(d, n, "font-size")
+  let size = length_number(words)
+  if size > 0.0
+    return size
+  return 16.0
+
+# Numbers in a row, with blanks or commas between them.
+fn numbers_of(words: text) -> [number64]
+  let out: [number64] = []
+  for one in split(replace(replace(replace(replace(words, ",", " "), "\n", " "), "\t", " "), "\r", " "))
+    if one != ""
+      let n = read_plain_number(one)
+      if n != n
+        return out
+      push(out, n)
+  return out
+
+# The width and height that percent count from: those of the `viewBox` around it, or of the drawing.
+fn room_around(p: Page, d: nonion.Document, n: int) -> [number64]
+  let at = drawing_around(d, n)
+  if at == 0
+    return [number64(p.looks[0].width), number64(p.looks[0].height)]
+  let box = numbers_of(nonion.attribute(d, at, "viewBox"))
+  if length(box) == 4
+    return [box[2], box[3]]
+  return drawing_size(p, d, at)
+
+fn is_drawing(d: nonion.Document, n: int, name: text) -> bool
+  return d.nodes[n].kind == nonion.Kind.element and d.nodes[n].space == nonion.Space.svg and (name == "" or d.names[d.nodes[n].name] == name)
+
+# The `<svg>` around an element, or 0.
+fn drawing_around(d: nonion.Document, n: int) -> int
+  let at = int(d.nodes[n].parent)
+  while at > 0 and d.nodes[at].kind == nonion.Kind.element and d.nodes[at].space == nonion.Space.svg
+    if is_drawing(d, at, "svg")
+      return at
+    at = int(d.nodes[at].parent)
+  return 0
+
+fn drawing_size(p: Page, d: nonion.Document, n: int) -> [number64]
+  let out: [number64] = [300.0, 150.0]
+  if drawing_around(d, n) == 0
+    let x = extent_of(p, d, n)
+    if x.shown
+      return [number64(x.inner_w), number64(x.inner_h)]
+  let around = drawing_around(d, n)
+  for i, name in ["width", "height"]
+    let words = trim(nonion.attribute(d, n, name))
+    if words != "" and is_length(words) and (length_unit(words) != "%" or around > 0)
+      out[i] = length_number(words) * size_of_unit(p, d, n, name, length_unit(words))
+    else if around > 0
+      out[i] = room_around(p, d, n)[i]
+  return out
+
+fn number_at(p: Page, d: nonion.Document, n: int, name: text) -> number64
+  let words = trim(nonion.attribute(d, n, name))
+  if words == ""
+    # Sizes can also come from the styles.
+    if contains(["width", "height", "x", "y", "cx", "cy", "r", "rx", "ry"], name)
+      let said = style_now(p, d, n, name)
+      if is_length(said) and length_unit(said) == "px"
+        return length_number(said)
+    return 0.0
+  if not is_length(words)
+    return 0.0
+  return length_number(words) * size_of_unit(p, d, n, name, length_unit(words))
+
+# Matrices.
+
+fn align_words() -> [text]
+  return ["none", "xMinYMin", "xMidYMin", "xMaxYMin", "xMinYMid", "xMidYMid", "xMaxYMid", "xMinYMax", "xMidYMax", "xMaxYMax"]
+
+fn aspect_align(words: text) -> int
+  let parts = split(trim(words))
+  for i, one in align_words()
+    if length(parts) > 0 and parts[0] == one
+      return i + 1
+  return 6
+
+fn aspect_meet(words: text) -> int
+  if ends_with(trim(words), "slice")
+    return 2
+  return 1
+
+# From the units in an `<svg>` to those around it.
+fn matrix_of_box(p: Page, d: nonion.Document, n: int) -> [number64]
+  let box = numbers_of(nonion.attribute(d, n, "viewBox"))
+  if length(box) != 4 or box[2] <= 0.0 or box[3] <= 0.0
+    return plain_matrix()
+  let size = drawing_size(p, d, n)
+  let across = size[0] / box[2]
+  let down = size[1] / box[3]
+  let words = nonion.attribute(d, n, "preserveAspectRatio")
+  let align = aspect_align(words)
+  let x: number64 = 0.0
+  let y: number64 = 0.0
+  if align > 1
+    let one = min(across, down)
+    if aspect_meet(words) == 2
+      one = max(across, down)
+    across = one
+    down = one
+    x = (size[0] - box[2] * one) * number64((align - 2) % 3) / 2.0
+    y = (size[1] - box[3] * one) * number64((align - 2) // 3) / 2.0
+  return times(moved(x - box[0] * across, y - box[1] * down, 0.0), grown(across, down, 1.0))
+
+# What `transform` says.
+fn own_turn(p: Page, d: nonion.Document, n: int) -> [number64]
+  let name = "transform"
+  if is_drawing(d, n, "linearGradient") or is_drawing(d, n, "radialGradient")
+    name = "gradientTransform"
+  else if is_drawing(d, n, "pattern")
+    name = "patternTransform"
+  let words = nonion.attribute(d, n, name)
+  let css = false
+  let style = nonion.attribute(d, n, "style")
+  if contains(style, "transform")
+    for one in split(style, ";")
+      let at = find(one, ":")
+      if at > 0 and trim(slice(one, 0, at)) == "transform"
+        words = slice(one, at + 1, length(one))
+        css = true
+  if words == ""
+    return plain_matrix()
+  let turns = read_turns(words, css)
+  return take turns.matrix
+
+# From the units of an element to those of the drawing around it, or to the window with `whole`.
+fn matrix_up(p: Page, d: nonion.Document, n: int, whole: bool) -> [number64]
+  let out = plain_matrix()
+  let at = n
+  while at > 0 and d.nodes[at].kind == nonion.Kind.element and d.nodes[at].space == nonion.Space.svg
+    if is_drawing(d, at, "svg")
+      out = times(matrix_of_box(p, d, at), out)
+      if drawing_around(d, at) > 0
+        out = times(moved(number_at(p, d, at, "x"), number_at(p, d, at, "y"), 0.0), out)
+        if at != n and not whole
+          return out
+      else
+        if whole
+          let x = extent_of(p, d, at)
+          out = times(moved(number64(x.left + x.line_left - window_left(d)), number64(x.top + x.line_top - d.top), 0.0), out)
+        return out
+    else if is_drawing(d, at, "foreignObject")
+      out = times(moved(number_at(p, d, at, "x"), number_at(p, d, at, "y"), 0.0), out)
+    if not is_drawing(d, at, "svg")
+      out = times(own_turn(p, d, at), out)
+    at = int(d.nodes[at].parent)
+  return out
+
+# Shapes.
+
+fn shape_path(p: Page, d: nonion.Document, n: int) -> canvas.Path
+  let out = canvas.Path()
+  let same = canvas.same_place()
+  let name = d.names[d.nodes[n].name]
+  if name == "path"
+    canvas.read_path(out, nonion.attribute(d, n, "d"))
+  else if name == "rect"
+    let x = number(number_at(p, d, n, "x"))
+    let y = number(number_at(p, d, n, "y"))
+    let w = number(number_at(p, d, n, "width"))
+    let h = number(number_at(p, d, n, "height"))
+    let across = number(number_at(p, d, n, "rx"))
+    let down = number(number_at(p, d, n, "ry"))
+    if across == 0.0
+      across = down
+    if w > 0.0 and h > 0.0
+      if across > 0.0
+        canvas.round_rect(out, same, x, y, w, h, [min(across, min(w, h) / 2.0)])
+      else
+        canvas.rect(out, same, x, y, w, h)
+  else if name == "circle" or name == "ellipse"
+    let across = number(number_at(p, d, n, "r"))
+    let down = across
+    if name == "ellipse"
+      across = number(number_at(p, d, n, "rx"))
+      down = number(number_at(p, d, n, "ry"))
+      if across == 0.0
+        across = down
+      if down == 0.0
+        down = across
+    if across > 0.0 and down > 0.0
+      canvas.ellipse(out, same, number(number_at(p, d, n, "cx")), number(number_at(p, d, n, "cy")), across, down, 0.0, 0.0, 6.2831855, false)
+      canvas.close(out)
+  else if name == "line"
+    canvas.move_to(out, same, number(number_at(p, d, n, "x1")), number(number_at(p, d, n, "y1")))
+    canvas.line_to(out, same, number(number_at(p, d, n, "x2")), number(number_at(p, d, n, "y2")))
+  else if name == "polyline" or name == "polygon"
+    let all = numbers_of(nonion.attribute(d, n, "points"))
+    let i = 0
+    while i + 1 < length(all)
+      if i == 0
+        canvas.move_to(out, same, number(all[0]), number(all[1]))
+      else
+        canvas.line_to(out, same, number(all[i]), number(all[i + 1]))
+      i += 2
+    if name == "polygon" and length(all) > 1
+      canvas.close(out)
+  return out
+
+# How long it is. With `stop` from 0 on, `place` gets the point after this way.
+fn path_length(path: canvas.Path, stop: number64, place: [number64]) -> number64
+  let long: number64 = 0.0
+  let x: number64 = 0.0
+  let y: number64 = 0.0
+  let from_x: number64 = 0.0
+  let from_y: number64 = 0.0
+  let at = 0
+  for kind in path.kinds
+    if kind == 0
+      x = number64(path.places[at])
+      y = number64(path.places[at + 1])
+      from_x = x
+      from_y = y
+      at += 2
+      if stop >= 0.0 and long <= stop
+        place[0] = x
+        place[1] = y
+      continue
+    let steps = 1
+    let to_x = from_x
+    let to_y = from_y
+    if kind == 1
+      to_x = number64(path.places[at])
+      to_y = number64(path.places[at + 1])
+      at += 2
+    else if kind == 2
+      steps = 128
+      to_x = number64(path.places[at + 4])
+      to_y = number64(path.places[at + 5])
+    let begin_x = x
+    let begin_y = y
+    for i in 1..steps + 1
+      let next_x = to_x
+      let next_y = to_y
+      if kind == 2 and i < steps
+        let t = number64(i) / number64(steps)
+        let u = 1.0 - t
+        next_x = u * u * u * begin_x + 3.0 * u * u * t * number64(path.places[at]) + 3.0 * u * t * t * number64(path.places[at + 2]) + t * t * t * to_x
+        next_y = u * u * u * begin_y + 3.0 * u * u * t * number64(path.places[at + 1]) + 3.0 * u * t * t * number64(path.places[at + 3]) + t * t * t * to_y
+      let step = sqrt((next_x - x) * (next_x - x) + (next_y - y) * (next_y - y))
+      if stop >= 0.0 and long <= stop
+        if step > 0.0 and long + step > stop
+          let share = (stop - long) / step
+          place[0] = x + (next_x - x) * share
+          place[1] = y + (next_y - y) * share
+        else
+          place[0] = next_x
+          place[1] = next_y
+      long += step
+      x = next_x
+      y = next_y
+    if kind == 2
+      at += 6
+  return long
+
+# A box as left, top, right and bottom, or nothing.
+fn path_box(path: canvas.Path, m: [number64]) -> [number64]
+  let out: [number64] = []
+  let x: number64 = 0.0
+  let y: number64 = 0.0
+  let at = 0
+  for i, kind in path.kinds
+    if kind == 3
+      continue
+    if kind == 2
+      for step in 1..32
+        let t = number64(step) / 32.0
+        let u = 1.0 - t
+        let next: [number64] = []
+        for axis in 0..2
+          let from = x
+          if axis == 1
+            from = y
+          push(next, u * u * u * from + 3.0 * u * u * t * number64(path.places[at + axis]) + 3.0 * u * t * t * number64(path.places[at + 2 + axis]) + t * t * t * number64(path.places[at + 4 + axis]))
+        into_box(out, m, next[0], next[1])
+      at += 4
+    x = number64(path.places[at])
+    y = number64(path.places[at + 1])
+    at += 2
+    # A move with nothing after it doesn't count.
+    if kind != 0 or i + 1 < length(path.kinds) and path.kinds[i + 1] != 0
+      into_box(out, m, x, y)
+  return out
+
+fn into_box(box: [number64], m: [number64], x: number64, y: number64)
+  let to_x = m[0] * x + m[4] * y + m[12]
+  let to_y = m[1] * x + m[5] * y + m[13]
+  if length(box) == 0
+    push(box, to_x, to_y, to_x, to_y)
+    return
+  box[0] = min(box[0], to_x)
+  box[1] = min(box[1], to_y)
+  box[2] = max(box[2], to_x)
+  box[3] = max(box[3], to_y)
+
+fn drawn_box(e: Engine, p: Page, d: nonion.Document, n: int, depth: int) -> [number64]
+  return box_through(p, d, n, plain_matrix(), depth)
+
+# The box of what an element draws, without its lines, after `m`.
+fn box_through(p: Page, d: nonion.Document, n: int, m: [number64], depth: int) -> [number64]
+  let out: [number64] = []
+  if depth > 200 or not is_drawing(d, n, "")
+    return out
+  let name = d.names[d.nodes[n].name]
+  if name == "text" or name == "tspan" or name == "textPath"
+    let x = number_at(p, d, n, "x") + number_at(p, d, n, "dx")
+    let y = number_at(p, d, n, "y") + number_at(p, d, n, "dy")
+    let words = trim(nonion.text_inside(d, n))
+    if words == "" or not nonion.is_there(d, n)
+      return out
+    let wide = number64(words_wide(p, d, n, words))
+    let size = letter_size(p, d, n)
+    let anchor = nonion.attribute(d, n, "text-anchor")
+    if anchor == ""
+      anchor = style_now(p, d, n, "text-anchor")
+    if anchor == "middle"
+      x -= wide / 2.0
+    else if anchor == "end"
+      x -= wide
+    for one in [[x, y - size * 0.93], [x + wide, y - size * 0.93], [x, y + size * 0.22], [x + wide, y + size * 0.22]]
+      into_box(out, m, one[0], one[1])
+    return out
+  if name == "image" or name == "foreignObject"
+    let x = number_at(p, d, n, "x")
+    let y = number_at(p, d, n, "y")
+    let w = number_at(p, d, n, "width")
+    let h = number_at(p, d, n, "height")
+    for one in [[x, y], [x + w, y], [x, y + h], [x + w, y + h]]
+      into_box(out, m, one[0], one[1])
+    return out
+  if contains(["g", "svg", "a", "switch", "use"], name)
+    let inside = copy(m)
+    let from = int(d.nodes[n].first)
+    if name == "use"
+      let address = trim(drawn_attribute(d, n, "href"))
+      if not starts_with(address, "#")
+        return out
+      let other = nonion.by_id(d, slice(address, 1, length(address)))
+      if other <= 0 or not is_drawing(d, other, "")
+        return out
+      inside = times(inside, moved(number_at(p, d, n, "x"), number_at(p, d, n, "y"), 0.0))
+      let kind = d.names[d.nodes[other].name]
+      if kind != "symbol" and kind != "svg"
+        return box_through(p, d, other, times(inside, own_turn(p, d, other)), depth + 1)
+      from = int(d.nodes[other].first)
+    while from > 0
+      if is_drawing(d, from, "") and nonion.attribute(d, from, "display") != "none"
+        let next = times(inside, own_turn(p, d, from))
+        if is_drawing(d, from, "svg")
+          next = times(times(next, moved(number_at(p, d, from, "x"), number_at(p, d, from, "y"), 0.0)), matrix_of_box(p, d, from))
+        let box = box_through(p, d, from, next, depth + 1)
+        if length(box) == 4
+          into_box(out, plain_matrix(), box[0], box[1])
+          into_box(out, plain_matrix(), box[2], box[3])
+      from = int(d.nodes[from].next)
+    return out
+  if contains(["path", "rect", "circle", "ellipse", "line", "polyline", "polygon"], name)
+    let path = shape_path(p, d, n)
+    if length(path.kinds) == 0
+      return out
+    if name == "rect"
+      let x = number_at(p, d, n, "x")
+      let y = number_at(p, d, n, "y")
+      let w = number_at(p, d, n, "width")
+      let h = number_at(p, d, n, "height")
+      for one in [[x, y], [x + w, y], [x, y + h], [x + w, y + h]]
+        into_box(out, m, one[0], one[1])
+      return out
+    # As in browsers, a turned shape has the box of its turned box.
+    let box = path_box(path, plain_matrix())
+    if length(box) == 4
+      for one in [[box[0], box[1]], [box[2], box[1]], [box[0], box[3]], [box[2], box[3]]]
+        into_box(out, m, one[0], one[1])
+    return out
+  return out
+
+# Where a part of a drawing is in the window.
+fn drawn_place(p: Page, d: nonion.Document, n: int) -> [number64]
+  let no_place: [number64] = []
+  if not is_drawn(d, n)
+    return no_place
+  let m = matrix_up(p, d, n, true)
+  return box_through(p, d, n, m, 0)
+
+# Whether an element is a part of a drawing, and not the drawing itself.
+fn is_drawn_part(d: nonion.Document, n: int) -> bool
+  return n > 0 and is_drawing(d, n, "") and drawing_around(d, n) > 0
+
+# How wide words are. The fonts of the page aren't there while a page has no window, and then letters count as half as wide as high.
+fn words_wide(p: Page, d: nonion.Document, n: int, words: text) -> number
+  let size = number(letter_size(p, d, n))
+  let shelf = d.shelf
+  if shelf
+    if length(shelf.fonts) > 0
+      let surface = canvas.new_surface(1, 1)
+      canvas.set_font(surface, shelf, style_now(p, d, n, "font-style") == "italic", whole_in(style_now(p, d, n, "font-weight"), 400), size, families_in(style_now(p, d, n, "font-family")))
+      return canvas.measure_text(surface, shelf, words).wide
+  return size * 0.5 * number(shown_letters(words))
+
+fn families_in(words: text) -> [text]
+  let out: [text] = []
+  for one in split(words, ",")
+    push(out, trim(replace(replace(one, "\"", ""), "'", "")))
+  return out
+
+fn on_edge(p: Page, d: nonion.Document, n: int, x: number, y: number) -> bool
+  let surface = canvas.new_surface(1, 1)
+  let now = surface.now
+  if now
+    let words = style_now(p, d, n, "stroke-width")
+    if words == ""
+      words = nonion.attribute(d, n, "stroke-width")
+    now.width = 1.0
+    if is_length(words)
+      now.width = number(length_number(words) * size_of_unit(p, d, n, "", length_unit(words)))
+  return canvas.on_line(surface, shape_path(p, d, n), canvas.same_place(), x, y)
+
+# The part of a drawing that is at a place of the window, or the drawing itself.
+fn part_at(p: Page, d: nonion.Document, n: int, x: number, y: number) -> int
+  if n <= 0 or not is_drawing(d, n, "svg") or d.nodes[n].first <= 0
+    return n
+  let there = part_in(p, d, n, matrix_up(p, d, n, true), number64(x), number64(y), 0)
+  if there > 0
+    return there
+  return n
+
+fn part_in(p: Page, d: nonion.Document, n: int, m: [number64], x: number64, y: number64, depth: int) -> int
+  if depth > 200
+    return 0
+  let best = 0
+  let at = int(d.nodes[n].first)
+  while at > 0
+    if is_drawing(d, at, "") and nonion.attribute(d, at, "display") != "none" and nonion.attribute(d, at, "pointer-events") != "none"
+      let name = d.names[d.nodes[at].name]
+      let next = times(m, own_turn(p, d, at))
+      if name == "g" or name == "a" or name == "switch" or name == "svg"
+        if name == "svg"
+          next = times(times(next, moved(number_at(p, d, at, "x"), number_at(p, d, at, "y"), 0.0)), matrix_of_box(p, d, at))
+        let inner = part_in(p, d, at, next, x, y, depth + 1)
+        if inner > 0
+          best = inner
+      else
+        let back = turned_back(next, true)
+        if length(back) > 0
+          let own_x = back[0] * x + back[4] * y + back[12]
+          let own_y = back[1] * x + back[5] * y + back[13]
+          if contains(["path", "rect", "circle", "ellipse", "line", "polyline", "polygon"], name)
+            if is_painted(p, d, at, "fill") and canvas.has_point(shape_path(p, d, at), canvas.same_place(), number(own_x), number(own_y), drawn_style(p, d, at, "fill-rule") == "evenodd")
+              best = at
+            else if is_painted(p, d, at, "stroke") and on_edge(p, d, at, number(own_x), number(own_y))
+              best = at
+          else if name == "text" or name == "use" or name == "image" or name == "foreignObject"
+            let box = box_through(p, d, at, plain_matrix(), 0)
+            if length(box) == 4 and own_x >= box[0] and own_x <= box[2] and own_y >= box[1] and own_y <= box[3]
+              best = at
+              if name == "text"
+                best = max(word_part(d, at, own_x), at)
+    at = int(d.nodes[at].next)
+  return best
+
+# With only one part in a text, that is what is there.
+fn word_part(d: nonion.Document, n: int, x: number64) -> int
+  let first = int(d.nodes[n].first)
+  if first > 0 and is_drawing(d, first, "") and d.nodes[first].next <= 0
+    return first
+  return 0
+
+fn drawn_style(p: Page, d: nonion.Document, n: int, name: text) -> text
+  let said = style_now(p, d, n, name)
+  if said == "" and name == "stroke"
+    said = "none"
+  if said != "" and not contains(["none", "auto", "visible", "nonzero", "rgb(0, 0, 0)"], said)
+    return said
+  # Attributes such as `fill` count as styles that every sheet can change.
+  let at = n
+  while at > 0 and is_drawing(d, at, "")
+    if nonion.has_attribute(d, at, name) and trim(nonion.attribute(d, at, name)) != "inherit"
+      return trim(nonion.attribute(d, at, name))
+    at = int(d.nodes[at].parent)
+  return said
+
+fn capital_first(name: text) -> text
+  if name == "fill"
+    return "Fill"
+  return "Stroke"
+
+# Parts of patterns, masks and the like are only drawn through something else.
+fn is_drawn(d: nonion.Document, n: int) -> bool
+  let at = n
+  while at > 0 and is_drawing(d, at, "")
+    if contains(["defs", "mask", "clipPath", "marker", "pattern", "symbol", "linearGradient", "radialGradient", "filter", "title", "desc", "metadata"], d.names[d.nodes[at].name]) or nonion.attribute(d, at, "display") == "none"
+      return false
+    at = int(d.nodes[at].parent)
+  return nonion.is_there(d, n)
+
+fn is_painted(p: Page, d: nonion.Document, n: int, name: text) -> bool
+  let how = drawn_style(p, d, n, "pointer-events")
+  if how == "none" or how == "bounding-box"
+    return false
+  if not contains(["all", "painted", "fill", "stroke"], how) and drawn_style(p, d, n, "visibility") != "visible"
+    return false
+  if how == "all" or how == "visible" or how == name or how == "visible" + capital_first(name)
+    return true
+  if contains(["fill", "stroke", "visibleFill", "visibleStroke"], how)
+    return false
+  let paint = drawn_style(p, d, n, name)
+  if name == "fill"
+    return paint != "none"
+  return paint != "" and paint != "none"
+
+# Transformations. Fields: 0 the kind, 1 the matrix, 2 the angle, 3 the element and 4 the attribute, when it's in one, and 5 its place there.
+
+fn new_turn(e: Engine, p: Page, kind: int, m: [number64], angle: number64) -> int
+  let out = new_thing(e, p, "SVGTransform", 6)
+  keep(e, out)
+  set_field(e, out, 0, whole_0 + kind)
+  set_field(e, out, 1, new_matrix(e, p, "DOMMatrix", m, true))
+  set_field(e, out, 2, number_value(angle))
+  return out
+
+fn change_turn(e: Engine, p: Page, d: nonion.Document, what: DrawDo, o: int, f: int) -> int
+  let kind = 1
+  let m = plain_matrix()
+  let angle: number64 = 0.0
+  if what == DrawDo.setMatrix
+    let given = matrix_given(e, arg(e, f, 0))
+    m = take given.matrix
+  else
+    let x = to_number(e, arg(e, f, 0))
+    let y = given_or(e, f, 1, 0.0)
+    let z = given_or(e, f, 2, 0.0)
+    if e.thrown
+      return undefined
+    if what == DrawDo.setTranslate
+      kind = 2
+      m = moved(x, y, 0.0)
+    else if what == DrawDo.setScale
+      kind = 3
+      m = grown(x, y, 1.0)
+    else if what == DrawDo.setRotate
+      kind = 4
+      angle = x
+      m = times(times(moved(y, z, 0.0), turned_flat(x)), moved(-y, -z, 0.0))
+    else if what == DrawDo.setSkewX
+      kind = 5
+      angle = x
+      m = leaning(x, 0.0)
+    else
+      kind = 6
+      angle = x
+      m = leaning(0.0, x)
+  if e.thrown
+    return undefined
+  set_field(e, o, 0, whole_0 + kind)
+  set_field(e, o, 1, new_matrix(e, p, "DOMMatrix", m, true))
+  set_field(e, o, 2, number_value(angle))
+  if is_object(field(e, o, 3))
+    let n = node_in(e, field(e, o, 3))
+    let name = text_from(e, field(e, o, 4))
+    let parts = turn_parts(nonion.attribute(d, n, name))
+    let i = whole_of(field(e, o, 5))
+    if i < length(parts)
+      parts[i] = turn_words(e, o)
+      change_attribute(e, p, d, n, name, nonion.Space.plain, join(parts, " "))
+  return undefined
+
+fn turn_words(e: Engine, o: int) -> text
+  let kind = whole_of(field(e, o, 0))
+  let m = matrix_in(e, field(e, o, 1))
+  if kind == 2
+    return "translate(" + shown_number(m[12]) + " " + shown_number(m[13]) + ")"
+  if kind == 3
+    return "scale(" + shown_number(m[0]) + " " + shown_number(m[5]) + ")"
+  let angle = as_number64(field(e, o, 2))
+  if kind == 4
+    if m[12] == 0.0 and m[13] == 0.0
+      return "rotate(" + shown_number(angle) + ")"
+    # The middle that this turn leaves where it is.
+    let u = 1.0 - m[0]
+    let v = m[1]
+    let size = u * u + v * v
+    if size != 0.0
+      return "rotate(" + shown_number(angle) + " " + shown_number(tidy_number((u * m[12] - v * m[13]) / size)) + " " + shown_number(tidy_number((v * m[12] + u * m[13]) / size)) + ")"
+  if kind == 5
+    return "skewX(" + shown_number(angle) + ")"
+  if kind == 6
+    return "skewY(" + shown_number(angle) + ")"
+  let parts: [text] = []
+  for i in [0, 1, 4, 5, 12, 13]
+    push(parts, shown_number(m[i]))
+  return "matrix(" + join(parts, " ") + ")"
+
+# Without the tiny rests that working with 64 bits leaves.
+fn tidy_number(x: number64) -> number64
+  return number64(number(x))
+
+# The single transformations in an attribute, each as its words.
+fn turn_parts(words: text) -> [text]
+  let out: [text] = []
+  let from = 0
+  for i in 0..length(words)
+    if words[i] == 41
+      let one = trim(slice(words, from, i + 1))
+      while starts_with(one, ",")
+        one = trim(slice(one, 1, length(one)))
+      push(out, one)
+      from = i + 1
+  return out
+
+# Lists of values. They are lists of the page (`gathered.na`) with their items, and know in 2 and 3 the element and the attribute.
+
+fn value_list(e: Engine, p: Page, d: nonion.Document, name: text, element: int, attribute: text) -> int
+  let out = new_host(e, p, name, list_fields)
+  keep(e, out)
+  let words = drawn_attribute(d, node_in(e, element), attribute)
+  let items: [int] = []
+  if name == "SVGTransformList"
+    if read_turns(words, false).right
+      for i, part in turn_parts(words)
+        let turns = read_turns(part, false)
+        let kind = 1
+        let angle: number64 = 0.0
+        for k, word in ["matrix", "translate", "scale", "rotate", "skewX", "skewY"]
+          if starts_with(part, word)
+            kind = k + 1
+        if kind > 3
+          let inside = numbers_of(slice(part, find(part, "(") + 1, length(part) - 1))
+          if length(inside) > 0
+            angle = inside[0]
+        let one = new_turn(e, p, kind, turns.matrix, angle)
+        set_field(e, one, 3, element)
+        set_field(e, one, 4, text_value(e, attribute))
+        set_field(e, one, 5, whole_0 + i)
+        push(items, one)
+  else if name == "SVGStringList"
+    for one in split(replace(words, ",", " "))
+      if one != ""
+        push(items, text_value(e, one))
+        keep(e, items[length(items) - 1])
+  else if name == "SVGLengthList"
+    for one in split(replace(words, ",", " "))
+      if one != ""
+        push(items, new_length(e, p, one))
+  else
+    let all = numbers_of(words)
+    if name == "SVGPointList"
+      let i = 0
+      while i + 1 < length(all)
+        push(items, new_point(e, p, "DOMPoint", all[i], all[i + 1], 0.0, 1.0))
+        keep(e, items[length(items) - 1])
+        i += 2
+    else
+      for x in all
+        let one = new_thing(e, p, "SVGNumber", 1)
+        keep(e, one)
+        set_field(e, one, 0, number_value(x))
+        push(items, one)
+  fix_list(e, out, items)
+  set_field(e, out, 2, element)
+  set_field(e, out, 3, text_value(e, attribute))
+  return out
+
+fn list_values(e: Engine, o: int) -> [int]
+  let out: [int] = []
+  let block = field(e, o, 7) - block_0
+  for i in 0..whole_of(field(e, o, 8))
+    push(out, e.cells[block + 1 + i])
+  return out
+
+fn change_values(e: Engine, p: Page, d: nonion.Document, what: DrawDo, o: int, f: int) -> int
+  let items = list_values(e, o)
+  let name = p.interfaces[interface_of(e, o)].name
+  let given = arg(e, f, 0)
+  let at = 0
+  if what == DrawDo.svgItem or what == DrawDo.svgRemove
+    at = to_int(e, given)
+  else if what == DrawDo.svgInsert or what == DrawDo.svgReplace
+    at = to_int(e, arg(e, f, 1))
+  if e.thrown
+    return undefined
+  if what == DrawDo.svgItem or what == DrawDo.svgRemove or what == DrawDo.svgReplace
+    if at < 0 or at >= length(items)
+      throw_dom(e, p, "IndexSizeError", "the list isn't this long")
+      return undefined
+  if what == DrawDo.svgItem
+    return items[at]
+  if what == DrawDo.svgStart or what == DrawDo.svgInsert or what == DrawDo.svgReplace or what == DrawDo.svgAppend
+    let wanted = "DOMPointReadOnly"
+    if name == "SVGTransformList"
+      wanted = "SVGTransform"
+    else if name == "SVGLengthList"
+      wanted = "SVGLength"
+    else if name == "SVGNumberList"
+      wanted = "SVGNumber"
+    if name == "SVGStringList"
+      given = to_text(e, given)
+      if e.thrown
+        return undefined
+      keep(e, given)
+    else if not is_object(given) or not is_named(e, p, given, wanted)
+      throw_type(e, "this list only has values of the kind " + wanted)
+      return undefined
+  let out = undefined
+  if what == DrawDo.svgConsolidate
+    if length(items) == 0
+      return null_value
+    let m = plain_matrix()
+    for one in items
+      m = times(m, matrix_in(e, field(e, one, 1)))
+    out = new_turn(e, p, 1, m, 0.0)
+    items = [out]
+  else if what == DrawDo.svgClear
+    clear(items)
+  else if what == DrawDo.svgStart
+    items = [given]
+    out = given
+  else if what == DrawDo.svgAppend
+    push(items, given)
+    out = given
+  else if what == DrawDo.svgReplace
+    items[at] = given
+    out = given
+  else if what == DrawDo.svgRemove
+    out = items[at]
+    remove(items, at)
+  else
+    out = given
+    push(items, given)
+    let i = length(items) - 1
+    while i > max(at, 0)
+      items[i] = items[i - 1]
+      items[i - 1] = given
+      i -= 1
+  let element = field(e, o, 2)
+  let attribute = text_from(e, field(e, o, 3))
+  fix_list(e, o, items)
+  set_field(e, o, 2, element)
+  set_field(e, o, 3, text_value(e, attribute))
+  let words: [text] = []
+  for i, one in items
+    if name == "SVGStringList"
+      push(words, text_from(e, one))
+    else if name == "SVGTransformList"
+      push(words, turn_words(e, one))
+      set_field(e, one, 3, element)
+      set_field(e, one, 4, field(e, o, 3))
+      set_field(e, one, 5, whole_0 + i)
+    else if name == "SVGLengthList"
+      push(words, length_words(e, d, one))
+    else if name == "SVGNumberList"
+      push(words, shown_number(as_number64(field(e, one, 0))))
+    else
+      push(words, shown_number(as_number64(field(e, one, 0))) + " " + shown_number(as_number64(field(e, one, 1))))
+  change_attribute(e, p, d, node_in(e, element), attribute, nonion.Space.plain, join(words, " "))
+  return out

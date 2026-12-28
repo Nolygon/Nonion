@@ -560,8 +560,28 @@ fn computed(e: Engine, p: Page, d: nonion.Document, n: int, name: text) -> text
         families[i] = "\"" + trim(one) + "\""
     return join(families, ", ")
   if out == ""
-    return get(p.style_defaults, name, "")
+    out = get(p.style_defaults, name, "")
+    if d.nodes[n].kind == nonion.Kind.element and d.nodes[n].space == nonion.Space.svg
+      return attribute_style(d, n, name, out)
   return out
+
+# What attributes such as `fill` say on the elements of a drawing: https://svgwg.org/svg2-draft/styling.html#PresentationAttributes
+fn attribute_style(d: nonion.Document, n: int, name: text, other: text) -> text
+  if not contains(" fill fill-opacity fill-rule stroke stroke-width stroke-opacity stroke-dasharray stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit text-anchor clip-rule stop-color stop-opacity flood-color flood-opacity paint-order shape-rendering text-rendering ", " " + name + " ")
+    return other
+  let at = n
+  while at > 0 and is_drawing(d, at, "")
+    let said = trim(nonion.attribute(d, at, name))
+    if said != "" and said != "inherit"
+      if (name == "fill" or name == "stroke" or ends_with(name, "-color")) and said != "none" and not contains(said, "url(")
+        return nonion.color_text_of(said)
+      if name == "stroke-width" and length_unit(said) == ""
+        return said + "px"
+      return said
+    if starts_with(name, "stop-") or starts_with(name, "flood-")
+      return other
+    at = int(d.nodes[at].parent)
+  return other
 
 const short_names = " background background-position font flex flex-flow outline list-style text-decoration grid-area grid-row grid-column grid grid-template border-block border-inline all mask "
 

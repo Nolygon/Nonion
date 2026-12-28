@@ -1,0 +1,830 @@
+# Points and matrices: https://drafts.csswg.org/geometry-1/. A matrix has its 16 numbers in the fields 0 to 15, column after column, and in 16
+# whether it only works in the plane. A point has `x`, `y`, `z` and `w`, and a quad four points.
+
+enum ShapeDo
+  pointX pointY pointZ pointW pointFrom pointTurned pointJson
+  m11 m12 m13 m14 m21 m22 m23 m24 m31 m32 m33 m34 m41 m42 m43 m44 is2D isIdentity
+  fromMatrix fromFloats translate scaleMatrix scaleNonUniform scale3d rotate rotateFromVector rotateAxisAngle skewX skewY multiply flipX flipY inverse
+  transformPoint toFloat32Array toFloat64Array matrixJson matrixText
+  translateSelf scaleSelf scale3dSelf rotateSelf rotateFromVectorSelf rotateAxisAngleSelf skewXSelf skewYSelf multiplySelf preMultiplySelf invertSelf setMatrixValue
+  fromQuad quadFromRect p1 p2 p3 p4 getBounds quadJson
+  end_of_shapes
+
+const half_turn: number64 = 180.0
+
+fn plain_matrix() -> [number64]
+  let out = filled(16, number64(0.0))
+  for i in [0, 5, 10, 15]
+    out[i] = 1.0
+  return out
+
+# First `b`, and then `a`.
+fn times(a: [number64], b: [number64]) -> [number64]
+  let out = filled(16, number64(0.0))
+  for column in 0..4
+    for row in 0..4
+      let sum: number64 = 0.0
+      for k in 0..4
+        # Nothing times infinity is nothing here only when the other is a plain 0 of a matrix in the plane.
+        sum += a[k * 4 + row] * b[column * 4 + k]
+      out[column * 4 + row] = sum
+  return out
+
+fn flat_matrix(a: number64, b: number64, c: number64, d: number64, x: number64, y: number64) -> [number64]
+  let out = plain_matrix()
+  out[0] = a
+  out[1] = b
+  out[4] = c
+  out[5] = d
+  out[12] = x
+  out[13] = y
+  return out
+
+fn moved(x: number64, y: number64, z: number64) -> [number64]
+  let out = plain_matrix()
+  out[12] = x
+  out[13] = y
+  out[14] = z
+  return out
+
+fn grown(x: number64, y: number64, z: number64) -> [number64]
+  let out = plain_matrix()
+  out[0] = x
+  out[5] = y
+  out[10] = z
+  return out
+
+# The quarters of a turn come out without a rest.
+fn sin_turn(degrees: number64) -> number64
+  let rest = rest_of(degrees, 360.0)
+  if rest == 0.0 or rest == 180.0 or rest == -180.0
+    return 0.0
+  if rest == 90.0 or rest == -270.0
+    return 1.0
+  if rest == 270.0 or rest == -90.0
+    return -1.0
+  return sin_of(degrees * pi_now() / half_turn)
+
+fn cos_turn(degrees: number64) -> number64
+  return sin_turn_or_cos(degrees)
+
+fn sin_turn_or_cos(degrees: number64) -> number64
+  let rest = rest_of(degrees, 360.0)
+  if rest == 0.0
+    return 1.0
+  if rest == 90.0 or rest == -90.0 or rest == 270.0 or rest == -270.0
+    return 0.0
+  if rest == 180.0 or rest == -180.0
+    return -1.0
+  return cos_of(degrees * pi_now() / half_turn)
+
+fn pi_now() -> number64
+  return 3.141592653589793
+
+# Around the line from 0 to x, y, z.
+fn turned_around(x: number64, y: number64, z: number64, degrees: number64) -> [number64]
+  let out = plain_matrix()
+  let long = sqrt(x * x + y * y + z * z)
+  if long == 0.0
+    return out
+  let u = x / long
+  let v = y / long
+  let w = z / long
+  let s = sin_turn(degrees)
+  let c = cos_turn(degrees)
+  let t = 1.0 - c
+  out[0] = u * u * t + c
+  out[1] = u * v * t + w * s
+  out[2] = u * w * t - v * s
+  out[4] = u * v * t - w * s
+  out[5] = v * v * t + c
+  out[6] = v * w * t + u * s
+  out[8] = u * w * t + v * s
+  out[9] = v * w * t - u * s
+  out[10] = w * w * t + c
+  return out
+
+fn turned_flat(degrees: number64) -> [number64]
+  let s = sin_turn(degrees)
+  let c = cos_turn(degrees)
+  return flat_matrix(c, s, -s, c, 0.0, 0.0)
+
+fn leaning(x: number64, y: number64) -> [number64]
+  return flat_matrix(1.0, tan_of(y * pi_now() / half_turn), tan_of(x * pi_now() / half_turn), 1.0, 0.0, 0.0)
+
+# The way back, or nothing when there is none.
+fn turned_back(m: [number64], flat: bool) -> [number64]
+  let no_way: [number64] = []
+  if flat
+    let det = m[0] * m[5] - m[1] * m[4]
+    if det == 0.0 or det != det or is_infinite(det)
+      return no_way
+    return flat_matrix(m[5] / det, -m[1] / det, -m[4] / det, m[0] / det, (m[4] * m[13] - m[5] * m[12]) / det, (m[1] * m[12] - m[0] * m[13]) / det)
+  # Gauss and Jordan, with the largest number of each column first.
+  let a = copy(m)
+  let out = plain_matrix()
+  for i in 0..4
+    let best = i
+    for k in i + 1..4
+      if size_of_number(a[i * 4 + k]) > size_of_number(a[i * 4 + best])
+        best = k
+    let top = a[i * 4 + best]
+    if top == 0.0 or top != top or is_infinite(top)
+      return no_way
+    swap_rows(a, i, best, top)
+    swap_rows(out, i, best, top)
+    for k in 0..4
+      if k == i
+        continue
+      let part = a[i * 4 + k]
+      if part == 0.0
+        continue
+      for column in 0..4
+        a[column * 4 + k] -= part * a[column * 4 + i]
+        out[column * 4 + k] -= part * out[column * 4 + i]
+  return out
+
+# Puts the row `other` in the place of `i`, made smaller by `by`.
+fn swap_rows(m: [number64], i: int, other: int, by: number64)
+  for column in 0..4
+    let old = m[column * 4 + i]
+    m[column * 4 + i] = m[column * 4 + other]
+    m[column * 4 + other] = old
+    m[column * 4 + i] = m[column * 4 + i] / by
+
+fn size_of_number(n: number64) -> number64
+  if n < 0.0
+    return -n
+  return n
+
+# A list of transformations as in CSS (`is_css`) or in the attribute `transform`.
+
+record Turns
+  matrix: [number64]
+  flat = true
+  right = true
+
+fn read_turns(words: text, is_css: bool) -> Turns
+  let out = Turns(matrix=plain_matrix())
+  let source = words
+  while contains(source, "/*")
+    let from = find(source, "/*")
+    let to = find(slice(source, from + 2, length(source)), "*/")
+    if to < 0
+      source = slice(source, 0, from)
+    else
+      source = slice(source, 0, from) + slice(source, from + 4 + to, length(source))
+  source = trim(source)
+  if source == "" and words != "" and is_css
+    out.right = false
+    return out
+  if source == "" or is_css and lower_ascii(source) == "none"
+    return out
+  let at = 0
+  while at < length(source)
+    let from = at
+    while at < length(source) and (is_letter_byte(source[at]) or source[at] >= 48 and source[at] <= 57 and at > from)
+      at += 1
+    let name = slice(source, from, at)
+    if is_css
+      name = lower_ascii(name)
+    if not is_css
+      at = after_blanks(source, at)
+    if name == "" or at >= length(source) or source[at] != 40
+      out.right = false
+      return out
+    at += 1
+    let numbers: [number64] = []
+    let units: [text] = []
+    while true
+      at = after_blanks(source, at)
+      if at < length(source) and source[at] == 41
+        break
+      let start = at
+      if at < length(source) and (source[at] == 43 or source[at] == 45)
+        at += 1
+      let digits = at
+      while at < length(source) and source[at] >= 48 and source[at] <= 57
+        at += 1
+      let count = at - digits
+      if at < length(source) and source[at] == 46
+        let dot = at
+        at += 1
+        while at < length(source) and source[at] >= 48 and source[at] <= 57
+          at += 1
+        count += at - dot - 1
+      if count == 0
+        out.right = false
+        return out
+      if at + 1 < length(source) and (source[at] == 101 or source[at] == 69)
+        let to = at + 1
+        if source[to] == 43 or source[to] == 45
+          to += 1
+        if to < length(source) and source[to] >= 48 and source[to] <= 57
+          at = to
+          while at < length(source) and source[at] >= 48 and source[at] <= 57
+            at += 1
+      push(numbers, read_plain_number(slice(source, start, at)))
+      let unit = at
+      while at < length(source) and (is_letter_byte(source[at]) or source[at] == 37)
+        at += 1
+      push(units, lower_ascii(slice(source, unit, at)))
+      let before = at
+      at = after_blanks(source, at)
+      if at < length(source) and source[at] == 44
+        at = after_blanks(source, at + 1)
+        if at < length(source) and source[at] == 41
+          out.right = false
+          return out
+      else if at < length(source) and source[at] != 41 and (is_css or before == at and source[at] != 45 and source[at] != 43 and source[at] != 46)
+        out.right = false
+        return out
+      if at >= length(source)
+        out.right = false
+        return out
+    at += 1
+    if not add_turn(out, name, numbers, units, is_css)
+      out.right = false
+      return out
+    at = after_blanks(source, at)
+    if not is_css and at < length(source) and source[at] == 44
+      at = after_blanks(source, at + 1)
+      if at >= length(source)
+        out.right = false
+  return out
+
+fn is_letter_byte(b: int) -> bool
+  return b >= 65 and b <= 90 or b >= 97 and b <= 122
+
+fn after_blanks(source: text, from: int) -> int
+  let at = from
+  while at < length(source) and (source[at] == 32 or source[at] >= 9 and source[at] <= 13)
+    at += 1
+  return at
+
+# As pixels. -1 in `bad` when the unit can't be used here.
+fn long_of(n: number64, unit: text, bad: [int]) -> number64
+  if unit == "px" or unit == "" and n == 0.0
+    return n
+  if unit == "in"
+    return n * 96.0
+  if unit == "cm"
+    return n * 96.0 / 2.54
+  if unit == "mm"
+    return n * 96.0 / 25.4
+  if unit == "q"
+    return n * 96.0 / 101.6
+  if unit == "pt"
+    return n * 4.0 / 3.0
+  if unit == "pc"
+    return n * 16.0
+  push(bad, 1)
+  return n
+
+fn turn_of(n: number64, unit: text, bad: [int]) -> number64
+  if unit == "deg" or unit == "" and n == 0.0
+    return n
+  if unit == "rad"
+    return n * half_turn / pi_now()
+  if unit == "grad"
+    return n * 0.9
+  if unit == "turn"
+    return n * 360.0
+  push(bad, 1)
+  return n
+
+fn add_turn(out: Turns, name: text, given: [number64], units: [text], is_css: bool) -> bool
+  let n = copy(given)
+  let count = length(n)
+  let bad: [int] = []
+  if count == 0
+    return false
+  let kind = lower_ascii(name)
+  # What the numbers are, one letter for each: plain ones, lengths and angles.
+  let kinds = ""
+  if kind == "matrix"
+    kinds = "nnnnnn"
+  else if kind == "matrix3d"
+    kinds = "nnnnnnnnnnnnnnnn"
+  else if starts_with(kind, "translate")
+    kinds = "lll"
+  else if starts_with(kind, "scale")
+    kinds = "nnn"
+  else if kind == "rotate3d"
+    kinds = "nnna"
+  else if starts_with(kind, "rotate") or starts_with(kind, "skew")
+    kinds = "aaa"
+  else if kind == "perspective"
+    kinds = "l"
+  if count > length(kinds)
+    return false
+  for i in 0..count
+    if not is_css
+      if units[i] != ""
+        return false
+    else if kinds[i] == 108
+      n[i] = long_of(n[i], units[i], bad)
+    else if kinds[i] == 97
+      n[i] = turn_of(n[i], units[i], bad)
+    else if units[i] != ""
+      return false
+  if length(bad) > 0
+    return false
+  let next = plain_matrix()
+  let zero: number64 = 0.0
+  if name == "matrix" and count == 6
+    next = flat_matrix(n[0], n[1], n[2], n[3], n[4], n[5])
+  else if name == "translate" and count <= 2
+    if count == 2
+      zero = n[1]
+    next = moved(n[0], zero, 0.0)
+  else if name == "scale" and count <= 2
+    zero = n[0]
+    if count == 2
+      zero = n[1]
+    next = grown(n[0], zero, 1.0)
+  else if name == "rotate" and (count == 1 or count == 3 and not is_css)
+    next = turned_flat(n[0])
+    if count == 3
+      next = times(times(moved(n[1], n[2], 0.0), next), moved(-n[1], -n[2], 0.0))
+  else if (name == "skewX" or is_css and name == "skewx") and count == 1
+    next = leaning(n[0], 0.0)
+  else if (name == "skewY" or is_css and name == "skewy") and count == 1
+    next = leaning(0.0, n[0])
+  else if not is_css
+    return false
+  else if name == "skew" and count <= 2
+    if count == 2
+      zero = n[1]
+    next = leaning(n[0], zero)
+  else if name == "translatex" and count == 1
+    next = moved(n[0], 0.0, 0.0)
+  else if name == "translatey" and count == 1
+    next = moved(0.0, n[0], 0.0)
+  else if name == "scalex" and count == 1
+    next = grown(n[0], 1.0, 1.0)
+  else if name == "scaley" and count == 1
+    next = grown(1.0, n[0], 1.0)
+  else
+    out.flat = false
+    if name == "matrix3d" and count == 16
+      next = n
+    else if name == "translatez" and count == 1
+      next = moved(0.0, 0.0, n[0])
+    else if name == "translate3d" and count == 3
+      next = moved(n[0], n[1], n[2])
+    else if name == "scalez" and count == 1
+      next = grown(1.0, 1.0, n[0])
+    else if name == "scale3d" and count == 3
+      next = grown(n[0], n[1], n[2])
+    else if name == "rotatex" and count == 1
+      next = turned_around(1.0, 0.0, 0.0, n[0])
+    else if name == "rotatey" and count == 1
+      next = turned_around(0.0, 1.0, 0.0, n[0])
+    else if name == "rotatez" and count == 1
+      next = turned_flat(n[0])
+    else if name == "rotate3d" and count == 4
+      next = turned_around(n[0], n[1], n[2], n[3])
+    else if name == "perspective" and count == 1 and n[0] >= 0.0
+      next[11] = -1.0 / max(n[0], number64(1.0))
+    else
+      return false
+  out.matrix = times(out.matrix, next)
+  return true
+
+# As objects.
+
+fn new_matrix(e: Engine, p: Page, name: text, m: [number64], flat: bool) -> int
+  let out = new_thing(e, p, name, 17)
+  fill_matrix(e, out, m, flat)
+  return out
+
+fn fill_matrix(e: Engine, o: int, m: [number64], flat: bool)
+  for i in 0..16
+    set_field(e, o, i, number_value(m[i]))
+  set_field(e, o, 16, truth(flat))
+
+fn matrix_in(e: Engine, o: int) -> [number64]
+  let out: [number64] = []
+  for i in 0..16
+    push(out, as_number64(field(e, o, i)))
+  return out
+
+fn new_point(e: Engine, p: Page, name: text, x: number64, y: number64, z: number64, w: number64) -> int
+  let out = new_thing(e, p, name, 4)
+  for i, one in [x, y, z, w]
+    set_field(e, out, i, number_value(one))
+  return out
+
+fn number_or(e: Engine, o: int, name: text, other: number64) -> number64
+  let v = option(e, o, name)
+  if e.thrown or v == undefined
+    return other
+  return to_number(e, v)
+
+# What `new DOMMatrix(...)` and its relatives take. Gives back false after a mistake.
+fn matrix_from(e: Engine, p: Page, o: int, v: int) -> bool
+  if v == undefined
+    fill_matrix(e, o, plain_matrix(), true)
+    return true
+  if is_object(v)
+    let all = new_list_with(e, 16)
+    keep(e, all)
+    if is_named(e, p, v, "DOMMatrixReadOnly") or get_from(e, v, built(e, Built.sym_iterator), v) == undefined
+      if e.thrown
+        return false
+      return read_matrix_object(e, p, o, to_text(e, v), v)
+    spread_into(e, all, v)
+    if e.thrown
+      return false
+    let n: [number64] = []
+    for one in items_of(e, all)
+      push(n, to_number(e, one))
+      if e.thrown
+        return false
+    if length(n) == 6
+      fill_matrix(e, o, flat_matrix(n[0], n[1], n[2], n[3], n[4], n[5]), true)
+    else if length(n) == 16
+      fill_matrix(e, o, n, false)
+    else
+      throw_type(e, "a matrix needs 6 or 16 numbers")
+      return false
+    return true
+  return matrix_from_words(e, p, o, v)
+
+fn read_matrix_object(e: Engine, p: Page, o: int, words: int, v: int) -> bool
+  if e.thrown
+    return false
+  return matrix_from_words(e, p, o, words)
+
+fn matrix_from_words(e: Engine, p: Page, o: int, v: int) -> bool
+  let words = text_from(e, to_text(e, v))
+  if e.thrown
+    return false
+  let turns = read_turns(words, true)
+  if not turns.right
+    throw_dom(e, p, "SyntaxError", "`" + words + "` isn't a list of transformations")
+    return false
+  fill_matrix(e, o, turns.matrix, turns.flat)
+  return true
+
+record MatrixGiven
+  matrix: [number64]
+  flat = true
+
+# A matrix from an object with `a` or `m11` and so on: https://drafts.csswg.org/geometry-1/#matrix-validate-and-fixup-(2d)
+fn matrix_given(e: Engine, v: int) -> MatrixGiven
+  let out = MatrixGiven(matrix=plain_matrix())
+  if is_nullish(v)
+    return out
+  if not is_object(v)
+    throw_type(e, "this has to be a matrix")
+    return out
+  let flat = undefined
+  for i, short in ["a", "b", "c", "d", "e", "f"]
+    let at = [0, 1, 4, 5, 12, 13][i]
+    let one = option(e, v, short)
+    let other = option(e, v, ["m11", "m12", "m21", "m22", "m41", "m42"][i])
+    if e.thrown
+      return out
+    if one != undefined
+      out.matrix[at] = to_number(e, one)
+    if other != undefined
+      let n = to_number(e, other)
+      if one != undefined and n != out.matrix[at] and not (n != n and out.matrix[at] != out.matrix[at])
+        throw_type(e, "`" + short + "` says something else than its long name")
+        return out
+      out.matrix[at] = n
+    if e.thrown
+      return out
+  for i, name in ["m13", "m14", "m23", "m24", "m31", "m32", "m33", "m34", "m43", "m44"]
+    let at = [2, 3, 6, 7, 8, 9, 10, 11, 14, 15][i]
+    let one = option(e, v, name)
+    if one != undefined and not e.thrown
+      out.matrix[at] = to_number(e, one)
+      if at == 10 or at == 15
+        if out.matrix[at] != 1.0
+          out.flat = false
+      else if out.matrix[at] != 0.0
+        out.flat = false
+    if e.thrown
+      return out
+  flat = option(e, v, "is2D")
+  if flat != undefined and not e.thrown
+    if to_bool(e, flat)
+      if not out.flat
+        throw_type(e, "this matrix isn't one in the plane")
+    else
+      out.flat = false
+  return out
+
+fn point_through(m: [number64], x: number64, y: number64, z: number64, w: number64) -> [number64]
+  let out: [number64] = []
+  for row in 0..4
+    push(out, m[row] * x + m[4 + row] * y + m[8 + row] * z + m[12 + row] * w)
+  return out
+
+fn make_shape(e: Engine, p: Page, name: text, f: int) -> int
+  if name == "DOMMatrix" or name == "DOMMatrixReadOnly"
+    let out = new_thing(e, p, name, 17)
+    keep(e, out)
+    if not matrix_from(e, p, out, arg(e, f, 0))
+      return undefined
+    return out
+  if name == "DOMQuad"
+    let out = new_thing(e, p, name, 4)
+    keep(e, out)
+    for i in 0..4
+      set_field(e, out, i, point_given(e, p, "DOMPoint", arg(e, f, i)))
+      if e.thrown
+        return undefined
+    return out
+  let n: [number64] = [0.0, 0.0, 0.0, 1.0]
+  for i in 0..4
+    if arg(e, f, i) != undefined
+      n[i] = to_number(e, arg(e, f, i))
+      if e.thrown
+        return undefined
+  return new_point(e, p, name, n[0], n[1], n[2], n[3])
+
+fn point_given(e: Engine, p: Page, name: text, v: int) -> int
+  if not is_nullish(v) and not is_object(v)
+    throw_type(e, "a point has to be an object")
+    return undefined
+  let w = number_or(e, v, "w", 1.0)
+  let x = number_or(e, v, "x", 0.0)
+  let y = number_or(e, v, "y", 0.0)
+  let z = number_or(e, v, "z", 0.0)
+  if e.thrown
+    return undefined
+  return new_point(e, p, name, x, y, z, w)
+
+fn given_or(e: Engine, f: int, i: int, other: number64) -> number64
+  if arg(e, f, i) == undefined or e.thrown
+    return other
+  return to_number(e, arg(e, f, i))
+
+fn shape_set(e: Engine, p: Page, what: ShapeDo, o: int, v: int)
+  let n = to_number(e, v)
+  if e.thrown
+    return
+  let i = int(what)
+  if i <= int(ShapeDo.pointW)
+    set_field(e, o, i, number_value(n))
+  else if i >= int(ShapeDo.m11) and i <= int(ShapeDo.m44)
+    let at = i - int(ShapeDo.m11)
+    set_field(e, o, at, number_value(n))
+    if (at == 10 or at == 15) and n != 1.0 or contains([2, 3, 6, 7, 8, 9, 11, 14], at) and n != 0.0
+      set_field(e, o, 16, false_value)
+
+fn shape_do(e: Engine, p: Page, d: nonion.Document, what: ShapeDo, o: int, f: int) -> int
+  let i = int(what)
+  if i <= int(ShapeDo.pointW)
+    return field(e, o, i)
+  if i >= int(ShapeDo.m11) and i <= int(ShapeDo.is2D)
+    return field(e, o, i - int(ShapeDo.m11))
+  match what
+    ShapeDo.pointFrom
+      return point_given(e, p, maker_name(e, p, o, "DOMPoint"), arg(e, f, 0))
+    ShapeDo.pointTurned
+      let given = matrix_given(e, arg(e, f, 0))
+      if e.thrown
+        return undefined
+      return point_after(e, p, given.matrix, o)
+    ShapeDo.pointJson
+      return fields_as_object(e, o, ["x", "y", "z", "w"])
+    ShapeDo.p1, ShapeDo.p2, ShapeDo.p3, ShapeDo.p4
+      return field(e, o, i - int(ShapeDo.p1))
+    ShapeDo.quadJson
+      return fields_as_object(e, o, ["p1", "p2", "p3", "p4"])
+    ShapeDo.quadFromRect
+      let v = arg(e, f, 0)
+      let x = number_or(e, v, "x", 0.0)
+      let y = number_or(e, v, "y", 0.0)
+      let w = number_or(e, v, "width", 0.0)
+      let h = number_or(e, v, "height", 0.0)
+      let out = new_thing(e, p, "DOMQuad", 4)
+      keep(e, out)
+      set_field(e, out, 0, new_point(e, p, "DOMPoint", x, y, 0.0, 1.0))
+      set_field(e, out, 1, new_point(e, p, "DOMPoint", x + w, y, 0.0, 1.0))
+      set_field(e, out, 2, new_point(e, p, "DOMPoint", x + w, y + h, 0.0, 1.0))
+      set_field(e, out, 3, new_point(e, p, "DOMPoint", x, y + h, 0.0, 1.0))
+      return out
+    ShapeDo.fromQuad
+      let out = new_thing(e, p, "DOMQuad", 4)
+      keep(e, out)
+      for k, name in ["p1", "p2", "p3", "p4"]
+        set_field(e, out, k, point_given(e, p, "DOMPoint", option(e, arg(e, f, 0), name)))
+        if e.thrown
+          return undefined
+      return out
+    ShapeDo.getBounds
+      let least: [number64] = []
+      let most: [number64] = []
+      for axis in 0..2
+        for k in 0..4
+          let n = as_number64(field(e, field(e, o, k), axis))
+          if k == 0
+            push(least, n)
+            push(most, n)
+          else if n != n or least[axis] != least[axis]
+            least[axis] = nan()
+            most[axis] = nan()
+          else
+            least[axis] = min(least[axis], n)
+            most[axis] = max(most[axis], n)
+      let out = new_thing(e, p, "DOMRect", 4)
+      for axis in 0..2
+        set_field(e, out, axis, number_value(least[axis]))
+        set_field(e, out, axis + 2, number_value(most[axis] - least[axis]))
+      return out
+    ShapeDo.fromMatrix
+      let given = matrix_given(e, arg(e, f, 0))
+      if e.thrown
+        return undefined
+      return new_matrix(e, p, maker_name(e, p, o, "DOMMatrix"), given.matrix, given.flat)
+    ShapeDo.fromFloats
+      if not is_class(e, arg(e, f, 0), typed_class)
+        throw_type(e, "this needs a typed list")
+        return undefined
+      let out = new_thing(e, p, maker_name(e, p, o, "DOMMatrix"), 17)
+      keep(e, out)
+      if not matrix_from(e, p, out, arg(e, f, 0))
+        return undefined
+      return out
+    ShapeDo.isIdentity
+      let m = matrix_in(e, o)
+      let plain = plain_matrix()
+      for k in 0..16
+        if m[k] != plain[k]
+          return false_value
+      return true_value
+    ShapeDo.matrixJson
+      let out = plain_object(e)
+      for k, name in ["a", "b", "c", "d", "e", "f"]
+        put_named(e, out, name, field(e, o, [0, 1, 4, 5, 12, 13][k]), all_flags)
+      for k in 0..16
+        put_named(e, out, f"m{k // 4 + 1}{k % 4 + 1}", field(e, o, k), all_flags)
+      put_named(e, out, "is2D", field(e, o, 16), all_flags)
+      put_named(e, out, "isIdentity", shape_do(e, p, d, ShapeDo.isIdentity, o, f), all_flags)
+      return out
+    ShapeDo.matrixText
+      let m = matrix_in(e, o)
+      let flat = field(e, o, 16) == true_value
+      let parts: [text] = []
+      for k in 0..16
+        if flat and not contains([0, 1, 4, 5, 12, 13], k)
+          continue
+        if m[k] != m[k] or is_infinite(m[k])
+          throw_dom(e, p, "InvalidStateError", "a matrix with NaN or Infinity can't be written as text")
+          return undefined
+        push(parts, shown_number(m[k]))
+      if flat
+        return text_value(e, "matrix(" + join(parts, ", ") + ")")
+      return text_value(e, "matrix3d(" + join(parts, ", ") + ")")
+    ShapeDo.toFloat32Array, ShapeDo.toFloat64Array
+      let all = new_list_with(e, 16)
+      keep(e, all)
+      for k in 0..16
+        push_to_list(e, all, field(e, o, k))
+      let maker = get_named_text(e, e.global, slice(text(what), 2, length(text(what))))
+      return construct(e, maker, [all], maker)
+    ShapeDo.transformPoint
+      let given = point_given(e, p, "DOMPoint", arg(e, f, 0))
+      if e.thrown
+        return undefined
+      keep(e, given)
+      return point_after(e, p, matrix_in(e, o), given)
+    ShapeDo.setMatrixValue
+      if not matrix_from_words(e, p, o, arg(e, f, 0))
+        return undefined
+      return o
+    else
+      return change_matrix(e, p, what, o, f)
+
+fn point_after(e: Engine, p: Page, m: [number64], o: int) -> int
+  let n: [number64] = []
+  for i in 0..4
+    push(n, as_number64(field(e, o, i)))
+  # In the plane, `z` and `w` stay out of it, so that infinite numbers don't spoil the rest.
+  let to = point_through(m, n[0], n[1], n[2], n[3])
+  if n[2] == 0.0 and n[3] == 1.0 and m[3] == 0.0 and m[7] == 0.0 and m[11] == 0.0 and m[15] == 1.0
+    to[0] = m[0] * n[0] + m[4] * n[1] + m[12]
+    to[1] = m[1] * n[0] + m[5] * n[1] + m[13]
+    to[3] = 1.0
+  return new_point(e, p, "DOMPoint", to[0], to[1], to[2], to[3])
+
+fn fields_as_object(e: Engine, o: int, names: [text]) -> int
+  let out = plain_object(e)
+  for i, name in names
+    put_named(e, out, name, field(e, o, i), all_flags)
+  return out
+
+# `static` functions of a class that only reads give one of that class.
+fn maker_name(e: Engine, p: Page, o: int, name: text) -> text
+  if o == p.interfaces[p.numbers[name + "ReadOnly"]].maker
+    return name + "ReadOnly"
+  return name
+
+fn change_matrix(e: Engine, p: Page, what: ShapeDo, o: int, f: int) -> int
+  let word = text(what)
+  let m = matrix_in(e, o)
+  let flat = field(e, o, 16) == true_value
+  let is_self = ends_with(word, "Self")
+  if is_self
+    word = slice(word, 0, length(word) - 4)
+  if what == ShapeDo.scaleMatrix
+    word = "scale"
+  let next = plain_matrix()
+  if word == "translate"
+    let z = given_or(e, f, 2, 0.0)
+    next = moved(given_or(e, f, 0, 0.0), given_or(e, f, 1, 0.0), z)
+    flat = flat and z == 0.0
+  else if word == "scale" or word == "scale3d" or word == "scaleNonUniform"
+    let x = given_or(e, f, 0, 1.0)
+    let y = x
+    let z: number64 = 1.0
+    let from = 3
+    if word == "scale3d"
+      z = x
+      from = 1
+    else if word == "scaleNonUniform"
+      y = given_or(e, f, 1, 1.0)
+      from = 9
+    else
+      y = given_or(e, f, 1, x)
+      z = given_or(e, f, 2, 1.0)
+    let a = given_or(e, f, from, 0.0)
+    let b = given_or(e, f, from + 1, 0.0)
+    let c = given_or(e, f, from + 2, 0.0)
+    if from == 9
+      a = 0.0
+      b = 0.0
+      c = 0.0
+    next = times(times(moved(a, b, c), grown(x, y, z)), moved(-a, -b, -c))
+    if a == 0.0 and b == 0.0 and c == 0.0
+      next = grown(x, y, z)
+    flat = flat and z == 1.0 and c == 0.0
+  else if word == "rotate"
+    let x = given_or(e, f, 0, 0.0)
+    let y = given_or(e, f, 1, 0.0)
+    let z = given_or(e, f, 2, 0.0)
+    if arg(e, f, 1) == undefined and arg(e, f, 2) == undefined
+      z = x
+      x = 0.0
+    if x == 0.0 and y == 0.0
+      next = turned_flat(z)
+    else
+      flat = false
+      next = times(times(turned_flat(z), turned_around(0.0, 1.0, 0.0, y)), turned_around(1.0, 0.0, 0.0, x))
+  else if word == "rotateFromVector"
+    let x = given_or(e, f, 0, 0.0)
+    let y = given_or(e, f, 1, 0.0)
+    if x != 0.0 or y != 0.0
+      next = turned_flat(angle_of(y, x) * half_turn / pi_now())
+  else if word == "rotateAxisAngle"
+    let x = given_or(e, f, 0, 0.0)
+    let y = given_or(e, f, 1, 0.0)
+    let z = given_or(e, f, 2, 0.0)
+    let turn = given_or(e, f, 3, 0.0)
+    next = turned_around(x, y, z, turn)
+    if x == 0.0 and y == 0.0 and z > 0.0
+      next = turned_flat(turn)
+    flat = flat and x == 0.0 and y == 0.0
+  else if word == "skewX"
+    next = leaning(given_or(e, f, 0, 0.0), 0.0)
+  else if word == "skewY"
+    next = leaning(0.0, given_or(e, f, 0, 0.0))
+  else if word == "flipX"
+    next = grown(-1.0, 1.0, 1.0)
+  else if word == "flipY"
+    next = grown(1.0, -1.0, 1.0)
+  else if word == "multiply" or word == "preMultiply"
+    let given = matrix_given(e, arg(e, f, 0))
+    next = take given.matrix
+    flat = flat and given.flat
+    if word == "preMultiply"
+      let first = copy(next)
+      next = copy(m)
+      m = first
+  else
+    next = turned_back(m, flat)
+    if length(next) == 0
+      next = filled(16, nan())
+      flat = false
+    m = plain_matrix()
+  if e.thrown
+    return undefined
+  if word == "invert" or word == "inverse"
+    m = next
+  else
+    m = times(m, next)
+  if is_self
+    fill_matrix(e, o, m, flat)
+    return o
+  return new_matrix(e, p, "DOMMatrix", m, flat)
+
+fn read_plain_number(words: text) -> number64
+  if trim(words) == ""
+    return nan()
+  return number_from_text(words)

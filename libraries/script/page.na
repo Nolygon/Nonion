@@ -14,10 +14,10 @@ const page_class = 35
 # The numbers of functions of the page begin here: twice the place in the lists of members, and one more for what sets it.
 const page_first = 10240
 
-enum Member method getter flag words whole address handler style maker constant fast
+enum Member method getter flag words whole address handler style maker constant fast animated
 
 # The areas. Each has an enum of what it can do.
-enum Area node element watch event window field stream
+enum Area node element watch event window field stream shape drawing
 
 # Gives the engine a page. The program keeps the styles and places in it up to date.
 fn set_up_page(e: Engine, take page: nonion.Document, take looks: nonion.Looks)
@@ -55,6 +55,8 @@ fn read_interfaces(e: Engine, p: Page)
   add_area(known, Area.window, int(WindowDo.end_of_window))
   add_area(known, Area.field, int(FieldDo.end_of_fields))
   add_area(known, Area.stream, int(StreamDo.end_of_streams))
+  add_area(known, Area.shape, int(ShapeDo.end_of_shapes))
+  add_area(known, Area.drawing, int(DrawDo.end_of_drawing))
   let all: [Line] = []
   for line in lines(embed("interfaces.txt"))
     if line == "" or line[0] == 35
@@ -104,6 +106,10 @@ fn read_interfaces(e: Engine, p: Page)
     for members in line.members
       read_members(e, p, known, members, number)
     e.fresh_at = 0
+  # Old names for the same: https://drafts.csswg.org/geometry-1/#DOMMatrix
+  for pair in ["WebKitCSSMatrix DOMMatrix", "SVGMatrix DOMMatrix", "SVGPoint DOMPoint", "SVGRect DOMRect"]
+    let names = split(pair)
+    put_named(e, e.global, names[0], p.interfaces[p.numbers[names[1]]].maker, hidden_flags)
   let values = get_from(e, built(e, Built.list_proto), built(e, Built.sym_iterator), undefined)
   for name in ["NodeList", "HTMLCollection", "NamedNodeMap", "DOMTokenList", "DOMRectList", "DOMStringList", "FileList", "CSSStyleDeclaration"]
     if contains(p.numbers, name)
@@ -155,6 +161,10 @@ fn area_word(area: Area, i: int) -> text
       return text(FieldDo(i))
     Area.stream
       return text(StreamDo(i))
+    Area.shape
+      return text(ShapeDo(i))
+    Area.drawing
+      return text(DrawDo(i))
 
 # Adds one to the lists of members, and gives back the number of its function.
 fn add_member(e: Engine, p: Page, one: Entry, interface: int) -> int
@@ -202,6 +212,9 @@ fn read_members(e: Engine, p: Page, known: {text: int}, line: text, interface: i
         one.how = Member.flag
       else if sign == 126
         one.how = Member.address
+      else if sign == 94
+        one.how = Member.animated
+        one.sets = false
       else if sign == 35
         one.how = Member.whole
         let cut = split(one.word, ",")
@@ -242,7 +255,7 @@ fn mark_in(word: text) -> int
     let c = word[i]
     if c == 61 or c == 58
       return -1
-    if c == 33 or c == 35 or c == 63 or c == 64 or c == 126
+    if c == 33 or c == 35 or c == 63 or c == 64 or c == 94 or c == 126
       return i
   return -1
 
@@ -506,11 +519,23 @@ fn page_call(e: Engine, id: int, f: int) -> int
           field_set(e, p, d, FieldDo(bit_and(what, 1023)), o, n, v)
           return undefined
         return field_do(e, p, d, FieldDo(bit_and(what, 1023)), o, n, f)
+      Area.drawing
+        if sets
+          drawing_set(e, p, d, DrawDo(bit_and(what, 1023)), o, v)
+          return undefined
+        return drawing_do(e, p, d, DrawDo(bit_and(what, 1023)), o, n, f)
+      Area.shape
+        if sets
+          shape_set(e, p, ShapeDo(bit_and(what, 1023)), o, v)
+          return undefined
+        return shape_do(e, p, d, ShapeDo(bit_and(what, 1023)), o, f)
       Area.stream
         let out = stream_do(e, p, d, StreamDo(bit_and(what, 1023)), o, f)
         if e.thrown and not e.stopped and gives_promise(StreamDo(bit_and(what, 1023)))
           return as_promise(e)
         return out
+  if how == Member.animated
+    return new_animated(e, p, d, o, n, p.words[i])
   if how == Member.handler
     if sets
       set_handler(e, p, d, o, p.words[i], arg(e, f, 0))

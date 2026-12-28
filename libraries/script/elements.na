@@ -9,7 +9,7 @@ enum ElementDo
   clientTop clientLeft clientWidth clientHeight setPointerCapture releasePointerCapture hasPointerCapture
   elementDir dataset innerText outerText draggable spellcheck contentEditable isContentEditable tabIndex
   offsetParent offsetTop offsetLeft offsetWidth offsetHeight style click focus blur
-  svgClassName ownerSVGElement viewportElement getBBox getTotalLength createSVGRect createSVGPoint createSVGMatrix svgMatrix svgById svgNothing
+  ownerSVGElement viewportElement svgById svgNothing
   assignedNodes assignedElements assignSlot templateContent ownText
   listLength listItem listNamed listContains radioValue
   traitCount traitAt traitNamed traitNamedNS putTrait dropTrait dropTraitNS
@@ -183,47 +183,22 @@ fn element_do(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, n
         at = next
       return undefined
     ElementDo.getBoundingClientRect
+      if is_drawn_part(d, n)
+        let box = drawn_place(p, d, n)
+        if length(box) != 4
+          return new_rect(e, p, 0.0, 0.0, 0.0, 0.0)
+        return new_rect(e, p, number(box[0]), number(box[1]), number(box[2] - box[0]), number(box[3] - box[1]))
       let x = extent_of(p, d, n)
       return new_rect(e, p, x.left - window_left(d), x.top - d.top, x.w, x.h)
-    ElementDo.getBBox
-      let x = extent_of(p, d, n)
-      return new_rect(e, p, 0.0, 0.0, x.w, x.h)
-    ElementDo.createSVGRect
-      return new_rect(e, p, 0.0, 0.0, 0.0, 0.0)
-    ElementDo.createSVGPoint
-      let out = plain_object(e)
-      for name in ["x", "y", "value"]
-        put_named(e, out, name, whole_0, all_flags)
-      return out
-    ElementDo.createSVGMatrix, ElementDo.svgMatrix
-      # Pictures aren't turned yet, so this only says where one begins.
-      let out = plain_object(e)
-      let place = nonion.Extent()
-      if what == ElementDo.svgMatrix
-        place = extent_of(p, d, n)
-      for name in ["a", "b", "c", "d", "e", "f"]
-        let v = whole_0
-        if name == "a" or name == "d"
-          v = whole_0 + 1
-        else if name == "e" and place.shown
-          v = number_value(number64(place.left))
-        else if name == "f" and place.shown
-          v = number_value(number64(place.top - d.top))
-        put_named(e, out, name, v, all_flags)
-      return out
-    ElementDo.svgById
-      let one = nonion.by_id(d, text_arg(e, f, 0))
-      if one > 0 and is_inside(d, one, n)
-        return object_of(e, p, one)
-      return null_value
-    ElementDo.svgNothing
-      return undefined
-    ElementDo.getTotalLength
-      return whole_0
     ElementDo.getClientRects
       let x = extent_of(p, d, n)
       let out = new_host(e, p, "DOMRectList", list_fields)
       let rects: [int] = []
+      if is_drawn_part(d, n)
+        x.shown = false
+        let box = drawn_place(p, d, n)
+        if length(box) == 4
+          push(rects, new_rect(e, p, number(box[0]), number(box[1]), number(box[2] - box[0]), number(box[3] - box[1])))
       if x.shown
         push(rects, new_rect(e, p, x.left - window_left(d), x.top - d.top, x.w, x.h))
       fix_list(e, out, rects)
@@ -377,11 +352,6 @@ fn element_do(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, n
       if d.focused == n
         focus_element(e, p, d, 0)
       return undefined
-    ElementDo.svgClassName
-      let out = plain_object(e)
-      put_named(e, out, "baseVal", text_value(e, nonion.attribute(d, n, "class")), all_flags)
-      put_named(e, out, "animVal", text_value(e, nonion.attribute(d, n, "class")), all_flags)
-      return out
     ElementDo.ownerSVGElement, ElementDo.viewportElement
       let at = int(d.nodes[n].parent)
       while at > 0
