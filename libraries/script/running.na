@@ -21,6 +21,17 @@ const special_call = 70
 # How many jumps and calls there are between two looks at the clock.
 const most_ticks = 50000
 
+fn short_value(place: int) -> int
+  if place == most_places
+    return undefined
+  if place == most_places + 1
+    return null_value
+  if place == most_places + 2
+    return false_value
+  if place == most_places + 3
+    return true_value
+  return whole_0 + (place - most_places - 4)
+
 # Stops the script when it takes longer than the program lets it.
 fn look_at_clock(e: Engine) -> int
   if e.until > 0.0 and time_now() > e.until
@@ -185,16 +196,41 @@ fn run_steps(e: Engine, entry: int, start: int)
             continue
         Op.less
           let x = stack[b + bit_and(shift_right(w, 20), 4095)]
-          let y = stack[b + shift_right(w, 32)]
+          let right = shift_right(w, 32)
+          let y = 0
+          if right >= most_places
+            y = short_value(right)
+          else
+            y = stack[b + right]
           if shift_right(x, 49) == -3 and shift_right(y, 49) == -3
             stack[a] = truth(x < y)
             continue
         Op.same
           let x = stack[b + bit_and(shift_right(w, 20), 4095)]
-          let y = stack[b + shift_right(w, 32)]
+          let right = shift_right(w, 32)
+          let y = 0
+          if right >= most_places
+            y = short_value(right)
+          else
+            y = stack[b + right]
           if shift_right(x, 49) == -3 and shift_right(y, 49) == -3
             stack[a] = truth(x == y)
             continue
+          stack[a] = truth(same_strictly(e, x, y))
+          continue
+        Op.unlike
+          let x = stack[b + bit_and(shift_right(w, 20), 4095)]
+          let right = shift_right(w, 32)
+          let y = 0
+          if right >= most_places
+            y = short_value(right)
+          else
+            y = stack[b + right]
+          if shift_right(x, 49) == -3 and shift_right(y, 49) == -3
+            stack[a] = truth(x != y)
+            continue
+          stack[a] = truth(not same_strictly(e, x, y))
+          continue
         Op.invert
           let x = stack[b + bit_and(shift_right(w, 20), 4095)]
           if x == true_value or x == false_value
@@ -229,7 +265,12 @@ fn run_steps(e: Engine, entry: int, start: int)
           continue
         Op.jump_less
           let x = stack[a]
-          let y = stack[b + bit_and(shift_right(w, 20), 4095)]
+          let right = bit_and(shift_right(w, 20), 4095)
+          let y = 0
+          if right >= most_places
+            y = short_value(right)
+          else
+            y = stack[b + right]
           if shift_right(x, 49) == -3 and shift_right(y, 49) == -3
             if x < y
               let by = shift_right(w, 32)
@@ -250,7 +291,12 @@ fn run_steps(e: Engine, entry: int, start: int)
             continue
         Op.jump_not_less
           let x = stack[a]
-          let y = stack[b + bit_and(shift_right(w, 20), 4095)]
+          let right = bit_and(shift_right(w, 20), 4095)
+          let y = 0
+          if right >= most_places
+            y = short_value(right)
+          else
+            y = stack[b + right]
           if shift_right(x, 49) == -3 and shift_right(y, 49) == -3
             if x >= y
               let by = shift_right(w, 32)
@@ -271,7 +317,12 @@ fn run_steps(e: Engine, entry: int, start: int)
             continue
         Op.jump_same
           let x = stack[a]
-          let y = stack[b + bit_and(shift_right(w, 20), 4095)]
+          let right = bit_and(shift_right(w, 20), 4095)
+          let y = 0
+          if right >= most_places
+            y = short_value(right)
+          else
+            y = stack[b + right]
           if x == y and x != 9221120237041090560 or x != y and same_strictly(e, x, y)
             let by = shift_right(w, 32)
             pc += by
@@ -282,7 +333,12 @@ fn run_steps(e: Engine, entry: int, start: int)
           continue
         Op.jump_unlike
           let x = stack[a]
-          let y = stack[b + bit_and(shift_right(w, 20), 4095)]
+          let right = bit_and(shift_right(w, 20), 4095)
+          let y = 0
+          if right >= most_places
+            y = short_value(right)
+          else
+            y = stack[b + right]
           if not (x == y and x != 9221120237041090560 or x != y and same_strictly(e, x, y))
             let by = shift_right(w, 32)
             pc += by
@@ -361,7 +417,10 @@ fn run_steps(e: Engine, entry: int, start: int)
             continue
         Op.get_item
           let v = stack[b + bit_and(shift_right(w, 20), 4095)]
-          let i = stack[b + shift_right(w, 32)] - whole_0
+          let index = shift_right(w, 32)
+          let i = -1 - index
+          if index >= 0
+            i = stack[b + index] - whole_0
           if shift_right(v, 48) == -7 and i >= 0
             let at = v - object_0
             let items = cells[at + 3]
@@ -388,8 +447,24 @@ fn run_steps(e: Engine, entry: int, start: int)
               cells[cells[at + 2] + caches[c + 2]] = stack[b + bit_and(shift_right(w, 20), 4095)]
               continue
         Op.call
-          let v = stack[a]
           let count = bit_and(shift_right(w, 20), 4095)
+          let sources = shift_right(w, 32)
+          if bit_and(sources, 4096) != 0
+            if count >= 4
+              stack[a] = stack[b + shift_right(count, 2)]
+              count = bit_and(count, 3)
+            stack[a + 1] = undefined
+          let args = shift_right(sources, 13)
+          let slot = a + 8
+          while args != 0
+            let source = bit_and(args, 63)
+            if source >= 48
+              stack[slot] = short_value(most_places + source - 48)
+            else if source != 0
+              stack[slot] = stack[b + source]
+            slot += 1
+            args = shift_right(args, 6)
+          let v = stack[a]
           if shift_right(v, 48) == -7
             let at = v - object_0
             if bit_and(shift_right(cells[at], 40), 255) == function_class
@@ -409,12 +484,20 @@ fn run_steps(e: Engine, entry: int, start: int)
           e.pc = pc
           if is_function(e, stack[a])
             let out = call_at(e, a, count)
-            stack[a] = out
+            if not e.thrown
+              stack[b + bit_and(sources, 4095)] = out
           else
             throw_uncalled(e, stack[a], "isn't a function")
           break
         Op.leave
+          let kind = bit_and(shift_right(w, 20), 4095)
           let v = stack[a]
+          if kind == 1
+            v = undefined
+          else if kind == 2
+            v = whole_0 + shift_right(w, 32)
+          else if kind == 3
+            v = constants[shift_right(w, 32)]
           if stack[b + 3] != undefined and shift_right(v, 48) != -7
             v = stack[b + 1]
           let back = stack[b + 4]
@@ -426,8 +509,12 @@ fn run_steps(e: Engine, entry: int, start: int)
             e.base = outer
             return
           pc = stack[b + 5]
-          stack[b] = v
+          let to = b
           b = bit_and(back, 4294967295)
+          let caller = steps[pc - 1]
+          if bit_and(caller, 255) == int(Op.call)
+            to = b + bit_and(shift_right(caller, 32), 4095)
+          stack[to] = v
           continue
         else
           # The rest is in `slow_step`.
@@ -884,23 +971,50 @@ fn slow_step(e: Engine, w: int, b: int, pc: int) -> int
   match op
     Op.add
       let v = add_values(e, stack[x], stack[b + c])
-      stack[a] = v
+      if not e.thrown
+        stack[a] = v
     Op.add_int
       let v = add_values(e, stack[x], whole_0 + c)
-      stack[a] = v
+      if not e.thrown
+        stack[a] = v
     Op.subtract, Op.multiply, Op.divide, Op.rest, Op.power, Op.bit_and, Op.bit_or, Op.bit_xor, Op.shift_left, Op.shift_right, Op.shift_right_plain
       let v = calculate(e, op, stack[x], stack[b + c])
-      stack[a] = v
-    Op.less, Op.more, Op.up_to, Op.from, Op.jump_less, Op.jump_not_less
-      return compare_step(e, op, a, x, b + c, c)
+      if not e.thrown
+        stack[a] = v
+    Op.less, Op.more, Op.up_to, Op.from
+      let y = 0
+      if c >= most_places
+        y = short_value(c)
+      else
+        y = stack[b + c]
+      let out = compare(e, stack[x], y)
+      if e.thrown
+        return 0
+      if op == Op.less
+        stack[a] = truth(out == -1)
+      else if op == Op.more
+        stack[a] = truth(out == 1)
+      else if op == Op.up_to
+        stack[a] = truth(out <= 0)
+      else
+        stack[a] = truth(out == 0 or out == 1)
+    Op.jump_less, Op.jump_not_less
+      let y = 0
+      if x - b >= most_places
+        y = short_value(x - b)
+      else
+        y = stack[x]
+      let out = compare(e, stack[a], y)
+      if not e.thrown and (out == -1) == (op == Op.jump_less)
+        return c
     Op.equal
-      stack[a] = truth(same_loosely(e, stack[x], stack[b + c]))
+      let out = truth(same_loosely(e, stack[x], stack[b + c]))
+      if not e.thrown
+        stack[a] = out
     Op.unequal
-      stack[a] = truth(not same_loosely(e, stack[x], stack[b + c]))
-    Op.same
-      stack[a] = truth(same_strictly(e, stack[x], stack[b + c]))
-    Op.unlike
-      stack[a] = truth(not same_strictly(e, stack[x], stack[b + c]))
+      let out = truth(not same_loosely(e, stack[x], stack[b + c]))
+      if not e.thrown
+        stack[a] = out
     Op.invert
       stack[a] = truth(not to_bool(e, stack[x]))
     Op.negate
@@ -911,7 +1025,8 @@ fn slow_step(e: Engine, w: int, b: int, pc: int) -> int
         stack[a] = number_value(-as_number64(v))
     Op.plus
       let v = to_number_value(e, stack[x])
-      stack[a] = v
+      if not e.thrown
+        stack[a] = v
     Op.flip
       let v = to_numeric(e, stack[x])
       if is_big(v)
@@ -926,7 +1041,9 @@ fn slow_step(e: Engine, w: int, b: int, pc: int) -> int
       if e.thrown
         return 0
       if is_big(v)
-        stack[a] = big_math(e, Op.add, v, big_from_int(e, step))
+        let out = big_math(e, Op.add, v, big_from_int(e, step))
+        if not e.thrown
+          stack[a] = out
       else
         stack[a] = number_value(as_number64(v) + number64(step))
     Op.to_numeric
@@ -944,10 +1061,13 @@ fn slow_step(e: Engine, w: int, b: int, pc: int) -> int
       if need_object(e, stack[b + c], "`in`")
         let key = to_key(e, stack[x])
         if not e.thrown
-          stack[a] = truth(has_key(e, stack[b + c], key))
+          let out = truth(has_key(e, stack[b + c], key))
+          if not e.thrown
+            stack[a] = out
     Op.is_kind_of
       let v = is_kind_of(e, stack[x], stack[b + c])
-      stack[a] = truth(v)
+      if not e.thrown
+        stack[a] = truth(v)
     Op.check_early
       let name = e.constants[c]
       if is_string(name)
@@ -961,23 +1081,29 @@ fn slow_step(e: Engine, w: int, b: int, pc: int) -> int
         throw_reference(e, "`this` needs a call of `super()` first")
     Op.get_property
       let v = read_property(e, stack[x], c)
-      stack[a] = v
+      if not e.thrown
+        stack[a] = v
     Op.get_length
       let v = stack[x]
       if is_object(v) or is_string(v)
         let out = get_any(e, v, built(e, Built.key_length))
-        stack[a] = out
+        if not e.thrown
+          stack[a] = out
       else
         let out = read_property(e, v, c)
-        stack[a] = out
+        if not e.thrown
+          stack[a] = out
     Op.get_item
       let o = stack[x]
-      let key = stack[b + c]
+      let key = whole_0 + (-1 - c)
+      if c >= 0
+        key = stack[b + c]
       if is_nullish(o)
         throw_type(e, "can't read " + shown_key(e, simple_key(e, key)) + " of " + shown_simple(e, o))
         return 0
       let v = get_any(e, o, to_key(e, key))
-      stack[a] = v
+      if not e.thrown
+        stack[a] = v
     Op.set_property
       write_property(e, stack[a], stack[x], c)
     Op.set_item
@@ -996,7 +1122,8 @@ fn slow_step(e: Engine, w: int, b: int, pc: int) -> int
       stack[a] = e.global_this
     Op.get_global
       let v = read_global(e, c, true)
-      stack[a] = v
+      if not e.thrown
+        stack[a] = v
     Op.typeof_global
       let v = read_global(e, c, false)
       if by == 1
@@ -1018,7 +1145,8 @@ fn slow_step(e: Engine, w: int, b: int, pc: int) -> int
       set_var(e, b, e.constants[c], stack[a])
     Op.get_name
       let v = read_name_now(e, stack[b + 2], e.constants[c], true)
-      stack[a] = v
+      if not e.thrown
+        stack[a] = v
     Op.typeof_name
       let v = read_name_now(e, stack[b + 2], e.constants[c], false)
       if v == absent
@@ -1138,7 +1266,8 @@ fn slow_step(e: Engine, w: int, b: int, pc: int) -> int
           throw_type(e, "`super` has nothing here")
         else
           let v = get_from(e, home, key, stack[x])
-          stack[a] = v
+          if not e.thrown
+            stack[a] = v
     Op.set_super
       let home = super_home(e, stack[a + 2])
       let key = to_key(e, stack[a + 1])
@@ -1340,28 +1469,6 @@ fn simple_key(e: Engine, v: int) -> int
   if is_object(v)
     return undefined
   return to_key(e, v)
-
-fn compare_step(e: Engine, op: Op, a: int, x: int, y: int, c: int) -> int
-  let stack = e.stack
-  match op
-    Op.less
-      stack[a] = truth(compare(e, stack[x], stack[y]) == -1)
-    Op.more
-      stack[a] = truth(compare(e, stack[x], stack[y]) == 1)
-    Op.up_to
-      stack[a] = truth(compare(e, stack[x], stack[y]) <= 0)
-    Op.from
-      let out = compare(e, stack[x], stack[y])
-      stack[a] = truth(out == 0 or out == 1)
-    Op.jump_less
-      let out = compare(e, stack[a], stack[x])
-      if out == -1 and not e.thrown
-        return c
-    else
-      let out = compare(e, stack[a], stack[x])
-      if out != -1 and not e.thrown
-        return c
-  return 0
 
 fn leave_maker(e: Engine, b: int, a: int, x: int, c: int) -> int
   let v = e.stack[a]
