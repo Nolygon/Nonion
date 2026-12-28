@@ -375,7 +375,7 @@ On Windows, put `-c core.autocrlf=false` behind the `git` words that clone, beca
 - `@scope`, and questions of `@container` about styles (`style()`). Questions about sizes work, and so do lengths such as `cqw`
 - `subgrid`, and boxes with a place of their own that are placed by the lines of a grid
 - Words stay level in a box that is turned with `transform`, and nothing leans or has a depth
-- Slow changes of color work as lines and circles (`linear-gradient`, `radial-gradient` and their repeating forms). `conic-gradient` shows one color from the middle of all of them
+- Slow changes of color work as lines, circles and turns around a point (`linear-gradient`, `radial-gradient`, `conic-gradient` and their repeating forms), but only mixed in sRGB and without hints between two colors
 - Masks only cut a shape out of a background, which is what websites use for icons. `clip-path` knows `inset` without round corners. It cuts circles only out of the background of a box, and words and pictures behind a shape with corners (`polygon`) are cut at the box around the shape. `filter: blur()` works for pictures and for boxes with nothing in them, but not for text
 - Corners that are wider than high
 - `font-stretch`, `size-adjust` and `ascent-override`. Fonts in WOFF2, WOFF, .ttf and .otf files work

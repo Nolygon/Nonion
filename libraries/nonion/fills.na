@@ -398,7 +398,7 @@ fn paint_fills(l: Looks, g: Plan, s: Style, left: number, top: number, w: number
       tile.w = max(on_dot(l, tile.w), 1.0 / l.dots)
       tile.h = max(on_dot(l, tile.h), 1.0 / l.dots)
       let slow = read_slow(l, s, row.from[i], tile.w, tile.h)
-      if length(slow.stops) == 0 or not slow.linear and not slow.round
+      if length(slow.stops) == 0 or not slow.linear and not slow.round and not slow.turns
         continue
       let which = picture_of_change(g, slow, tile.w, tile.h, false)
       if which < 0
@@ -480,11 +480,14 @@ fn paint_tiles(l: Looks, g: Plan, s: Style, address: text, area: Target, room: T
   if cuts
     show(g, Drawing(kind=Draw.uncut))
 
-# A color of a slow change, and where it is, from 0 to 1. Below 0 is a place that nobody said.
-record Stop color=0 at=-1.0
+# A color of a slow change, and where it is, from 0 to 1, or before or behind that. Nobody said a place that is still at `no_place`.
+record Stop color=0 at=no_place
 
-# `x` and `y` are the middle of a circle, counted from the left and the top, and `across` and `down` how far it reaches.
-record Slow stops:[Stop] turn=180.0 linear=true round=false repeats=false x=0.0 y=0.0 across=1.0 down=1.0
+const no_place = -1000000.0
+
+# `x` and `y` are the middle of a circle, counted from the left and the top, and `across` and `down` how far it reaches. With `turns`, the colors
+# go around that point, and `turn` is where they begin, from 0 to 1.
+record Slow stops:[Stop] turn=180.0 linear=true round=false turns=false repeats=false x=0.0 y=0.0 across=1.0 down=1.0
 
 # Reads `linear-gradient(to right, red 10%, blue)` and its like.
 fn read_slow(l: Looks, s: Style, at: int, w: number, h: number) -> Slow
@@ -492,6 +495,7 @@ fn read_slow(l: Looks, s: Style, at: int, w: number, h: number) -> Slow
   let name = small_letters(cut_text(l, at))
   out.linear = contains(name, "linear")
   out.round = contains(name, "radial")
+  out.turns = contains(name, "conic")
   out.repeats = contains(name, "repeating")
   let old = starts_with(name, "-webkit-")
   let m = measures_of(l, s)
@@ -500,6 +504,15 @@ fn read_slow(l: Looks, s: Style, at: int, w: number, h: number) -> Slow
   let first = true
   if out.round
     read_circle(l, s, out, start, comma_from(l, start, close), w, h, old)
+  if out.turns
+    out.turn = 0.0
+    out.x = w / 2.0
+    out.y = h / 2.0
+    let end = comma_from(l, start, close)
+    let part = after_space(l, start, end)
+    if part < end and contains(["from", "at"], plain_word(l, part))
+      read_middle(l, s, out, part, end, w, h)
+      start = end + 1
   while start < close
     let end = comma_from(l, start, close)
     let part = after_space(l, start, end)
@@ -515,15 +528,10 @@ fn read_slow(l: Looks, s: Style, at: int, w: number, h: number) -> Slow
         color = own
         colors = true
       else if l.cuts[part].sign == Sign.measure and contains(" deg turn rad grad ", " " + small_letters(cut_text(l, part)) + " ")
-        let unit = small_letters(cut_text(l, part))
-        let value = number(l.cuts[part].value)
-        if unit == "turn"
-          value *= 360.0
-        else if unit == "rad"
-          value *= 57.29578
-        else if unit == "grad"
-          value *= 0.9
-        if first
+        let value = angle_said(l, part)
+        if out.turns
+          push(places, value / 360.0)
+        else if first
           out.turn = value
           if old
             out.turn = 90.0 - value
@@ -531,7 +539,10 @@ fn read_slow(l: Looks, s: Style, at: int, w: number, h: number) -> Slow
         words += " " + plain_word(l, part)
       else if l.cuts[part].sign == Sign.percent or l.cuts[part].sign == Sign.measure or l.cuts[part].sign == Sign.digits or l.cuts[part].sign == Sign.function
         let long = out.across
-        if not out.round
+        if out.turns
+          # A percentage is a part of all the way around, and so is 0.
+          long = 1.0
+        else if not out.round
           long = abs(sin(out.turn * 0.01745329)) * w + abs(cos(out.turn * 0.01745329)) * h
         push(places, length_at(l, part, m, long) / max(long, 1.0))
       part = after_space(l, after(l, part), end)
@@ -567,15 +578,15 @@ fn read_slow(l: Looks, s: Style, at: int, w: number, h: number) -> Slow
   # Colors without a place stand evenly between those that have one.
   let count = length(out.stops)
   if count > 0
-    if out.stops[0].at < 0.0
+    if out.stops[0].at == no_place
       out.stops[0].at = 0.0
-    if out.stops[count - 1].at < 0.0
+    if out.stops[count - 1].at == no_place
       out.stops[count - 1].at = 1.0
   let i = 1
   while i < count
-    if out.stops[i].at < 0.0
+    if out.stops[i].at == no_place
       let next = i
-      while out.stops[next].at < 0.0
+      while out.stops[next].at == no_place
         next += 1
       let from = out.stops[i - 1].at
       let step = (out.stops[next].at - from) / number(next - i + 1)
@@ -584,6 +595,38 @@ fn read_slow(l: Looks, s: Style, at: int, w: number, h: number) -> Slow
     out.stops[i].at = max(out.stops[i].at, out.stops[i - 1].at)
     i += 1
   return out
+
+# Reads what `conic-gradient` says before its colors: `from 45deg at 20px 50%` and its like.
+fn read_middle(l: Looks, s: Style, out: Slow, from: int, to: int, w: number, h: number)
+  let place: [int] = []
+  let placed = false
+  let part = from
+  while part < to
+    let word = plain_word(l, part)
+    if word == "at"
+      placed = true
+    else if placed
+      push(place, part)
+    else if l.cuts[part].sign == Sign.measure
+      out.turn = angle_said(l, part) / 360.0
+      out.turn -= floor(out.turn)
+    part = after_space(l, after(l, part), to)
+  if length(place) > 0
+    let m = measures_of(l, s)
+    out.x = place_said(l, place, false, false, m, w)
+    out.y = place_said(l, place, true, false, m, h)
+
+# An angle in degrees.
+fn angle_said(l: Looks, part: int) -> number
+  let unit = small_letters(cut_text(l, part))
+  let value = number(l.cuts[part].value)
+  if unit == "turn"
+    return value * 360.0
+  if unit == "rad"
+    return value * 57.29578
+  if unit == "grad"
+    return value * 0.9
+  return value
 
 # Reads what `radial-gradient` says before its colors: `circle 20px at top left` and its like.
 fn read_circle(l: Looks, s: Style, out: Slow, from: int, to: int, w: number, h: number, old: bool)
@@ -689,12 +732,12 @@ fn paint_slow_change(l: Looks, g: Plan, s: Style, at: int, room: Target, corners
   if length(slow.stops) == 0
     return
   let straight = slow.linear and (abs(sin(slow.turn * 0.01745329)) * min(w, h) < 0.5 or abs(cos(slow.turn * 0.01745329)) * min(w, h) < 0.5)
-  if (slow.linear or slow.round) and (is_round(corners) or not straight or not is_sharp(slow) or slow.repeats)
+  if (slow.linear or slow.round or slow.turns) and (is_round(corners) or not straight or not is_sharp(slow) or slow.repeats)
     let which = picture_of_change(g, slow, w, h, true)
     if which >= 0
       show_round(g, Drawing(kind=Draw.picture, left=room.left, top=room.top, w=w, h=h, which=which, color=4294967295), corners)
       return
-  if not slow.linear and slow.stops[length(slow.stops) - 1].color < 16777216
+  if slow.round and slow.stops[length(slow.stops) - 1].color < 16777216
     # A light spot that ends in nothing. One color would show where it ends.
     return
   if not slow.linear or is_round(corners)

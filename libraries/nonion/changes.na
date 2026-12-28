@@ -18,12 +18,16 @@ const most_long = 256
 const most_changes = 400
 const most_stops = 64
 
+# Turns around a point need finer steps than thousandths.
+const turn_units = 1000000
+
 # Whether two of its colors meet without a change between them, or nearly so.
 fn is_sharp(slow: Slow) -> bool
   for i in 1..length(slow.stops)
     if slow.stops[i].at - slow.stops[i - 1].at < 0.02
       return true
-  return false
+  # All the way around, the last color meets the first one.
+  return slow.turns and length(slow.stops) > 0 and color_along(slow.stops, 0.0) != color_along(slow.stops, 1.0)
 
 # The number of the picture for a box of this size, or -1. With `thin`, one that goes straight across or
 # down can be a single row of dots.
@@ -41,8 +45,15 @@ fn picture_of_change(g: Plan, slow: Slow, w: number, h: number, thin: bool) -> i
       parts = [text(int(clamp(ceiling(w), 1.0, number(most_long)))), "1"]
   push(parts, text(pick_word(slow.repeats, 1, 0)))
   # How far along each dot is, as a line: x * a + y * b + c. In a circle, the two parts of its distance.
+  # For turns around a point: how wide and high the box is, where the point is, all in parts of the largest of them, and where it begins.
   let line: [number] = []
-  if slow.round
+  let units = 1000.0
+  if slow.turns
+    units = number(turn_units)
+    push(parts, "2")
+    let large = max(max(w, h), max(abs(slow.x), abs(slow.y)))
+    line = [w / large, h / large, slow.x / large, slow.y / large, slow.turn]
+  else if slow.round
     push(parts, "1")
     line = [w / slow.across, h / slow.down, 0.0 - slow.x / slow.across, 0.0 - slow.y / slow.down]
   else
@@ -52,10 +63,10 @@ fn picture_of_change(g: Plan, slow: Slow, w: number, h: number, thin: bool) -> i
     let long = max(abs(x) * w + abs(y) * h, 0.001)
     line = [x * w / long, y * h / long, 0.5 - (x * w + y * h) / long / 2.0, 0.0]
   for one in line
-    push(parts, text(int(round(clamp(one, -100000.0, 100000.0) * 1000.0))))
+    push(parts, text(int(round(clamp(one, -100000.0, 100000.0) * units))))
   for stop in slow.stops
     push(parts, text(stop.color))
-    push(parts, text(int(round(clamp(stop.at, -100000.0, 100000.0) * 1000.0))))
+    push(parts, text(int(round(clamp(stop.at, -100000.0, 100000.0) * units))))
   let address = slow_kind + "," + join(parts, "_")
   let place = get(g.picture_at, address, -1)
   if place < 0
@@ -73,8 +84,14 @@ fn change_in_address(what: text) -> text
   for part in split(what, "_")
     let value = int(part) else -1
     push(values, int(clamp(value, -100000000, 4294967295)))
-  let count = (length(values) - 8) // 2
-  if count < 1 or count > most_stops or length(values) % 2 != 0
+  if length(values) < 10
+    return ""
+  let turns = values[3] == 2
+  # One number more is before the colors.
+  let head = pick_word(turns, 9, 8)
+  let units = pick(turns, number(turn_units), 1000.0)
+  let count = (length(values) - head) // 2
+  if count < 1 or count > most_stops or (length(values) - head) % 2 != 0
     return ""
   let w = values[0]
   let h = values[1]
@@ -82,13 +99,13 @@ fn change_in_address(what: text) -> text
     return ""
   let stops: [Stop] = []
   for i in 0..count
-    let color = values[8 + i * 2]
+    let color = values[head + i * 2]
     if color < 0
       return ""
-    push(stops, Stop(color=color, at=number(values[9 + i * 2]) / 1000.0))
+    push(stops, Stop(color=color, at=number(values[head + 1 + i * 2]) / units))
   let line: [number] = []
-  for i in 4..8
-    push(line, number(values[i]) / 1000.0)
+  for i in 4..head
+    push(line, number(values[i]) / units)
   let first = stops[0].at
   let long = stops[count - 1].at - first
   let size = 54 + w * h * 4
@@ -104,6 +121,15 @@ fn change_in_address(what: text) -> text
         let a = x * line[0] + line[2]
         let b = y * line[1] + line[3]
         at = sqrt(a * a + b * b)
+      if turns
+        # From the top on and clockwise, as a part of all the way around.
+        let a = x * line[0] - line[2]
+        let b = line[3] - y * line[1]
+        at = 0.0
+        if a != 0.0 or b != 0.0
+          at = atan2(a, b) / 6.283185307
+        at -= line[4]
+        at -= floor(at)
       if values[2] == 1 and long > 0.0
         at = first + at - first - floor((at - first) / long) * long
       push_four(out, color_along(stops, at))
