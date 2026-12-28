@@ -1,0 +1,151 @@
+<!doctype html>
+<body>
+<script>
+const say = (...all) => console.log(...all);
+const tag = x => Object.prototype.toString.call(x);
+const error = p => p.then(() => 'accepted', e => e.name);
+const throws = fn => { try { fn(); return 'accepted'; } catch (e) { return e.name; } };
+
+window.addEventListener('unhandledrejection', e => say('UNHANDLED', e.reason && e.reason.name));
+
+(async () => {
+  // 1. Identity & exposure (window only, secure context only)
+  say('id', cookieStore === window.cookieStore, cookieStore instanceof CookieStore, cookieStore instanceof EventTarget, tag(cookieStore), 'onchange' in CookieStore.prototype, cookieStore.onchange);
+  const wUrl = URL.createObjectURL(new Blob([`
+    postMessage(['cookieStore' in self, 'CookieStore' in self, 'CookieChangeEvent' in self]);
+  `]));
+  const worker = new Worker(wUrl);
+  const wRes = await new Promise(done => { worker.onmessage = e => done(e.data); });
+  worker.terminate();
+  URL.revokeObjectURL(wUrl);
+  say('worker', ...wRes);
+
+  const sand = document.createElement('iframe');
+  sand.setAttribute('sandbox', 'allow-scripts');
+  sand.srcdoc = '<script>(async () => { const err = p => p.then(() => "ok", e => e.name); parent.postMessage([await err(cookieStore.get("a")), await err(cookieStore.set("a", "1"))], "*"); })();</scr' + 'ipt>';
+  const sandRes = await new Promise(done => { window.onmessage = e => done(e.data); document.body.appendChild(sand); });
+  sand.remove();
+  say('opaque', ...sandRes);
+
+  // Same-origin about:srcdoc inherits the parent path
+  const srcdoc = document.createElement('iframe');
+  srcdoc.srcdoc = '<script>(async () => { await cookieStore.set("sd", "7"); const got = await cookieStore.get("sd"); const all = await cookieStore.getAll({ url: location.href }); await cookieStore.delete("sd"); parent.postMessage([got && got.value, all.some(c => c.name === "sd")], "*"); })();</scr' + 'ipt>';
+  const sdRes = await new Promise(done => { window.onmessage = e => done(e.data); document.body.appendChild(srcdoc); });
+  srcdoc.remove();
+  say('srcdoc', ...sdRes);
+
+  // 2. Basic set, get, getAll, delete & document.cookie interop
+  say('empty', (await cookieStore.getAll()).length, await cookieStore.get('a'));
+  await cookieStore.set('a', '1');
+  const a = await cookieStore.get('a');
+  say('set-a', a.name, a.value, Object.keys(a).sort().join(','), document.cookie.includes('a=1'));
+
+  const future = Date.now() + 60000;
+  await cookieStore.set({ name: 'b', value: '2', sameSite: 'lax', partitioned: true, path: '/', expires: future });
+  const b = await cookieStore.get('b');
+  say('set-b', b.name, b.value, Object.keys(b).sort().join(','));
+
+  await cookieStore.set({ name: 'd', value: '3', domain: location.hostname, sameSite: 'none' });
+  const d = await cookieStore.get('d');
+  say('set-d', d.name, d.value);
+
+  say('all', (await cookieStore.getAll()).length, (await cookieStore.getAll('a')).length, (await cookieStore.get({ name: 'a', url: location.href })).value, (await cookieStore.getAll({ url: location.href })).length);
+
+  // Past/extreme expires and non-matching path
+  await cookieStore.set({ name: 'd', value: 'gone', expires: Date.now() - 1000 });
+  await cookieStore.set({ name: 'other', value: 'x', path: '/elsewhere' });
+  await cookieStore.set({ name: 'far', value: '1', expires: 8.64e15 });
+  await cookieStore.set({ name: 'huge', value: '2', expires: 1e300 });
+  await cookieStore.set({ name: 'old', value: '3', expires: -1e14 });
+  say('exp-path', await cookieStore.get('d'), await cookieStore.get('other'), document.cookie.includes('other='), (await cookieStore.get('far')).value, (await cookieStore.get('huge')).value, await cookieStore.get('old'));
+  await cookieStore.delete('far');
+  await cookieStore.delete('huge');
+
+  // document.cookie & HttpOnly
+  document.cookie = 'fromDoc=yes';
+  document.cookie = 'secret=no; HttpOnly';
+  say('doc', (await cookieStore.get('fromDoc')).value, await cookieStore.get('secret'));
+
+  // Delete (including nameless cookie)
+  await cookieStore.delete('a');
+  await cookieStore.delete({ name: 'b', path: '/', partitioned: true });
+  await cookieStore.delete('fromDoc');
+  await cookieStore.set('', 'nv');
+  const nameless = await cookieStore.get('');
+  await cookieStore.delete('');
+  say('deleted', await cookieStore.get('a'), await cookieStore.get('b'), (await cookieStore.getAll()).length, nameless && nameless.name === '' && nameless.value === 'nv', await cookieStore.get(''));
+
+  // 3. Prefixes
+  await cookieStore.set('__Secure-ok', '1');
+  await cookieStore.set('__Host-ok', '2');
+  say('prefix-ok', (await cookieStore.get('__Secure-ok')).value, (await cookieStore.get('__Host-ok')).value);
+  say('prefix-err',
+    await error(cookieStore.set({ name: '__Host-bad1', value: '1', domain: location.hostname })),
+    await error(cookieStore.set({ name: '__Host-bad2', value: '1', path: '/sub' })),
+    await error(cookieStore.set('__Http-bad', '1')),
+    await error(cookieStore.set('__Host-Http-bad', '1')));
+  await cookieStore.delete('__Secure-ok');
+  await cookieStore.delete('__Host-ok');
+
+  // 4. Trimming & validation errors
+  await cookieStore.set(' \ttrimmed\t ', ' \tval\t ');
+  const trimmed = await cookieStore.get('trimmed');
+  await cookieStore.delete(' trimmed ');
+  say('trim', trimmed && trimmed.name, trimmed && trimmed.value, await cookieStore.get('trimmed'));
+
+  say('err-query',
+    await error(cookieStore.get()),
+    await error(cookieStore.get({})),
+    await error(cookieStore.get({ url: 'https://other.example/' })),
+    await error(cookieStore.get({ url: '/other.html' })));
+  say('err-nv',
+    await error(cookieStore.set()),
+    await error(cookieStore.set('only')),
+    await error(cookieStore.set('', '')),
+    await error(cookieStore.set('', 'a=b')),
+    await error(cookieStore.set('a=b', '1')),
+    await error(cookieStore.set('a;b', '1')),
+    await error(cookieStore.set('a', '1;HttpOnly')),
+    await error(cookieStore.set('a\nb', '1')),
+    await error(cookieStore.set('a', '1\x7f')),
+    await error(cookieStore.set('a', 'x'.repeat(4096))));
+  say('err-opts',
+    await error(cookieStore.set({ name: 'a', value: '1', domain: '.web-platform.test' })),
+    await error(cookieStore.set({ name: 'a', value: '1', domain: 'other.test' })),
+    await error(cookieStore.set({ name: 'a', value: '1', domain: 'test' })),
+    await error(cookieStore.set({ name: 'a', value: '1', path: 'no-slash' })),
+    await error(cookieStore.set({ name: 'a', value: '1', expires: NaN })),
+    await error(cookieStore.set({ name: 'a', value: '1', sameSite: 'bogus' })));
+
+  // 5. CookieChangeEvent & onchange
+  const nextChange = () => new Promise(done => { cookieStore.onchange = e => { cookieStore.onchange = null; done(e); }; });
+  let p = nextChange();
+  await cookieStore.set('ev', 'v1');
+  let ev = await p;
+  say('ev-set', ev instanceof CookieChangeEvent, ev.isTrusted, Object.isFrozen(ev.changed), Object.isFrozen(ev.deleted), ev.changed.length, ev.changed[0].name, ev.changed[0].value, Object.keys(ev.changed[0]).sort().join(','), ev.deleted.length);
+
+  p = nextChange();
+  await cookieStore.delete('ev');
+  ev = await p;
+  say('ev-del', ev.changed.length, ev.deleted.length, ev.deleted[0].name, ev.deleted[0].value);
+
+  p = nextChange();
+  document.cookie = 'docEv=9';
+  ev = await p;
+  say('ev-doc', ev.changed.length, ev.changed[0].name, ev.changed[0].value);
+  await cookieStore.delete('docEv');
+
+  const made = new CookieChangeEvent('change', { changed: [{ name: 'n', value: 'v' }], deleted: [{ name: 'd' }] });
+  say('ev-ctor', made instanceof CookieChangeEvent, made.type, made.changed[0].name, made.changed[0].value, made.deleted[0].name, Object.isFrozen(made.changed));
+
+  // 6. Unbound methods & non-constructible
+  const { get, getAll, set, delete: del } = cookieStore;
+  say('unbound',
+    await error(get('a')),
+    await error(getAll()),
+    await error(set('a', '1')),
+    await error(del('a')),
+    throws(() => new CookieStore()),
+    throws(() => Object.getOwnPropertyDescriptor(CookieStore.prototype, 'onchange').get()));
+})();
+</script>

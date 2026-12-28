@@ -1,0 +1,136 @@
+<!doctype html>
+<style>body{margin:0;font:16px/20px monospace}p{margin:0;height:20px}#empty{height:20px;width:100px}input,textarea{font:16px/20px monospace;padding:0;border:0;margin:0;display:block;width:200px}textarea{height:60px}</style>
+<body>
+<p id=p1>hello world</p>
+<div id=host></div>
+<div id=empty></div>
+<input id=inp value="hello world">
+<textarea id=ta>abc
+def</textarea>
+<script>
+const say = (...all) => console.log(...all);
+const tag = x => Object.prototype.toString.call(x);
+const error = p => p.then(() => 'accepted', e => e.name);
+const throws = fn => { try { fn(); return 'accepted'; } catch (e) { return e.name; } };
+const wait = () => new Promise(done => setTimeout(done, 20));
+
+let expectUnhandled = null;
+window.addEventListener('unhandledrejection', e => {
+  if (expectUnhandled) {
+    e.preventDefault();
+    expectUnhandled.push(e.reason && e.reason.name);
+  } else {
+    say('UNHANDLED', e.reason && e.reason.name);
+  }
+});
+
+(async () => {
+  // === a) ViewTransition ===
+  let vtOrder = [];
+  const vt1 = document.startViewTransition({
+    update: () => { vtOrder.push('u1'); return 'ignored'; },
+    types: ['slide', 'fade', 'slide']
+  });
+  vtOrder.push('sync');
+  say('vt-sync', vt1 instanceof ViewTransition, tag(vt1), vt1.types instanceof ViewTransitionTypeSet, tag(vt1.types), vt1.types.size, [...vt1.types].join(','), vtOrder.join(','));
+  vt1.types.add('zoom');
+  const hadZoom = vt1.types.has('zoom');
+  const delFade = vt1.types.delete('fade');
+  say('vt-types', hadZoom, delFade, vt1.types.size, [...vt1.types].join(','));
+  vt1.types.clear();
+  say('vt-clear', vt1.types.size);
+
+  const [done1, fin1, ready1] = await Promise.all([vt1.updateCallbackDone, vt1.finished, error(vt1.ready)]);
+  say('vt-done', done1, fin1, ready1, vtOrder.join(','));
+
+  // Ready rejects silently (counts as handled, no unhandledrejection)
+  const vtSilent = document.startViewTransition(() => {});
+  await vtSilent.finished;
+  await wait();
+
+  // Throwing update rejects updateCallbackDone, finished and ready with the callback's error
+  const vtErr = document.startViewTransition(() => { throw new RangeError('boom'); });
+  say('vt-err', await error(vtErr.updateCallbackDone), await error(vtErr.finished), await error(vtErr.ready));
+
+  // Catching only updateCallbackDone produces no unhandledrejection; catching none reports once
+  const vtCaught = document.startViewTransition(() => { throw new TypeError('caught'); });
+  say('vt-caught', await error(vtCaught.updateCallbackDone));
+  await wait();
+
+  expectUnhandled = [];
+  document.startViewTransition(() => { throw new TypeError('once'); });
+  await wait();
+  say('vt-unhandled', expectUnhandled.length, expectUnhandled.join(','));
+  expectUnhandled = null;
+
+  // Second startViewTransition while first waits skips first, whose update still runs
+  const pairOrder = [];
+  const vtA = document.startViewTransition(() => { pairOrder.push('A'); });
+  const vtB = document.startViewTransition(() => { pairOrder.push('B'); });
+  const [rA, rB] = await Promise.all([error(vtA.ready), error(vtB.ready)]);
+  await Promise.all([vtA.finished, vtB.finished]);
+  say('vt-two', rA, rB, pairOrder.join(','));
+
+  // Explicit skipTransition still runs update
+  let skippedRan = false;
+  const vtSkip = document.startViewTransition(() => { skippedRan = true; });
+  vtSkip.skipTransition();
+  vtSkip.skipTransition();
+  const rSkip = await error(vtSkip.ready);
+  await vtSkip.finished;
+  say('vt-skip', rSkip, skippedRan);
+
+  // Unbound & invalid args
+  const { startViewTransition } = document;
+  const { skipTransition } = vt1;
+  say('vt-unbound', throws(() => startViewTransition()), throws(() => skipTransition()), throws(() => new ViewTransition()), throws(() => document.startViewTransition(123)));
+
+  // === c) CaretPosition & caretRangeFromPoint ===
+  const host = document.getElementById('host');
+  const sr = host.attachShadow({ mode: 'open' });
+  sr.innerHTML = '<p id=sp>shadow text</p>';
+  const p1Text = document.getElementById('p1').firstChild;
+  const spText = sr.getElementById('sp').firstChild;
+  const place = (node, i) => {
+    const r = document.createRange();
+    r.setStart(node, i);
+    r.setEnd(node, i);
+    const b = r.getBoundingClientRect();
+    return [b.left, b.top + 10];
+  };
+  const [px3, py3] = place(p1Text, 3);
+  const cp = document.caretPositionFromPoint(px3, py3);
+  const rect = cp && cp.getClientRect();
+  say('caret-text', cp instanceof CaretPosition, tag(cp), cp.offsetNode === p1Text, cp.offset, rect instanceof DOMRect, rect.height > 0);
+
+  const cr = document.caretRangeFromPoint(px3, py3);
+  say('caret-range', cr instanceof Range, cr.collapsed, cr.startContainer === p1Text, cr.startOffset);
+
+  const spBox = sr.getElementById('sp').getBoundingClientRect();
+  const sx = spBox.left + 1;
+  const sy = spBox.top + 10;
+  const cpHost = document.caretPositionFromPoint(sx, sy);
+  const cpShadow = document.caretPositionFromPoint(sx, sy, { shadowRoots: [sr] });
+  const crHost = document.caretRangeFromPoint(sx, sy);
+  say('caret-shadow', cpHost.offsetNode === document.body, cpHost.offset, cpShadow.offsetNode === spText, cpShadow.offset, crHost.startContainer === document.body, crHost.startOffset);
+
+  const charW = place(p1Text, 1)[0] - place(p1Text, 0)[0];
+  const inp = document.getElementById('inp');
+  const inpBox = inp.getBoundingClientRect();
+  const cpInp = document.caretPositionFromPoint(inpBox.left + 3 * charW, inpBox.top + 10);
+  const ta = document.getElementById('ta');
+  const taBox = ta.getBoundingClientRect();
+  const cpTa = document.caretPositionFromPoint(taBox.left + 2 * charW, taBox.top + 30);
+  say('caret-field', cpInp.offsetNode === inp, cpInp.offset, cpTa.offsetNode === ta, cpTa.offset);
+
+  const emptyBox = document.getElementById('empty').getBoundingClientRect();
+  const cpEmpty = document.caretPositionFromPoint(emptyBox.left + 5, emptyBox.top + 5);
+  say('caret-empty', cpEmpty.offsetNode === document.getElementById('empty'), cpEmpty.offset);
+
+  say('caret-out', document.caretPositionFromPoint(-5, 5), document.caretPositionFromPoint(9999, 5), document.caretRangeFromPoint(-1, -1));
+  const { caretPositionFromPoint, caretRangeFromPoint } = document;
+  const { getClientRect } = cp;
+  say('caret-err', throws(() => document.caretPositionFromPoint(NaN, 0)), throws(() => document.caretPositionFromPoint(0, 0, { shadowRoots: [host] })), throws(() => caretPositionFromPoint(0, 0)), throws(() => caretRangeFromPoint(0, 0)), throws(() => getClientRect()), throws(() => new CaretPosition()));
+})();
+</script>
+</body>

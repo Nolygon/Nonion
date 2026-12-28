@@ -1,0 +1,115 @@
+# CaretPosition, document.caretPositionFromPoint, and document.caretRangeFromPoint.
+# https://drafts.csswg.org/cssom-view/#dom-document-caretpositionfrompoint
+# The letter is the one that a click there would put the caret at.
+
+fn caret_do(e: Engine, p: Page, d: nonion.Document, what: ViewDo, o: int, n: int, f: int) -> int
+  match what
+    ViewDo.caretPositionFromPoint
+      return caret_from_point(e, p, d, n, f, false)
+    ViewDo.caretRangeFromPoint
+      return caret_from_point(e, p, d, n, f, true)
+    ViewDo.caretNode
+      return field(e, o, 0)
+    ViewDo.caretOffset
+      return field(e, o, 1)
+    ViewDo.caretRect
+      return caret_client_rect(e, p, d, o)
+    else
+      return undefined
+
+fn caret_from_point(e: Engine, p: Page, d: nonion.Document, n: int, f: int, as_range: bool) -> int
+  let xv = to_number(e, arg(e, f, 0))
+  if e.thrown
+    return undefined
+  let yv = to_number(e, arg(e, f, 1))
+  if e.thrown
+    return undefined
+  if xv != xv or is_infinite(xv) or yv != yv or is_infinite(yv)
+    throw_type(e, "coordinates must be finite numbers")
+    return undefined
+  let shadow_roots: [int] = []
+  if not as_range
+    let options = arg(e, f, 2)
+    if not check_web_options(e, options)
+      return undefined
+    if is_object(options)
+      let sr = option(e, options, "shadowRoots")
+      if e.thrown
+        return undefined
+      if sr != undefined
+        let list = list_from_walk(e, sr)
+        if e.thrown
+          return undefined
+        keep(e, list)
+        for item in items_of(e, list)
+          if not is_named(e, p, item, "ShadowRoot")
+            throw_type(e, "shadowRoots must contain ShadowRoot objects")
+            return undefined
+          let sn = node_in(e, item)
+          if sn > 0
+            push(shadow_roots, sn)
+  if n != 0 or length(p.plans) == 0 or xv < 0.0 or yv < 0.0 or xv >= number64(p.looks[0].width) or yv >= number64(p.looks[0].height)
+    return null_value
+  let px = number(xv)
+  let py = number(yv) + d.top
+  let found = nonion.current_letter(d, p.looks[0], p.plans[0], px, py)
+  let node = root_element(d, 0)
+  let offset = 0
+  if length(found) > 0
+    node = found[0]
+    if d.nodes[node].kind == nonion.Kind.words
+      offset = units_at(e, nonion.text_of(d, node), found[1])
+    else if takes_selection(d, node)
+      offset = units_at(e, value_of_field(p, d, node), found[1])
+  if node <= 0
+    return null_value
+  # Inside a shadow tree, retarget to the host's parent and index unless `shadowRoots` names that tree.
+  while node > 0
+    let root = root_of(p, d, node, false)
+    if not contains(p.shadow_hosts, root)
+      break
+    if contains(shadow_roots, root)
+      break
+    let host = get(p.hosts, root, 0)
+    if host <= 0
+      return null_value
+    let parent = int(d.nodes[host].parent)
+    if parent < 0
+      return null_value
+    offset = child_index(d, host)
+    node = parent
+  if as_range
+    if node > 0 and takes_selection(d, node)
+      let parent = int(d.nodes[node].parent)
+      if parent < 0
+        return null_value
+      let idx = child_index(d, node)
+      return new_range(e, p, parent, idx, parent, idx)
+    return new_range(e, p, node, offset, node, offset)
+  let out = new_thing(e, p, "CaretPosition", 2)
+  keep(e, out)
+  set_field(e, out, 0, object_of(e, p, node))
+  set_field(e, out, 1, whole_0 + offset)
+  return out
+
+fn caret_client_rect(e: Engine, p: Page, d: nonion.Document, o: int) -> int
+  let node = node_in(e, field(e, o, 0))
+  let off = field_int(e, o, 1)
+  if node <= 0 or not nonion.is_there(d, node) or length(p.plans) == 0
+    return null_value
+  if d.nodes[node].kind == nonion.Kind.words
+    let byte_at = bytes_at(e, nonion.text_of(d, node), off)
+    let rects = nonion.places_of_text(d, p.looks[0], p.plans[0], node, byte_at, byte_at)
+    if length(rects) > 0
+      return new_rect(e, p, rects[0].left, rects[0].top - d.top, rects[0].w, rects[0].h)
+    let x = nonion.place_for_typing(d, p.looks[0], p.plans[0], node, byte_at)
+    if x.shown
+      return new_rect(e, p, x.left, x.top - d.top, x.w, x.h)
+    return null_value
+  let x = nonion.place_for_typing(d, p.looks[0], p.plans[0], node, off)
+  if x.shown
+    return new_rect(e, p, x.left, x.top - d.top, x.w, x.h)
+  let ex = extent_of(p, d, node)
+  if ex.shown
+    return new_rect(e, p, ex.left, ex.top - d.top, 0.0, ex.h)
+  return null_value

@@ -1,0 +1,640 @@
+# Cookie Store API: https://cookiestore.spec.whatwg.org/
+# Exposed only in secure contexts and only in windows for now, on top of what `document.cookie` uses.
+# HttpOnly cookies are never stored in `Page.cookies` and never appear here.
+# Limits of what the page can know without asking the jar:
+#   - `change` only fires for changes made by this page (`cookieStore` and `document.cookie`), not Set-Cookie headers or other tabs.
+#   - `Page.cookies` has no HttpOnly cookies, so a set/delete colliding with an existing HttpOnly cookie in the jar can't be detected here.
+#   - On `http://localhost` / `http://127.0.0.1`, `Page.cookies` doesn't show whether an existing Secure cookie blocks a non-Secure write.
+#   - `Page.cookies` only maps name to value, so `delete` can't tell whether a server-set cookie had a different Domain or Path.
+use fetch
+
+enum CookieDo
+  cookieStore cookieGet cookieAll cookieSet cookieDelete
+  cookieChanged cookieDeleted
+  end_of_cookies
+
+fn cookie_gives_promise(what: CookieDo) -> bool
+  return what == CookieDo.cookieGet or what == CookieDo.cookieAll or what == CookieDo.cookieSet or what == CookieDo.cookieDelete
+
+fn cookie_store_one(e: Engine, p: Page) -> int
+  if p.cookie_store == undefined
+    p.cookie_store = new_thing(e, p, "CookieStore", 1)
+  return p.cookie_store
+
+fn cookie_do(e: Engine, p: Page, d: nonion.Document, what: CookieDo, o: int, f: int) -> int
+  match what
+    CookieDo.cookieStore
+      return cookie_store_one(e, p)
+    CookieDo.cookieGet
+      return cookie_query(e, p, d, f, false)
+    CookieDo.cookieAll
+      return cookie_query(e, p, d, f, true)
+    CookieDo.cookieSet
+      return cookie_set_call(e, p, d, o, f)
+    CookieDo.cookieDelete
+      return cookie_delete_call(e, p, d, o, f)
+    CookieDo.cookieChanged
+      return field(e, o, ev_fields)
+    CookieDo.cookieDeleted
+      return field(e, o, ev_fields + 1)
+    else
+      return undefined
+
+fn cookie_context_ok(e: Engine, p: Page, d: nonion.Document) -> bool
+  if not p.in_use or p.is_closed
+    throw_dom(e, p, "InvalidStateError", "this context has ended")
+    return false
+  if has_no_website(p) or origin_text(own_parts(p, d)) == "null"
+    throw_dom(e, p, "SecurityError", "opaque origins can't use cookies")
+    return false
+  let scheme = own_parts(p, d).scheme
+  if scheme != "http" and scheme != "https"
+    throw_dom(e, p, "SecurityError", "this origin can't use cookies")
+    return false
+  return true
+
+fn cookie_page_path(p: Page, d: nonion.Document) -> text
+  let path = path_text(own_parts(p, d))
+  if path == "" or not starts_with(path, "/")
+    return "/"
+  return path
+
+fn cookie_default_path(p: Page, d: nonion.Document) -> text
+  let path = cookie_page_path(p, d)
+  let last = length(path) - 1
+  while last > 0 and path[last] != 47
+    last -= 1
+  if last <= 0
+    return "/"
+  return slice(path, 0, last)
+
+fn cookie_path_matches(req_path: text, cookie_path: text) -> bool
+  if req_path == cookie_path
+    return true
+  if starts_with(req_path, cookie_path)
+    if ends_with(cookie_path, "/")
+      return true
+    if length(req_path) > length(cookie_path) and req_path[length(cookie_path)] == 47
+      return true
+  return false
+
+fn cookie_trim_ows(s: text) -> text
+  let start = 0
+  let end = length(s)
+  while start < end and (s[start] == 32 or s[start] == 9)
+    start += 1
+  while end > start and (s[end - 1] == 32 or s[end - 1] == 9)
+    end -= 1
+  return slice(s, start, end)
+
+fn cookie_has_bad_ctl(s: text, allow_eq: bool) -> bool
+  for i in 0..length(s)
+    let c = s[i]
+    if c <= 31 or c == 127 or c == 59
+      return true
+    if not allow_eq and c == 61
+      return true
+  return false
+
+fn cookie_is_ip(host: text) -> bool
+  if starts_with(host, "[")
+    return true
+  let parts = split(host, ".")
+  if length(parts) != 4
+    return false
+  for part in parts
+    if part == ""
+      return false
+    for i in 0..length(part)
+      if not is_digit_ascii(part[i])
+        return false
+  return true
+
+fn cookie_is_shared(domain: text) -> bool
+  if not contains(domain, ".")
+    return true
+  let probe = "nonion-psl." + domain
+  return fetch.owner_of("http://" + probe) == probe
+
+fn cookie_validate_name_value(e: Engine, name: text, value: text, is_delete: bool) -> bool
+  if cookie_has_bad_ctl(name, false)
+    throw_type(e, "cookie name contains invalid characters")
+    return false
+  let low = lower_ascii(name)
+  if starts_with(low, "__http-") or starts_with(low, "__host-http-")
+    throw_type(e, "HttpOnly cookie prefixes can't be set from script")
+    return false
+  if is_delete
+    if length(name) > 4096
+      throw_type(e, "cookie name is too long")
+      return false
+    return true
+  if cookie_has_bad_ctl(value, true)
+    throw_type(e, "cookie value contains invalid characters")
+    return false
+  if name == "" and value == ""
+    throw_type(e, "cookie name and value can't both be empty")
+    return false
+  if name == "" and contains(value, "=")
+    throw_type(e, "a nameless cookie value can't contain `=`")
+    return false
+  if name == "" and starts_with(lower_ascii(value), "__")
+    throw_type(e, "a nameless cookie value can't start with `__`")
+    return false
+  if length(name) + length(value) > 4096
+    throw_type(e, "cookie name and value are too long")
+    return false
+  return true
+
+fn cookie_validate_domain(e: Engine, p: Page, d: nonion.Document, raw: text) -> text
+  if raw == ""
+    throw_type(e, "cookie domain can't be empty")
+    return ""
+  if starts_with(raw, ".")
+    throw_type(e, "cookie domain can't start with `.`")
+    return ""
+  if cookie_has_bad_ctl(raw, true) or contains(raw, " ")
+    throw_type(e, "cookie domain contains invalid characters")
+    return ""
+  let norm = read_host(raw, true)
+  if norm == ""
+    throw_type(e, "invalid cookie domain")
+    return ""
+  norm = lower_ascii(norm)
+  if cookie_is_ip(norm)
+    throw_type(e, "cookie domain can't be an IP address")
+    return ""
+  let host = lower_ascii(own_parts(p, d).host)
+  if host != norm and not ends_with(host, "." + norm)
+    throw_type(e, "cookie domain must domain-match the current host")
+    return ""
+  if host != norm and cookie_is_shared(norm)
+    throw_type(e, "cookie domain can't be a public suffix")
+    return ""
+  return norm
+
+fn cookie_validate_path(e: Engine, p: Page, d: nonion.Document, raw: text) -> text
+  if raw == ""
+    return cookie_default_path(p, d)
+  if not starts_with(raw, "/")
+    throw_type(e, "cookie path must start with `/`")
+    return ""
+  if cookie_has_bad_ctl(raw, true)
+    throw_type(e, "cookie path contains invalid characters")
+    return ""
+  return raw
+
+fn cookie_validate_prefixes(e: Engine, p: Page, d: nonion.Document, name: text, has_domain: bool, path: text) -> bool
+  let low = lower_ascii(name)
+  if starts_with(low, "__host-")
+    if has_domain
+      throw_type(e, "`__Host-` cookies can't have a domain")
+      return false
+    if path != "/"
+      throw_type(e, "`__Host-` cookies must have path `/`")
+      return false
+  if (starts_with(low, "__secure-") or starts_with(low, "__host-")) and not is_safe_page(p, d)
+    throw_type(e, "secure cookie prefixes require a secure context")
+    return false
+  return true
+
+fn cookie_item_object(e: Engine, key: text, value: text, is_deleted: bool) -> int
+  let name = key
+  if starts_with(key, "\n")
+    name = ""
+  let out = plain_object(e)
+  keep(e, out)
+  put_named(e, out, "name", text_value(e, name), all_flags)
+  if not is_deleted
+    put_named(e, out, "value", text_value(e, value), all_flags)
+  return out
+
+fn cookie_remove_local(p: Page, name: text) -> bool
+  if name != ""
+    if contains(p.cookies, name)
+      remove(p.cookies, name)
+      return true
+    return false
+  let gone: [text] = []
+  for key, value in p.cookies
+    if key == "" or starts_with(key, "\n")
+      push(gone, key)
+  for key in gone
+    remove(p.cookies, key)
+  return length(gone) > 0
+
+fn cookie_query(e: Engine, p: Page, d: nonion.Document, f: int, all: bool) -> int
+  let has_name = false
+  let want_name = ""
+  let has_url = false
+  let want_url = ""
+  let given = arg(e, f, 0)
+  if arg_count(e, f) > 0 and not is_nullish(given)
+    if is_object(given)
+      let nv = option(e, given, "name")
+      if e.thrown
+        return as_promise(e)
+      if nv != undefined
+        let nt = to_text(e, nv)
+        if e.thrown
+          return as_promise(e)
+        has_name = true
+        want_name = text_from(e, nt)
+      let uv = option(e, given, "url")
+      if e.thrown
+        return as_promise(e)
+      if uv != undefined
+        let ut = to_text(e, uv)
+        if e.thrown
+          return as_promise(e)
+        has_url = true
+        want_url = text_from(e, ut)
+    else
+      let nt = to_text(e, given)
+      if e.thrown
+        return as_promise(e)
+      has_name = true
+      want_name = text_from(e, nt)
+  if not all and not has_name and not has_url
+    throw_type(e, "`get` needs a cookie name or options with name or url")
+    return as_promise(e)
+  if not cookie_context_ok(e, p, d)
+    return as_promise(e)
+  if has_url
+    let parsed = Address()
+    if not address_from(want_url, base_of(p, d), parsed)
+      throw_type(e, "invalid cookie url")
+      return as_promise(e)
+    if before_hash(address_text(parsed)) != before_hash(page_address(d))
+      throw_type(e, "cookie url must match the current document URL")
+      return as_promise(e)
+  let found: [int] = []
+  for key, value in p.cookies
+    let cname = key
+    if starts_with(key, "\n")
+      cname = ""
+    if has_name and cname != want_name
+      continue
+    let item = cookie_item_object(e, key, value, false)
+    keep(e, item)
+    if not all
+      return fine_promise(e, item)
+    push(found, item)
+  if not all
+    return fine_promise(e, null_value)
+  return fine_promise(e, new_list_object(e, found))
+
+fn cookie_http_date(t: number64) -> text
+  # Clamped to 1970..9999 so `moment_of` never passes an out-of-range float to `int()`.
+  let safe = clamp(t, 0.0, 253402300799000.0)
+  let m = moment_of(safe)
+  return word_at(day_names, m.weekday) + ", " + padded(m.date, 2) + " " + word_at(month_names, m.month) + " " + padded(m.year, 4) + " " + shown_clock(m) + " GMT"
+
+fn cookie_header_text(name: text, value: text, has_domain: bool, domain: text, path: text, has_expires: bool, expires: number64, same_site: text, partitioned: bool, secure: bool, is_delete: bool, expired: bool) -> text
+  let out = value
+  if name != ""
+    out = name + "=" + value
+  else if is_delete
+    # Nonion's jar ignores `=` with empty name and value; a dummy value with Max-Age=0 deletes the nameless cookie.
+    out = "=x"
+  out += "; Path=" + path
+  if has_domain
+    out += "; Domain=" + domain
+  if is_delete or expired
+    out += "; Max-Age=0"
+  else if has_expires
+    out += "; Expires=" + cookie_http_date(expires)
+  if secure
+    out += "; Secure"
+  if same_site == "none"
+    out += "; SameSite=None"
+  else if same_site == "lax"
+    out += "; SameSite=Lax"
+  else
+    out += "; SameSite=Strict"
+  if partitioned
+    out += "; Partitioned"
+  return out
+
+fn cookie_fire_change(e: Engine, p: Page, target: int, changed: [int], deleted: [int])
+  if target == undefined or not is_heard(e, p, "change") or length(changed) == 0 and length(deleted) == 0
+    return
+  let ev = new_event_fields(e, p, "CookieChangeEvent", "change", bit_trusted, ev_fields + 2)
+  keep(e, ev)
+  let ch_list = new_list_object(e, changed)
+  keep(e, ch_list)
+  freeze(e, ch_list)
+  let del_list = new_list_object(e, deleted)
+  keep(e, del_list)
+  freeze(e, del_list)
+  set_field(e, ev, ev_fields, ch_list)
+  set_field(e, ev, ev_fields + 1, del_list)
+  send_later(e, p, target, ev)
+
+fn cookie_set_call(e: Engine, p: Page, d: nonion.Document, o: int, f: int) -> int
+  let given = arg(e, f, 0)
+  let name = ""
+  let value = ""
+  let has_domain = false
+  let raw_domain = ""
+  let raw_path = "/"
+  let has_expires = false
+  let expires: number64 = 0.0
+  let same_site = "strict"
+  let partitioned = false
+  if is_object(given)
+    let nv = option(e, given, "name")
+    if e.thrown
+      return as_promise(e)
+    if nv == undefined
+      throw_type(e, "`set` needs a cookie name")
+      return as_promise(e)
+    let nt = to_text(e, nv)
+    if e.thrown
+      return as_promise(e)
+    name = text_from(e, nt)
+    let vv = option(e, given, "value")
+    if e.thrown
+      return as_promise(e)
+    if vv == undefined
+      throw_type(e, "`set` needs a cookie value")
+      return as_promise(e)
+    let vt = to_text(e, vv)
+    if e.thrown
+      return as_promise(e)
+    value = text_from(e, vt)
+    let dv = option(e, given, "domain")
+    if e.thrown
+      return as_promise(e)
+    if not is_nullish(dv)
+      let dt = to_text(e, dv)
+      if e.thrown
+        return as_promise(e)
+      has_domain = true
+      raw_domain = text_from(e, dt)
+    let pv = option(e, given, "path")
+    if e.thrown
+      return as_promise(e)
+    if pv != undefined
+      let pt = to_text(e, pv)
+      if e.thrown
+        return as_promise(e)
+      raw_path = text_from(e, pt)
+    let ev = option(e, given, "expires")
+    if e.thrown
+      return as_promise(e)
+    if not is_nullish(ev)
+      let n = to_number(e, ev)
+      if e.thrown
+        return as_promise(e)
+      if n != n or is_infinite(n)
+        throw_type(e, "cookie expires must be a finite number")
+        return as_promise(e)
+      has_expires = true
+      expires = cut_off(n)
+    let sv = option(e, given, "sameSite")
+    if e.thrown
+      return as_promise(e)
+    if sv != undefined
+      let st = to_text(e, sv)
+      if e.thrown
+        return as_promise(e)
+      same_site = text_from(e, st)
+      if same_site != "strict" and same_site != "lax" and same_site != "none"
+        throw_type(e, "invalid sameSite value: " + same_site)
+        return as_promise(e)
+    let part_v = option(e, given, "partitioned")
+    if e.thrown
+      return as_promise(e)
+    if part_v != undefined
+      partitioned = to_bool(e, part_v)
+  else
+    if arg_count(e, f) < 2
+      throw_type(e, "`set` needs a name and a value")
+      return as_promise(e)
+    let nt = to_text(e, given)
+    if e.thrown
+      return as_promise(e)
+    name = text_from(e, nt)
+    let vt = to_text(e, arg(e, f, 1))
+    if e.thrown
+      return as_promise(e)
+    value = text_from(e, vt)
+  if not cookie_context_ok(e, p, d)
+    return as_promise(e)
+  name = cookie_trim_ows(name)
+  value = cookie_trim_ows(value)
+  if not cookie_validate_name_value(e, name, value, false)
+    return as_promise(e)
+  let domain = ""
+  if has_domain
+    domain = cookie_validate_domain(e, p, d, raw_domain)
+    if e.thrown
+      return as_promise(e)
+  let path = cookie_validate_path(e, p, d, raw_path)
+  if e.thrown
+    return as_promise(e)
+  if not cookie_validate_prefixes(e, p, d, name, has_domain, path)
+    return as_promise(e)
+  if same_site == "none" and not is_safe_page(p, d)
+    throw_type(e, "SameSite=None requires a secure context")
+    return as_promise(e)
+  if partitioned and not is_safe_page(p, d)
+    throw_type(e, "partitioned cookies require a secure context")
+    return as_promise(e)
+  let is_https = own_parts(p, d).scheme == "https"
+  let low = lower_ascii(name)
+  let needs_secure = starts_with(low, "__secure-") or starts_with(low, "__host-") or same_site == "none"
+  let secure = is_https or needs_secure
+  # Nonion's jar only marks `https:` requests as secure, so it refuses `Secure` cookies on `http://localhost`.
+  if secure and not is_https
+    throw_type(e, "this cookie requires https")
+    return as_promise(e)
+  let now = time_now()
+  let expired = false
+  if has_expires
+    if expires <= now
+      expired = true
+    else
+      expires = min(expires, now + 34560000000.0)
+  let header = cookie_header_text(name, value, has_domain, domain, path, has_expires, expires, same_site, partitioned, secure, false, expired)
+  if length(header) > 8192
+    throw_type(e, "cookie header is too long")
+    return as_promise(e)
+  push(p.wants, Want(what=Wants.cookie, words=header))
+  if cookie_path_matches(cookie_page_path(p, d), path)
+    if expired
+      if cookie_remove_local(p, name) and is_heard(e, p, "change")
+        let del_item = cookie_item_object(e, name, "", true)
+        keep(e, del_item)
+        cookie_fire_change(e, p, o, [], [del_item])
+    else
+      let changed = not contains(p.cookies, name) or p.cookies[name] != value
+      p.cookies[name] = value
+      if changed and is_heard(e, p, "change")
+        let ch_item = cookie_item_object(e, name, value, false)
+        keep(e, ch_item)
+        cookie_fire_change(e, p, o, [ch_item], [])
+  return fine_promise(e, undefined)
+
+fn cookie_delete_call(e: Engine, p: Page, d: nonion.Document, o: int, f: int) -> int
+  let given = arg(e, f, 0)
+  let name = ""
+  let has_domain = false
+  let raw_domain = ""
+  let raw_path = "/"
+  let partitioned = false
+  if is_object(given)
+    let nv = option(e, given, "name")
+    if e.thrown
+      return as_promise(e)
+    if nv == undefined
+      throw_type(e, "`delete` needs a cookie name")
+      return as_promise(e)
+    let nt = to_text(e, nv)
+    if e.thrown
+      return as_promise(e)
+    name = text_from(e, nt)
+    let dv = option(e, given, "domain")
+    if e.thrown
+      return as_promise(e)
+    if not is_nullish(dv)
+      let dt = to_text(e, dv)
+      if e.thrown
+        return as_promise(e)
+      has_domain = true
+      raw_domain = text_from(e, dt)
+    let pv = option(e, given, "path")
+    if e.thrown
+      return as_promise(e)
+    if pv != undefined
+      let pt = to_text(e, pv)
+      if e.thrown
+        return as_promise(e)
+      raw_path = text_from(e, pt)
+    let part_v = option(e, given, "partitioned")
+    if e.thrown
+      return as_promise(e)
+    if part_v != undefined
+      partitioned = to_bool(e, part_v)
+  else
+    let nt = to_text(e, given)
+    if e.thrown
+      return as_promise(e)
+    name = text_from(e, nt)
+  if not cookie_context_ok(e, p, d)
+    return as_promise(e)
+  name = cookie_trim_ows(name)
+  if not cookie_validate_name_value(e, name, "", true)
+    return as_promise(e)
+  let domain = ""
+  if has_domain
+    domain = cookie_validate_domain(e, p, d, raw_domain)
+    if e.thrown
+      return as_promise(e)
+  let path = cookie_validate_path(e, p, d, raw_path)
+  if e.thrown
+    return as_promise(e)
+  if not cookie_validate_prefixes(e, p, d, name, has_domain, path)
+    return as_promise(e)
+  if partitioned and not is_safe_page(p, d)
+    throw_type(e, "partitioned cookies require a secure context")
+    return as_promise(e)
+  let is_https = own_parts(p, d).scheme == "https"
+  let low = lower_ascii(name)
+  let needs_secure = starts_with(low, "__secure-") or starts_with(low, "__host-")
+  let secure = is_https or needs_secure
+  if secure and not is_https
+    throw_type(e, "this cookie requires https")
+    return as_promise(e)
+  let header = cookie_header_text(name, "", has_domain, domain, path, false, 0.0, "strict", partitioned, secure, true, true)
+  if length(header) > 8192
+    throw_type(e, "cookie header is too long")
+    return as_promise(e)
+  push(p.wants, Want(what=Wants.cookie, words=header))
+  if cookie_path_matches(cookie_page_path(p, d), path)
+    if cookie_remove_local(p, name) and is_heard(e, p, "change")
+      let del_item = cookie_item_object(e, name, "", true)
+      keep(e, del_item)
+      cookie_fire_change(e, p, o, [], [del_item])
+  return fine_promise(e, undefined)
+
+# Fires `change` when `document.cookie` changes a cookie on this page.
+fn cookie_note_doc_change(e: Engine, p: Page, name: text, value: text, gone: bool, had_before: bool, old_value: text)
+  if p.cookie_store == undefined or not is_heard(e, p, "change")
+    return
+  if gone
+    if had_before
+      let del_item = cookie_item_object(e, name, "", true)
+      keep(e, del_item)
+      cookie_fire_change(e, p, p.cookie_store, [], [del_item])
+    return
+  if not had_before or old_value != value
+    let ch_item = cookie_item_object(e, name, value, false)
+    keep(e, ch_item)
+    cookie_fire_change(e, p, p.cookie_store, [ch_item], [])
+
+fn read_cookie_list_init(e: Engine, v: int) -> int
+  let items: [int] = []
+  if v != undefined
+    let raw = list_from_walk(e, v)
+    if e.thrown
+      return undefined
+    keep(e, raw)
+    for one in items_of(e, raw)
+      if not is_object(one)
+        throw_type(e, "cookie list items must be objects")
+        return undefined
+      let out = plain_object(e)
+      keep(e, out)
+      for key in ["name", "value"]
+        let fv = option(e, one, key)
+        if e.thrown
+          return undefined
+        if fv != undefined
+          let ft = to_text(e, fv)
+          if e.thrown
+            return undefined
+          keep(e, ft)
+          put_named(e, out, key, ft, all_flags)
+      push(items, out)
+  let list = new_list_object(e, items)
+  keep(e, list)
+  freeze(e, list)
+  return list
+
+fn make_cookie_change_event(e: Engine, p: Page, f: int) -> int
+  if arg_count(e, f) < 1
+    throw_type(e, "`CookieChangeEvent` needs a type")
+    return undefined
+  let kind = text_arg(e, f, 0)
+  if e.thrown
+    return undefined
+  let init = arg(e, f, 1)
+  if not check_web_options(e, init)
+    return undefined
+  let out = new_event_fields(e, p, "CookieChangeEvent", kind, 0, ev_fields + 2)
+  keep(e, out)
+  fill_event(e, p, out, init)
+  if e.thrown
+    return undefined
+  let ch_v = undefined
+  let del_v = undefined
+  if is_object(init)
+    ch_v = option(e, init, "changed")
+    if e.thrown
+      return undefined
+    del_v = option(e, init, "deleted")
+    if e.thrown
+      return undefined
+  let ch = read_cookie_list_init(e, ch_v)
+  if e.thrown
+    return undefined
+  keep(e, ch)
+  let del = read_cookie_list_init(e, del_v)
+  if e.thrown
+    return undefined
+  keep(e, del)
+  set_field(e, out, ev_fields, ch)
+  set_field(e, out, ev_fields + 1, del)
+  return out

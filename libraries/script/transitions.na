@@ -1,0 +1,233 @@
+# View Transitions API: https://drafts.csswg.org/css-view-transitions-1/ and level 2.
+# Nonion does not animate view transitions yet, so transitions are skipped per the standard:
+# the update callback always runs in a task of its own, `ready` rejects with the callback's
+# error if it throws/rejects or `AbortError` otherwise, and `ready`/`finished` are marked as
+# handled so an unhandled callback error only reports once (from `updateCallbackDone`).
+
+enum ViewDo
+  docStartViewTransition
+  vtUpdateDone vtReady vtFinished vtTypes vtSkip
+  vtSetSize vtSetHas vtSetAdd vtSetDelete vtSetClear vtSetEntries vtSetValues vtSetEach
+  caretPositionFromPoint caretRangeFromPoint caretNode caretOffset caretRect
+  end_of_view
+
+# Fields of a ViewTransition object.
+const vt_update_done = 0
+const vt_ready = 1
+const vt_finished = 2
+const vt_types = 3
+const vt_callback = 4
+const vt_skipped = 5
+const vt_phase = 6
+const vt_fields = 7
+
+fn view_do(e: Engine, p: Page, d: nonion.Document, what: ViewDo, o: int, n: int, f: int) -> int
+  if int(what) >= int(ViewDo.caretPositionFromPoint)
+    return caret_do(e, p, d, what, o, n, f)
+  match what
+    ViewDo.docStartViewTransition
+      return start_view_transition(e, p, n, f)
+    ViewDo.vtUpdateDone
+      return field(e, o, vt_update_done)
+    ViewDo.vtReady
+      return field(e, o, vt_ready)
+    ViewDo.vtFinished
+      return field(e, o, vt_finished)
+    ViewDo.vtTypes
+      return field(e, o, vt_types)
+    ViewDo.vtSkip
+      skip_view_transition(e, p, o, "View transition was skipped")
+      return undefined
+    ViewDo.vtSetSize
+      return whole_0 + length(items_of(e, field(e, o, 0)))
+    ViewDo.vtSetHas
+      let v = to_text(e, arg(e, f, 0))
+      if e.thrown
+        return undefined
+      let want = text_from(e, v)
+      for one in items_of(e, field(e, o, 0))
+        if text_from(e, one) == want
+          return true_value
+      return false_value
+    ViewDo.vtSetAdd
+      let v = to_text(e, arg(e, f, 0))
+      if e.thrown
+        return undefined
+      keep(e, v)
+      let want = text_from(e, v)
+      let list = field(e, o, 0)
+      for one in items_of(e, list)
+        if text_from(e, one) == want
+          return o
+      push_to_list(e, list, v)
+      return o
+    ViewDo.vtSetDelete
+      let v = to_text(e, arg(e, f, 0))
+      if e.thrown
+        return undefined
+      let want = text_from(e, v)
+      let list = field(e, o, 0)
+      let kept: [int] = []
+      let found = false
+      for one in items_of(e, list)
+        if not found and text_from(e, one) == want
+          found = true
+        else
+          keep(e, one)
+          push(kept, one)
+      if found
+        set_field(e, o, 0, new_list_object(e, kept))
+      return truth(found)
+    ViewDo.vtSetClear
+      set_field(e, o, 0, new_list_with(e, 0))
+      return undefined
+    ViewDo.vtSetValues
+      return call(e, built(e, Built.list_values), new_list_object(e, items_of(e, field(e, o, 0))), [])
+    ViewDo.vtSetEntries
+      let pairs: [int] = []
+      let all = items_of(e, field(e, o, 0))
+      for one in all
+        keep(e, one)
+      for one in all
+        let pair = new_list_object(e, [one, one])
+        keep(e, pair)
+        push(pairs, pair)
+      return call(e, built(e, Built.list_values), new_list_object(e, pairs), [])
+    ViewDo.vtSetEach
+      let cb = arg(e, f, 0)
+      if not need_function(e, cb, "forEach")
+        return undefined
+      let this_arg = arg(e, f, 1)
+      let snap = items_of(e, field(e, o, 0))
+      for one in snap
+        keep(e, one)
+      for one in snap
+        call(e, cb, this_arg, [one, one, o])
+        if e.thrown or e.stopped
+          break
+      return undefined
+    else
+      return undefined
+
+fn start_view_transition(e: Engine, p: Page, n: int, f: int) -> int
+  let given = arg(e, f, 0)
+  let update = undefined
+  let type_items: [int] = []
+  let seen: {text: bool} = {}
+  if not is_nullish(given)
+    if is_function(e, given)
+      update = given
+      keep(e, update)
+    else if is_object(given)
+      let u = option(e, given, "update")
+      if e.thrown
+        return undefined
+      if not is_nullish(u)
+        if not need_function(e, u, "update")
+          return undefined
+        update = u
+        keep(e, update)
+      let t = option(e, given, "types")
+      if e.thrown
+        return undefined
+      if not is_nullish(t)
+        let raw = list_from_walk(e, t)
+        if e.thrown
+          return undefined
+        keep(e, raw)
+        for item in items_of(e, raw)
+          let s = to_text(e, item)
+          if e.thrown
+            return undefined
+          let word = text_from(e, s)
+          if not contains(seen, word)
+            seen[word] = true
+            keep(e, s)
+            push(type_items, s)
+    else
+      throw_type(e, "`startViewTransition` needs a function or an options object")
+      return undefined
+  if n == 0 and p.active_transition != undefined
+    skip_view_transition(e, p, p.active_transition, "View transition was skipped by a new transition")
+  let types_set = new_thing(e, p, "ViewTransitionTypeSet", 1)
+  keep(e, types_set)
+  set_field(e, types_set, 0, new_list_object(e, type_items))
+  let vt = new_thing(e, p, "ViewTransition", vt_fields)
+  keep(e, vt)
+  let done_p = new_promise(e)
+  keep(e, done_p)
+  let ready_p = new_promise(e)
+  keep(e, ready_p)
+  let fin_p = new_promise(e)
+  keep(e, fin_p)
+  never_mind(e, ready_p)
+  never_mind(e, fin_p)
+  set_field(e, vt, vt_update_done, done_p)
+  set_field(e, vt, vt_ready, ready_p)
+  set_field(e, vt, vt_finished, fin_p)
+  set_field(e, vt, vt_types, types_set)
+  set_field(e, vt, vt_callback, update)
+  set_field(e, vt, vt_skipped, false_value)
+  set_field(e, vt, vt_phase, whole_0)
+  if n == 0
+    p.active_transition = vt
+  else
+    skip_view_transition(e, p, vt, "Document is not active")
+  push(p.tasks, Task(what=Tasks.view_transition, target=vt))
+  return vt
+
+fn skip_view_transition(e: Engine, p: Page, vt: int, reason: text)
+  if field(e, vt, vt_skipped) == true_value or field_int(e, vt, vt_phase) == 2
+    return
+  keep(e, vt)
+  set_field(e, vt, vt_skipped, true_value)
+  if p.active_transition == vt
+    p.active_transition = undefined
+  let ready = field(e, vt, vt_ready)
+  if own_cell(e, ready, 0) == whole_0
+    keep(e, ready)
+    never_mind(e, ready)
+    reject_promise(e, ready, new_mistake(e, p, "AbortError", reason))
+
+fn do_view_transition(e: Engine, p: Page, vt: int)
+  if not p.in_use or p.is_closed
+    return
+  keep(e, vt)
+  set_field(e, vt, vt_phase, whole_0 + 1)
+  let cb = field(e, vt, vt_callback)
+  set_field(e, vt, vt_callback, undefined)
+  keep(e, cb)
+  let waiting = ask_for(e, cb, undefined, [])
+  if e.stopped
+    return
+  keep(e, waiting)
+  wait_for(e, waiting, for_view_transition, vt, undefined, undefined)
+
+fn finish_view_transition(e: Engine, vt: int, value: int, failed: bool)
+  let page = page_of(e, vt)
+  if not is_at_work(e, page)
+    return
+  let was = e.realm
+  enter_realm(e, page)
+  let p = e.pages[page]
+  keep(e, vt)
+  keep(e, value)
+  set_field(e, vt, vt_phase, whole_0 + 2)
+  if p.active_transition == vt
+    p.active_transition = undefined
+  let ready = field(e, vt, vt_ready)
+  if own_cell(e, ready, 0) == whole_0
+    keep(e, ready)
+    if failed
+      reject_promise(e, ready, value)
+    else
+      reject_promise(e, ready, new_mistake(e, p, "AbortError", "View transitions are not animated"))
+  let done = field(e, vt, vt_update_done)
+  let fin = field(e, vt, vt_finished)
+  if failed
+    reject_promise(e, done, value)
+    reject_promise(e, fin, value)
+  else
+    resolve_promise(e, done, undefined)
+    resolve_promise(e, fin, undefined)
+  enter_realm(e, was)

@@ -50,10 +50,12 @@ fn start_wide(g: Plan, ink: Ink, word: int, size: int) -> number
   while at < length(what)
     let end = at + letter_length(what, at)
     let letter = get(g.shelves[ink.face].places, slice(what, at, end), 0)
-    if letter > 0
-      all += g.words[letter].w
-      if end <= size
-        part += g.words[letter].w
+    if letter <= 0 or g.words[letter].w < 0.0
+      # Nobody measured this one, and the others alone would give a wrong place.
+      return word_wide(g, ink, word) * number(count_letters(slice(what, 0, size))) / number(count_letters(what))
+    all += g.words[letter].w
+    if end <= size
+      part += g.words[letter].w
     at = end
   if all <= 0.0
     return 0.0
@@ -479,17 +481,24 @@ fn move_held(l: Looks, g: Plan, box: int, outer: int, across: number, down: numb
         move_held(l, g, child, outer, across, down, first, last)
     child = g.boxes[child].next
 
-# Puts the cursor where the mouse is. `extends` leaves the other end of what is selected where it was.
-fn put_cursor(d: Document, node: int, stops: Stops, x: number, y: number, extends: bool)
-  let last = length(stops.at) - 1
-  let line = min(int(max(floor((y - stops.top) / max(stops.high, 1.0)), 0.0)), stops.line[last] + 1)
-  let stop = last
-  d.early = false
-  if line <= stops.line[last]
+# The line at a height. One below the last line gives one more than that.
+fn line_near(stops: Stops, y: number) -> int
+  return min(int(max(floor((y - stops.top) / max(stops.high, 1.0)), 0.0)), stops.line[length(stops.at) - 1] + 1)
+
+fn stop_near(stops: Stops, x: number, y: number) -> int
+  let line = line_near(stops, y)
+  let stop = length(stops.at) - 1
+  if line <= stops.line[stop]
     stop = stop_in_line(stops, line, x)
     if stops.ends[line] >= 0.0 and abs(stops.ends[line] - x) < abs(stops.x[stop] - x)
       stop = line_end(stops, line)
-      d.early = true
+  return stop
+
+# Puts the cursor where the mouse is. `extends` leaves the other end of what is selected where it was.
+fn put_cursor(d: Document, node: int, stops: Stops, x: number, y: number, extends: bool)
+  let line = line_near(stops, y)
+  let stop = stop_near(stops, x, y)
+  d.early = stops.line[stop] > line
   d.cursor = place_at(d, node, stop)
   d.column = -1.0
   if not extends
