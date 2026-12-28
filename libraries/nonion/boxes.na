@@ -103,20 +103,8 @@ fn grow_box(d: Document, l: Looks, g: Plan, node: int, parent: int) -> int
   let field = field_of(d, node)
   if field == Field.text and replaced
     field = Field.nothing
-  if display == w_inline and field == Field.nothing
-    shape = Shape.inline
-  else if display == w_table or display == w_inline_table
-    shape = Shape.table
-  else if display == w_table_row
-    shape = Shape.row
-  else if display == w_table_cell
-    shape = Shape.cell
-  else if display == w_table_caption
-    shape = Shape.caption
-  else if display == w_table_column or display == w_table_column_group
-    shape = Shape.column
-  else if display == w_table_row_group or display == w_table_header_group or display == w_table_footer_group
-    shape = Shape.row
+  if field == Field.nothing or display != w_inline
+    shape = shape_shown(display)
   if replaced
     # A picture that isn't there shows its text instead, if it has one.
     shape = Shape.picture
@@ -264,15 +252,14 @@ fn grow_pseudo(d: Document, l: Looks, g: Plan, parent: int, node: int, style: in
   if content < own_text or word_in(s, p_display) == w_none
     return
   count_up(l, g, s, node, node)
-  let shape = Shape.block
-  if word_in(s, p_display) == w_inline
-    shape = Shape.inline
+  let shape = shape_shown(word_in(s, p_display))
   let box = add_box(g, shape, node, style)
   let position = word_in(s, p_position)
   g.boxes[box].apart = position == w_absolute or position == w_fixed
   g.boxes[box].floats = word_in(s, p_float) != w_none
   g.boxes[box].alone = g.boxes[box].apart or g.boxes[box].floats or word_in(s, p_display) != w_block
-  g.boxes[box].count = 0
+  if not is_table_shape(shape)
+    g.boxes[box].count = 0
   let what = content_text(d, l, g, node, l.contents[content - own_text])
   if what != ""
     let words = add_box(g, Shape.words, node, style)
@@ -345,6 +332,21 @@ fn words_in(d: Document, g: Plan, box: int) -> text
     return g.texts[-1 - from]
   return words_of(d, from)
 
+fn shape_shown(display: int) -> Shape
+  if display == w_inline
+    return Shape.inline
+  if display == w_table or display == w_inline_table
+    return Shape.table
+  if display == w_table_cell
+    return Shape.cell
+  if display == w_table_caption
+    return Shape.caption
+  if display == w_table_column or display == w_table_column_group
+    return Shape.column
+  if display == w_table_row or display == w_table_row_group or display == w_table_header_group or display == w_table_footer_group
+    return Shape.row
+  return Shape.block
+
 fn is_table_shape(shape: Shape) -> bool
   return shape == Shape.row or shape == Shape.cell or shape == Shape.caption or shape == Shape.column
 
@@ -409,7 +411,7 @@ fn settle_children(d: Document, l: Looks, g: Plan, box: int)
   let around = 0
   for one in children
     let out = is_out(g, one)
-    if (in_lines(l, g, one) or out and around > 0) and not (is_table_shape(g.boxes[one].shape) and not out)
+    if (in_lines(l, g, one) or out and around > 0) and not (is_table_shape(g.boxes[one].shape) and not out) and not (g.boxes[one].shape == Shape.table and g.boxes[one].node == 0)
       if around == 0
         if is_blank_box(d, l, g, one)
           continue
