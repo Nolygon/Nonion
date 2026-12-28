@@ -107,6 +107,30 @@ fn answer_load(e: script.Engine, root: text, want: script.Want)
   let body = read_file(file) else ""
   script.got_load(e, want.number, 200, "OK", want.address, ["Content-Type", type_of(path)], filled_in(body, path))
 
+# A page for a frame. Those of other websites stay away.
+fn answer_frame(e: script.Engine, root: text, want: script.Want)
+  let path = script.plain_words(want.address)
+  for cut in ["#", "?"]
+    if contains(path, cut)
+      path = slice(path, 0, find(path, cut))
+  if not starts_with(path, server + "/") and not starts_with(path, "https://example.test/dir/")
+    script.frame_elsewhere(e, want.number, want.by)
+    script.frame_loaded(e, want.number, want.by)
+    return
+  let file = root + slice(path, length(server), length(path))
+  if starts_with(path, "https://example.test/dir/")
+    file = "tests/scripts" + slice(path, length("https://example.test/dir"), length(path))
+  let words = "<title>Not found</title>"
+  if exists(file) and not is_folder(file)
+    words = read_file(file) else words
+    if root != ""
+      words = filled_in(words, path)
+    if not contains(type_of(file), "html") and not contains(type_of(file), "xml")
+      words = "<pre>" + words + "</pre>"
+  let page = nonion.begin_reading(words)
+  page.address = want.address
+  script.begin_frame_page(e, want.number, want.by, page)
+
 fn local_sheet(root: text, base: text, name: text) -> text
   let to = nonion.resolve(base, name)
   if starts_with(to, "data:")
@@ -117,7 +141,7 @@ fn local_sheet(root: text, base: text, name: text) -> text
 
 fn dress(p: script.Page)
   let d = p.documents[0]
-  let looks = nonion.new_looks(800.0, 600.0)
+  let looks = nonion.new_looks(p.looks[0].width, p.looks[0].height)
   looks.files = copy(p.looks[0].files)
   nonion.dress(d, looks)
   let plan = nonion.make_plan(d, looks)
@@ -177,70 +201,94 @@ fn run_whole(source: text, address: text, root: text, most: int, site: Site) -> 
     page.shelf = shelf
   let e = script.new_engine()
   e.most_time = 5000.0
+  e.takes_frames = true
   script.begin_page(e, page, nonion.new_looks(800.0, 600.0))
-  let p = e.pages[0]
-  dress(p)
+  dress(e.pages[0])
   let hands: [text] = []
   let began = clock()
   while clock() - began < most
     let more = script.run_page(e, 30.0)
-    for one in p.said
-      if starts_with(one.words, "HAND ")
-        push(hands, one.words)
-      else if one.kind == "log"
-        print(one.words)
-      else
-        print(one.kind + ": " + one.words)
-      if starts_with(one.words, "DONE ")
-        return e
-    clear(p.said)
-    while length(hands) > 0
+    let waits = false
+    # The page of the window comes first, and then those inside of it.
+    for i in 0..length(e.pages)
+      if not script.has_page(e, i)
+        continue
+      script.enter_page(e, i)
+      let p = e.pages[i]
+      for one in p.said
+        if starts_with(one.words, "HAND ")
+          push(hands, one.words)
+        else if one.kind == "log"
+          print(one.words)
+        else
+          print(one.kind + ": " + one.words)
+        if starts_with(one.words, "DONE ") and i == 0
+          return e
+      clear(p.said)
+      if i == 0
+        while length(hands) > 0
+          if p.documents[0].stale > 0
+            dress(p)
+          try use_hand(e, split(hands[0], " "))
+          remove(hands, 0)
+          more = true
+      while length(p.wants) > 0
+        let want = copy(p.wants[0])
+        remove(p.wants, 0)
+        more = true
+        answer(e, p, root, site, want)
       if p.documents[0].stale > 0
         dress(p)
-      try use_hand(e, split(hands[0], " "))
-      remove(hands, 0)
-      more = true
-    while length(p.wants) > 0
-      let want = copy(p.wants[0])
-      remove(p.wants, 0)
-      more = true
-      if want.what == script.Wants.load and site.folder != ""
-        answer_saved(e, site, want)
-      else if want.what == script.Wants.sheet and site.folder != ""
-        let parts = saved(site, "GET", nonion.resolve(nonion.base(p.documents[0]), want.address))
-        let sheet = "\n"
-        if length(parts) > 0
-          let words = read_file(site.folder + "/" + parts[3]) else ""
-          script.got_sheet_from(e, want.address, words, parts[1], slice(parts, 4, length(parts)))
-          continue
-        else if starts_with(want.address, "data:")
-          sheet = nonion.data_of(want.address)
-        else
-          print("missing sheet: " + want.address)
-        script.got_sheet(e, want.address, sheet, sheet != "\n")
-      else if want.what == script.Wants.load
-        answer_load(e, root, want)
-      else if want.what == script.Wants.sheet
-        let sheet = local_sheet(root, nonion.base(p.documents[0]), want.address)
-        script.got_sheet(e, want.address, sheet, sheet != "\n")
-      else if want.what == script.Wants.picture
-        hand_picture(e, root, want.address, want.words)
-      else if root == ""
-        print("wants " + text(want.what) + " " + want.address + want.words)
-    if p.documents[0].stale > 0
-      dress(p)
+    script.enter_page(e, 0)
     if script.wants_frame(e)
       script.begin_frame(e)
       if script.wants_frame(e)
-        p.began -= 16.0
-      more = more or script.wants_frame(e) and length(p.frames) > 0
+        go_ahead(e, 16.0)
+        for p in e.pages
+          if p.in_use and length(p.frames) > 0
+            more = true
     if not more
       let wait = script.next_time(e)
-      if wait < 0.0 and length(p.said) == 0
-        break
+      if wait < 0.0
+        for p in e.pages
+          if p.in_use and length(p.said) > 0
+            waits = true
+        if not waits
+          break
       # Nobody has to wait for a timer here: the clock of the page goes ahead.
-      p.began -= wait
+      go_ahead(e, max(wait, 0.0))
   return e
+
+fn go_ahead(e: script.Engine, by: number64)
+  for p in e.pages
+    p.began -= by
+
+fn answer(e: script.Engine, p: script.Page, root: text, site: Site, want: script.Want)
+  if want.what == script.Wants.load and site.folder != ""
+    answer_saved(e, site, want)
+  else if want.what == script.Wants.sheet and site.folder != ""
+    let parts = saved(site, "GET", nonion.resolve(nonion.base(p.documents[0]), want.address))
+    let sheet = "\n"
+    if length(parts) > 0
+      let words = read_file(site.folder + "/" + parts[3]) else ""
+      script.got_sheet_from(e, want.address, words, parts[1], slice(parts, 4, length(parts)))
+      return
+    if starts_with(want.address, "data:")
+      sheet = nonion.data_of(want.address)
+    else
+      print("missing sheet: " + want.address)
+    script.got_sheet(e, want.address, sheet, sheet != "\n")
+  else if want.what == script.Wants.frame
+    answer_frame(e, root, want)
+  else if want.what == script.Wants.load
+    answer_load(e, root, want)
+  else if want.what == script.Wants.sheet
+    let sheet = local_sheet(root, nonion.base(p.documents[0]), want.address)
+    script.got_sheet(e, want.address, sheet, sheet != "\n")
+  else if want.what == script.Wants.picture
+    hand_picture(e, root, want.address, want.words)
+  else if root == ""
+    print("wants " + text(want.what) + " " + want.address + want.words)
 
 # In the browser, Nofu and Noice read pictures. Here only .png files are read, and others get a usual size.
 fn hand_picture(e: script.Engine, root: text, address: text, asks: text)
@@ -267,7 +315,7 @@ fn hand_picture(e: script.Engine, root: text, address: text, asks: text)
   let h = big_int(file, 20)
   let dots = png_dots(file, w, h)
   if length(dots) > 0
-    e.pages[0].documents[0].drawables[address] = nonion.Drawable(dots=canvas.dots_from(w, h, dots), foreign=not starts_with(address, server) and starts_with(address, "http"))
+    e.pages[e.realm].documents[0].drawables[address] = nonion.Drawable(dots=canvas.dots_from(w, h, dots), foreign=not starts_with(address, server) and starts_with(address, "http"))
   script.got_picture(e, address, number(w), number(h))
 
 fn big_int(file: text, at: int) -> int
@@ -444,7 +492,7 @@ fn run_own(folder: text) -> int or mistake
     let there = ""
     if ends_with(name, ".html")
       there = folder + "/" + slice(name, 0, length(name) - 5) + ".txt"
-    else if is_folder(folder + "/" + name)
+    else if exists(folder + "/" + name + "/said.txt")
       there = folder + "/" + name + "/said.txt"
       what = ["site", folder + "/" + name]
     else

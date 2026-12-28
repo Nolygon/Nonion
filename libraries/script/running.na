@@ -389,7 +389,7 @@ fn run_steps(e: Engine, entry: int, start: int)
             let at = v - object_0
             if bit_and(shift_right(cells[at], 40), 255) == function_class
               let code = e.codes[cells[at + 4]]
-              if bit_and(code.flags, special_call) == 0
+              if bit_and(code.flags, special_call) == 0 and code.realm == e.realm
                 stack[a + 3] = undefined
                 e.base = b
                 e.pc = pc
@@ -517,6 +517,8 @@ fn call_at(e: Engine, f: int, count: int) -> int
   let class = class_of(e, v)
   if class == function_class
     let code = e.codes[own_cell(e, v, 0)]
+    if code.realm != e.realm
+      return call_elsewhere(e, f, count, code.realm)
     if bit_and(code.flags, is_class_maker) != 0
       throw_type(e, "a class needs `new`")
       return undefined
@@ -528,6 +530,9 @@ fn call_at(e: Engine, f: int, count: int) -> int
     run_steps(e, f, code.from)
     return ran(e)
   if class == native_class
+    let to = shift_right(own_cell(e, v, 0), 32)
+    if to != e.realm
+      return call_elsewhere(e, f, count, to)
     e.stack[f + 3] = undefined
     return native_at(e, v, f, count)
   if class == bound_class
@@ -543,6 +548,14 @@ fn call_at(e: Engine, f: int, count: int) -> int
     return proxy_call(e, v, e.stack[f + 1], values_at(e, f + 8, count))
   throw_type(e, "this object can't be called")
   return undefined
+
+# Calls a function of another realm, and comes back whatever happens.
+fn call_elsewhere(e: Engine, f: int, count: int, to: int) -> int
+  let was = e.realm
+  enter_realm(e, to)
+  let out = call_at(e, f, count)
+  enter_realm(e, was)
+  return out
 
 # What the last run gave back.
 fn ran(e: Engine) -> int
@@ -560,7 +573,7 @@ fn native_at(e: Engine, v: int, f: int, count: int) -> int
   let top = e.top
   e.stack[f + 6] = count
   e.top = max(top, f + 8 + count)
-  let out = call_native(e, own_cell(e, v, 0), f)
+  let out = call_native(e, bit_and(own_cell(e, v, 0), 4294967295), f)
   e.top = top
   if e.thrown
     return undefined
@@ -629,6 +642,14 @@ fn construct_at(e: Engine, f: int, count: int) -> int
     throw_type(e, shown_simple(e, v) + " can't be used with `new`")
     return undefined
   let class = class_of(e, v)
+  if class == function_class or class == native_class
+    let to = own_realm(e, v)
+    if to != e.realm
+      let was = e.realm
+      enter_realm(e, to)
+      let out = construct_at(e, f, count)
+      enter_realm(e, was)
+      return out
   if class == function_class
     # Looking for the prototype can call something, which must not write over the values.
     let top = e.top
@@ -674,8 +695,12 @@ fn begin_new(e: Engine, f: int) -> bool
 fn proto_from(e: Engine, target: int, default: Built) -> int
   if is_object(target)
     let proto = get_named(e, target, Built.key_prototype)
-    if is_object(proto)
+    if is_object(proto) or e.thrown
       return proto
+    let realm = realm_of(e, target)
+    if e.thrown
+      return undefined
+    return built_in(e, realm, default)
   return built(e, default)
 
 # Functions of scripts. Their own cells are the code, the scope, the object they are a method of, and a name or the fields of a class.
@@ -704,9 +729,16 @@ fn dress_function(e: Engine, o: int)
   let head = e.cells[at]
   if bit_and(head, is_strange) == 0
     return
+  let from = own_realm(e, o)
+  if from != e.realm
+    let was = e.realm
+    enter_realm(e, from)
+    dress_function(e, o)
+    enter_realm(e, was)
+    return
   e.cells[at] = bit_xor(head, is_strange)
   if class_at(e, at) == native_class
-    let id = e.cells[at + 4]
+    let id = bit_and(e.cells[at + 4], 4294967295)
     put(e, o, built(e, Built.key_length), whole_0 + native_count(e, id), can_change)
     put(e, o, built(e, Built.key_name), native_name(e, id), can_change)
     return
@@ -790,6 +822,12 @@ fn save_frame(e: Engine, b: int, pc: int) -> int
 fn resume_frame(e: Engine, saved: int, v: int, mode: int)
   let at = saved - block_0
   let code = e.codes[e.cells[at + 1]]
+  if code.realm != e.realm
+    let was = e.realm
+    enter_realm(e, code.realm)
+    resume_frame(e, saved, v, mode)
+    enter_realm(e, was)
+    return
   let pc = e.cells[at + 2]
   let b = e.top
   if b + code.places + 2000 > stack_size
@@ -1108,7 +1146,7 @@ fn slow_step(e: Engine, w: int, b: int, pc: int) -> int
     Op.template_list
       stack[a] = template_list(e, c)
     Op.make
-      if is_maker(e, stack[a]) and class_of(e, stack[a]) == function_class
+      if is_maker(e, stack[a]) and class_of(e, stack[a]) == function_class and e.codes[e.cells[stack[a] - object_0 + 4]].realm == e.realm
         stack[a + 3] = stack[a]
         if begin_new(e, a)
           e.enter = a
@@ -1144,7 +1182,7 @@ fn slow_step(e: Engine, w: int, b: int, pc: int) -> int
           push(args, e.cells[given + i])
         let v = construct(e, parent, args, stack[b + 3])
         stack[b + 1] = v
-      else if is_maker(e, stack[a]) and class_of(e, stack[a]) == function_class
+      else if is_maker(e, stack[a]) and class_of(e, stack[a]) == function_class and own_realm(e, stack[a]) == e.realm
         if begin_new(e, a)
           e.enter = a
           e.enter_count = by
@@ -1328,7 +1366,7 @@ fn is_kind_of(e: Engine, v: int, f: int) -> bool
   if e.thrown
     return false
   if not is_nullish(how)
-    if is_class(e, how, native_class) and own_cell(e, how, 0) == e.native_is_kind
+    if is_class(e, how, native_class) and bit_and(own_cell(e, how, 0), 4294967295) == e.native_is_kind
       return comes_from(e, f, v)
     let out = call(e, how, f, [v])
     return not e.thrown and to_bool(e, out)

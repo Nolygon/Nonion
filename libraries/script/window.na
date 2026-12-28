@@ -1,7 +1,7 @@
 # The window of a page and what hangs on it: timers, the address, the history, stores and the console. https://html.spec.whatwg.org/
 
 enum WindowDo
-  self ownDocument windowLocation history navigator screen performance localStorage sessionStorage customElements opener frameElement frameCount
+  self parentWindow topWindow ownDocument windowLocation history navigator screen performance localStorage sessionStorage customElements opener frameElement frameCount
   windowName windowClosed status crypto visualViewport isSecureContext windowOrigin currentEvent
   innerWidth innerHeight devicePixelRatio scrollX scrollY windowX
   setTimeout clearTimeout setInterval queueMicrotask requestAnimationFrame cancelAnimationFrame requestIdleCallback cancelIdleCallback didTimeout timeRemaining
@@ -84,13 +84,23 @@ fn window_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: 
   match what
     WindowDo.self
       return e.global
+    WindowDo.parentWindow
+      if p.parent < 0
+        return e.global
+      return window_of(e, p.parent)
+    WindowDo.topWindow
+      return window_of(e, top_page(e))
     WindowDo.ownDocument
       return object_of(e, p, 0)
     WindowDo.windowLocation, WindowDo.history, WindowDo.navigator, WindowDo.screen, WindowDo.performance, WindowDo.localStorage, WindowDo.sessionStorage, WindowDo.customElements, WindowDo.crypto, WindowDo.visualViewport
       return the_one(e, p, what)
-    WindowDo.opener, WindowDo.frameElement
+    WindowDo.opener
       return null_value
-    WindowDo.frameCount, WindowDo.windowX
+    WindowDo.frameElement
+      return frame_element(e, p)
+    WindowDo.frameCount
+      return whole_0 + length(inner_frames(p, d))
+    WindowDo.windowX
       return whole_0
     WindowDo.windowName
       return text_value(e, p.window_name)
@@ -99,14 +109,17 @@ fn window_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: 
     WindowDo.status
       return text_value(e, p.status)
     WindowDo.isSecureContext
-      return truth(starts_with(d.address, "https:") or starts_with(d.address, "http://localhost") or starts_with(d.address, "http://127.0.0.1"))
+      let from = own_address(p, d)
+      return truth(starts_with(from, "https:") or starts_with(from, "http://localhost") or starts_with(from, "http://127.0.0.1"))
     WindowDo.windowOrigin
-      return text_value(e, origin_text(page_parts(d)))
+      return text_value(e, origin_text(own_parts(p, d)))
     WindowDo.currentEvent
       return p.event
     WindowDo.innerWidth
+      fit_page(e, p)
       return whole_0 + int(p.looks[0].width)
     WindowDo.innerHeight
+      fit_page(e, p)
       return whole_0 + int(p.looks[0].height)
     WindowDo.devicePixelRatio
       return number_value(number64(p.looks[0].dots))
@@ -132,7 +145,7 @@ fn window_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: 
       return undefined
     WindowDo.queueMicrotask
       if need_function(e, arg(e, f, 0), "queueMicrotask")
-        add_job(e, for_page, arg(e, f, 0), undefined, 0, undefined)
+        add_job(e, for_page, arg(e, f, 0), undefined, e.realm, undefined)
       return undefined
     WindowDo.requestAnimationFrame, WindowDo.requestIdleCallback
       if not need_function(e, arg(e, f, 0), text(what))
@@ -250,7 +263,7 @@ fn window_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: 
     WindowDo.stopLoading
       return undefined
     WindowDo.postMessage
-      return post_message(e, p, d, e.global, e.global, f)
+      return post_message(e, p, d, e.global, window_of(e, caller_realm(e)), f)
     WindowDo.fetch
       return start_fetch(e, p, d, f)
     WindowDo.placeAssign, WindowDo.placeReplace
@@ -264,7 +277,7 @@ fn window_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: 
       go_to_address(e, p, d, address_text(to), "", what == WindowDo.placeReplace)
       return undefined
     WindowDo.placeReload
-      push(p.wants, Want(what=Wants.reload))
+      reload_page(e, p, d)
       return undefined
     WindowDo.placeString
       return text_value(e, page_address(d))
@@ -287,7 +300,7 @@ fn window_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: 
     WindowDo.historyGo
       let by = to_int32(e, arg(e, f, 0))
       if by == 0
-        push(p.wants, Want(what=Wants.reload))
+        reload_page(e, p, d)
       else
         move_in_history(e, p, d, by)
       return undefined
@@ -420,6 +433,18 @@ fn window_set(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n:
   else if what == WindowDo.scrollRestoration and (words == "auto" or words == "manual")
     p.scroll_words = words
 
+# Where a page is from, for what it may do. A frame without an address of its own has the rights of the page around it.
+fn own_address(p: Page, d: nonion.Document) -> text
+  if p.from_address != "" and (d.address == "" or starts_with(d.address, "about:"))
+    return p.from_address
+  return page_address(d)
+
+fn own_parts(p: Page, d: nonion.Document) -> Address
+  let out = Address()
+  if not read_address(own_address(p, d), [], out)
+    return page_parts(d)
+  return out
+
 fn page_parts(d: nonion.Document) -> Address
   let out = Address()
   if not read_address(page_address(d), [], out)
@@ -474,12 +499,17 @@ fn set_up_window(e: Engine, p: Page)
   let named_ones = new_host(e, p, "EventTarget", 1)
   set_field(e, named_ones, 0, whole_0 + int(Host.named_window))
   give_proto(e, named_ones - object_0, parent)
-  push(e.kept, named_ones)
+  push(p.own_things, named_ones)
   give_proto(e, p.interfaces[p.numbers["Window"]].proto - object_0, named_ones)
   put_named(e, window, "window", window, can_see)
   put_named(e, window, "document", object_of(e, p, 0), can_see)
-  for name in ["self", "frames", "parent", "top"]
+  for name in ["self", "frames"]
     put_named(e, window, name, window, all_flags)
+  let around = window
+  if p.parent >= 0
+    around = window_of(e, p.parent)
+  put_named(e, window, "parent", around, all_flags)
+  put_named(e, window, "top", window_of(e, top_page(e)), can_see)
   put_named(e, window, "history", the_one(e, p, WindowDo.history), all_flags)
   put_named(e, window, "navigator", the_one(e, p, WindowDo.navigator), all_flags)
   put_named(e, window, "screen", the_one(e, p, WindowDo.screen), all_flags)
@@ -535,6 +565,9 @@ fn wake_handlers(e: Engine, p: Page, d: nonion.Document, top: int)
 fn window_named(e: Engine, p: Page, d: nonion.Document, name: text) -> int
   if name == ""
     return undefined
+  for m in inner_frames(p, d)
+    if e.pages[p.inner[m]].window_name == name
+      return window_of(e, p.inner[m])
   let n = nonion.by_id(d, name)
   if n > 0
     return object_of(e, p, n)
@@ -556,7 +589,7 @@ fn has_named(p: Page, d: nonion.Document, name: text) -> bool
     p.element_names = {}
     let at = nonion.following(d, 0, 0)
     while at > 0
-      if d.nodes[at].kind == nonion.Kind.element and d.nodes[at].attributes > 0 and (is_html(d, at, "form") or is_html(d, at, "img") or is_html(d, at, "embed") or is_html(d, at, "object"))
+      if d.nodes[at].kind == nonion.Kind.element and d.nodes[at].attributes > 0 and (is_html(d, at, "form") or is_html(d, at, "img") or is_html(d, at, "embed") or is_html(d, at, "object") or is_html(d, at, "iframe"))
         p.element_names[nonion.attribute(d, at, "name")] = true
       at = nonion.following(d, at, 0)
   return contains(p.element_names, name)
@@ -654,10 +687,18 @@ fn mark_window(e: Engine, p: Page)
 
 fn go_to_address(e: Engine, p: Page, d: nonion.Document, to: text, window: text, replaces: bool)
   if starts_with(to, "javascript:")
-    push(p.tasks, Task(what=Tasks.run, target=undefined, words=percent_bytes(slice(to, 11, length(to)))))
+    push(p.tasks, Task(what=Tasks.address, target=undefined, words=percent_bytes(slice(to, 11, length(to)))))
     return
-  let here = window == "" or window == "_self" or window == "_top" or window == "_parent" or window == p.window_name
-  if not here
+  let place = page_named(e, p, window)
+  if place >= 0 and place != p.number
+    # Another frame, or the page around this one.
+    let was = e.realm
+    enter_realm(e, place)
+    let q = e.pages[place]
+    go_to_address(e, q, q.documents[0], to, "", replaces)
+    enter_realm(e, was)
+    return
+  if place < 0
     push(d.wishes, nonion.Wish(errand=nonion.Errand.open, address=to, window=window))
     return
   let hash = find(to, "#")
@@ -674,6 +715,9 @@ fn go_to_address(e: Engine, p: Page, d: nonion.Document, to: text, window: text,
       set_event_more(e, event, EventDo.eventState, null_value)
       send_later(e, p, e.global, event)
       send_hash_change(e, p, old, to)
+    return
+  if p.parent >= 0
+    frame_goes_to(e, p, to, Want())
     return
   push(p.wants, Want(what=Wants.open, address=to, replaces=replaces or not p.is_loaded and not e.by_person))
 
@@ -848,7 +892,7 @@ fn time_do(e: Engine, p: Page, what: WindowDo, f: int) -> int
         p.names[int(what)] = out
       for name in ["unloadEventStart", "unloadEventEnd", "redirectStart", "redirectEnd", "secureConnectionStart"]
         put_named(e, out, name, whole_0, all_flags)
-      for name in ["navigationStart", "fetchStart", "domainLookupStart", "domainLookupEnd", "connectStart", "connectEnd", "requestStart", "responseStart", "responseEnd", "domLoading"]
+      for name in began_with()
         put_named(e, out, name, number_value(floor_of(p.began)), all_flags)
       for name in ["domInteractive", "domContentLoadedEventStart", "domContentLoadedEventEnd"]
         put_named(e, out, name, after_beginning(p, p.ready_at), all_flags)
@@ -930,6 +974,10 @@ fn time_do(e: Engine, p: Page, what: WindowDo, f: int) -> int
           push(out, one.object)
       return new_list_object(e, out)
 
+# What `performance.timing` says happened when the page began.
+fn began_with() -> [text]
+  return ["navigationStart", "fetchStart", "domainLookupStart", "domainLookupEnd", "connectStart", "connectEnd", "requestStart", "responseStart", "responseEnd", "domLoading"]
+
 fn after_beginning(p: Page, at: number64) -> int
   if at == 0.0
     return whole_0
@@ -944,8 +992,12 @@ fn time_of(e: Engine, p: Page, v: int) -> number64
     if one.kind == "mark" and one.name == name
       out = one.at
   if out < 0.0
-    if name == "navigationStart"
+    if contains(began_with(), name)
       return 0.0
+    if contains(["domInteractive", "domContentLoadedEventStart", "domContentLoadedEventEnd"], name) and p.ready_at > 0.0
+      return p.ready_at
+    if contains(["domComplete", "loadEventStart", "loadEventEnd"], name) and p.loaded_at > 0.0
+      return p.loaded_at
     throw_dom(e, p, "SyntaxError", "there is no mark `" + name + "`")
   return out
 
@@ -1024,11 +1076,11 @@ fn shown_to_person(e: Engine, v: int, depth: int) -> text
     if is_string(name) and letter_count(e, name) > 0
       return "[function " + text_from(e, name) + "]"
     return "[function]"
-  if is_class(e, v, error_class) or is_named(e, e.pages[0], v, "DOMException")
+  if is_class(e, v, error_class) or is_named(e, e.pages[e.realm], v, "DOMException")
     return mistake_line(e, v) + shown_stack(e, v)
   let n = node_in(e, v)
   if n >= 0
-    let d = e.pages[0].documents[0]
+    let d = e.pages[e.realm].documents[0]
     if is_element(d, n)
       let html = nonion.whole_html_of(d, n, true)
       let end = find(html, ">")
@@ -1047,7 +1099,7 @@ fn shown_to_person(e: Engine, v: int, depth: int) -> text
   let interface = interface_of(e, v)
   let front = ""
   if interface >= 0
-    front = e.pages[0].interfaces[interface].name + " "
+    front = e.pages[e.realm].interfaces[interface].name + " "
   for i, key in own_keys(e, v)
     if i == 50
       push(out, "…")

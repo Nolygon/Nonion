@@ -161,13 +161,13 @@ while script.run_page(engine, 30.0)
 
 Afterwards, `engine.pages[0]` has the page in `documents[0]`, what its scripts wrote to the console in `said`, and what they want from the program in `wants`: a file from the internet, another address, a cookie, a message on the screen. The program decides what a page gets, and answers with functions such as `got_load`. It also hands over the mouse and the keys, with functions such as `press_mouse` and `press_key`, so that the page hears of them first. The comments in `script.na` name them all, and `tests_pages.na` is a small program that does it.
 
-jQuery, React, Vue and D3 work on our test pages. Of the browsers' own tests in [web-platform-tests](https://github.com/web-platform-tests/wpt) for the tree and for addresses, 55,310 of 65,290 are right so far. Many of the rest need pages inside of other pages, which don't work yet. `tests_pages.na` can also run a website that was saved to a folder.
+jQuery, React, Vue and D3 work on our test pages. Of the browsers' own tests in [web-platform-tests](https://github.com/web-platform-tests/wpt) for the tree and for addresses, 55,310 of 65,290 are right so far. Many of the rest need windows of other websites, or nodes that move from one page to another. `tests_pages.na` can also run a website that was saved to a folder.
 
 Streams work too, with 1,095 of 1,303 public tests right. Most of the others need readers that bring their own memory. Also missing are WebSocket, workers, IndexedDB, sound and video.
 
 ### How well it does
 
-[test262](https://github.com/tc39/test262) is the public collection of tests for JavaScript. We leave out proposals that browsers don't have yet, and tests that need several global objects or threads. Of the 82,644 runs that are left, 266 go wrong. `tests/js/known.txt` lists them.
+[test262](https://github.com/tc39/test262) is the public collection of tests for JavaScript. We leave out proposals that browsers don't have yet, and tests that need threads. Of the 83,015 runs that are left, 270 go wrong. `tests/js/known.txt` lists them.
 
 We also ran 18 well-known libraries, among them React, TypeScript, Babel, D3, lodash and KaTeX. They gave the same results as in Node 22.
 
@@ -190,11 +190,13 @@ Popovers and dialogs work with their buttons, events, the Escape key and clicks 
 
 Web components work: `attachShadow`, slots, `slotchange`, templates with `shadowrootmode`, own elements with all their callbacks, also those that extend a built-in one, and own elements as fields of a form. A test page with most of that says the same as in Chromium.
 
+Pages can have other pages inside of them. An empty `iframe` has its window and document right away, and `srcdoc` and pages of the same website load into it. All of them share one engine, and each has its own built-in objects in `engine.pages`, where `has_page` and `enter_page` find them. The program sets `engine.takes_frames = true`, loads what `Wants.frame` asks for and answers with `begin_frame_page`. Frames of other websites stay empty for now, and nodes can't move from one page to another yet.
+
 Scripts draw on a canvas with `getContext("2d")`, `OffscreenCanvas`, `Path2D`, `ImageData`, `createImageBitmap`, `toDataURL` and `toBlob`. What a picture from another website was drawn on can't be read any more. Of the 1,524 public tests for a canvas in the page, 1,051 are right. Most of the others ask for layers, colors with 16 bits and `CanvasFilter`, which few websites use. `toDataURL` always gives a .png file, `filter` and the space between words don't change the drawing yet, and there is no WebGL. Fonts from `FontFace` load like those of a style sheet, but `load()` says yes before the font is there.
 
 `Intl` writes numbers, dates and lists in 398 languages and regions, with the data of Unicode's CLDR 49.1. `locales.bin` and `zones.bin` hold that data and the time zones of the world. Two Python scripts packed them. The engine counts in UTC and writes in English until the program sets `engine.zone_name = script.system_time_zone()` and `engine.language = "vi"`.
 
-What is missing: `Temporal`, `Intl.DurationFormat`, tail calls, several global objects in one engine, and threads for `Atomics.wait`. The last digit of `Math.pow` can differ from Chrome's.
+What is missing: `Temporal`, `Intl.DurationFormat`, tail calls, and threads for `Atomics.wait`. The last digit of `Math.pow` can differ from Chrome's.
 
 ## Try it
 

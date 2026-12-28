@@ -1,0 +1,144 @@
+# Realms: one engine can have several sets of built-in objects, one for each page in it. https://tc39.es/ecma262/#sec-code-realms
+
+# Another realm runs from now on. Whoever does that goes back to the old one afterwards, also after a mistake.
+fn enter_realm(e: Engine, to: int)
+  if to == e.realm
+    return
+  let out = e.realms[e.realm]
+  out.built = take e.built
+  out.global = e.global
+  out.global_names = e.global_names
+  let into = e.realms[to]
+  e.built = take into.built
+  e.global = into.global
+  e.global_this = into.global
+  e.global_names = into.global_names
+  e.realm = to
+
+# A new realm, which doesn't run yet.
+fn new_realm(e: Engine) -> int
+  push(e.realms, Realm())
+  let out = length(e.realms) - 1
+  new_realm_at(e, out)
+  return out
+
+fn new_realm_at(e: Engine, out: int)
+  while length(e.realms) <= out
+    push(e.realms, Realm())
+  let was = e.realm
+  let from = e.fresh_from
+  # What was made in this step so far has to stay.
+  e.fresh_from = e.fresh_at
+  # Texts and symbols are the same everywhere.
+  let shared: [int] = []
+  for i in 0..int(Built.last_built)
+    if i < int(Built.object_proto)
+      push(shared, e.built[i])
+    else
+      push(shared, undefined)
+  e.realms[out].built = shared
+  enter_realm(e, out)
+  fill_realm(e)
+  enter_realm(e, was)
+  e.fresh_from = from
+
+fn fill_realm(e: Engine)
+  let object_proto = new_object(e, null_value, plain_class)
+  set_built(e, Built.object_proto, object_proto)
+  let global_class = plain_class
+  if uses(begin_page)
+    # A window has cells of its own, as all objects of a page.
+    global_class = page_class
+  e.global = new_object(e, object_proto, global_class)
+  if e.next_global != 0
+    let old = e.next_global
+    swap_objects(e, old, e.global)
+    e.next_global = e.global
+    e.global = old
+  e.global_this = e.global
+  e.global_names = new_object(e, null_value, plain_class)
+  set_up_all(e)
+
+# Two objects of the same size change what they are. Whoever holds one of them holds the other one then. Only for a window that gets
+# another page.
+fn swap_objects(e: Engine, a: int, b: int)
+  let one = a - object_0
+  let other = b - object_0
+  let size = size_at(e, one)
+  for i in 0..size
+    let v = e.cells[one + i]
+    e.cells[one + i] = e.cells[other + i]
+    e.cells[other + i] = v
+  # Values that are in the block itself.
+  if e.cells[one + 2] >= other and e.cells[one + 2] < other + size
+    e.cells[one + 2] += one - other
+  if e.cells[other + 2] >= one and e.cells[other + 2] < one + size
+    e.cells[other + 2] += other - one
+  e.epoch += 1
+
+# For the clean-up. A realm stays as long as its page is shown or something leads to it: a function or an object of its page.
+fn begin_realms(e: Engine)
+  e.reached = filled(length(e.realms), false)
+  clear(e.newly_reached)
+  for i in 0..length(e.realms)
+    let ends = false
+    if uses(begin_page)
+      ends = i < length(e.pages) and not e.pages[i].in_use
+    if not ends or i == e.realm
+      reach(e, i)
+
+fn reach(e: Engine, i: int)
+  if i < length(e.reached) and not e.reached[i]
+    e.reached[i] = true
+    push(e.newly_reached, i)
+
+# What a marked object says about realms.
+fn reach_realm(e: Engine, at: int)
+  let class = bit_and(shift_right(e.cells[at], 40), 255)
+  if class == function_class
+    reach(e, e.codes[e.cells[at + 4]].realm)
+  else if class == native_class
+    reach(e, shift_right(e.cells[at + 4], 32))
+  else if uses(begin_page)
+    if class == page_class or class == host_class
+      reach(e, page_of(e, at + object_0))
+
+fn mark_realms_found(e: Engine) -> bool
+  let any = false
+  while length(e.newly_reached) > 0
+    any = true
+    let i = pop(e.newly_reached)
+    mark_value(e, e.realms[i].global)
+    mark_value(e, e.realms[i].global_names)
+    for v in e.realms[i].built
+      mark_value(e, v)
+    if uses(begin_page)
+      if i < length(e.pages) and e.pages[i].is_gone
+        mark_page(e, e.pages[i])
+  return any
+
+# The realm of a function of a script or a built-in one.
+fn own_realm(e: Engine, f: int) -> int
+  if class_of(e, f) == function_class
+    return e.codes[own_cell(e, f, 0)].realm
+  return shift_right(own_cell(e, f, 0), 32)
+
+# Which realm a function is from, also when others are around it: https://tc39.es/ecma262/#sec-getfunctionrealm
+fn realm_of(e: Engine, f: int) -> int
+  let v = f
+  while is_object(v)
+    let class = class_of(e, v)
+    if class == function_class or class == native_class
+      return own_realm(e, v)
+    if class == proxy_class and own_cell(e, v, 0) == null_value
+      throw_type(e, "this proxy was revoked")
+      return e.realm
+    if class != bound_class and class != proxy_class
+      return e.realm
+    v = own_cell(e, v, 0)
+  return e.realm
+
+fn built_in(e: Engine, realm: int, what: Built) -> int
+  if realm == e.realm
+    return e.built[int(what)]
+  return e.realms[realm].built[int(what)]

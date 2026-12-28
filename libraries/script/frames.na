@@ -1,0 +1,395 @@
+# Pages inside of pages: https://html.spec.whatwg.org/multipage/iframe-embed-object.html
+#
+# Each frame of the same website is a page of this engine, with a realm of its own that has the same number. An empty place in `e.pages`
+# waits for each new one, because the list can't grow while a script runs: whoever called it still holds one of the pages.
+
+const most_waiting = 64
+
+# A page that has nothing but an empty document. Everything that takes time for each page comes later, in `fill_page`.
+fn empty_page(number: int) -> Page
+  let p = Page(number=number)
+  let d = blank_document()
+  let looks = nonion.new_looks(300.0, 150.0)
+  push(p.finder, nonion.Finder())
+  push(p.finder_looks, nonion.new_looks(300.0, 150.0))
+  push(p.documents, d)
+  push(p.looks, looks)
+  push(p.plans, nonion.Plan())
+  return p
+
+fn blank_document() -> nonion.Document
+  let d = nonion.begin_reading("<html><head></head><body></body></html>")
+  d.asks_first = true
+  while nonion.read_on(d) >= 0
+    d.stale = 3
+  return d
+
+fn waiting_pages(e: Engine) -> int
+  let out = 0
+  for p in e.pages
+    if not p.in_use and not p.is_gone
+      out += 1
+  return out
+
+# Between two steps, where nobody holds a page: makes room for new frames, and gives those a page that got none.
+fn settle_frames(e: Engine)
+  # Pages that ended and that nothing leads to any more. Their places can have other pages now.
+  while length(e.gone_pages) > 0
+    let i = pop(e.gone_pages)
+    e.realms[i] = Realm()
+    e.pages[i] = empty_page(i)
+  enter_realm(e, 0)
+  let wanted = 2
+  if length(e.pages) > 0 and contains(e.pages[0].documents[0].source, "frame")
+    wanted = 8
+  wanted = min(max(wanted, e.frames_made * 2), most_waiting)
+  let there = waiting_pages(e)
+  while there < wanted
+    push(e.pages, empty_page(length(e.pages)))
+    there += 1
+  for i in 0..length(e.pages)
+    if not has_page(e, i) or length(e.pages[i].late_frames) == 0
+      continue
+    enter_realm(e, i)
+    let p = e.pages[i]
+    let all = copy(p.late_frames)
+    clear(p.late_frames)
+    for n in all
+      if not contains(p.inner, n) and is_connected(p, p.documents[0], n)
+        frame_arrived(e, p, p.documents[0], n)
+  enter_realm(e, 0)
+  while length(e.new_frames) > 0
+    if there == 0
+      push(e.pages, empty_page(length(e.pages)))
+    let one = copy(e.new_frames[0])
+    remove(e.new_frames, 0)
+    replace_page(e, one)
+    enter_realm(e, 0)
+    e.fresh_at = 0
+    there = waiting_pages(e)
+
+fn window_of(e: Engine, i: int) -> int
+  if i == e.realm
+    return e.global
+  return e.realms[i].global
+
+fn top_page(e: Engine) -> int
+  let at = e.realm
+  while e.pages[at].parent >= 0
+    at = e.pages[at].parent
+  return at
+
+# The realm of the script that called what runs now.
+fn caller_realm(e: Engine) -> int
+  if e.base <= 0
+    return e.realm
+  return e.codes[e.stack[e.base + 7]].realm
+
+# The element that shows a page. Only a page of the same website hears of it.
+fn frame_element(e: Engine, p: Page) -> int
+  if p.parent < 0
+    return null_value
+  let was = e.realm
+  enter_realm(e, p.parent)
+  let out = object_of(e, e.pages[p.parent], p.frame_node)
+  enter_realm(e, was)
+  return out
+
+# The frames of a page in the order of the tree, as the nodes of their elements.
+fn inner_frames(p: Page, d: nonion.Document) -> [int]
+  if p.inner_for != d.version or length(p.inner_order) != length(p.inner)
+    p.inner_for = d.version
+    clear(p.inner_order)
+    let at = nonion.following(d, 0, 0)
+    while at > 0
+      if contains(p.inner, at)
+        push(p.inner_order, at)
+      at = nonion.following(d, at, 0)
+  return p.inner_order
+
+# An `iframe` came into the page.
+fn frame_arrived(e: Engine, p: Page, d: nonion.Document, n: int)
+  # Only what is in the page itself has a window, and nothing in a document that a script made.
+  if document_for(p, d, n) != 0
+    return
+  let i = 0
+  while i < length(e.pages) and (e.pages[i].in_use or e.pages[i].is_gone)
+    i += 1
+  if i == length(e.pages)
+    push(p.late_frames, n)
+    return
+  e.frames_made += 1
+  p.inner[n] = i
+  let q = e.pages[i]
+  e.frame_count += 1
+  q.frame = e.frame_count
+  q.is_first = true
+  q.window_name = nonion.attribute(d, n, "name")
+  q.is_ready = true
+  q.is_loaded = true
+  q.ready_word = "complete"
+  q.documents[0].address = "about:blank"
+  take_place(e, p, d, n, q)
+  if not frame_goes(e, p, d, n)
+    fire(e, p, d, object_of(e, p, n), "load", 0)
+
+# Makes a waiting page the page of a frame.
+fn take_place(e: Engine, p: Page, d: nonion.Document, n: int, q: Page)
+  q.in_use = true
+  q.parent = p.number
+  q.frame_node = n
+  q.languages = copy(p.languages)
+  q.screen_w = p.screen_w
+  q.screen_h = p.screen_h
+  q.began = time_now()
+  q.base_from = base_of(p, d)
+  q.from_address = own_address(p, d)
+  fit_frame(p, d, q)
+  let was = e.realm
+  new_realm_at(e, q.number)
+  enter_realm(e, q.number)
+  fill_page(e, q)
+  enter_realm(e, was)
+
+# A frame is as large as the box of its element.
+fn fit_frame(p: Page, d: nonion.Document, q: Page)
+  let x = extent_of(p, d, q.frame_node)
+  let w = x.inner_w
+  let h = x.inner_h
+  if w != q.looks[0].width or h != q.looks[0].height
+    q.looks[0].width = w
+    q.looks[0].height = h
+    q.documents[0].stale = 3
+    q.is_resized = q.is_loaded and not q.is_first
+
+# Before a page says how large it is: the page around it may have changed.
+fn fit_page(e: Engine, p: Page)
+  if p.parent < 0
+    return
+  let around = e.pages[p.parent]
+  fit_page(e, around)
+  fit_frame(around, around.documents[0], p)
+
+fn page_of_frame(e: Engine, frame: int) -> int
+  for i in 0..length(e.pages)
+    if e.pages[i].in_use and e.pages[i].frame == frame and frame > 0
+      return i
+  return -1
+
+# Which page a link or a script means by the name of a window, or -1 for a window that isn't there.
+fn page_named(e: Engine, p: Page, name: text) -> int
+  let what = lower_ascii(name)
+  if name == "" or what == "_self" or name == p.window_name
+    return p.number
+  if what == "_parent"
+    return max(p.parent, 0)
+  if what == "_top"
+    return top_page(e)
+  if what == "_blank"
+    return -1
+  for i in 0..length(e.pages)
+    if e.pages[i].in_use and e.pages[i].window_name == name
+      return i
+  return -1
+
+# An address such as `javascript:...`. A text that comes out is the next page of the frame.
+fn run_address(e: Engine, p: Page, d: nonion.Document, words: text)
+  e.thrown = false
+  let out = run_source(e, words, page_address(d))
+  if e.thrown
+    if not e.stopped
+      e.thrown = false
+      report(e, p, e.error)
+  else if is_string(out) and p.parent >= 0
+    p.turn += 1
+    p.is_coming = true
+    p.sent_by = p.referrer
+    push(e.new_frames, NewFrame(frame=p.frame, turn=p.turn, address=page_address(d), words=text_from(e, out)))
+
+# Sends a frame to the address that its element says now. False when it stays empty, as it is.
+fn frame_goes(e: Engine, p: Page, d: nonion.Document, n: int) -> bool
+  let q = e.pages[p.inner[n]]
+  q.is_lazy = lower_ascii(nonion.attribute(d, n, "loading")) == "lazy"
+  if is_html(d, n, "iframe") and nonion.has_attribute(d, n, "srcdoc")
+    q.turn += 1
+    q.is_coming = true
+    q.sent_by = before_hash(own_address(p, d))
+    push(e.new_frames, NewFrame(frame=q.frame, turn=q.turn, address="about:srcdoc", words=nonion.attribute(d, n, "srcdoc")))
+    return true
+  let to = trim(nonion.attribute(d, n, "src"))
+  let one = Address()
+  if to == "" or not address_from(to, base_of(p, d), one)
+    to = "about:blank"
+  else
+    to = address_text(one)
+  # A page can't be in itself.
+  let at = p.number
+  while at >= 0
+    if before_hash(e.pages[at].documents[0].address) == before_hash(to)
+      to = "about:blank"
+    at = e.pages[at].parent
+  if q.is_first and before_hash(to) == "about:blank"
+    q.documents[0].address = to
+    return false
+  frame_goes_to(e, q, to, Want())
+  q.sent_by = before_hash(own_address(p, d))
+  return true
+
+# `how` has the way and the body when a form sends the frame there.
+fn frame_goes_to(e: Engine, q: Page, to: text, how: Want)
+  let by = e.pages[caller_realm(e)]
+  q.sent_by = before_hash(own_address(by, by.documents[0]))
+  q.turn += 1
+  if before_hash(to) == "about:blank"
+    q.is_coming = true
+    push(e.new_frames, NewFrame(frame=q.frame, turn=q.turn, address=to))
+  else if starts_with(to, "javascript:")
+    push(q.tasks, Task(what=Tasks.address, target=undefined, words=percent_bytes(slice(to, 11, length(to)))))
+    if q.is_first
+      frame_is_loaded(e, q)
+  else if not e.takes_frames
+    frame_is_loaded(e, q)
+  else
+    q.is_coming = true
+    push(q.wants, Want(what=Wants.frame, number=q.frame, by=q.turn, address=to, method=how.method, headers=copy(how.headers), body=how.body))
+
+fn reload_page(e: Engine, p: Page, d: nonion.Document)
+  if p.parent < 0
+    push(p.wants, Want(what=Wants.reload))
+  else if d.address == "about:srcdoc"
+    let around = e.pages[p.parent]
+    frame_goes(e, around, around.documents[0], p.frame_node)
+  else
+    frame_goes_to(e, p, page_address(d), Want())
+    p.sent_by = before_hash(page_address(d))
+
+# `load` of the element, in the page around the frame.
+fn frame_is_loaded(e: Engine, q: Page)
+  if q.parent < 0
+    return
+  let was = e.realm
+  enter_realm(e, q.parent)
+  let p = e.pages[q.parent]
+  fire_later(e, p, object_of(e, p, q.frame_node), "load")
+  enter_realm(e, was)
+
+# The `load` of a page waits for those of its frames.
+fn waits_for_frames(e: Engine, p: Page) -> bool
+  for n, i in p.inner
+    let q = e.pages[i]
+    if not q.is_lazy and (q.is_coming or not q.is_loaded)
+      return true
+  return false
+
+# Another page comes into a frame. It gets a place and a realm of its own. The window stays the same object for whoever has it.
+fn replace_page(e: Engine, one: NewFrame)
+  let i = page_of_frame(e, one.frame)
+  if i < 0 or e.pages[i].turn != one.turn
+    return
+  let around = e.pages[i].parent
+  let n = e.pages[i].frame_node
+  if not e.pages[i].is_first
+    enter_realm(e, i)
+    leave_quietly(e, e.pages[i])
+    after_callback(e, e.pages[i])
+  # The frame can be gone after that, or on its way to somewhere else.
+  if not has_page(e, i) or e.pages[i].turn != one.turn
+    return
+  let j = 0
+  while j < length(e.pages) and (e.pages[j].in_use or e.pages[j].is_gone)
+    j += 1
+  if j == length(e.pages)
+    return
+  enter_realm(e, around)
+  let old = e.pages[i]
+  let q = e.pages[j]
+  let p = e.pages[around]
+  if length(one.document) > 0
+    q.documents = [pop(one.document)]
+    q.documents[0].asks_first = true
+  else if one.words != ""
+    q.documents = [nonion.begin_reading(one.words)]
+    q.documents[0].asks_first = true
+  q.documents[0].scripted = true
+  q.documents[0].address = one.address
+  q.frame = old.frame
+  q.turn = old.turn
+  q.is_lazy = old.is_lazy
+  q.window_name = old.window_name
+  q.referrer = old.sent_by
+  e.next_global = e.realms[i].global
+  take_place(e, p, p.documents[0], n, q)
+  # What was the window has the old page now, for functions of that page that somebody still has.
+  let was = e.next_global
+  e.next_global = 0
+  e.realms[i].global = was
+  if old.is_first
+    keep_names(e, was, e.realms[j].global)
+  p.inner[n] = j
+  p.inner_for = -1
+  end_page(e, i, false)
+
+# A window that was empty keeps what scripts gave it when its first page comes.
+fn keep_names(e: Engine, from: int, to: int)
+  for key in own_keys(e, from)
+    let there = Found()
+    let one = Found()
+    if not find_own(e, to, key, there) and find_own(e, from, key, one) and one.getter == Found().getter and one.setter == Found().setter
+      add_property(e, to - object_0, key, one.value, one.flags)
+  set_own_cell(e, to, 2, own_cell(e, from, 2))
+
+# After elements were taken out of the page: their frames end.
+fn frames_left(e: Engine, p: Page, d: nonion.Document)
+  let gone: [int] = []
+  for n, i in p.inner
+    if not is_connected(p, d, n)
+      push(gone, n)
+  for n in gone
+    if contains(p.inner, n)
+      let i = p.inner[n]
+      end_page(e, i, true)
+      if contains(p.inner, n)
+        remove(p.inner, n)
+
+fn end_page(e: Engine, i: int, tells: bool)
+  let q = e.pages[i]
+  let was = e.realm
+  enter_realm(e, i)
+  for n, inner in copy(q.inner)
+    end_page(e, inner, true)
+  q.inner = {}
+  if tells
+    leave_quietly(e, q)
+  delete_key(e, e.global, named(e, "parent"))
+  put_named(e, e.global, "parent", null_value, all_flags)
+  enter_realm(e, was)
+  q.in_use = false
+  q.is_gone = true
+  q.is_closed = true
+  q.parent = -1
+  clear(q.timers)
+  clear(q.tasks)
+  clear(q.frames)
+  clear(q.wants)
+  clear(q.watching)
+  clear(q.transfers)
+  clear(q.arrivals)
+  clear(q.queue)
+
+# What a page hears at its end when it's only a part of another one.
+fn leave_quietly(e: Engine, p: Page)
+  let d = p.documents[0]
+  send_event(e, p, d, new_event(e, p, "PageTransitionEvent", "pagehide", bit_trusted), e.global)
+  fire(e, p, d, e.global, "unload", 0)
+
+fn content_of(e: Engine, p: Page, n: int, wants_window: bool) -> int
+  if not contains(p.inner, n)
+    return null_value
+  let i = p.inner[n]
+  if wants_window
+    return window_of(e, i)
+  let was = e.realm
+  enter_realm(e, i)
+  let out = object_of(e, e.pages[i], 0)
+  enter_realm(e, was)
+  return out

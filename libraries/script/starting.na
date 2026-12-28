@@ -163,7 +163,7 @@ fn see_new_nodes(e: Engine, p: Page, d: nonion.Document, from: int)
       if name == "script"
         if not contains(p.script_state, n)
           p.script_state[n] = script_from_page
-      else if name == "link" or name == "style" or name == "img" or name == "iframe"
+      else if name == "link" or name == "style" or name == "img" or name == "iframe" or name == "frame"
         element_arrived(e, p, d, n)
       else if name == "template" and d.nodes[n].attributes > 0 and nonion.has_attribute(d, n, "shadowrootmode")
         take_shadow(p, d, n)
@@ -222,6 +222,7 @@ fn open_or_close(e: Engine, p: Page, d: nonion.Document, opens: bool)
     return
   while first_child(d, 0) > 0
     remove_from(e, p, d, first_child(d, 0))
+  p.is_first = false
   nonion.begin_writing(d)
   clear(p.queue)
   p.is_writing = true
@@ -254,7 +255,10 @@ fn element_arrived(e: Engine, p: Page, d: nonion.Document, n: int)
   else if name == "style"
     fire_later(e, p, object_of(e, p, n), "load")
   else if name == "iframe" or name == "frame"
-    push(p.frames_there, n)
+    if contains(p.inner, n)
+      frame_goes(e, p, d, n)
+    else
+      frame_arrived(e, p, d, n)
   else if name == "link"
     if is_sheet_link(d, n)
       want_sheet(e, p, d, n, trim(nonion.attribute(d, n, "href")))
@@ -287,20 +291,20 @@ fn want_sheet(e: Engine, p: Page, d: nonion.Document, n: int, name: text)
   push(p.sheet_links, n)
 
 # Whether an address belongs to another website than the page.
-fn is_elsewhere(d: nonion.Document, address: text) -> bool
+fn is_elsewhere(p: Page, d: nonion.Document, address: text) -> bool
   if starts_with(address, "data:") or starts_with(address, "blob:")
     return false
   let there = Address()
-  return not read_address(address, [], there) or origin_text(there) != origin_text(page_parts(d))
+  return not read_address(address, [], there) or origin_text(there) != origin_text(own_parts(p, d))
 
 # Notes that a sheet is from elsewhere, unless its website already said that scripts may read it.
 fn close_sheet(p: Page, d: nonion.Document, name: text, address: text)
-  if is_elsewhere(d, address) and get(p.closed_sheets, name, true)
+  if is_elsewhere(p, d, address) and get(p.closed_sheets, name, true)
     p.closed_sheets[name] = true
 
 # False when the link asked with `crossorigin` and the website said no. When it said yes, scripts may read the sheet.
 fn opens_sheet(p: Page, d: nonion.Document, name: text, address: text, headers: [text]) -> bool
-  if not is_elsewhere(d, address) or not contains(p.leave_sheets, name)
+  if not is_elsewhere(p, d, address) or not contains(p.leave_sheets, name)
     return true
   if not allows_other(p, d, Transfer(with_cookies=p.leave_sheets[name]), Arrival(headers=copy(headers)))
     return false
@@ -398,7 +402,7 @@ fn source_changed(e: Engine, p: Page, d: nonion.Document, n: int)
   else if name == "script"
     if is_connected(p, d, n)
       script_arrived(e, p, d, n)
-  else if name == "link" or name == "iframe"
+  else if name == "link" or name == "iframe" or name == "frame"
     if is_connected(p, d, n)
       element_arrived(e, p, d, n)
 
@@ -483,6 +487,9 @@ fn answer_modules(e: Engine, p: Page, d: nonion.Document) -> bool
   let i = 0
   while i < length(e.asks) and not e.stopped
     let ask = e.asks[i]
+    if ask.realm != e.realm
+      i += 1
+      continue
     let type = ask.type
     let to = module_address(p, d, ask.name, ask.from)
     if to == ""
@@ -676,7 +683,7 @@ fn begin_step(e: Engine, p: Page, d: nonion.Document) -> bool
     focus_first(e, p, d)
     after_callback(e, p)
     return true
-  if length(p.queue) > 0 or length(p.picture_nodes) > 0 or waits_for_sheets(p, d) or length(p.tasks) > 0
+  if length(p.queue) > 0 or length(p.picture_nodes) > 0 or waits_for_sheets(p, d) or length(p.tasks) > 0 or waits_for_frames(e, p)
     return false
   p.is_loaded = true
   p.ready_word = "complete"
@@ -693,7 +700,10 @@ fn begin_step(e: Engine, p: Page, d: nonion.Document) -> bool
     event = new_event(e, p, "PageTransitionEvent", "pageshow", bit_trusted)
     send_event(e, p, d, event, e.global)
     after_callback(e, p)
-  push(p.wants, Want(what=Wants.done))
+  if p.parent < 0
+    push(p.wants, Want(what=Wants.done))
+  else
+    frame_is_loaded(e, p)
   return true
 
 fn do_task(e: Engine, p: Page, d: nonion.Document, one: Task)
@@ -708,6 +718,8 @@ fn do_task(e: Engine, p: Page, d: nonion.Document, one: Task)
       send_event(e, p, d, one.value, one.target)
     Tasks.run
       run_plain(e, p, one.words, page_address(d))
+    Tasks.address
+      run_address(e, p, d, one.words)
     Tasks.history
       arrive_in_history(e, p, d, one.by)
     Tasks.read
@@ -791,8 +803,17 @@ fn ask_timed_out(e: Engine, p: Page, d: nonion.Document, o: int, number: int)
 fn tell_rejected(e: Engine, p: Page, d: nonion.Document)
   if length(e.rejected) == 0
     return
-  let all = copy(e.rejected)
-  clear(e.rejected)
+  # Those of other pages wait for their own.
+  let all: [int] = []
+  let left: [int] = []
+  for promise in e.rejected
+    if get(e.rejected_in, promise, e.realm) == e.realm
+      push(all, promise)
+      if contains(e.rejected_in, promise)
+        remove(e.rejected_in, promise)
+    else
+      push(left, promise)
+  e.rejected = left
   for promise in all
     keep(e, promise)
   for promise in all

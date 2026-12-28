@@ -11,6 +11,8 @@
 # page and that no script can reach any more goes back once no script runs, in `free_dead`.
 
 const page_class = 35
+# The number of the page is behind that of the interface.
+const pages_from = 65536
 # The numbers of functions of the page begin here: twice the place in the lists of members, and one more for what sets it.
 const page_first = 10240
 
@@ -31,18 +33,25 @@ fn set_up_page(e: Engine, take page: nonion.Document, take looks: nonion.Looks)
   push(p.finder_looks, nonion.new_looks(looks.width, looks.height))
   push(p.documents, page)
   push(p.looks, looks)
+  p.in_use = true
   push(e.pages, p)
-  let q = e.pages[0]
+  fill_page(e, e.pages[0])
+  e.fresh_at = 0
+
+# Gives the realm that runs everything that belongs to a page.
+fn fill_page(e: Engine, q: Page)
+  let from = e.fresh_from
+  e.fresh_from = e.fresh_at
   read_defaults(q)
   read_interfaces(e, q)
   let window = e.global
   give_proto(e, window - object_0, q.interfaces[q.numbers["Window"]].proto)
   set_own_cell(e, window, 0, undefined)
-  set_own_cell(e, window, 1, whole_0 + q.numbers["Window"])
+  set_own_cell(e, window, 1, whole_0 + q.numbers["Window"] + q.number * pages_from)
   q.began = time_now()
   set_up_window(e, q)
   set_up_streams(e, q)
-  e.fresh_at = 0
+  e.fresh_from = from
 
 record Line name="" parent="" tags:[text] members:[text] number=-1
 
@@ -97,12 +106,12 @@ fn read_interfaces(e: Engine, p: Page)
     else if line.name == "DOMException"
       proto_parent = built(e, Built.error_proto)
     let proto = new_object(e, proto_parent, plain_class)
-    push(e.kept, proto)
+    push(p.own_things, proto)
     one.proto = proto
     set_tag(e, proto, line.name)
     let maker = add_member(e, p, Entry(how=Member.maker, name=line.name), number)
     let f = new_native(e, maker)
-    push(e.kept, f)
+    push(p.own_things, f)
     add_flag(e, f, can_make)
     dress_function(e, f)
     give_proto(e, f - object_0, maker_parent)
@@ -112,7 +121,7 @@ fn read_interfaces(e: Engine, p: Page)
     one.maker = f
     for members in line.members
       read_members(e, p, known, members, number)
-    e.fresh_at = 0
+    e.fresh_at = e.fresh_from
   # Old names for the same: https://drafts.csswg.org/geometry-1/#DOMMatrix
   for pair in ["WebKitCSSMatrix DOMMatrix", "SVGMatrix DOMMatrix", "SVGPoint DOMPoint", "SVGRect DOMRect"]
     let names = split(pair)
@@ -285,7 +294,7 @@ fn add_pair(e: Engine, p: Page, to: int, one: Entry, interface: int)
   put_pair(e, to, named(e, one.name), new_native(e, id), setter, can_see + can_change)
 
 fn page_function_name(e: Engine, id: int) -> text
-  let p = e.pages[0]
+  let p = e.pages[e.realm]
   let i = (id - page_first) // 2
   if id % 2 == 1
     return "set " + p.shown[i]
@@ -294,7 +303,7 @@ fn page_function_name(e: Engine, id: int) -> text
   return "get " + p.shown[i]
 
 fn page_function_count(e: Engine, id: int) -> int
-  let p = e.pages[0]
+  let p = e.pages[e.realm]
   let i = (id - page_first) // 2
   if id % 2 == 1
     return 1
@@ -314,7 +323,14 @@ fn interface_of(e: Engine, o: int) -> int
   let i = own_cell(e, o, 1)
   if not is_whole(i)
     return -1
-  return whole_of(i)
+  return bit_and(whole_of(i), pages_from - 1)
+
+# Which page an object of a page belongs to.
+fn page_of(e: Engine, o: int) -> int
+  let i = own_cell(e, o, 1)
+  if not is_whole(i)
+    return e.realm
+  return whole_of(i) // pages_from
 
 fn is_a(e: Engine, p: Page, o: int, interface: int) -> bool
   let i = interface_of(e, o)
@@ -326,7 +342,7 @@ fn is_named(e: Engine, p: Page, o: int, name: text) -> bool
 fn new_page_object(e: Engine, p: Page, interface: int, class: int, what: int) -> int
   let at = new_place(e, first_shape(e, p.interfaces[interface].proto), class, 0)
   e.cells[at + 4] = what
-  e.cells[at + 5] = whole_0 + interface
+  e.cells[at + 5] = whole_0 + interface + p.number * pages_from
   if class == host_class
     e.cells[at] += is_strange
   return at + object_0
@@ -391,7 +407,7 @@ fn node_in(e: Engine, o: int) -> int
   if not is_object(o) or class_of(e, o) != page_class
     return -1
   let n = own_cell(e, o, 0)
-  if not is_whole(n)
+  if not is_whole(n) or page_of(e, o) != e.realm
     return -1
   return whole_of(n)
 
@@ -470,7 +486,7 @@ fn is_custom_name(name: text) -> bool
 const own_when_set = " self parent frames length opener screen performance origin innerWidth innerHeight outerWidth outerHeight devicePixelRatio scrollX scrollY pageXOffset pageYOffset screenX screenY screenLeft screenTop event visualViewport "
 
 fn page_call(e: Engine, id: int, f: int) -> int
-  let p = e.pages[0]
+  let p = e.pages[e.realm]
   let d = p.documents[0]
   let i = (id - page_first) // 2
   let sets = id % 2 == 1
@@ -482,6 +498,13 @@ fn page_call(e: Engine, id: int, f: int) -> int
   let is_static = false
   if is_nullish(o)
     o = e.global
+  else if is_object(o) and interface_of(e, o) >= 0 and page_of(e, o) != e.realm
+    # Something of another page: its own page knows what to do with it.
+    let was = e.realm
+    enter_realm(e, page_of(e, o))
+    let out = page_call(e, id, f)
+    enter_realm(e, was)
+    return out
   # The functions of the console work without it, as in `const {log} = console`.
   if interface != p.console and not is_a(e, p, o, interface)
     is_static = o == p.interfaces[interface].maker
@@ -764,11 +787,18 @@ fn top_of_tree(p: Page, d: nonion.Document, n: int) -> int
   return 0
 
 # What the page itself keeps, before `clean_up` follows anything.
-fn mark_page(e: Engine)
-  let p = e.pages[0]
+fn mark_pages(e: Engine)
+  for p in e.pages
+    clear(p.found)
+    p.alive = {}
+  for i in 0..length(e.pages)
+    if e.pages[i].in_use
+      mark_page(e, e.pages[i])
+
+fn mark_page(e: Engine, p: Page)
   let d = p.documents[0]
-  clear(p.found)
-  p.alive = {}
+  for v in p.own_things
+    mark_value(e, v)
   for v in p.held
     mark_value(e, v)
   for key, v in p.names
@@ -781,8 +811,14 @@ fn mark_page(e: Engine)
   mark_window(e, p)
 
 # Marks the objects of all nodes in the trees that were found since the last time, and says whether there were any.
-fn mark_trees(e: Engine) -> bool
-  let p = e.pages[0]
+fn mark_all_trees(e: Engine) -> bool
+  let any = false
+  for i in 0..length(e.pages)
+    if length(e.pages[i].found) > 0 and mark_trees(e, e.pages[i])
+      any = true
+  return any
+
+fn mark_trees(e: Engine, p: Page) -> bool
   let d = p.documents[0]
   let any = false
   while length(p.found) > 0
@@ -812,8 +848,14 @@ fn mark_tree(e: Engine, p: Page, d: nonion.Document, top: int)
     at = nonion.following(d, at, top)
 
 # After all marks: forgets objects that nobody has, and finds the trees that can go.
-fn sweep_page(e: Engine)
-  let p = e.pages[0]
+fn sweep_pages(e: Engine)
+  for i in 0..length(e.pages)
+    if e.pages[i].in_use or e.pages[i].is_gone
+      sweep_page(e, e.pages[i])
+      if e.pages[i].is_gone and i < length(e.reached) and not e.reached[i] and not contains(e.gone_pages, i)
+        push(e.gone_pages, i)
+
+fn sweep_page(e: Engine, p: Page)
   let d = p.documents[0]
   for n in 0..length(p.objects)
     let o = p.objects[n]
