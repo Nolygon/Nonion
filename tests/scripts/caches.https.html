@@ -1,0 +1,69 @@
+<!doctype html>
+<body>
+<script>
+const say = (...all) => console.log(...all);
+const error = promise => promise.then(() => 'accepted', e => e.name);
+const textOf = async answer => answer && answer.text();
+const path = r => new URL(r.url).pathname;
+(async () => {
+  if (location.search === '?child') {
+    parent.postMessage([await caches.has('first'), await caches.match(location.origin + '/shared') === undefined], '*');
+    return;
+  }
+  say(caches === window.caches, caches instanceof CacheStorage, await caches.has('first'));
+  const a = await caches.open('first'), b = await caches.open('');
+  const again = await caches.open('first');
+  say(a instanceof Cache, a === again, await caches.has(''), JSON.stringify(await caches.keys()));
+  say(await a.match('/none'), (await a.matchAll()).length, (await a.keys()).length, await a.delete('/none'));
+  const req = lang => new Request('/word?q=1', {headers: {'X-Lang': lang}});
+  const answer = word => new Response(word, {status: 201, statusText: 'Saved', headers: {Vary: 'X-Lang, X-Other'}});
+  const en = req('en'), original = answer('one');
+  say(await a.put(en, original), original.bodyUsed);
+  en.headers.set('X-Lang', 'fr');
+  original.headers.set('Vary', '*');
+  await a.put(req('fr'), answer('un'));
+  const hit = await again.match(req('en'));
+  say(hit.status, hit.statusText, hit.headers.get('vary'), await hit.text(), await textOf(await a.match(en)));
+  say(await a.match('/word?q=1'), await textOf(await a.match('/word?q=1#part', {ignoreVary: true})));
+  const all = await a.matchAll('/word', {ignoreSearch: true, ignoreVary: true});
+  say(all.length, await all[0].text(), await all[1].text());
+  await a.put(req('en'), answer('two'));
+  say((await a.keys()).map(r => r.headers.get('x-lang')).join(','), (await a.keys(req('en'))).length);
+  const post = new Request('/word', {method: 'POST', body: 'keep'});
+  say(await a.match(post), await textOf(await a.match(post, {ignoreMethod: true, ignoreSearch: true, ignoreVary: true})), post.bodyUsed);
+  say(await a.delete(req('fr')), await a.delete(req('fr')), await a.delete('/word', {ignoreSearch: true, ignoreVary: true}));
+  await a.put('/shared', new Response('first'));
+  await b.put('/shared', new Response('second'));
+  say(await textOf(await caches.match('/shared')), await textOf(await caches.match('/shared', {cacheName: ''})), await caches.match('/shared', {cacheName: 'missing'}));
+  const other = 'https://www.web-platform.test:8443';
+  await a.put(other + '/shared', new Response('also private'));
+  const message = new Promise(done => window.onmessage = e => { if (e.origin === other) done(e.data); });
+  const frame = document.createElement('iframe');
+  frame.src = other + '/caches.https.html?child';
+  document.body.appendChild(frame);
+  say('other', ...(await message));
+  frame.remove();
+  say('databases', (await indexedDB.databases()).length);
+  const bad = new Response('unused');
+  say(await error(a.put(post, bad)), await error(a.put('data:,bad', bad)), bad.bodyUsed);
+  say(await error(a.put('/bad', new Response('', {status: 206}))), await error(a.put('/bad', new Response('', {headers: {Vary: 'Accept, *'}}))), await error(a.put('/bad', original)));
+  const locked = new Response('locked'), reader = locked.body.getReader();
+  say(await error(a.put('/bad', locked)), await a.match('/bad'));
+  reader.releaseLock();
+  await b.put('/empty', new Response(null, {status: 204}));
+  await b.put('/bytes', new Response(new ReadableStream({start(c) { c.enqueue(new Uint8Array([0, 255, 42])); c.close(); }})));
+  say((await b.match('/empty')).body, (await (await b.match('/bytes')).bytes()).join(','));
+  const files = await caches.open('files');
+  say(await files.addAll([]), await files.add('/caches.https.html'), (await files.match('/caches.https.html')).status);
+  say(await error(files.addAll(['/caches.https.txt', '/missing-cache-file'])), await files.match('/caches.https.txt'));
+  say(await error(files.addAll(['/caches.https.txt', '/caches.https.txt'])), (await files.keys()).length);
+  await files.addAll(new Set(['/caches.https.txt', '/caches.https.html?in-pieces']));
+  say((await files.keys()).map(path).join(','), (await (await files.match('/caches.https.html?in-pieces')).text()).startsWith('<!doctype'));
+  say(await caches.delete('first'), await caches.delete('first'), await caches.has('first'));
+  const fresh = await caches.open('first');
+  say(await fresh.match('/shared'), await textOf(await again.match('/shared')), await textOf(await caches.match('/shared')));
+  say(JSON.stringify(await caches.keys()));
+  for (const name of await caches.keys()) await caches.delete(name);
+  say((await caches.keys()).length);
+})();
+</script>

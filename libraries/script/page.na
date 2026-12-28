@@ -22,7 +22,7 @@ enum Member method getter flag words whole address handler style maker constant 
 # words. `-` is null, and then setting null takes the attribute away. `*` stands for any words, and `null` for them gives "" there.
 
 # The areas. Each has an enum of what it can do.
-enum Area node element watch event window field stream shape drawing canvas motion film work base hand url_pattern
+enum Area node element watch event window field stream shape drawing canvas motion film work base hand url_pattern cache
 
 # Gives the engine a page. The program keeps the styles and places in it up to date.
 fn set_up_page(e: Engine, take page: nonion.Document, take looks: nonion.Looks)
@@ -87,6 +87,7 @@ fn read_interfaces(e: Engine, p: Page)
   add_area(known, Area.base, int(BaseDo.end_of_bases))
   add_area(known, Area.hand, int(HandDo.end_of_hands))
   add_area(known, Area.url_pattern, int(UrlPatternDo.end_of_url_patterns))
+  add_area(known, Area.cache, int(CacheDo.end_of_caches))
   let all: [Line] = []
   for line in lines(embed("interfaces.txt"))
     if line == "" or line[0] == 35
@@ -214,6 +215,8 @@ fn area_word(area: Area, i: int) -> text
       return text(HandDo(i))
     Area.url_pattern
       return text(UrlPatternDo(i))
+    Area.cache
+      return text(CacheDo(i))
 
 # Adds one to the lists of members, and gives back the number of its function.
 fn add_member(e: Engine, p: Page, one: Entry, interface: int) -> int
@@ -563,7 +566,7 @@ fn page_call_now(e: Engine, id: int, f: int) -> int
   if p.alone[i]
     is_static = true
   else if interface != p.console and not is_a(e, p, o, interface)
-    is_static = o == p.interfaces[interface].maker
+    is_static = o == p.interfaces[interface].maker and shift_right(p.does[i], 10) != int(Area.cache)
     if not is_static
       throw_type(e, "`" + p.shown[i] + "` only works for a " + p.interfaces[interface].name)
       if fails_later(p, i)
@@ -617,6 +620,8 @@ fn page_call_now(e: Engine, id: int, f: int) -> int
           socket_set(e, WorkDo(bit_and(what, 1023)), o, v)
           return undefined
         return work_do(e, p, d, WorkDo(bit_and(what, 1023)), o, f)
+      Area.cache
+        return cache_do(e, p, d, CacheDo(bit_and(what, 1023)), o, f)
       Area.base
         if sets
           base_set(e, p, BaseDo(bit_and(what, 1023)), o, v)
@@ -750,6 +755,8 @@ fn fails_later(p: Page, i: int) -> bool
   if p.how[i] != int(Member.getter) and p.how[i] != int(Member.method)
     return false
   let area = shift_right(p.does[i], 10)
+  if area == int(Area.cache)
+    return p.how[i] == int(Member.method)
   let what = bit_and(p.does[i], 1023)
   return area == int(Area.stream) and gives_promise(StreamDo(what)) or area == int(Area.hand) and what >= int(HandDo.clipRead) and what <= int(HandDo.clipWriteText)
 
@@ -877,6 +884,7 @@ fn mark_pages(e: Engine)
     clear(p.found)
     p.alive = {}
   mark_bases(e)
+  mark_cache_jobs(e)
   for i in 0..length(e.pages)
     if e.pages[i].in_use
       mark_page(e, e.pages[i])
@@ -935,6 +943,7 @@ fn mark_tree(e: Engine, p: Page, d: nonion.Document, top: int)
 
 # After all marks: forgets objects that nobody has, and finds the trees that can go.
 fn sweep_pages(e: Engine)
+  sweep_cache_handles(e)
   for i in 0..length(e.pages)
     if e.pages[i].in_use or e.pages[i].is_gone
       sweep_page(e, e.pages[i])

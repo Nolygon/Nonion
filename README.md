@@ -174,6 +174,8 @@ Streams work too, with 1,095 of 1,303 public tests right. Most of the others nee
 
 `indexedDB` works, with 2,694 of 2,765 public tests right. A page keeps its databases in its own memory and works with them there. The program only puts what a transaction changed at the end of a file, and takes turns between pages in several processes that write to the same database. `Keeper` in `libraries/fetch` does that side, and Windows seals the files for the account of the person. All of an open database is in memory, so one can have up to 800 MB. Most of what is missing is storage buckets and shared workers.
 
+`caches` works in pages and workers over a safe connection, with 140 of 149 public tests right. The other nine need a test server that runs Python. Each website has one file for all of its caches. The page reads it for each step and writes it whole after a change, so many small changes to a large cache take longer than in Chrome. There is no service worker yet to use them.
+
 `WebAssembly` works, with 38,614 of 39,268 public tests for its core right. That leaves out the tests for vectors, exceptions and garbage collection, which aren't there yet, and neither is shared memory. Nonion checks a module when it is read and turns each function into steps of its own when it is first called, so nothing becomes machine code. References, bulk memory and tail calls work.
 
 What a person marks with the mouse is what `getSelection` gives, and what a script selects is shown as marked and gets copied. `selectstart` and `selectionchange` tell of both, also in fields. Ranges know where their words are, line by line. Marking with the keys only works in fields and editors.

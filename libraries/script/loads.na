@@ -703,11 +703,12 @@ fn body_stream(e: Engine, p: Page, o: int) -> int
   let out = stream_of_bytes(e, p, field(e, o, 3))
   set_field(e, o, body_field, out)
   if field(e, o, 4) == true_value
-    end_at_once(e, out)
+    end_at_once(e, p, out)
   return out
 
-# For a body that was read in another way.
-fn end_at_once(e: Engine, stream: int)
+# For a body that was read in another way. It stays locked.
+fn end_at_once(e: Engine, p: Page, stream: int)
+  new_reader(e, p, stream)
   set_field(e, stream, 4, true_value)
   if field(e, stream, 0) == can_read
     empty_queue(e, field(e, stream, 3))
@@ -734,7 +735,7 @@ fn read_whole_body(e: Engine, p: Page, o: int, what: WindowDo) -> int
     return promise_in(e, capability)
   set_field(e, o, 4, true_value)
   if stream != undefined
-    end_at_once(e, stream)
+    end_at_once(e, p, stream)
   return fine_promise(e, body_as(e, p, o, what, bytes))
 
 fn body_as(e: Engine, p: Page, o: int, what: WindowDo, bytes: int) -> int
@@ -767,6 +768,9 @@ fn start_fetch(e: Engine, p: Page, d: nonion.Document, f: int) -> int
   let request = make_request(e, p, d, arg(e, f, 0), arg(e, f, 1))
   if e.thrown
     return as_promise(e)
+  return fetch_request(e, p, d, request)
+
+fn fetch_request(e: Engine, p: Page, d: nonion.Document, request: int) -> int
   let out = new_promise(e)
   let signal = field(e, request, 8)
   if is_object(signal) and field(e, signal, 0) == true_value
