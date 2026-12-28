@@ -600,6 +600,116 @@ fn test_quiet_properties()
     if one.kind == nonion.Draw.box
       expect(one.w == 1000.0)
 
+# After random changes, doing only a part of the styles again gives the same as doing all of them.
+fn test_parts_of_styles()
+  let seed = [7]
+  let tags = split("div p span li ul td tr table a b input h2 style")
+  let classes = split("a b c d e")
+  let partly = 0
+  let rounds = 12
+  for round in 0..rounds
+    let source = "<!doctype html><style>"
+    let parts = split(".a .b .c .d #a #b div p span li a :empty :first-child :last-child :nth-child(2n+1) :nth-last-child(2) :first-of-type [style] [title] :not(.c) :is(.a,.b,p) :nth-child(2_of_.a) .a.b input:checked td :only-child :has(.a) :has(>.b) :has(+p) :not(:has(.c)) .a:has(~.b)")
+    let some = split(".a .b .c #a div p span li a [title] .a.b td :not(.c) :has(.a) :has(>.b)")
+    for i in 0..30
+      let line = ""
+      for j in 0..1 + roll(seed, 3)
+        if j > 0
+          if round % 3 == 0
+            line += [" ", " > "][roll(seed, 2)]
+          else
+            line += [" ", " > ", " + ", " ~ "][roll(seed, 4)]
+        if round % 3 == 0
+          line += some[roll(seed, length(some))]
+        else
+          line += replace(parts[roll(seed, length(parts))], "_", " ")
+      line += ["", "", "", "::before", "::after", "::marker"][roll(seed, 6)]
+      source += f"{line}{from_bytes([123])}{["color", "font-size", "width", "--x", "margin-left", "content"][roll(seed, 6)]}:{["1px", "red", "2em", "var(--x)", "'a'", "50%"][roll(seed, 6)]}{from_bytes([125])}\n"
+    source += "</style><body>"
+    for i in 0..60
+      let tag = tags[roll(seed, length(tags) - 1)]
+      source += f"<{tag} class='{classes[roll(seed, 5)]} {classes[roll(seed, 5)]}'>x"
+      if roll(seed, 3) > 0
+        source += f"</{tag}>"
+    let page = nonion.parse(source, true)
+    let looks = nonion.new_looks(800.0, 600.0)
+    nonion.dress(page, looks)
+    for step in 0..25
+      for k in 0..1 + roll(seed, 3)
+        change_page(page, seed, tags, classes)
+      nonion.dress(page, looks)
+      if looks.partial
+        partly += 1
+      if roll(seed, 2) == 0
+        nonion.make_plan(page, looks)
+      let other = nonion.new_looks(800.0, 600.0)
+      nonion.dress(page, other)
+      expect(nonion.outline_styles(page, looks) == nonion.outline_styles(page, other))
+  expect(partly > 50)
+
+fn roll(seed: [int], most: int) -> int
+  seed[0] = (seed[0] * 1103515245 + 12345) % 2147483648
+  return seed[0] // 7 % most
+
+fn change_page(page: nonion.Document, seed: [int], tags: [text], classes: [text])
+  let all: [int] = []
+  let body = 0
+  for i in 1..length(page.nodes)
+    if nonion.is_there(page, i) and page.nodes[i].kind == nonion.Kind.element
+      if nonion.name_of(page, i) == "body"
+        body = i
+  let at = nonion.following(page, body, body)
+  while at > 0
+    push(all, at)
+    at = nonion.following(page, at, body)
+  push(all, body)
+  let node = all[roll(seed, length(all))]
+  let how = roll(seed, 9)
+  if page.nodes[node].kind == nonion.Kind.words
+    if how < 5
+      nonion.put_text(page, node, ["", "y", "zz zz"][roll(seed, 3)])
+    else if how < 7
+      nonion.take_out(page, node)
+      if how == 5
+        nonion.free_node(page, node)
+    return
+  if how < 2
+    nonion.put_attribute(page, node, "class", nonion.Space.plain, classes[roll(seed, 5)] + " " + classes[roll(seed, 5)])
+  else if how == 2
+    nonion.put_attribute(page, node, ["style", "style", "title", "id", "width", "border"][roll(seed, 6)], nonion.Space.plain, ["color:red", "a", "b", "--x:3px", "5"][roll(seed, 5)])
+  else if how == 3
+    nonion.drop_attribute(page, node, ["style", "title", "id", "class"][roll(seed, 4)], nonion.Space.plain)
+  else if how < 6 or node == body
+    let new = nonion.make_node(page, nonion.Kind.element, tags[roll(seed, length(tags) - 1)], "")
+    nonion.put_attribute(page, new, "class", nonion.Space.plain, classes[roll(seed, 5)])
+    if roll(seed, 2) == 0
+      nonion.put_node(page, nonion.make_node(page, nonion.Kind.words, "", "new"), new, 0)
+    let before = 0
+    if roll(seed, 2) == 0
+      before = page.nodes[node].first
+    nonion.put_node(page, new, node, before)
+  else if how == 6
+    nonion.take_out(page, node)
+    nonion.free_node(page, node)
+  else if how == 7
+    let part = nonion.read_part(page, node, "<b class=a>1</b><ul class=c><li>2<li id=a>3</ul>", true)
+    while page.nodes[part].first > 0
+      let one = int(page.nodes[part].first)
+      nonion.take_out(page, one)
+      nonion.put_node(page, one, node, 0)
+    nonion.free_node(page, part)
+  else
+    # Moves it to another place that isn't inside of it.
+    let to = all[roll(seed, length(all))]
+    let up = to
+    while up > 0
+      if up == node
+        return
+      up = page.nodes[up].parent
+    if page.nodes[to].kind == nonion.Kind.element
+      nonion.take_out(page, node)
+      nonion.put_node(page, node, to, 0)
+
 # Which fonts a page needs, for the letters that it has.
 fn test_web_fonts()
   let sheet = "@font-face{font-family:'My Font';src:url(a.woff) format('woff'),url(\"a.woff2\") format('woff2');unicode-range:U+0-7F}@font-face{font-family:My Font;src:url(b.woff2);unicode-range:U+1??,U+4000-4fff;font-display:block}@font-face{font-family:My Font;font-weight:500 900;src:url(bold.ttf)}@font-face{font-family:Other;src:local('Arial')}@media print{@font-face{font-family:My Font;src:url(no.woff2)}}"

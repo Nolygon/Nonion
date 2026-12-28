@@ -112,7 +112,8 @@ record Choices nodes:[int] said=0 needs=false
 
 # Something that a script, or the reading of a page, changed. `what` is 1 for the children of `node`, 2 for its attribute `name`, and 3 for
 # its text.
-record Edit what=0 node=0 name=0
+# 4 is for a node that came into the page. `at` is what `edits` was then.
+record Edit what=0 node=0 name=0 at=0
 
 # What reading a part of a page needs, kept for the next time.
 record Desk page:Document parser:Parser
@@ -185,7 +186,7 @@ record Document
   # Goes up with each change of the tree, and `traits` with each one of an attribute or a text.
   version=0
   traits=0
-  # What changed since the last styles, up to `most_edits`. The program or `dress` empties it.
+  # What changed. After `most_edits` it begins again, and then whoever missed some has to do everything.
   changed:[Edit]
   # Places that can be used again. Those in `resting` are still in the plan, so they have to wait for the next one.
   # How many names every page has, from the rules of HTML.
@@ -337,6 +338,20 @@ record Looks
   # What the sheets were read from, and how long the lists were after that.
   sign=""
   marks:[int]
+  # Which kinds of selectors there are: those that count or look at elements beside, `:empty`, the ones that look at a `style`
+  # attribute, and those that ask for what is ticked or for another state.
+  asks_order=false
+  asks_empty=false
+  asks_style=false
+  asks_checked=false
+  style_name=0
+  # What `edits` of the page and its state were when the styles were made, and how much there was after doing all of them.
+  done=-1
+  state:[int]
+  first_styles=0
+  first_cuts=0
+  # Whether the last `dress` only did a part.
+  partial=false
 
 record WebFamily fonts:[int]
 
@@ -675,14 +690,16 @@ fn new_looks(width: number, height: number) -> Looks
 # Those that weren't are in `missing` then, and the program can get them and begin again with new looks. The same looks can be used
 # again after a change of the page as long as `still_fits` says so, which is much faster because the sheets aren't read again.
 fn dress(page: Document, looks: Looks)
-  clear(page.changed)
   let sign = sheets_sign(looks, page)
   if looks.sign != "" and looks.sign == sign
     settle_radios(page)
+    looks.partial = restyle(looks, page)
+    if looks.partial
+      return
     rewind(looks)
   else
     read_sheets(looks, page)
-    mark_sheets(looks)
+    mark_sheets(looks, page)
     looks.sign = sign
   style_all(looks, page)
 

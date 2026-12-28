@@ -103,7 +103,19 @@ fn sheets_sign(l: Looks, d: Document) -> text
   return out
 
 # Remembers how much there is after reading the sheets. What comes later is by the elements, and `rewind` takes it away again.
-fn mark_sheets(l: Looks)
+fn mark_sheets(l: Looks, d: Document)
+  l.style_name = name_id(d, "style")
+  for part in l.parts
+    let check = part.check
+    if check == Check.nth or check == Check.nth_last or check == Check.nth_type or check == Check.nth_last_type or check == Check.next or check == Check.later
+      l.asks_order = true
+    else if check == Check.empty
+      l.asks_empty = true
+      l.asks_order = true
+    else if check == Check.attribute and part.name == l.style_name
+      l.asks_style = true
+    else if check == Check.checked or check == Check.state
+      l.asks_checked = true
   l.marks = [length(l.cuts), length(l.homes), length(l.declared), length(l.rules), length(l.customs), length(l.bends), length(l.tracks), length(l.areas), length(l.edges), length(l.contents), length(l.rows), length(l.texts), length(l.sets), length(l.selectors), length(l.parts), length(l.members), length(l.used), length(l.source), length(l.made)]
 
 fn rewind(l: Looks)
@@ -319,10 +331,7 @@ fn style_all(l: Looks, d: Document)
   first.values[p_font_size].size = 16.0
   first.size_word = w_medium
   push(l.styles, first)
-  let known = length(l.by_name)
-  let ranks: [int] = []
-  let before: [int] = []
-  let behind: [int] = []
+  let lists = Ranks()
   if l.asks_has
     # It also looks at elements that come later.
     for node in elements(d)
@@ -330,60 +339,236 @@ fn style_all(l: Looks, d: Document)
   let node = next_node(d, 0, 0)
   while node > 0
     if d.nodes[node].kind == Kind.element
-      clear(ranks)
-      clear(before)
-      clear(behind)
-      clear(l.mark_ranks)
-      clear(l.hint_ranks)
-      read_classes(l, d, node)
-      let id = l.id_of[node]
-      let name = d.nodes[node].name
-      let above_bits = l.names_above[d.nodes[node].parent]
-      # What the elements in this one have above them.
-      let bits = bit_or(above_bits, name_bit(name))
-      if id >= 0
-        bits = bit_or(bits, name_bit(id))
-      for i in l.class_from[node]..l.class_from[node] + l.class_count[node]
-        bits = bit_or(bits, name_bit(l.classes[i]))
-      l.names_above[node] = bits
-      if id >= 0 and id < known and l.by_id[id] >= 0
-        try_list(l, d, l.by_id[id], node, above_bits, ranks, before, behind)
-      for i in l.class_from[node]..l.class_from[node] + l.class_count[node]
-        let class = l.classes[i]
-        if class < known and l.by_class[class] >= 0
-          try_list(l, d, l.by_class[class], node, above_bits, ranks, before, behind)
-      if name < known
-        try_list(l, d, l.by_name[name], node, above_bits, ranks, before, behind)
-      try_list(l, d, l.by_none, node, above_bits, ranks, before, behind)
-      if (name == n_td or name == n_th) and d.nodes[node].space == Space.html
-        let old = table_says(d, node)
-        if old != ""
-          add_own(l, d, old, level_old, ranks)
-      if d.nodes[node].attributes > 0
-        if d.nodes[node].space == Space.html or d.nodes[node].name == n_svg
-          let old = old_attributes(d, node)
-          if old != ""
-            add_own(l, d, old, level_old, ranks)
-        let own = attribute(d, node, "style")
-        if own != ""
-          add_own(l, d, own, level_inline, ranks)
-      let above = l.style_of[d.nodes[node].parent]
-      let style = shared_style(l, d, above, ranks)
-      l.style_of[node] = style
-      if length(before) > 0
-        l.before[node] = shared_style(l, d, style, before)
-      if length(behind) > 0
-        l.behind[node] = shared_style(l, d, style, behind)
-      if length(l.hint_ranks) > 0
-        let hints = copy(l.hint_ranks)
-        l.hint_of[node] = shared_style(l, d, style, hints)
-      if length(l.mark_ranks) > 0
-        let marks = copy(l.mark_ranks)
-        l.mark_of[node] = shared_style(l, d, style, marks)
-      if l.root == 0
-        l.root = node
-        l.root_style = style
+      style_node(l, d, node, lists)
     node = next_node(d, node, 0)
+  l.first_styles = length(l.styles)
+  l.first_cuts = length(l.cuts)
+  remember_state(l, d)
+
+# The rules that fit an element, for itself and for what stands before and behind its content.
+record Ranks ranks:[int] before:[int] behind:[int]
+
+fn style_node(l: Looks, d: Document, node: int, lists: Ranks)
+  let known = length(l.by_name)
+  clear(lists.ranks)
+  clear(lists.before)
+  clear(lists.behind)
+  clear(l.mark_ranks)
+  clear(l.hint_ranks)
+  read_classes(l, d, node)
+  let id = l.id_of[node]
+  let name = d.nodes[node].name
+  let above_bits = l.names_above[d.nodes[node].parent]
+  # What the elements in this one have above them.
+  let bits = bit_or(above_bits, name_bit(name))
+  if id >= 0
+    bits = bit_or(bits, name_bit(id))
+  for i in l.class_from[node]..l.class_from[node] + l.class_count[node]
+    bits = bit_or(bits, name_bit(l.classes[i]))
+  l.names_above[node] = bits
+  if id >= 0 and id < known and l.by_id[id] >= 0
+    try_list(l, d, l.by_id[id], node, above_bits, lists.ranks, lists.before, lists.behind)
+  for i in l.class_from[node]..l.class_from[node] + l.class_count[node]
+    let class = l.classes[i]
+    if class < known and l.by_class[class] >= 0
+      try_list(l, d, l.by_class[class], node, above_bits, lists.ranks, lists.before, lists.behind)
+  if name < known
+    try_list(l, d, l.by_name[name], node, above_bits, lists.ranks, lists.before, lists.behind)
+  try_list(l, d, l.by_none, node, above_bits, lists.ranks, lists.before, lists.behind)
+  if (name == n_td or name == n_th) and d.nodes[node].space == Space.html
+    let old = table_says(d, node)
+    if old != ""
+      add_own(l, d, old, level_old, lists.ranks)
+  if d.nodes[node].attributes > 0
+    if d.nodes[node].space == Space.html or d.nodes[node].name == n_svg
+      let old = old_attributes(d, node)
+      if old != ""
+        add_own(l, d, old, level_old, lists.ranks)
+    let own = attribute(d, node, "style")
+    if own != ""
+      add_own(l, d, own, level_inline, lists.ranks)
+  let above = l.style_of[d.nodes[node].parent]
+  let style = shared_style(l, d, above, lists.ranks)
+  l.style_of[node] = style
+  if length(lists.before) > 0
+    l.before[node] = shared_style(l, d, style, lists.before)
+  if length(lists.behind) > 0
+    l.behind[node] = shared_style(l, d, style, lists.behind)
+  if length(l.hint_ranks) > 0
+    let hints = copy(l.hint_ranks)
+    l.hint_of[node] = shared_style(l, d, style, hints)
+  if length(l.mark_ranks) > 0
+    let marks = copy(l.mark_ranks)
+    l.mark_of[node] = shared_style(l, d, style, marks)
+  if l.root == 0
+    l.root = node
+    l.root_style = style
+
+# What the page did besides changing its nodes, which selectors such as `:hover` ask for.
+fn remember_state(l: Looks, d: Document)
+  l.done = d.edits
+  l.state = [d.over, d.held, d.focused, d.aimed]
+
+# Works out only the styles that the changes since the last time can have touched. False when that isn't known, and then everything has to
+# be done again.
+fn restyle(l: Looks, d: Document) -> bool
+  if l.done < 0 or l.state != [d.over, d.held, d.focused, d.aimed]
+    return false
+  if length(l.styles) > l.first_styles * 2 + 1000 or length(l.cuts) > l.first_cuts * 2 + 10000
+    return false
+  # Something that nobody noted, such as a tick in a box, can change anything.
+  let noted = 0
+  let tops: [int] = []
+  for edit in d.changed
+    if edit.at <= l.done
+      continue
+    if edit.what != 4
+      noted += 1
+    let node = int(edit.node)
+    if node >= length(d.nodes) or node > 0 and bit_and(d.nodes[node].flags, flag_inside) == 0
+      continue
+    if node == 0 or node == l.root
+      return false
+    if edit.what == 1 or edit.what == 3
+      let around = node
+      if edit.what == 3
+        around = d.nodes[node].parent
+      if d.nodes[around].name == n_textarea or d.nodes[around].name == n_select or d.nodes[around].name == n_option or d.nodes[around].name == n_optgroup
+        return false
+    if edit.what == 4
+      push(tops, node)
+    else if edit.what == 3
+      if l.asks_empty
+        push(tops, up_from(l, d, d.nodes[node].parent))
+    else if edit.what == 1
+      if l.asks_empty and not was_filled(l, d, node)
+        push(tops, up_from(l, d, node))
+      else if l.asks_order
+        push(tops, node)
+    else if edit.name == l.style_name and not l.asks_style
+      push(tops, node)
+    else if contains(["checked", "selected", "name", "type", "form", "value", "multiple", "required", "min", "max", "step", "pattern", "minlength", "maxlength", "readonly", "placeholder", "contenteditable"], d.names[edit.name])
+      return false
+    else
+      push(tops, up_from(l, d, node))
+  if noted != d.edits - l.done or length(tops) > 100
+    return false
+  let count = length(d.nodes)
+  while length(l.style_of) < count
+    push(l.class_from, -1)
+    push(l.class_count, 0)
+    push(l.id_of, -1)
+    push(l.nth, 0)
+    push(l.nth_last, 0)
+    push(l.type_nth, 0)
+    push(l.type_last, 0)
+    push(l.style_of, 0)
+    push(l.names_above, 0)
+  l.counted = {}
+  # First everything old goes, because an element can ask for what others are.
+  let rest = highest(l, d, tops)
+  if length(tops) > 0 and length(rest) == 0
+    return false
+  for top in rest
+    if not forget_styles(l, d, top)
+      return false
+  if l.asks_has
+    # An element far above can fit a `:has()` now, or not any more.
+    let old = take l.has_marks
+    l.has_marks = {}
+    for key, value in old
+      if value == 0
+        fits_has(l, d, key // 4294967296, 0)
+    let turned = 0
+    for key, value in old
+      if value == 1 and key > 0 and not contains(l.has_marks, key)
+        let node = key % 4294967296
+        if bit_and(d.nodes[node].flags, flag_inside) != 0
+          push(tops, up_from(l, d, node))
+          turned += 1
+    for key, value in l.has_marks
+      if value == 1 and key > 0 and not contains(old, key)
+        push(tops, up_from(l, d, key % 4294967296))
+        turned += 1
+    if turned > 100
+      return false
+    if turned > 0
+      rest = highest(l, d, tops)
+      if length(rest) == 0
+        return false
+      for top in rest
+        if not forget_styles(l, d, top)
+          return false
+  let lists = Ranks()
+  for top in rest
+    let node = top
+    while node > 0
+      if d.nodes[node].kind == Kind.element
+        style_node(l, d, node, lists)
+      node = next_node(d, node, top)
+  remember_state(l, d)
+  return true
+
+# Whether something that already was in an element is still there, so that `:empty` says the same as before.
+fn was_filled(l: Looks, d: Document, node: int) -> bool
+  let new: {int: bool} = {}
+  for edit in d.changed
+    if edit.at > l.done and (edit.what == 4 or edit.what == 3)
+      new[edit.node] = true
+  let at = d.nodes[node].first
+  while at > 0
+    if not contains(new, at) and (d.nodes[at].kind == Kind.element or d.nodes[at].kind == Kind.words and d.nodes[at].size > 0)
+      return true
+    at = d.nodes[at].next
+  return false
+
+# The ones of these elements that stand in none of the others, or nothing when the whole page has to be done.
+fn highest(l: Looks, d: Document, tops: [int]) -> [int]
+  let whole: {int: bool} = {}
+  let none_of: [int] = []
+  for top in tops
+    if top <= 0 or top == l.root
+      return none_of
+    whole[top] = true
+  let out: [int] = []
+  for top, _yes in whole
+    let above = d.nodes[top].parent
+    while above > 0 and not contains(whole, above)
+      above = d.nodes[above].parent
+    if above == 0
+      push(out, top)
+  return out
+
+# Takes away what was known about an element and all in it, and the places of those beside it. False when a field in it can change others.
+fn forget_styles(l: Looks, d: Document, top: int) -> bool
+  let at = d.nodes[d.nodes[top].parent].first
+  while at > 0
+    forget_place(l, at)
+    at = d.nodes[at].next
+  let node = top
+  while node > 0
+    if l.asks_checked and d.nodes[node].kind == Kind.element and (d.nodes[node].name == n_input or d.nodes[node].name == n_option)
+      return false
+    forget_place(l, node)
+    l.class_from[node] = -1
+    drop_int(l.before, node)
+    drop_int(l.behind, node)
+    drop_int(l.mark_of, node)
+    drop_int(l.hint_of, node)
+    node = next_node(d, node, top)
+  return true
+
+# Where a change of an element begins to count: at the element, or at its parent when selectors look at those beside it.
+fn up_from(l: Looks, d: Document, node: int) -> int
+  if l.asks_order and node > 0
+    return d.nodes[node].parent
+  return node
+
+fn forget_place(l: Looks, node: int)
+  l.nth[node] = 0
+  l.nth_last[node] = 0
+  l.type_nth[node] = 0
+  l.type_last[node] = 0
 
 # The declarations of a `style` attribute, or what old attributes mean.
 fn add_own(l: Looks, d: Document, source: text, level: int, ranks: [int])
