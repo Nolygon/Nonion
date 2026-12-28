@@ -1,0 +1,116 @@
+# Compression streams use the same controllers as other transform streams.
+use fetch
+
+enum PackingDo packingReadable packingWritable end_of_packing
+
+fn is_packing_name(name: text) -> bool
+  return name == "CompressionStream" or name == "DecompressionStream"
+
+fn make_packing(e: Engine, p: Page, name: text, f: int) -> int
+  if arg_count(e, f) == 0
+    throw_type(e, "a compression format is required")
+    return undefined
+  let v = to_text(e, arg(e, f, 0))
+  if e.thrown
+    return undefined
+  let word = text_from(e, v)
+  let job = fetch.new_repacker(word, name == "DecompressionStream")
+  if not job
+    throw_type(e, "this isn't a way of packing: " + word)
+    return undefined
+  let out = new_thing(e, p, name, 5)
+  keep(e, out)
+  e.packings[out] = job
+  let change = step_with(e, StreamStep.packingPiece, out, undefined, undefined)
+  keep(e, change)
+  let flush = step_with(e, StreamStep.packingEnd, out, undefined, undefined)
+  keep(e, flush)
+  let cancel = step_with(e, StreamStep.packingCancel, out, undefined, undefined)
+  keep(e, cancel)
+  let begins = begin_transform(e, p, out, undefined, change, flush, cancel, Weight(most=whole_0 + 1), Weight(most=whole_0))
+  resolve_promise(e, begins, undefined)
+  return out
+
+fn packing_do(e: Engine, what: PackingDo, o: int) -> int
+  if interface_of(e, o) < 0
+    throw_type(e, "this needs a compression stream")
+    return undefined
+  if what == PackingDo.packingReadable
+    return field(e, o, 0)
+  return field(e, o, 1)
+
+fn packing_input(e: Engine, v: int) -> bytes
+  let buffer = v
+  let from = 0
+  let count = 0
+  if is_class(e, v, typed_class) or is_class(e, v, view_class)
+    buffer = own_cell(e, v, 0)
+    from = whole_of(own_cell(e, v, 1))
+    count = max(count_now(e, v), 0)
+    if class_of(e, v) == typed_class
+      count *= item_size(kind_of_items(e, v))
+  else if is_class(e, v, buffer_class)
+    count = bytes_in(e, v)
+  if not is_class(e, buffer, buffer_class)
+    throw_type(e, "this needs a non-shared BufferSource")
+    return bytes(0)
+  if count == 0 or is_gone(e, buffer)
+    return bytes(0)
+  let at = own_cell(e, buffer, 0) - block_0
+  let data = bytes(count)
+  for i in 0..count
+    put_byte(data, i, read_bits(e, at, from + i, 1))
+  return data
+
+fn packing_enqueue(e: Engine, c: int, data: bytes, count: int)
+  if count == 0
+    return
+  let buffer = new_buffer(e, count)
+  if e.thrown
+    return
+  keep(e, buffer)
+  let at = own_cell(e, buffer, 0) - block_0
+  for i in 0..count
+    write_bits(e, at, i, 1, get_byte(data, i))
+  let out = new_object(e, built(e, Built.uint8_proto), typed_class)
+  keep(e, out)
+  add_flag(e, out, is_strange)
+  look_into(e, out, buffer, 0, whole_0 + count, int(Item.uint8))
+  give_changed(e, c, out)
+
+fn packing_step(e: Engine, what: StreamStep, f: int) -> int
+  let o = kept_value(e, f, 1)
+  if not contains(e.packings, o)
+    return undefined
+  let job = remove(e.packings, o)
+  if what == StreamStep.packingCancel
+    return undefined
+  let finish = what == StreamStep.packingEnd
+  let data = bytes(0)
+  let c = arg(e, f, 0)
+  if not finish
+    data = packing_input(e, c)
+    if e.thrown
+      return undefined
+    c = arg(e, f, 1)
+  fetch.feed(job, data, finish)
+  while not e.thrown
+    let part = fetch.next_part(job)
+    if job.broke
+      throw_type(e, "these packed bytes are damaged, or something is missing or left over")
+    else if length(part) == 0
+      break
+    else
+      packing_enqueue(e, c, part, length(part))
+  if not finish and not e.thrown and field(e, c, 1) != undefined
+    e.packings[o] = job
+  return undefined
+
+# The keys are weak. Live keys keep their places during heap compaction.
+fn sweep_packings(e: Engine)
+  let gone: [int] = []
+  for o, job in e.packings
+    if not is_alive(e, o)
+      push(gone, o)
+  for o in gone
+    remove(e.packings, o)

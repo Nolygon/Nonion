@@ -23,8 +23,10 @@ use revoked
 use roots
 use rsa
 use seal
+use squeeze
 use tls
 use unpack
+use unsqueeze
 use x25519
 
 # What to get. `from` is the address of the page that asks, and "" when a person typed the address. `opens` is true for a page that takes
@@ -1519,6 +1521,65 @@ fn inflated(b: bytes) -> bytes
   let out = unpacked(b, "deflate")
   if out.ok
     return take out.b
+  return bytes(0)
+
+# Packs or unpacks something that comes in parts. `feed` takes the next bytes, and `next_part` then gives up to 64 KB at a time until it gives
+# nothing. `broke` is true when these bytes can't be right, and nothing works after that.
+record Repacker pack:Squeezer unpack:Unsqueezer input:DeflateInput ends=false goes_on=false broke=false room:bytes size=0
+
+# `way` is "gzip", "deflate" or "deflate-raw", as in websites.
+fn new_repacker(way: text, unpacks: bool) -> Repacker?
+  if not contains(["gzip", "deflate", "deflate-raw"], way)
+    return none
+  let format = DeflateFormat.raw
+  if way == "gzip"
+    format = DeflateFormat.gzip
+  else if way == "deflate"
+    format = DeflateFormat.zlib
+  if unpacks
+    return Repacker(unpack=new_unsqueezer(format), room=bytes(65536))
+  return Repacker(pack=new_squeezer(format))
+
+fn feed(r: Repacker, take what: bytes, ends: bool)
+  let input = DeflateInput(data=what)
+  r.ends = ends
+  r.goes_on = true
+  let u = r.unpack
+  if u
+    r.size = unsqueeze_piece(u, input, r.room)
+    if r.size == 65536
+      r.broke = is_broken_later(copy(u), input)
+  r.input = input
+
+# Looks at all of it before anybody gets the first part.
+fn is_broken_later(ahead: Unsqueezer, input: DeflateInput) -> bool
+  let at = input.at
+  while unsqueeze_piece(ahead, input, bytes(0)) == 65536
+    continue
+  input.at = at
+  return ahead.stage == UnsqueezeStage.bad
+
+fn next_part(r: Repacker) -> bytes
+  let input = r.input
+  while input and r.goes_on and not r.broke
+    if r.pack
+      let out = squeeze_piece(r.pack, input, r.ends)
+      r.goes_on = input.at < length(input.data)
+      if length(out) > 0
+        return out
+    else if r.unpack
+      let u = r.unpack
+      if r.size == 0
+        r.goes_on = false
+        r.broke = u.stage == UnsqueezeStage.bad or u.stage == UnsqueezeStage.done and (input.at < length(input.data) or u.bits >= 8) or r.ends and u.stage != UnsqueezeStage.done
+      else if u.stage == UnsqueezeStage.bad
+        r.broke = true
+      else
+        let out = part_of(r.room, 0, r.size)
+        r.size = 0
+        if length(out) == 65536
+          r.size = unsqueeze_piece(u, input, r.room)
+        return out
   return bytes(0)
 
 # What scripts can ask for with `crypto.subtle`. The numbers for hashes are 160 for SHA-1, 256, 384 and 512. keyforms.na says how a key is written,

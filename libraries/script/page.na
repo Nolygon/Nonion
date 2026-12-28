@@ -22,7 +22,7 @@ enum Member method getter flag words whole address handler style maker constant 
 # words. `-` is null, and then setting null takes the attribute away. `*` stands for any words, and `null` for them gives "" there.
 
 # The areas. Each has an enum of what it can do.
-enum Area node element watch event window field stream shape drawing canvas motion film work base hand url_pattern cache
+enum Area node element watch event window field stream shape drawing canvas motion film work base hand url_pattern cache packing
 
 # Gives the engine a page. The program keeps the styles and places in it up to date.
 fn set_up_page(e: Engine, take page: nonion.Document, take looks: nonion.Looks)
@@ -88,6 +88,7 @@ fn read_interfaces(e: Engine, p: Page)
   add_area(known, Area.hand, int(HandDo.end_of_hands))
   add_area(known, Area.url_pattern, int(UrlPatternDo.end_of_url_patterns))
   add_area(known, Area.cache, int(CacheDo.end_of_caches))
+  add_area(known, Area.packing, int(PackingDo.end_of_packing))
   let all: [Line] = []
   for line in lines(embed("interfaces.txt"))
     if line == "" or line[0] == 35
@@ -124,7 +125,10 @@ fn read_interfaces(e: Engine, p: Page)
     push(p.own_things, proto)
     one.proto = proto
     set_tag(e, proto, line.name)
-    let maker = add_member(e, p, Entry(how=Member.maker, name=line.name), number)
+    let count = 0
+    if is_packing_name(line.name)
+      count = 1
+    let maker = add_member(e, p, Entry(how=Member.maker, name=line.name, count=count), number)
     let f = new_native(e, maker)
     push(p.own_things, f)
     add_flag(e, f, can_make)
@@ -217,6 +221,8 @@ fn area_word(area: Area, i: int) -> text
       return text(UrlPatternDo(i))
     Area.cache
       return text(CacheDo(i))
+    Area.packing
+      return text(PackingDo(i))
 
 # Adds one to the lists of members, and gives back the number of its function.
 fn add_member(e: Engine, p: Page, one: Entry, interface: int) -> int
@@ -344,7 +350,7 @@ fn page_function_count(e: Engine, id: int) -> int
   let i = (id - page_first) // 2
   if id % 2 == 1
     return 1
-  if p.how[i] == int(Member.method)
+  if p.how[i] == int(Member.method) or p.how[i] == int(Member.maker)
     return p.counts[i]
   return 0
 
@@ -622,6 +628,8 @@ fn page_call_now(e: Engine, id: int, f: int) -> int
         return work_do(e, p, d, WorkDo(bit_and(what, 1023)), o, f)
       Area.cache
         return cache_do(e, p, d, CacheDo(bit_and(what, 1023)), o, f)
+      Area.packing
+        return packing_do(e, PackingDo(bit_and(what, 1023)), o)
       Area.base
         if sets
           base_set(e, p, BaseDo(bit_and(what, 1023)), o, v)

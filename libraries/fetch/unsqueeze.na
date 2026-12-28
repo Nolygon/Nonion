@@ -1,0 +1,373 @@
+# An incremental reader for RFC 1950, 1951 and 1952 streams.
+enum DeflateFormat raw zlib gzip
+record DeflateInput data:bytes at=0
+enum UnsqueezeStage zlibHead gzipHead extraSize extra name comment headSum block plainSize plain dynamicHead codeSizes sizes repeatSize literal lengthBits distance distanceBits matchBytes checksum gzipSize done bad
+
+record Unsqueezer
+  format=DeflateFormat.raw
+  stage=UnsqueezeStage.block
+  held=0
+  bits=0
+  flags=0
+  head_at=0
+  head_crc=4294967295
+  crc:[int]
+  sum=4294967295
+  adler_a=1
+  adler_b=0
+  total=0
+  window:bytes
+  place=0
+  history=0
+  limit=32768
+  last=false
+  left=0
+  back=0
+  symbol=0
+  letter_count=0
+  way_count=0
+  code_count=0
+  code_at=0
+  code_sizes:[int]
+  sizes:[int]
+  letters:[int]
+  ways:[int]
+  fixed_letters:[int]
+  fixed_ways:[int]
+  lengths:[int]
+  length_bits:[int]
+  order:[int]
+
+fn new_unsqueezer(format: DeflateFormat) -> Unsqueezer
+  let u = Unsqueezer(format=format, window=bytes(32768), lengths=deflate_lengths(), length_bits=deflate_length_bits(), order=deflate_order(), fixed_letters=new_codes(usual_sizes()), fixed_ways=new_codes(usual_ways()))
+  if format == DeflateFormat.gzip
+    u.stage = UnsqueezeStage.gzipHead
+    u.crc = deflate_crc_table()
+  else if format == DeflateFormat.zlib
+    u.stage = UnsqueezeStage.zlibHead
+  return u
+
+fn unsqueeze_fill(u: Unsqueezer, input: DeflateInput, count: int)
+  while u.bits < count and input.at < length(input.data)
+    u.held = bit_or(u.held, shift_left(get_byte(input.data, input.at), u.bits))
+    u.bits += 8
+    input.at += 1
+
+fn unsqueeze_bits(u: Unsqueezer, input: DeflateInput, count: int) -> int
+  unsqueeze_fill(u, input, count)
+  if u.bits < count
+    return -1
+  let out = bit_and(u.held, shift_left(1, count) - 1)
+  u.held = shift_right(u.held, count)
+  u.bits -= count
+  return out
+
+fn unsqueeze_code(u: Unsqueezer, input: DeflateInput, codes: [int]) -> int
+  let width = codes[0]
+  unsqueeze_fill(u, input, width)
+  let value = codes[1 + bit_and(u.held, shift_left(1, width) - 1)]
+  if value == 0
+    if u.bits >= width
+      return -2
+    return -1
+  let count = value % 16
+  if u.bits < count
+    return -1
+  u.held = shift_right(u.held, count)
+  u.bits -= count
+  return value // 16
+
+# Only literal and distance trees may have a single one-bit code.
+fn unsqueeze_tree(sizes: [int], single: bool, empty: bool) -> [int]
+  let used = 0
+  let count = 0
+  for n in sizes
+    if n != 0
+      used += shift_left(1, 15 - n)
+      count += 1
+  if empty and count == 0
+    return [0, 0]
+  if used == 32768 or single and count == 1 and used == 16384
+    return new_codes(sizes)
+  return [0]
+
+fn unsqueeze_head_next(u: Unsqueezer)
+  if bit_and(u.flags, 4) != 0
+    u.stage = UnsqueezeStage.extraSize
+  else if bit_and(u.flags, 8) != 0
+    u.stage = UnsqueezeStage.name
+  else if bit_and(u.flags, 16) != 0
+    u.stage = UnsqueezeStage.comment
+  else if bit_and(u.flags, 2) != 0
+    u.stage = UnsqueezeStage.headSum
+  else
+    u.stage = UnsqueezeStage.block
+
+fn unsqueeze_block_end(u: Unsqueezer, input: DeflateInput)
+  u.stage = UnsqueezeStage.block
+  if not u.last
+    return
+  unsqueeze_bits(u, input, u.bits % 8)
+  u.stage = UnsqueezeStage.checksum
+  if u.format == DeflateFormat.raw
+    u.stage = UnsqueezeStage.done
+
+fn unsqueeze_put(u: Unsqueezer, out: bytes, at: int, byte: int)
+  put_byte(u.window, u.place, byte)
+  u.place = bit_and(u.place + 1, 32767)
+  u.history = min(u.history + 1, u.limit)
+  if u.format == DeflateFormat.gzip
+    u.sum = deflate_crc(u.crc, u.sum, byte)
+    u.total = bit_and(u.total + 1, 4294967295)
+  else if u.format == DeflateFormat.zlib
+    u.adler_a = (u.adler_a + byte) % 65521
+    u.adler_b = (u.adler_b + u.adler_a) % 65521
+  if length(out) != 0
+    put_byte(out, at, byte)
+
+# A full piece may still have work left. An empty output buffer only checks the input.
+fn unsqueeze_piece(u: Unsqueezer, input: DeflateInput, out: bytes) -> int
+  let size = 0
+  while size < 65536
+    match u.stage
+      UnsqueezeStage.zlibHead
+        let x = unsqueeze_bits(u, input, 16)
+        if x < 0
+          break
+        let cmf = x % 256
+        let flg = x // 256
+        if cmf % 16 != 8 or cmf // 16 > 7 or (cmf * 256 + flg) % 31 != 0 or bit_and(flg, 32) != 0
+          u.stage = UnsqueezeStage.bad
+        else
+          u.limit = shift_left(1, cmf // 16 + 8)
+          u.stage = UnsqueezeStage.block
+      UnsqueezeStage.gzipHead
+        let x = unsqueeze_bits(u, input, 8)
+        if x < 0
+          break
+        let i = u.head_at
+        if i == 0 and x != 31 or i == 1 and x != 139 or i == 2 and x != 8 or i == 3 and x >= 32
+          u.stage = UnsqueezeStage.bad
+          continue
+        u.head_crc = deflate_crc(u.crc, u.head_crc, x)
+        if i == 3
+          u.flags = x
+        u.head_at += 1
+        if u.head_at == 10
+          unsqueeze_head_next(u)
+      UnsqueezeStage.extraSize
+        let x = unsqueeze_bits(u, input, 16)
+        if x < 0
+          break
+        u.head_crc = deflate_crc(u.crc, u.head_crc, x % 256)
+        u.head_crc = deflate_crc(u.crc, u.head_crc, x // 256)
+        u.left = x
+        u.stage = UnsqueezeStage.extra
+      UnsqueezeStage.extra, UnsqueezeStage.name, UnsqueezeStage.comment
+        let flag = 4
+        if u.stage == UnsqueezeStage.name
+          flag = 8
+        else if u.stage == UnsqueezeStage.comment
+          flag = 16
+        if flag == 4 and u.left == 0
+          u.flags -= flag
+          unsqueeze_head_next(u)
+          continue
+        let x = unsqueeze_bits(u, input, 8)
+        if x < 0
+          break
+        u.head_crc = deflate_crc(u.crc, u.head_crc, x)
+        if flag == 4
+          u.left -= 1
+        else if x == 0
+          u.flags -= flag
+          unsqueeze_head_next(u)
+      UnsqueezeStage.headSum
+        let x = unsqueeze_bits(u, input, 16)
+        if x < 0
+          break
+        if x != bit_and(bit_xor(u.head_crc, 4294967295), 65535)
+          u.stage = UnsqueezeStage.bad
+        else
+          u.stage = UnsqueezeStage.block
+      UnsqueezeStage.block
+        let x = unsqueeze_bits(u, input, 3)
+        if x < 0
+          break
+        u.last = x % 2 == 1
+        if x < 2
+          unsqueeze_bits(u, input, u.bits % 8)
+          u.stage = UnsqueezeStage.plainSize
+        else if x < 4
+          u.stage = UnsqueezeStage.literal
+          clear(u.letters)
+          clear(u.ways)
+        else if x < 6
+          u.stage = UnsqueezeStage.dynamicHead
+        else
+          u.stage = UnsqueezeStage.bad
+      UnsqueezeStage.plainSize
+        let x = unsqueeze_bits(u, input, 32)
+        if x < 0
+          break
+        u.left = x % 65536
+        if u.left + x // 65536 != 65535
+          u.stage = UnsqueezeStage.bad
+        else
+          u.stage = UnsqueezeStage.plain
+      UnsqueezeStage.plain
+        if u.left == 0
+          unsqueeze_block_end(u, input)
+          continue
+        let x = unsqueeze_bits(u, input, 8)
+        if x < 0
+          break
+        unsqueeze_put(u, out, size, x)
+        size += 1
+        u.left -= 1
+      UnsqueezeStage.dynamicHead
+        let x = unsqueeze_bits(u, input, 14)
+        if x < 0
+          break
+        u.letter_count = x % 32 + 257
+        u.way_count = x // 32 % 32 + 1
+        u.code_count = x // 1024 + 4
+        u.code_at = 0
+        u.code_sizes = filled(19, 0)
+        clear(u.sizes)
+        u.stage = UnsqueezeStage.codeSizes
+        if u.letter_count > 286
+          u.stage = UnsqueezeStage.bad
+      UnsqueezeStage.codeSizes
+        if u.code_at == u.code_count
+          u.letters = unsqueeze_tree(u.code_sizes, false, false)
+          u.stage = UnsqueezeStage.sizes
+          if length(u.letters) < 2
+            u.stage = UnsqueezeStage.bad
+          continue
+        let x = unsqueeze_bits(u, input, 3)
+        if x < 0
+          break
+        u.code_sizes[u.order[u.code_at]] = x
+        u.code_at += 1
+      UnsqueezeStage.sizes
+        if length(u.sizes) == u.letter_count + u.way_count
+          u.letters = unsqueeze_tree(slice(u.sizes, 0, u.letter_count), true, false)
+          u.ways = unsqueeze_tree(slice(u.sizes, u.letter_count, length(u.sizes)), true, true)
+          u.stage = UnsqueezeStage.literal
+          if u.sizes[256] == 0 or length(u.letters) < 2 or length(u.ways) < 2
+            u.stage = UnsqueezeStage.bad
+          continue
+        let x = unsqueeze_code(u, input, u.letters)
+        if x == -1
+          break
+        if x < 0 or x == 16 and length(u.sizes) == 0
+          u.stage = UnsqueezeStage.bad
+        else if x < 16
+          push(u.sizes, x)
+        else
+          u.symbol = x
+          u.stage = UnsqueezeStage.repeatSize
+      UnsqueezeStage.repeatSize
+        let width = 2
+        let base = 3
+        let value = 0
+        if u.symbol == 16
+          value = u.sizes[length(u.sizes) - 1]
+        else if u.symbol == 17
+          width = 3
+        else
+          width = 7
+          base = 11
+        let x = unsqueeze_bits(u, input, width)
+        if x < 0
+          break
+        if length(u.sizes) + base + x > u.letter_count + u.way_count
+          u.stage = UnsqueezeStage.bad
+        else
+          for i in 0..base + x
+            push(u.sizes, value)
+          u.stage = UnsqueezeStage.sizes
+      UnsqueezeStage.literal
+        let x = -1
+        if length(u.letters) == 0
+          x = unsqueeze_code(u, input, u.fixed_letters)
+        else
+          x = unsqueeze_code(u, input, u.letters)
+        if x == -1
+          break
+        if x < 0 or x > 285
+          u.stage = UnsqueezeStage.bad
+        else if x < 256
+          unsqueeze_put(u, out, size, x)
+          size += 1
+        else if x == 256
+          unsqueeze_block_end(u, input)
+        else
+          u.symbol = x - 257
+          u.stage = UnsqueezeStage.lengthBits
+      UnsqueezeStage.lengthBits
+        let x = unsqueeze_bits(u, input, u.length_bits[u.symbol])
+        if x < 0
+          break
+        u.left = u.lengths[u.symbol] + x
+        u.stage = UnsqueezeStage.distance
+        if u.symbol == 27 and x == 31
+          u.stage = UnsqueezeStage.bad
+      UnsqueezeStage.distance
+        let x = -1
+        if length(u.ways) == 0
+          x = unsqueeze_code(u, input, u.fixed_ways)
+        else
+          x = unsqueeze_code(u, input, u.ways)
+        if x == -1
+          break
+        if x < 0 or x > 29
+          u.stage = UnsqueezeStage.bad
+        else
+          u.symbol = x
+          u.stage = UnsqueezeStage.distanceBits
+      UnsqueezeStage.distanceBits
+        let width = max(0, u.symbol // 2 - 1)
+        let x = unsqueeze_bits(u, input, width)
+        if x < 0
+          break
+        u.back = x + (2 + u.symbol % 2) * shift_left(1, width) + 1
+        if u.symbol < 4
+          u.back = u.symbol + 1
+        u.stage = UnsqueezeStage.matchBytes
+        if u.back > u.history
+          u.stage = UnsqueezeStage.bad
+      UnsqueezeStage.matchBytes
+        let count = min(u.left, 65536 - size)
+        for i in 0..count
+          let x = get_byte(u.window, bit_and(u.place - u.back, 32767))
+          unsqueeze_put(u, out, size + i, x)
+        size += count
+        u.left -= count
+        if u.left == 0
+          u.stage = UnsqueezeStage.literal
+      UnsqueezeStage.checksum
+        let x = unsqueeze_bits(u, input, 32)
+        if x < 0
+          break
+        if u.format == DeflateFormat.gzip
+          u.stage = UnsqueezeStage.gzipSize
+          if x != bit_xor(u.sum, 4294967295)
+            u.stage = UnsqueezeStage.bad
+        else
+          u.stage = UnsqueezeStage.done
+          let a = x // 65536
+          let b = x % 65536
+          if a % 256 * 256 + a // 256 != u.adler_a or b % 256 * 256 + b // 256 != u.adler_b
+            u.stage = UnsqueezeStage.bad
+      UnsqueezeStage.gzipSize
+        let x = unsqueeze_bits(u, input, 32)
+        if x < 0
+          break
+        u.stage = UnsqueezeStage.done
+        if x != u.total
+          u.stage = UnsqueezeStage.bad
+      UnsqueezeStage.done, UnsqueezeStage.bad
+        break
+  return size

@@ -1,0 +1,148 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+const raw = [203, 72, 205, 201, 201, 7, 0]
+const zlib = [120, 156, ...raw, 6, 44, 2, 21]
+const gzip = [31, 139, 8, 0, 0, 0, 0, 0, 0, 3, ...raw, 134, 166, 16, 54, 5, 0, 0, 0]
+const known = [['gzip', gzip], ['deflate', zlib], ['deflate-raw', raw]]
+
+async function through(stream, chunks) {
+  const reader = stream.readable.getReader()
+  const writer = stream.writable.getWriter()
+  const reading = (async () => {
+    const out = []
+    for (;;) {
+      const {value, done} = await reader.read()
+      if (done) return out
+      if (!(value instanceof Uint8Array) || !value.length) throw new Error('bad output chunk')
+      out.push(value)
+    }
+  })()
+  const writing = (async () => {
+    for (const chunk of chunks) await writer.write(chunk)
+    await writer.close()
+  })()
+  const [out] = await Promise.all([reading, writing])
+  return out
+}
+
+function join(chunks) {
+  const out = new Uint8Array(chunks.reduce((n, chunk) => n + chunk.length, 0))
+  let at = 0
+  for (const chunk of chunks) {
+    out.set(chunk, at)
+    at += chunk.length
+  }
+  return out
+}
+
+function decode(chunks) {
+  return new TextDecoder().decode(join(chunks))
+}
+
+async function mistake(fn) {
+  try { await fn(); return 'ok' } catch (e) { return e.name }
+}
+
+function unpack(format, data) {
+  return through(new DecompressionStream(format), [new Uint8Array(data)])
+}
+
+function gzipHeaderSum(header) {
+  let crc = -1
+  for (const byte of header) {
+    crc ^= byte
+    for (let bit = 0; bit < 8; ++bit) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0)
+  }
+  return (~crc) & 65535
+}
+
+async function main() {
+  const readable = Object.getOwnPropertyDescriptor(CompressionStream.prototype, 'readable').get
+  const writable = Object.getOwnPropertyDescriptor(DecompressionStream.prototype, 'writable').get
+  console.log('interfaces', CompressionStream.length, DecompressionStream.length,
+    await mistake(() => CompressionStream('gzip')), await mistake(() => new DecompressionStream()),
+    await mistake(() => new CompressionStream('GZIP')), await mistake(() => new DecompressionStream(Symbol())),
+    await mistake(() => readable.call(new DecompressionStream('gzip'))),
+    await mistake(() => readable.call(CompressionStream)), await mistake(() => writable.call({})))
+
+  for (const [format, data] of known) {
+    const oneByte = data.map(byte => new Uint8Array([byte]))
+    const small = [new Uint8Array([104]).buffer, new Uint8Array([0, 101, 0]).subarray(1, 2),
+      new DataView(new Uint8Array([0, 108, 0]).buffer, 1, 1),
+      new Uint16Array(new Uint8Array([0, 0, 108, 111]).buffer, 2)]
+    const packed = await through(new CompressionStream({toString: () => format}), small)
+    const packedBytes = await through(new CompressionStream(format), [104, 101, 108, 108, 111].map(n => new Uint8Array([n])))
+    const empty = await through(new CompressionStream(format), [])
+    console.log(format, decode(await unpack(format, data)),
+      decode(await through(new DecompressionStream(format), oneByte)),
+      decode(await through(new DecompressionStream(format), packed)),
+      decode(await through(new DecompressionStream(format), packedBytes)),
+      (await through(new DecompressionStream(format), empty)).length)
+    console.log('invalid', format,
+      await mistake(() => unpack(format, data.slice(0, -1))),
+      await mistake(() => unpack(format, [...data, 0])),
+      await mistake(() => through(new DecompressionStream(format), [new Uint8Array(data), new Uint8Array([0])])))
+  }
+
+  const header = [31, 139, 8, 31, 0, 0, 0, 0, 0, 3, 4, 0, 65, 66, 0, 0, 97, 0, 98, 0]
+  const crc = gzipHeaderSum(header)
+  const extra = [...header, crc & 255, crc >>> 8, ...gzip.slice(10)]
+  const badHeader = extra.slice()
+  badHeader[header.length] ^= 1
+  const badCRC = gzip.slice()
+  badCRC[badCRC.length - 8] ^= 1
+  const badSize = gzip.slice()
+  badSize[badSize.length - 4] ^= 1
+  const badAdler = zlib.slice()
+  badAdler[badAdler.length - 1] ^= 1
+  console.log('wrappers', decode(await through(new DecompressionStream('gzip'), extra.map(n => new Uint8Array([n])))),
+    await mistake(() => unpack('gzip', badHeader)), await mistake(() => unpack('gzip', badCRC)),
+    await mistake(() => unpack('gzip', badSize)), await mistake(() => unpack('gzip', [...gzip, ...gzip])),
+    await mistake(() => unpack('deflate', badAdler)), await mistake(() => unpack('deflate', [120, 32, ...zlib.slice(2)])))
+  console.log('damaged',
+    await mistake(() => unpack('deflate-raw', [7])), await mistake(() => unpack('deflate-raw', [1, 1, 0, 0, 0, 65])),
+    await mistake(() => unpack('deflate-raw', [3, 2, 0])),
+    await mistake(() => through(new CompressionStream('gzip'), ['hello'])),
+    await mistake(() => through(new DecompressionStream('gzip'), [[31, 139]])),
+    await mistake(() => through(new CompressionStream('deflate'), [new SharedArrayBuffer(1)])),
+    await mistake(() => through(new DecompressionStream('gzip'), [new DataView(new SharedArrayBuffer(1))])))
+
+  const live = new DecompressionStream('deflate-raw')
+  const reader = live.readable.getReader()
+  const writer = live.writable.getWriter()
+  const [first] = await Promise.all([reader.read(), writer.write(new Uint8Array([1, 5, 0, 250, 255, 104]))])
+  const [rest] = await Promise.all([reader.read(), writer.write(new Uint8Array([101, 108, 108, 111]))])
+  await writer.close()
+  console.log('early', decode([first.value]), decode([rest.value]), (await reader.read()).done)
+
+  const large = new Uint8Array(180000)
+  for (let i = 0; i < large.length; ++i) large[i] = i % 71 < 65 ? 97 : i % 251
+  const compressed = join(await through(new CompressionStream('deflate-raw'), [large.subarray(0, 9), large.subarray(9)]))
+  const pieces = await through(new DecompressionStream('deflate-raw'), [compressed])
+  const expanded = join(pieces)
+  console.log('large', compressed.length < 9000, (compressed[0] & 6) === 4,
+    pieces.length > 2, pieces.every(x => x.length <= 65536),
+    expanded.length === large.length && expanded.every((n, i) => n === large[i]))
+
+  const noise = new Uint8Array(256)
+  for (let i = 0; i < noise.length; ++i) noise[i] = (i * 109 + 73) & 255
+  const stored = join(await through(new CompressionStream('deflate-raw'), [noise]))
+  const restored = join(await unpack('deflate-raw', stored))
+  console.log('stored', (stored[0] & 6) === 0, restored.length === noise.length && restored.every((n, i) => n === noise[i]))
+
+  const workerURL = URL.createObjectURL(new Blob([`
+    const c = new CompressionStream('gzip'), d = new DecompressionStream('gzip')
+    postMessage(c.writable instanceof WritableStream && d.readable instanceof ReadableStream)
+  `]))
+  const worker = new Worker(workerURL)
+  const exposed = await new Promise(resolve => {
+    worker.onmessage = e => resolve(e.data)
+    worker.onerror = () => resolve(false)
+  })
+  worker.terminate()
+  URL.revokeObjectURL(workerURL)
+  console.log('worker', exposed)
+}
+main().then(() => console.log('end'), e => { console.log('failed', e.name, e.message); console.log('end') })
+</script>

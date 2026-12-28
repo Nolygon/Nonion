@@ -178,6 +178,8 @@ Streams work too, with 1,095 of 1,303 public tests right. Most of the others nee
 
 `caches` works in pages and workers over a safe connection, with 140 of 149 public tests right. The other nine need a test server that runs Python. Each website has one file for all of its caches. The page reads it for each step and writes it whole after a change, so many small changes to a large cache take longer than in Chrome. There is no service worker yet to use them.
 
+`CompressionStream` and `DecompressionStream` pack and unpack `gzip`, `deflate` and `deflate-raw` in pages and workers. 233 of 320 public tests are right. Of the others, 74 are about Brotli, which these two can't do yet, 12 need shared memory, and one needs a helper file that wasn't there.
+
 `WebAssembly` works, with 38,614 of 39,268 public tests for its core right. That leaves out the tests for vectors, exceptions and garbage collection, which aren't there yet, and neither is shared memory. Nonion checks a module when it is read and turns each function into steps of its own when it is first called, so nothing becomes machine code. References, bulk memory and tail calls work.
 
 What a person marks with the mouse is what `getSelection` gives, and what a script selects is shown as marked and gets copied. `selectstart` and `selectionchange` tell of both, also in fields. Ranges know where their words are, line by line. Marking with the keys only works in fields and editors.

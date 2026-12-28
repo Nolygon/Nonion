@@ -48,7 +48,7 @@ fn unpacked(b: bytes, way: text) -> Unpacked
     out.ok = u.at + 8 <= u.end and sum_of(out.b) == bit_and(get_int32(b, u.at), 4294967295)
   return out
 
-fn sum_of(b: bytes) -> int
+fn deflate_crc_table() -> [int]
   let table: [int] = []
   for i in 0..256
     let x = i
@@ -58,9 +58,16 @@ fn sum_of(b: bytes) -> int
       else
         x = shift_right(x, 1)
     push(table, x)
+  return table
+
+fn deflate_crc(table: [int], crc: int, byte: int) -> int
+  return bit_xor(table[bit_and(bit_xor(crc, byte), 255)], shift_right(crc, 8))
+
+fn sum_of(b: bytes) -> int
+  let table = deflate_crc_table()
   let out = 4294967295
   for i in 0..length(b)
-    out = bit_xor(table[bit_and(bit_xor(out, get_byte(b, i)), 255)], shift_right(out, 8))
+    out = deflate_crc(table, out, get_byte(b, i))
   return bit_xor(out, 4294967295)
 
 fn fill_bits(u: Unpack)
@@ -128,7 +135,7 @@ fn usual_sizes() -> [int]
 
 fn usual_ways() -> [int]
   let out: [int] = []
-  for i in 0..30
+  for i in 0..32
     push(out, 5)
   return out
 
@@ -186,7 +193,7 @@ fn take_block(u: Unpack)
   let sizes: [int] = []
   for i in 0..19
     push(sizes, 0)
-  for i, place in [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+  for i, place in deflate_order()
     if i < count
       sizes[place] = take_bits(u, 3)
   let codes = new_codes(sizes)
@@ -217,12 +224,21 @@ fn take_block(u: Unpack)
     return
   take_packed(u, new_codes(slice(all, 0, letters)), new_codes(slice(all, letters, letters + ways)))
 
+fn deflate_lengths() -> [int]
+  return [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+
+fn deflate_length_bits() -> [int]
+  return [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+
+fn deflate_order() -> [int]
+  return [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
 fn take_packed(u: Unpack, letters: [int], ways: [int])
   if length(letters) < 2 or length(ways) < 2
     u.wrong = true
     return
-  let sizes = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
-  let more = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+  let sizes = deflate_lengths()
+  let more = deflate_length_bits()
   while not u.wrong
     if u.size + 258 > length(u.out)
       make_room(u, 258)

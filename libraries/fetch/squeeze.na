@@ -1,0 +1,396 @@
+# Packs DEFLATE blocks with a 32 KiB history and bounded hash chains.
+record Squeezer
+  format=DeflateFormat.raw
+  block:bytes
+  window:bytes
+  heads:[int]
+  links:[int]
+  base=0
+  size=0
+  held=0
+  bits=0
+  started=false
+  crc:[int]
+  sum=4294967295
+  adler_a=1
+  adler_b=0
+  total=0
+  length_codes:[int]
+  way_codes:[int]
+  lengths:[int]
+  length_bits:[int]
+  way_bases:[int]
+  way_bits:[int]
+  fixed_letters:[int]
+  fixed_ways:[int]
+
+record SqueezeOutput data:bytes at=0
+
+fn new_squeezer(format: DeflateFormat) -> Squeezer
+  let s = Squeezer(format=format, block=bytes(32768), window=bytes(32768), heads=filled(32768, -1), links=filled(32768, -1), lengths=deflate_lengths(), length_bits=deflate_length_bits(), fixed_letters=squeeze_codes(usual_sizes()), fixed_ways=squeeze_codes(usual_ways()))
+  if format == DeflateFormat.gzip
+    s.crc = deflate_crc_table()
+  let code = 0
+  for n in 0..259
+    if code < 28 and n == s.lengths[code + 1]
+      code += 1
+    push(s.length_codes, code)
+  push(s.way_codes, 0)
+  for i in 0..30
+    let width = max(0, i // 2 - 1)
+    let base = (2 + i % 2) * shift_left(1, width) + 1
+    if i < 4
+      base = i + 1
+    push(s.way_bases, base)
+    push(s.way_bits, width)
+    for k in 0..shift_left(1, width)
+      push(s.way_codes, i)
+  return s
+
+fn squeeze_byte(s: Squeezer, at: int) -> int
+  if at < s.base
+    return get_byte(s.window, bit_and(at, 32767))
+  return get_byte(s.block, at - s.base)
+
+fn squeeze_hash(s: Squeezer, at: int) -> int
+  return bit_and(squeeze_byte(s, at) * 63001 + squeeze_byte(s, at + 1) * 251 + squeeze_byte(s, at + 2), 32767)
+
+fn squeeze_link(s: Squeezer, at: int, hash: int)
+  s.links[bit_and(at, 32767)] = s.heads[hash]
+  s.heads[hash] = at
+
+# A match is its distance times 512 plus its length.
+fn squeeze_match(s: Squeezer, at: int, hash: int) -> int
+  let end = s.base + s.size
+  let most = min(258, end - at)
+  let best = 2
+  let back = 0
+  let other = s.heads[hash]
+  for i in 0..96
+    if other < max(0, at - 32768) or best == most
+      break
+    if squeeze_byte(s, other + best) == squeeze_byte(s, at + best)
+      let n = 0
+      while n < most and squeeze_byte(s, other + n) == squeeze_byte(s, at + n)
+        n += 1
+      if n > best
+        best = n
+        back = at - other
+    other = s.links[bit_and(other, 32767)]
+  return back * 512 + best
+
+fn squeeze_tokens(s: Squeezer) -> [int]
+  let tokens: [int] = []
+  let end = s.base + s.size
+  # The last two positions of the previous block can now have a hash.
+  let from = max(0, s.base - 2)
+  for at in from..max(from, min(s.base, end - 2))
+    squeeze_link(s, at, squeeze_hash(s, at))
+  let at = s.base
+  while at < end
+    if at + 2 >= end
+      push(tokens, squeeze_byte(s, at))
+      at += 1
+      continue
+    let hash = squeeze_hash(s, at)
+    let hit = squeeze_match(s, at, hash)
+    squeeze_link(s, at, hash)
+    let count = hit % 512
+    if hit >= 512 and count < 258 and at + 3 < end
+      let next = squeeze_match(s, at + 1, squeeze_hash(s, at + 1))
+      if next % 512 > count
+        hit = 0
+    if hit < 512
+      push(tokens, squeeze_byte(s, at))
+      at += 1
+    else
+      push(tokens, hit)
+      for i in at + 1..min(at + count, end - 2)
+        squeeze_link(s, i, squeeze_hash(s, i))
+      at += count
+  return tokens
+
+# Merging two sorted queues gives a Huffman tree.
+fn squeeze_sizes(freq: [int], limit: int) -> [int]
+  let sizes = filled(length(freq), 0)
+  let leaves: [int] = []
+  for i, n in freq
+    if n > 0
+      push(leaves, n * 512 + i)
+  let count = length(leaves)
+  if count == 0
+    return sizes
+  if count == 1
+    sizes[leaves[0] % 512] = 1
+    return sizes
+  sort(leaves)
+  let weight = filled(2 * count - 1, 0)
+  let parent = filled(2 * count - 1, 0)
+  for i, leaf in leaves
+    weight[i] = leaf // 512
+  let leaf_at = 0
+  let node_at = count
+  for node in count..2 * count - 1
+    for i in 0..2
+      let child = node_at
+      if leaf_at < count and (node_at == node or weight[leaf_at] <= weight[node_at])
+        child = leaf_at
+        leaf_at += 1
+      else
+        node_at += 1
+      weight[node] += weight[child]
+      parent[child] = node
+  weight[2 * count - 2] = 0
+  let height = 0
+  for i in 1..2 * count - 1
+    let node = 2 * count - 2 - i
+    weight[node] = weight[parent[node]] + 1
+    if node < count
+      sizes[leaves[node] % 512] = weight[node]
+      height = max(height, sizes[leaves[node] % 512])
+  if height > limit
+    # A complete balanced tree keeps rare, very deep trees within the bit limit.
+    let width = 1
+    while shift_left(1, width) < count
+      width += 1
+    let long = 2 * count - shift_left(1, width)
+    for i, leaf in leaves
+      sizes[leaf % 512] = width
+      if i >= long
+        sizes[leaf % 512] -= 1
+  return sizes
+
+# Each code holds the reversed canonical bits times 16 plus its width.
+fn squeeze_codes(sizes: [int]) -> [int]
+  let counts = filled(16, 0)
+  for width in sizes
+    if width != 0
+      counts[width] += 1
+  let next = filled(16, 0)
+  for i in 1..16
+    next[i] = (next[i - 1] + counts[i - 1]) * 2
+  let out: [int] = []
+  for width in sizes
+    let bits = 0
+    if width != 0
+      let code = next[width]
+      next[width] += 1
+      for i in 0..width
+        bits = bits * 2 + bit_and(shift_right(code, i), 1)
+    push(out, bits * 16 + width)
+  return out
+
+fn squeeze_runs(sizes: [int]) -> [int]
+  let runs: [int] = []
+  let at = 0
+  while at < length(sizes)
+    let x = sizes[at]
+    let end = at + 1
+    while end < length(sizes) and sizes[end] == x
+      end += 1
+    let left = end - at
+    if x == 0
+      while left >= 11
+        let count = min(138, left)
+        push(runs, 18 + (count - 11) * 32)
+        left -= count
+      if left >= 3
+        push(runs, 17 + (left - 3) * 32)
+        left = 0
+    else
+      push(runs, x)
+      left -= 1
+      while left >= 3
+        let count = min(6, left)
+        push(runs, 16 + (count - 3) * 32)
+        left -= count
+    for i in 0..left
+      push(runs, x)
+    at = end
+  return runs
+
+fn squeeze_run_width(symbol: int) -> int
+  if symbol == 16
+    return 2
+  if symbol == 17
+    return 3
+  if symbol == 18
+    return 7
+  return 0
+
+fn squeeze_put(out: SqueezeOutput, byte: int)
+  put_byte(out.data, out.at, byte)
+  out.at += 1
+
+fn squeeze_bits(s: Squeezer, out: SqueezeOutput, n: int, width: int)
+  s.held = bit_or(s.held, shift_left(n, s.bits))
+  s.bits += width
+  while s.bits >= 8
+    squeeze_put(out, s.held % 256)
+    s.held = shift_right(s.held, 8)
+    s.bits -= 8
+
+fn squeeze_code(s: Squeezer, out: SqueezeOutput, code: int)
+  squeeze_bits(s, out, code // 16, code % 16)
+
+fn squeeze_symbols(s: Squeezer, out: SqueezeOutput, tokens: [int], letters: [int], ways: [int])
+  for token in tokens
+    if token < 256
+      squeeze_code(s, out, letters[token])
+    else
+      let count = token % 512
+      let back = token // 512
+      let letter = s.length_codes[count]
+      let way = s.way_codes[back]
+      squeeze_code(s, out, letters[letter + 257])
+      squeeze_bits(s, out, count - s.lengths[letter], s.length_bits[letter])
+      squeeze_code(s, out, ways[way])
+      squeeze_bits(s, out, back - s.way_bases[way], s.way_bits[way])
+  squeeze_code(s, out, letters[256])
+
+fn squeeze_cost(freq: [int], codes: [int]) -> int
+  let cost = 0
+  for i in 0..min(length(freq), length(codes))
+    cost += freq[i] * (codes[i] % 16)
+  return cost
+
+fn squeeze_block(s: Squeezer, out: SqueezeOutput, last: bool)
+  let tokens = squeeze_tokens(s)
+  let letters = filled(286, 0)
+  let ways = filled(30, 0)
+  let extra = 0
+  let letter_count = 257
+  let way_count = 1
+  letters[256] = 1
+  for token in tokens
+    if token < 256
+      letters[token] += 1
+    else
+      let letter = s.length_codes[token % 512]
+      let way = s.way_codes[token // 512]
+      letters[letter + 257] += 1
+      ways[way] += 1
+      letter_count = max(letter_count, letter + 258)
+      way_count = max(way_count, way + 1)
+      extra += s.length_bits[letter] + s.way_bits[way]
+  let fixed = 3 + extra + squeeze_cost(letters, s.fixed_letters) + squeeze_cost(ways, s.fixed_ways)
+  let stored = 3 + (-(s.bits + 3)) % 8 + 32 + s.size * 8
+  let dynamic = fixed + 1
+  let lit_codes: [int] = []
+  let way_codes: [int] = []
+  let codes: [int] = []
+  let runs: [int] = []
+  let order = deflate_order()
+  let code_count = 4
+  if fixed >= 29
+    let sizes = squeeze_sizes(slice(letters, 0, letter_count), 15)
+    let dist = squeeze_sizes(slice(ways, 0, way_count), 15)
+    lit_codes = squeeze_codes(sizes)
+    way_codes = squeeze_codes(dist)
+    push_all(sizes, dist)
+    runs = squeeze_runs(sizes)
+    let freq = filled(19, 0)
+    let bits = 0
+    for run in runs
+      let symbol = run % 32
+      freq[symbol] += 1
+      bits += squeeze_run_width(symbol)
+    if length(runs) == freq[runs[0] % 32]
+      freq[(runs[0] % 32 + 1) % 19] = 1
+    codes = squeeze_codes(squeeze_sizes(freq, 7))
+    for i, symbol in order
+      if codes[symbol] != 0
+        code_count = max(code_count, i + 1)
+    dynamic = 17 + code_count * 3 + bits + extra + squeeze_cost(letters, lit_codes) + squeeze_cost(ways, way_codes)
+    for run in runs
+      dynamic += codes[run % 32] % 16
+  if last
+    fixed += (-(s.bits + fixed)) % 8
+    if length(codes) != 0
+      dynamic += (-(s.bits + dynamic)) % 8
+  let final_bit = 0
+  if last
+    final_bit = 1
+  if stored < fixed and stored <= dynamic
+    squeeze_bits(s, out, final_bit, 3)
+    squeeze_bits(s, out, 0, (-s.bits) % 8)
+    squeeze_bits(s, out, s.size, 16)
+    squeeze_bits(s, out, 65535 - s.size, 16)
+    for i in 0..s.size
+      squeeze_put(out, get_byte(s.block, i))
+  else if length(codes) != 0 and dynamic < fixed
+    squeeze_bits(s, out, 4 + final_bit, 3)
+    squeeze_bits(s, out, letter_count - 257, 5)
+    squeeze_bits(s, out, way_count - 1, 5)
+    squeeze_bits(s, out, code_count - 4, 4)
+    for i in 0..code_count
+      squeeze_bits(s, out, codes[order[i]] % 16, 3)
+    for run in runs
+      let symbol = run % 32
+      squeeze_code(s, out, codes[symbol])
+      squeeze_bits(s, out, run // 32, squeeze_run_width(symbol))
+    squeeze_symbols(s, out, tokens, lit_codes, way_codes)
+  else
+    squeeze_bits(s, out, 2 + final_bit, 3)
+    squeeze_symbols(s, out, tokens, s.fixed_letters, s.fixed_ways)
+  s.base += s.size
+  if not last
+    put_bytes(s.window, 0, s.block)
+    if s.base >= 1099511627776
+      # Keep positions small on streams that stay open indefinitely.
+      for i in 0..32768
+        if s.heads[i] >= s.base - 32768
+          s.heads[i] -= s.base - 32768
+        else
+          s.heads[i] = -1
+        if s.links[i] >= s.base - 32768
+          s.links[i] -= s.base - 32768
+        else
+          s.links[i] = -1
+      s.base = 32768
+  s.size = 0
+
+# Takes at most one block from the input and returns one piece of output.
+fn squeeze_piece(s: Squeezer, input: DeflateInput, finish: bool) -> bytes
+  let count = min(32768 - s.size, length(input.data) - input.at)
+  for i in 0..count
+    let byte = get_byte(input.data, input.at + i)
+    put_byte(s.block, s.size + i, byte)
+    if s.format == DeflateFormat.gzip
+      s.sum = deflate_crc(s.crc, s.sum, byte)
+    else if s.format == DeflateFormat.zlib
+      s.adler_a = (s.adler_a + byte) % 65521
+      s.adler_b = (s.adler_b + s.adler_a) % 65521
+  s.total = bit_and(s.total + count, 4294967295)
+  input.at += count
+  s.size += count
+  let last = finish and input.at == length(input.data)
+  let block = last or s.size == 32768
+  if not block and s.started
+    return bytes(0)
+  let room = 10
+  if block
+    room = s.size + 24
+  let out = SqueezeOutput(data=bytes(room))
+  if not s.started
+    s.started = true
+    if s.format == DeflateFormat.gzip
+      for byte in [31, 139, 8, 0, 0, 0, 0, 0, 0, 255]
+        squeeze_put(out, byte)
+    else if s.format == DeflateFormat.zlib
+      squeeze_put(out, 120)
+      squeeze_put(out, 156)
+  if block
+    squeeze_block(s, out, last)
+  if last
+    squeeze_bits(s, out, 0, (-s.bits) % 8)
+    if s.format == DeflateFormat.gzip
+      let sum = bit_xor(s.sum, 4294967295)
+      for i in 0..4
+        squeeze_put(out, bit_and(shift_right(sum, 8 * i), 255))
+      for i in 0..4
+        squeeze_put(out, bit_and(shift_right(s.total, 8 * i), 255))
+    else if s.format == DeflateFormat.zlib
+      for byte in [s.adler_b // 256, s.adler_b % 256, s.adler_a // 256, s.adler_a % 256]
+        squeeze_put(out, byte)
+  return part_of(out.data, 0, out.at)
