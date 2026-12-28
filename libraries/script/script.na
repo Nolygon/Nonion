@@ -163,6 +163,8 @@ record Engine
   # Blocks that were made while something still runs, up to `fresh_at`. Nothing else knows them yet, so they stay.
   fresh: [int]
   fresh_at = 0
+  # Whether what runs now comes from a click or a key of the person.
+  by_person = false
 
   stack: [int]
   top = 0
@@ -335,6 +337,8 @@ record Want
   has_words=false
   sends_cookies=false
   redirects="follow"
+  # For a style sheet: the link has `crossorigin`, so the website is asked whether scripts may read it.
+  asks_leave=false
 
 # A page in the history that has the same document, and what the console says.
 record Entered address="" state=-1
@@ -532,6 +536,12 @@ record Page
   arrivals: [Arrival]
   adopted: [int]
   sheet_states: {text: int}
+  # Style sheets of other origins, whose rules scripts can't see, and the same for scripts: their mistakes stay with them, because
+  # those can have words of the file in them.
+  closed_sheets: {text: bool}
+  leave_sheets: {text: bool}
+  closed_scripts: {text: bool}
+  hides_mistakes = false
   sheet_links: [int]
   pictures: {text: Shot}
   picture_nodes: [int]
@@ -591,6 +601,8 @@ fn shown_mistake(e: Engine) -> text
 fn run_jobs(e: Engine)
   begin_clock(e)
   e.thrown = false
+  if e.depth == 0
+    e.fresh_at = 0
   do_jobs(e)
 
 # Runs a module, and gives back the promise that says when it is done. What it wants is in `e.asks`: the program answers each of them,
@@ -800,13 +812,29 @@ fn got_load(e: Engine, number: int, status: int, words: text, address: text, hea
 fn lost_load(e: Engine, number: int)
   push(e.pages[0].arrivals, Arrival(number=number, failed=true))
 
-# A style sheet came, by the name that the page has for it, or it can't be had.
+# A style sheet came, by the name that the page has for it, or it can't be had. The other function also says where it came from in the end
+# and what the website said about it, which matters for sheets of other websites.
 fn got_sheet(e: Engine, name: text, words: text, there: bool)
   let p = e.pages[0]
   let d = p.documents[0]
   p.looks[0].files[name] = words
   styles_changed(d)
+  close_sheet(p, d, name, full_address(p, d, name))
   sheet_came(e, p, d, name, there)
+
+fn got_sheet_from(e: Engine, name: text, words: text, address: text, headers: [text])
+  let p = e.pages[0]
+  let d = p.documents[0]
+  if not opens_sheet(p, d, name, address, headers)
+    say(p, "error", "the server doesn't let this page read " + address)
+    got_sheet(e, name, "", false)
+    return
+  let opened = get(p.closed_sheets, name, true) == false
+  got_sheet(e, name, words, true)
+  if opened
+    p.closed_sheets[name] = false
+  else
+    close_sheet(p, d, name, address)
 
 # The size of a picture, or less than 0 when it can't be had.
 fn got_picture(e: Engine, address: text, w: number, h: number)

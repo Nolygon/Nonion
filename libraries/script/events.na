@@ -507,14 +507,20 @@ fn fire(e: Engine, p: Page, d: nonion.Document, o: int, type: text, bits: int) -
 # A mistake that nobody caught goes to the window, and else to the program.
 fn report(e: Engine, p: Page, mistake: int)
   keep(e, mistake)
-  let message = "Uncaught " + mistake_line(e, mistake)
+  let is_foreign = is_closed_mistake(e, p, mistake)
+  let message = "Script error."
+  if not is_foreign
+    message = "Uncaught " + mistake_line(e, mistake)
   if not p.reporting and is_heard(e, p, "error")
     p.reporting = true
     let event = new_event(e, p, "ErrorEvent", "error", bit_cancelable + bit_trusted)
     set_event_more(e, event, EventDo.eventMessage, text_value(e, message))
-    set_event_more(e, event, EventDo.eventError, mistake)
     let place = Spotted()
-    find_mistake(e, mistake, place)
+    if is_foreign
+      set_event_more(e, event, EventDo.eventError, null_value)
+    else
+      set_event_more(e, event, EventDo.eventError, mistake)
+      find_mistake(e, mistake, place)
     set_event_more(e, event, EventDo.filename, text_value(e, place.name))
     set_event_more(e, event, EventDo.lineno, whole_0 + place.line)
     set_event_more(e, event, EventDo.colno, whole_0 + place.column)
@@ -522,7 +528,20 @@ fn report(e: Engine, p: Page, mistake: int)
     p.reporting = false
     if quiet
       return
-  say(p, "error", message + shown_stack(e, mistake))
+  if is_foreign
+    say(p, "error", message)
+  else
+    say(p, "error", message + shown_stack(e, mistake))
+
+# Whether a mistake comes from a script of another website that didn't say that this page may read it.
+fn is_closed_mistake(e: Engine, p: Page, mistake: int) -> bool
+  if p.hides_mistakes
+    return true
+  if length(p.closed_scripts) == 0
+    return false
+  let place = Spotted()
+  find_mistake(e, mistake, place)
+  return contains(p.closed_scripts, place.name)
 
 record Spotted name="" line=0 column=0
 

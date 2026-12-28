@@ -36,6 +36,18 @@ fn sheet_source(e: Engine, p: Page, d: nonion.Document, o: int) -> text
   return own_words_of(d, n)
 
 # The rules of a sheet as a list, read again when the text of its element is another one.
+fn may_read_sheet(e: Engine, p: Page, d: nonion.Document, o: int) -> bool
+  if field(e, o, 0) == null_value
+    return true
+  let n = node_in(e, field(e, o, 0))
+  if n <= 0 or not is_html(d, n, "link")
+    return true
+  let name = trim(nonion.attribute(d, n, "href"))
+  if get(p.closed_sheets, name, is_elsewhere(d, full_address(p, d, name)))
+    throw_dom(e, p, "SecurityError", "a page can't read a style sheet of another website")
+    return false
+  return true
+
 fn sheet_rules(e: Engine, p: Page, d: nonion.Document, o: int) -> int
   if field(e, o, 0) == null_value
     return field(e, o, 1)
@@ -224,6 +236,8 @@ fn sheet_do(e: Engine, p: Page, d: nonion.Document, what: FieldDo, o: int, f: in
       return field(e, o, 4)
     FieldDo.cssRules
       if is_sheet
+        if not may_read_sheet(e, p, d, o)
+          return undefined
         let rules = sheet_rules(e, p, d, o)
         return rule_list(e, p, o, 3, rules)
       if field(e, o, 3) == undefined
@@ -233,6 +247,8 @@ fn sheet_do(e: Engine, p: Page, d: nonion.Document, what: FieldDo, o: int, f: in
       let list = 0
       let sheet = o
       if is_sheet
+        if not may_read_sheet(e, p, d, o)
+          return undefined
         list = sheet_rules(e, p, d, o)
       else
         list = field(e, o, 3)

@@ -135,7 +135,9 @@ fn run_script_now(e: Engine, p: Page, d: nonion.Document, one: Waiting)
   let may = p.may_write
   p.current_script = one.node
   p.may_write = one.how == How.blocks
+  p.hides_mistakes = one.has_file and contains(p.closed_scripts, one.address)
   run_plain(e, p, one.words, one.address)
+  p.hides_mistakes = false
   p.current_script = old
   p.may_write = may
   if one.has_file and not e.stopped
@@ -147,6 +149,7 @@ fn run_plain(e: Engine, p: Page, words: text, address: text)
   if e.thrown and not e.stopped
     e.thrown = false
     report(e, p, e.error)
+  p.hides_mistakes = false
   after_callback(e, p)
 
 # What the parser just made, from the node `from` on.
@@ -255,6 +258,10 @@ fn want_sheet(e: Engine, p: Page, d: nonion.Document, n: int, name: text)
   if state == 0
     p.sheet_states[name] = sheet_wanted
     let want = Want(what=Wants.sheet, address=name)
+    if nonion.has_attribute(d, n, "crossorigin")
+      want.asks_leave = true
+      want.sends_cookies = lower_ascii(nonion.attribute(d, n, "crossorigin")) == "use-credentials"
+      p.leave_sheets[name] = want.sends_cookies
     # What is only for paper holds nothing up.
     push(p.wants, want)
   else if state == sheet_there
@@ -264,6 +271,27 @@ fn want_sheet(e: Engine, p: Page, d: nonion.Document, n: int, name: text)
     fire_later(e, p, object_of(e, p, n), "error")
     return
   push(p.sheet_links, n)
+
+# Whether an address belongs to another website than the page.
+fn is_elsewhere(d: nonion.Document, address: text) -> bool
+  if starts_with(address, "data:") or starts_with(address, "blob:")
+    return false
+  let there = Address()
+  return not read_address(address, [], there) or origin_text(there) != origin_text(page_parts(d))
+
+# Notes that a sheet is from elsewhere, unless its website already said that scripts may read it.
+fn close_sheet(p: Page, d: nonion.Document, name: text, address: text)
+  if is_elsewhere(d, address) and get(p.closed_sheets, name, true)
+    p.closed_sheets[name] = true
+
+# False when the link asked with `crossorigin` and the website said no. When it said yes, scripts may read the sheet.
+fn opens_sheet(p: Page, d: nonion.Document, name: text, address: text, headers: [text]) -> bool
+  if not is_elsewhere(d, address) or not contains(p.leave_sheets, name)
+    return true
+  if not allows_other(p, d, Transfer(with_cookies=p.leave_sheets[name]), Arrival(headers=copy(headers)))
+    return false
+  p.closed_sheets[name] = false
+  return true
 
 fn sheet_came(e: Engine, p: Page, d: nonion.Document, name: text, there: bool)
   p.sheet_states[name] = sheet_there
@@ -475,8 +503,13 @@ fn part_arrived(e: Engine, p: Page, d: nonion.Document, t: Transfer, one: Arriva
       say(p, "error", "a module can't be loaded: " + t.address)
     return
   let words = ""
-  if fine
+  if fine and not may_be_script(one)
+    say(p, "error", "this isn't a script: " + t.address)
+    fine = false
+  else if fine
     words = script_letters(one)
+    if t.mode == "no-cors" and t.is_other
+      p.closed_scripts[t.address] = true
   else
     say(p, "error", "a script can't be loaded: " + t.address)
   for list in 0..2
@@ -492,6 +525,15 @@ fn part_arrived(e: Engine, p: Page, d: nonion.Document, t: Transfer, one: Arriva
         p.blocking[i].words = words
         p.blocking[i].is_there = true
         p.blocking[i].failed = not fine
+
+# What a website calls a picture or a table never runs, and with `nosniff` only what it calls a script does.
+fn may_be_script(one: Arrival) -> bool
+  let type = trim(split(lower_ascii(arrival_header(one, "content-type")), ";")[0])
+  if starts_with(type, "image/") or starts_with(type, "audio/") or starts_with(type, "video/") or type == "text/csv"
+    return false
+  if lower_ascii(trim(split(arrival_header(one, "x-content-type-options"), ",")[0])) != "nosniff"
+    return true
+  return contains(type, "javascript") or contains(type, "ecmascript") or contains(type, "jscript") or type == "text/livescript"
 
 fn script_letters(one: Arrival) -> text
   let type = lower_ascii(arrival_header(one, "content-type"))
@@ -717,6 +759,9 @@ fn tell_rejected(e: Engine, p: Page, d: nonion.Document)
     keep(e, promise)
   for promise in all
     let reason = own_cell(e, promise, 1)
+    if is_closed_mistake(e, p, reason)
+      say(p, "error", "Uncaught (in promise) Script error.")
+      continue
     let event = new_event(e, p, "PromiseRejectionEvent", "unhandledrejection", bit_cancelable + bit_trusted)
     set_event_more(e, event, EventDo.promise, promise)
     set_event_more(e, event, EventDo.reason, reason)

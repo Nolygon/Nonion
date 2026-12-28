@@ -200,7 +200,9 @@ fn run_whole(source: text, address: text, root: text, most: int, site: Site) -> 
         let parts = saved(site, "GET", nonion.resolve(nonion.base(p.documents[0]), want.address))
         let sheet = "\n"
         if length(parts) > 0
-          sheet = read_file(site.folder + "/" + parts[3]) else "\n"
+          let words = read_file(site.folder + "/" + parts[3]) else ""
+          script.got_sheet_from(e, want.address, words, parts[1], slice(parts, 4, length(parts)))
+          continue
         else if starts_with(want.address, "data:")
           sheet = nonion.data_of(want.address)
         else
@@ -304,15 +306,23 @@ fn run_public(root: text, list: text, known: text) -> int or mistake
   print(f"{right} of {all} tests right in {length(paths)} files, {other} files other than before")
   return other
 
-# The pages in `tests/scripts`: each has a file next to it with what it should say in its console.
+# The pages in `tests/scripts`: each has a file next to it with what it should say in its console. Folders there are saved websites, made up
+# for a test, with `said.txt`.
 fn run_own(folder: text) -> int or mistake
   let wrong = 0
   for name in try list_folder(folder)
-    if not ends_with(name, ".html")
+    let what = ["one", folder, name]
+    let there = ""
+    if ends_with(name, ".html")
+      there = folder + "/" + slice(name, 0, length(name) - 5) + ".txt"
+    else if is_folder(folder + "/" + name)
+      there = folder + "/" + name + "/said.txt"
+      what = ["site", folder + "/" + name]
+    else
       continue
-    let should = try read_file(folder + "/" + slice(name, 0, length(name) - 5) + ".txt")
+    let should = try read_file(there)
     let file = "build/said.txt"
-    let going = start(own_path(), ["one", folder, name], "", file)
+    let going = start(own_path(), what, "", file)
     while not finished(going)
       sleep(1000)
     if try read_file(file) != should
@@ -346,7 +356,7 @@ fn main()
     script.run_script(e, "console.log('ELEMENTS ' + document.querySelectorAll('*').length + '\\nTITLE ' + document.title + '\\nTEXT\\n' + document.body.innerText)", "end")
     for one in e.pages[0].said
       print(one.words)
-    write_file(words[1] + "/ours.html", nonion.html_of(e.pages[0].documents[0], 0, true)) else problem
+    write_file("build/ours.html", nonion.html_of(e.pages[0].documents[0], 0, true)) else problem
       print(problem.message)
   else if length(words) == 4 and words[0] == "wpt"
     if try run_public(words[1], words[2], words[3]) > 0
