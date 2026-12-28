@@ -642,6 +642,8 @@ record World
   wanted:[script.Want]
   wanted_by:[int]
   is_done=false
+  # What is loaded with `slow=200` in its address and waits until the clock says that its 200 milliseconds are over.
+  late:[Late]
   keepers:[fetch.Keeper]
   # Milliseconds that went by only because something moved.
   moved=0
@@ -762,9 +764,25 @@ fn hand_kept(world: World)
         fetch.KeptKinds.list
           script.bases_are(e, one.how, one.names, one.versions)
 
+record Late engine=0 page=0 until=0 want:script.Want
+
 fn one_turn(world: World, k: int) -> bool or mistake
   let e = world.engines[k]
   let more = script.run_page(e, 30.0)
+  let at = 0
+  while at < length(world.late)
+    if world.late[at].engine != k
+      at += 1
+      continue
+    more = true
+    if world.late[at].until > clock()
+      at += 1
+      continue
+    let one = remove(world.late, at)
+    let want = one.want
+    if want and script.has_page(e, one.page)
+      script.enter_page(e, one.page)
+      answer(e, e.pages[one.page], world.root, world.site[0], want)
   # The page of the window comes first, and then those inside of it.
   for i in 0..length(e.pages)
     if not script.has_page(e, i)
@@ -813,6 +831,9 @@ fn one_turn(world: World, k: int) -> bool or mistake
         carry(world, k, i, want)
       else if want.what == script.Wants.done and k > 0
         script.frame_loaded(world.engines[world.links[k].parent], world.links[k].frame, world.links[k].turn)
+      else if contains(want.address, "slow=")
+        let wait = int(split(want.address, "slow=")[1]) else 0
+        push(world.late, Late(engine=k, page=i, until=clock() + wait * 1000, want=copy(want)))
       else
         answer(e, p, world.root, world.site[0], want)
     if p.documents[0].stale > 0

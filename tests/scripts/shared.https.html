@@ -1,0 +1,135 @@
+<!doctype html>
+<body><script>
+// SharedWorker and message ordering across frames and workers.
+const log = (...v) => console.log(...v);
+const loadFrame = src => new Promise(resolve => {
+  const f = document.createElement('iframe');
+  f.onload = () => resolve(f);
+  f.src = src;
+  document.body.appendChild(f);
+});
+const ask = (w, msg) => new Promise(resolve => {
+  w.port.onmessage = e => resolve(e.data);
+  w.port.postMessage(msg);
+});
+
+(async () => {
+  // Constructor and strict brand checks.
+  log('length', SharedWorker.length);
+  for (const [label, fn] of [
+    ['no-arg', () => new SharedWorker()],
+    ['no-this', () => Object.getOwnPropertyDescriptor(SharedWorker.prototype, 'port').get.call(undefined)],
+    ['cross-origin', () => new SharedWorker('https://elsewhere.test/w.js')]
+  ]) {
+    try { fn(); log(label, 'ok'); } catch (e) { log(label, e.name); }
+  }
+
+  // Two connections to one worker: onmessage vs addEventListener + start().
+  const w1 = new SharedWorker('work/shared.js', 'one');
+  const w2 = new SharedWorker('work/shared.js', { name: 'one', type: 'classic', credentials: 'same-origin' });
+  const info1 = await ask(w1, 'info');
+  log('one-1', info1.count, info1.name, info1.scope, info1.hasPost, info1.ev);
+  const info2 = await new Promise(resolve => {
+    let early = false;
+    w2.port.addEventListener('message', e => resolve([early, e.data.count, e.data.name]));
+    w2.port.postMessage('info');
+    setTimeout(() => { early = true; w2.port.start(); }, 20);
+  });
+  log('one-2', ...info2);
+
+  // Different type or credentials gives error on the second one.
+  const badType = new SharedWorker('work/shared.js', { name: 'one', type: 'module' });
+  const badCred = new SharedWorker('work/shared.js', { name: 'one', credentials: 'omit' });
+  const [eType, eCred] = await Promise.all([
+    new Promise(r => badType.onerror = e => r(e.type + ' ' + e.constructor.name + ' ' + e.cancelable)),
+    new Promise(r => badCred.onerror = e => r(e.type + ' ' + e.constructor.name + ' ' + e.cancelable))
+  ]);
+  log('mismatch-type', eType);
+  log('mismatch-cred', eCred);
+
+  // Another name and default / null name.
+  const w3 = new SharedWorker('work/shared.js', 'two');
+  const info3 = await ask(w3, 'info');
+  log('two', info3.count, info3.name);
+  const wDef = new SharedWorker('work/shared.js');
+  const wNull = new SharedWorker('work/shared.js', null);
+  const iDef = await ask(wDef, 'info');
+  const iNull = await ask(wNull, 'info');
+  log('default', iDef.count, JSON.stringify(iDef.name), iNull.count, JSON.stringify(iNull.name));
+
+  // close(): next SharedWorker with the same name starts fresh.
+  const closing = await ask(w3, 'close');
+  log('close', closing);
+  await new Promise(r => setTimeout(r, 30));
+  const w3b = new SharedWorker('work/shared.js', 'two');
+  const info3b = await ask(w3b, 'info');
+  log('after-close', info3b.count, info3b.name);
+
+  // Two frames sharing one worker, and worker ending when all of its documents are gone.
+  const f1 = await loadFrame('work/shared_frame.html?f1');
+  const f2 = await loadFrame('work/shared_frame.html?f2');
+  const fi1 = await f1.contentWindow.connectShared('framed');
+  const fi2 = await f2.contentWindow.connectShared('framed');
+  log('frames', fi1.count, fi1.name, fi2.count, fi2.name);
+  f1.remove();
+  log('frame2-stays', await f2.contentWindow.askShared('still'));
+  f2.remove();
+  await new Promise(r => setTimeout(r, 50));
+  const afterGone = new SharedWorker('work/shared.js', 'framed');
+  const fiAfter = await ask(afterGone, 'info');
+  log('after-gone', fiAfter.count, fiAfter.name);
+
+  // Missing script gives error on each SharedWorker object.
+  const m1 = new SharedWorker('work/no_such_shared.js', 'miss');
+  const m2 = new SharedWorker('work/no_such_shared.js', 'miss');
+  const [em1, em2] = await Promise.all([
+    new Promise(r => m1.onerror = e => r(e.type + ' ' + e.constructor.name + ' ' + e.cancelable)),
+    new Promise(r => m2.onerror = e => r(e.type + ' ' + e.constructor.name + ' ' + e.cancelable))
+  ]);
+  log('missing', em1, em2);
+
+  // A mistake while the script runs for the first time is told, and one in a timer later isn't.
+  const wrong = new SharedWorker('work/shared_wrong.js');
+  const told = [];
+  const first = await new Promise(r => wrong.onerror = e => { e.preventDefault(); r(e.constructor.name + ' ' + e.message.includes('at first')); });
+  wrong.onerror = e => told.push(e.message);
+  const lateAnswer = await ask(wrong, 'later');
+  await new Promise(r => setTimeout(r, 60));
+  log('wrong', first, lateAnswer, told.length);
+
+  // Messages reach a worker while it waits for something that it imports later.
+  log('import', (await ask(new SharedWorker('work/shared_import.js', { type: 'module' }), 'x')).join(' '));
+
+  // Part A: message order across two frames and a worker sending in turns.
+  const t1 = await loadFrame('work/shared_frame.html?f1');
+  const t2 = await loadFrame('work/shared_frame.html?f2');
+  window.burstLog = [];
+  await new Promise(resolve => {
+    window.burstDone = resolve;
+    t2.contentWindow.postMessage({ burst: 'first' }, '*');
+    t1.contentWindow.postMessage({ burst: 'second' }, '*');
+  });
+  log('burst', window.burstLog.join(','));
+
+  const turnW = new Worker('work/shared_turns.js');
+  const ch1 = new MessageChannel();
+  const ch2 = new MessageChannel();
+  await new Promise(resolve => {
+    let n = 0;
+    turnW.onmessage = () => { if (++n === 2) resolve(); };
+    turnW.postMessage({ register: 'f1' }, [ch1.port1]);
+    turnW.postMessage({ register: 'f2' }, [ch2.port1]);
+  });
+  t1.contentWindow.setWorkerPort(ch1.port2);
+  t2.contentWindow.setWorkerPort(ch2.port2);
+  window.turnLog = [];
+  await new Promise(resolve => {
+    window.turnsDone = resolve;
+    t2.contentWindow.postMessage({ turn: 1 }, '*');
+  });
+  log('turns', window.turnLog.join(','));
+  turnW.terminate();
+  t1.remove();
+  t2.remove();
+})().catch(e => log('unexpected', e.name, e.message));
+</script></body>

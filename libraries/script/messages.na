@@ -69,6 +69,8 @@ fn move_port(e: Engine, p: Page, o: int) -> int
   let i = 0
   while i < length(q.tasks)
     if q.tasks[i].what == Tasks.send and q.tasks[i].target == o
+      if q.tasks[i].order > 0 and e.messages_waiting > 0
+        e.messages_waiting -= 1
       keep(e, q.tasks[i].value)
       push(waits, q.tasks[i].value)
       remove(q.tasks, i)
@@ -301,7 +303,7 @@ fn post_message(e: Engine, p: Page, d: nonion.Document, target: int, source: int
   set_event_more(e, event, EventDo.eventOrigin, text_value(e, origin_text(own_parts(from, from.documents[0]))))
   set_event_more(e, event, EventDo.eventSource, source)
   set_event_more(e, event, EventDo.ports, ports_in(e))
-  send_later(e, p, target, event)
+  send_message_later(e, p, target, event)
   return undefined
 
 # The ports that the value that was copied last brings along, as scripts see them.
@@ -316,14 +318,18 @@ fn ports_in(e: Engine) -> int
 
 # Ports: 0 the other end, 1 whether it listens, 2 messages that wait until it does, and 3 whether it's closed. When the other end
 # is in another process, 4 is their name, 5 who has it, as in `Wants.message`, and 6 where that page is from. A channel has its two in 0 and 1.
+fn new_port(e: Engine, p: Page) -> int
+  let one = new_thing(e, p, "MessagePort", 7)
+  set_field(e, one, 1, false_value)
+  set_field(e, one, 2, new_list_with(e, 1))
+  set_field(e, one, 3, false_value)
+  return one
+
 fn new_channel(e: Engine, p: Page) -> int
   let out = new_thing(e, p, "MessageChannel", 2)
   let ports: [int] = []
   for i in 0..2
-    let one = new_thing(e, p, "MessagePort", 7)
-    set_field(e, one, 1, false_value)
-    set_field(e, one, 2, new_list_with(e, 1))
-    set_field(e, one, 3, false_value)
+    let one = new_port(e, p)
     set_field(e, out, i, one)
     push(ports, one)
   set_field(e, ports[0], 0, ports[1])
@@ -377,5 +383,5 @@ fn start_port(e: Engine, p: Page, o: int)
     return
   set_field(e, o, 1, true_value)
   for event in items_of(e, field(e, o, 2))
-    send_later(e, p, o, event)
+    send_message_later(e, p, o, event)
   set_field(e, o, 2, new_list_with(e, 1))

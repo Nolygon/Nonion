@@ -136,6 +136,9 @@ fn run_script_now(e: Engine, p: Page, d: nonion.Document, one: Waiting)
       if m < 0
         if p.service != undefined
           service_evaluated(e, p, true)
+        if p.is_shared_worker
+          error_shared_clients(e, p.worker)
+          p.is_closed = true
         if e.thrown
           e.thrown = false
           report(e, p, e.error)
@@ -699,6 +702,107 @@ fn script_letters(one: Arrival) -> text
     return slice(out, 3, length(out))
   return out
 
+fn next_message_order(e: Engine) -> int
+  e.message_order += 1
+  e.messages_waiting += 1
+  return e.message_order
+
+fn clear_page_tasks(e: Engine, p: Page)
+  for one in p.tasks
+    if one.order > 0 and e.messages_waiting > 0
+      e.messages_waiting -= 1
+  clear(p.tasks)
+
+fn clear_page_messages(e: Engine, p: Page)
+  e.messages_waiting = max(e.messages_waiting - length(p.messages), 0)
+  clear(p.messages)
+
+fn has_realm_loads(e: Engine, i: int) -> bool
+  for one in e.loads
+    if one.module >= 0 and e.modules[one.module].realm == i
+      return true
+  return false
+
+fn can_run_far(e: Engine, i: int) -> bool
+  if not is_at_work(e, i)
+    return false
+  let p = e.pages[i]
+  return not p.is_closed and not p.is_gone and length(p.arrivals) == 0 and p.has_begun and not p.service_starting
+
+fn can_run_task_message(e: Engine, i: int) -> bool
+  if not can_run_far(e, i)
+    return false
+  let p = e.pages[i]
+  if p.is_worker
+    # Only its first module holds them up, and not one that it asks for later with `import()`.
+    return length(p.queue) == 0 and (length(p.running) == 0 or not has_realm_loads(e, i))
+  return nonion.is_read(p.documents[0]) or p.is_writing
+
+# Takes the oldest message across all pages that can run right now.
+fn run_oldest_message(e: Engine) -> bool
+  let best = -1
+  let best_order = 0
+  let best_far = false
+  for i in 0..length(e.pages)
+    if not is_at_work(e, i)
+      continue
+    let p = e.pages[i]
+    if length(p.messages) > 0 and can_run_far(e, i)
+      let ord = p.messages[0].order
+      if best < 0 or ord < best_order
+        best = i
+        best_order = ord
+        best_far = true
+    if length(p.tasks) > 0 and p.tasks[0].order > 0 and can_run_task_message(e, i)
+      let ord = p.tasks[0].order
+      if best < 0 or ord < best_order
+        best = i
+        best_order = ord
+        best_far = false
+  if best < 0
+    return false
+  enter_realm(e, best)
+  let p = e.pages[best]
+  let d = p.documents[0]
+  e.fresh_at = 0
+  begin_clock(e)
+  if p.service != undefined and (e.until == 0.0 or e.most_time > 30000.0)
+    e.until = time_now() + 30000.0
+  if best_far
+    let one = copy(p.messages[0])
+    remove(p.messages, 0)
+    if e.messages_waiting > 0
+      e.messages_waiting -= 1
+    hear_far(e, p, d, one)
+  else
+    let one = remove(p.tasks, 0)
+    if e.messages_waiting > 0
+      e.messages_waiting -= 1
+    keep(e, one.target)
+    keep(e, one.value)
+    do_task(e, p, d, one)
+  if is_at_work(e, best)
+    after_callback(e, e.pages[best])
+  if is_at_work(e, best)
+    let q = e.pages[best]
+    settle_page(e, q, q.documents[0])
+    if is_at_work(e, best) and e.pages[best].is_worker
+      pass_wants(e, e.pages[best])
+      if is_at_work(e, best) and e.pages[best].is_closed
+        end_worker(e, best)
+  else if e.stopped
+    e.stopped = false
+    e.thrown = false
+  enter_realm(e, 0)
+  return true
+
+# `run_oldest_message` takes this one when its turn comes. Were the count ever wrong, it would wait forever.
+fn runs_soon(e: Engine) -> bool
+  if e.messages_waiting > 0
+    return false
+  e.messages_waiting = 1
+  return true
+
 # The next step of a page. False when it has to wait for something.
 
 fn next_step(e: Engine, p: Page, d: nonion.Document) -> bool
@@ -721,11 +825,7 @@ fn next_step(e: Engine, p: Page, d: nonion.Document) -> bool
   if p.service_starting
     return false
   if length(p.messages) > 0
-    let one = copy(p.messages[0])
-    remove(p.messages, 0)
-    hear_far(e, p, d, one)
-    after_callback(e, p)
-    return true
+    return runs_soon(e)
   if length(e.asks) > 0 and answer_modules(e, p, d)
     after_callback(e, p)
     return true
@@ -746,6 +846,11 @@ fn next_step(e: Engine, p: Page, d: nonion.Document) -> bool
     step_lock_commands(e)
     return true
   if length(p.tasks) > 0
+    if p.tasks[0].order > 0
+      if p.is_worker or can_run_task_message(e, p.number)
+        return runs_soon(e)
+      # A page that waits for one of its scripts still gets its messages.
+      e.messages_waiting = max(e.messages_waiting - 1, 0)
     let one = remove(p.tasks, 0)
     keep(e, one.target)
     keep(e, one.value)
@@ -791,6 +896,7 @@ fn look_at_modules(e: Engine, p: Page, d: nonion.Document) -> bool
       let at = find(e.rejected, promise)
       if at >= 0
         remove(e.rejected, at)
+    p.shared_begins = false
     if fires
       fire(e, p, d, o, "load", 0)
     after_callback(e, p)

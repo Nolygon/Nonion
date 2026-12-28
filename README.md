@@ -172,6 +172,8 @@ Streams work too, with 1,095 of 1,303 public tests right. Most of the others nee
 
 `Worker` and `BroadcastChannel` work, with 1,006 of 1,301 public tests right. A worker doesn't run on a thread of its own. It takes turns with its page, one step after the other, so it can't use more than one core, but the page and the program need nothing new for it. `SharedWorker` is missing.
 
+`SharedWorker` works between the frames of one page. Two tabs don't share one yet, because each tab is a process of its own. Messages arrive in the order in which they were sent, also between frames, workers and ports.
+
 `crypto.subtle` works on pages with encryption: SHA, HMAC, AES, RSA, the curves P-256, P-384 and P-521, Ed25519, X25519, HKDF and PBKDF2, with 17,206 of 19,055 public tests right. Nearly all of the others are for the curves Ed448 and X448, which aren't there. Everything is done at once, so a page stands still while it makes an RSA key, about a tenth of a second for 2048 bits. The encryption is in `libraries/fetch` and written in Noira. Nobody outside of this project has reviewed it yet.
 
 `indexedDB` works, with 2,694 of 2,765 public tests right. A page keeps its databases in its own memory and works with them there. The program only puts what a transaction changed at the end of a file, and takes turns between pages in several processes that write to the same database. `Keeper` in `libraries/fetch` does that side, and Windows seals the files for the account of the person. All of an open database is in memory, so one can have up to 800 MB. Most of what is missing is storage buckets and shared workers.

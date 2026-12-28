@@ -52,6 +52,8 @@ fn fill_page(e: Engine, q: Page)
     name = "DedicatedWorkerGlobalScope"
     if q.service != undefined
       name = "ServiceWorkerGlobalScope"
+    else if q.is_shared_worker
+      name = "SharedWorkerGlobalScope"
   give_proto(e, window - object_0, q.interfaces[q.numbers[name]].proto)
   set_own_cell(e, window, 0, undefined)
   set_own_cell(e, window, 1, whole_0 + q.numbers[name] + q.number * pages_from)
@@ -104,7 +106,7 @@ fn read_interfaces(e: Engine, p: Page)
   add_area(known, Area.access, int(AccessDo.end_of_access))
   add_area(known, Area.view, int(ViewDo.end_of_view))
   add_area(known, Area.cookie, int(CookieDo.end_of_cookies))
-  let strict_names = ["AbortController", "AbortSignal", "TaskSignal", "Notification", "PermissionStatus", "MediaDevices", "CookieStore"]
+  let strict_names = ["AbortController", "AbortSignal", "TaskSignal", "Notification", "PermissionStatus", "MediaDevices", "CookieStore", "SharedWorker", "SharedWorkerGlobalScope"]
   let all: [Line] = []
   let skip_service = false
   for line in lines(embed("interfaces.txt"))
@@ -151,7 +153,7 @@ fn read_interfaces(e: Engine, p: Page)
     set_tag(e, proto, line.name)
     one.is_strict = contains(strict_names, line.name)
     let count = 0
-    if is_packing_name(line.name) or line.name == "Notification" or line.name == "CookieChangeEvent"
+    if is_packing_name(line.name) or line.name == "Notification" or line.name == "CookieChangeEvent" or line.name == "SharedWorker"
       count = 1
     else if line.name == "TaskPriorityChangeEvent"
       count = 2
@@ -284,7 +286,7 @@ fn read_members(e: Engine, p: Page, known: {text: int}, line: text, interface: i
   if p.is_worker
     if is_window
       return
-    is_window = p.interfaces[interface].name == "WorkerGlobalScope" or p.interfaces[interface].name == "DedicatedWorkerGlobalScope" and p.service == undefined or p.interfaces[interface].name == "ServiceWorkerGlobalScope" and p.service != undefined
+    is_window = p.interfaces[interface].name == "WorkerGlobalScope" or p.interfaces[interface].name == "DedicatedWorkerGlobalScope" and p.service == undefined and not p.is_shared_worker or p.interfaces[interface].name == "ServiceWorkerGlobalScope" and p.service != undefined or p.interfaces[interface].name == "SharedWorkerGlobalScope" and p.is_shared_worker
   for word in split(line)
     if word == "static"
       is_static = true
@@ -600,7 +602,7 @@ fn page_call_now(e: Engine, id: int, f: int) -> int
   let area = shift_right(p.does[i], 10)
   let strict_brand = area == int(Area.serving) or area == int(Area.lock) or area == int(Area.scheduling) or area == int(Area.access) or area == int(Area.view) or area == int(Area.cookie) or p.interfaces[interface].is_strict
   let is_static = false
-  if is_nullish(o) and (not strict_brand or p.interfaces[interface].name == "ServiceWorkerGlobalScope")
+  if is_nullish(o) and (not strict_brand or p.interfaces[interface].name == "ServiceWorkerGlobalScope" or p.interfaces[interface].name == "SharedWorkerGlobalScope")
     o = e.global
   else if e.has_moved and is_object(o) and interface_of(e, o) >= 0
     follow_owner(e, o)
@@ -958,6 +960,7 @@ fn mark_pages(e: Engine)
   mark_bases(e)
   mark_cache_jobs(e)
   mark_lock_jobs(e)
+  mark_shared_workers(e)
   for i in 0..length(e.pages)
     if e.pages[i].in_use
       mark_page(e, e.pages[i])

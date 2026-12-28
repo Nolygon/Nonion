@@ -1,0 +1,35 @@
+<!doctype html>
+<body><script>
+const id = location.search.slice(1) || 'f';
+let sw = null;
+let workerPort = null;
+window.connectShared = name => new Promise(resolve => {
+  sw = new SharedWorker('shared.js', name);
+  sw.port.onmessage = e => resolve(e.data);
+  sw.port.postMessage('info');
+});
+window.askShared = msg => new Promise(resolve => {
+  sw.port.onmessage = e => resolve(e.data);
+  sw.port.postMessage(msg);
+});
+window.setWorkerPort = port => {
+  workerPort = port;
+  workerPort.onmessage = e => {
+    parent.turnLog.push(id + ':' + e.data);
+    if (e.data === 'w:2') {
+      parent.frames[1].postMessage({ turn: 3 }, '*');
+    } else if (e.data === 'w:4') {
+      parent.turnsDone();
+    }
+  };
+};
+window.onmessage = e => {
+  if (e.data && e.data.burst) {
+    parent.burstLog.push(id + ':' + e.data.burst);
+    if (parent.burstLog.length === 2) parent.burstDone();
+  } else if (e.data && e.data.turn) {
+    parent.turnLog.push(id + ':' + e.data.turn);
+    workerPort.postMessage(e.data.turn + 1);
+  }
+};
+</script></body>

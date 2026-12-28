@@ -300,6 +300,10 @@ record Engine
   # Workers that are to begin, how many there were, and how many channels, see workers.na.
   new_workers: [NewWorker]
   worker_count = 0
+  shared_workers: [SharedEntry]
+  shared_count = 0
+  message_order = 0
+  messages_waiting = 0
   sockets: [Socket]
   # What `indexedDB` has, and whether the program keeps it. Without that, it's gone with the engine.
   keeps_bases=false
@@ -497,7 +501,7 @@ record FilmOrder what=FilmWish.jump film=0 turn=0 is_sound=false pack=Pack.usual
 # What the program says about a film that should play.
 enum FilmState plays waits ended failed
 
-record Task what=Tasks.fire target=-1 value=-1 words="" by=0 more=""
+record Task what=Tasks.fire target=-1 value=-1 words="" by=0 more="" order=0
 
 # What a page wants of the program. The program takes these out of `Page.wants`.
 #   load      to load `address` with `method`, `headers` (names and values in turn) and `body`, and to call `got_load` or `lost_load` with
@@ -589,7 +593,7 @@ record PagesAround
   policies:[text]
 
 # A message that another process sent.
-record FarMessage from=0 origin="" body=""
+record FarMessage from=0 origin="" body="" order=0
 
 record Entered address="" state=-1
 record Said kind="log" words=""
@@ -601,6 +605,7 @@ enum Transfers fetch ask script module nothing worker imported passed film event
 # A load that is on its way.
 record Transfer
   service_script=false
+  shared_id=0
   hops=0
   what=Transfers.nothing
   number=0
@@ -701,6 +706,9 @@ record Page
   # For a worker: its number, who made it, and the object that whoever made it has. For all: the workers that it made, its open channels,
   # scripts for `importScripts` that are there or on their way.
   is_worker = false
+  is_shared_worker = false
+  # Until its script ran once.
+  shared_begins = false
   is_module_worker = false
   service_origin = ""
   service_restored = false
@@ -1217,6 +1225,11 @@ fn run_page(e: Engine, most: number64) -> bool
     e.fresh_at = 0
     settle_frames(e)
     let any = false
+    if e.messages_waiting > 0 and run_oldest_message(e)
+      any = true
+      if time_now() - began >= most
+        enter_realm(e, 0)
+        return true
     for i in 0..length(e.pages)
       if not is_at_work(e, i)
         continue
@@ -1318,7 +1331,7 @@ fn begin_page_in_frame(e: Engine, take page: nonion.Document, take looks: nonion
 # A message from a page in another process came to the page that `enter_page` chose. `from` is the number of a frame in this page, -1 for the
 # page around it, or -2 for the one of the window. The program found `origin` by itself, and `body` is as in `Wants.message`.
 fn got_message(e: Engine, from: int, origin: text, body: text)
-  push(e.pages[e.realm].messages, FarMessage(from=from, origin=origin, body=body))
+  push(e.pages[e.realm].messages, FarMessage(from=from, origin=origin, body=body, order=next_message_order(e)))
 
 # Milliseconds until the next timer, or -1 when there is none.
 fn next_time(e: Engine) -> number64
