@@ -19,6 +19,13 @@ use fetch
 use script
 
 const server = "http://web-platform.test:8000"
+const safe_server = "https://web-platform.test:8443"
+
+# Tests with `.https.` in their name only work with encryption.
+fn server_for(path: text) -> text
+  if contains(path, ".https.")
+    return safe_server
+  return server
 
 const report_script = "add_completion_callback((tests, status) => { for (const t of tests) console.log('TEST ' + t.status + ' ' + JSON.stringify(t.name) + (t.message ? ' ' + JSON.stringify(t.message) : '')); console.log('DONE ' + status.status + ' ' + (status.message || '')); }); setup({output: false});"
 
@@ -53,7 +60,7 @@ fn filled_in(source: text, path: text) -> text
   if not contains(path, ".sub.") or not contains(source, "{{")
     return source
   let out = source
-  for pair in [["{{host}}", "web-platform.test"], ["{{hosts[][]}}", "web-platform.test"], ["{{hosts[alt][]}}", "not-web-platform.test"], ["{{hosts[][www]}}", "www.web-platform.test"], ["{{hosts[][www1]}}", "www1.web-platform.test"], ["{{hosts[][www2]}}", "www2.web-platform.test"], ["{{hosts[alt][www]}}", "www.not-web-platform.test"], ["{{domains[]}}", "web-platform.test"], ["{{domains[www]}}", "www.web-platform.test"], ["{{domains[www1]}}", "www1.web-platform.test"], ["{{domains[www2]}}", "www2.web-platform.test"], ["{{ports[http][0]}}", "8000"], ["{{ports[ws][0]}}", "8666"], ["{{ports[wss][0]}}", "8667"], ["{{ports[h2][0]}}", "9000"], ["{{ports[websocket-h3-https][0]}}", "9001"], ["{{hosts[alt][www]}}", "www.not-web-platform.test"], ["{{ports[http][1]}}", "8001"], ["{{location[port]}}", "8000"], ["{{location[server]}}", server], ["{{location[scheme]}}", "http"], ["{{location[host]}}", "web-platform.test:8000"], ["{{location[hostname]}}", "web-platform.test"]]
+  for pair in [["{{host}}", "web-platform.test"], ["{{hosts[][]}}", "web-platform.test"], ["{{hosts[alt][]}}", "not-web-platform.test"], ["{{hosts[][www]}}", "www.web-platform.test"], ["{{hosts[][www1]}}", "www1.web-platform.test"], ["{{hosts[][www2]}}", "www2.web-platform.test"], ["{{hosts[alt][www]}}", "www.not-web-platform.test"], ["{{domains[]}}", "web-platform.test"], ["{{domains[www]}}", "www.web-platform.test"], ["{{domains[www1]}}", "www1.web-platform.test"], ["{{domains[www2]}}", "www2.web-platform.test"], ["{{ports[http][0]}}", "8000"], ["{{ports[https][0]}}", "8443"], ["{{ports[ws][0]}}", "8666"], ["{{ports[wss][0]}}", "8667"], ["{{ports[h2][0]}}", "9000"], ["{{ports[websocket-h3-https][0]}}", "9001"], ["{{hosts[alt][www]}}", "www.not-web-platform.test"], ["{{ports[http][1]}}", "8001"], ["{{location[port]}}", "8000"], ["{{location[server]}}", server], ["{{location[scheme]}}", "http"], ["{{location[host]}}", "web-platform.test:8000"], ["{{location[hostname]}}", "web-platform.test"]]
     out = replace(out, pair[0], pair[1])
   return out
 
@@ -64,7 +71,7 @@ fn path_on_server(address: text) -> text
     let at = find(path, sign)
     if at >= 0
       path = slice(path, 0, at)
-  let at = find(path, "web-platform.test:800")
+  let at = max(find(path, "web-platform.test:800"), find(path, "web-platform.test:8443"))
   if at < 0 or at > 24
     return ""
   return slice(path, at + 22, length(path))
@@ -200,9 +207,10 @@ fn local_sheet(root: text, base: text, name: text) -> text
   let to = nonion.resolve(base, name)
   if starts_with(to, "data:")
     return nonion.data_of(to)
-  if not starts_with(to, server + "/")
-    return "\n"
-  return read_file(root + "/" + slice(to, length(server) + 1, length(to))) else "\n"
+  for one in [server, safe_server]
+    if starts_with(to, one + "/")
+      return read_file(root + "/" + slice(to, length(one) + 1, length(to))) else "\n"
+  return "\n"
 
 # Says where a plan whose places were kept draws something else than one that was made anew. The variable NONION_COMPARES asks for it.
 fn compare_plans(kept: nonion.Plan, new: nonion.Plan)
@@ -729,7 +737,7 @@ fn hand_picture(e: script.Engine, root: text, address: text, asks: text)
   let h = big_int(file, 20)
   let dots = png_dots(file, w, h)
   if length(dots) > 0
-    e.pages[e.realm].documents[0].drawables[address] = nonion.Drawable(dots=canvas.dots_from(w, h, dots), foreign=not starts_with(address, server) and starts_with(address, "http"))
+    e.pages[e.realm].documents[0].drawables[address] = nonion.Drawable(dots=canvas.dots_from(w, h, dots), foreign=not starts_with(address, server) and not starts_with(address, safe_server) and starts_with(address, "http"))
   script.got_picture(e, address, number(w), number(h))
 
 fn big_int(file: text, at: int) -> int
@@ -825,13 +833,13 @@ fn png_dots(file: text, w: int, h: int) -> bytes
 
 fn run_one(root: text, path: text) or mistake
   if ends_with(path, ".worker.js")
-    try run_whole(page_with_worker(path), server + "/" + slice(path, 0, length(path) - 3) + ".html", root, 6000000, Site())
+    try run_whole(page_with_worker(path), server_for(path) + "/" + slice(path, 0, length(path) - 3) + ".html", root, 6000000, Site())
     return
   let source = try read_file(root + "/" + path)
-  let address = server + "/" + path
+  let address = server_for(path) + "/" + path
   if ends_with(path, ".js")
     source = page_for(source, path)
-    address = server + "/" + slice(path, 0, length(path) - 3) + ".html"
+    address = server_for(path) + "/" + slice(path, 0, length(path) - 3) + ".html"
   else
     source = filled_in(source, path)
   try run_whole(source, address, root, 6000000, Site())

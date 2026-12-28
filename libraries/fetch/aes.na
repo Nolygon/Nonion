@@ -1,4 +1,4 @@
-# AES with keys of 16 or 32 bytes, and GCM (FIPS 197 and NIST SP 800-38D).
+# AES with keys of 16, 24 or 32 bytes, and GCM (FIPS 197 and NIST SP 800-38D). The end has the other ways that scripts can ask for.
 #
 # Four blocks go through at once, cut into 8 ints: int `i` has bit `i` of all 64 bytes. So nothing takes a path or looks into a table
 # that depends on a secret, and the time tells nothing about it.
@@ -206,6 +206,7 @@ fn turn_pairs(q: [int], step: int, by: int, mask: int)
       let t = bit_and(bit_xor(unsigned_shift_right(q[i], by), q[i + step]), mask)
       q[i + step] = bit_xor(q[i + step], t)
       q[i] = bit_xor(q[i], shift_left(t, by))
+
 fn new_aes(key: bytes) -> Aes
   let a = Aes()
   let words = length(key) // 4
@@ -382,3 +383,175 @@ fn aes_tag(a: Aes, nonce: bytes, open: bytes, what: bytes, from: int, size: int)
   put_big64(out, 0, bit_xor(y[0], get_big64(block, 0)))
   put_big64(out, 8, bit_xor(y[1], get_big64(block, 8)))
   return out
+
+# The table backwards: what turns its results back, before and after the table itself.
+fn swap_back(q: [int])
+  bits_back(q)
+  swap_bytes(q)
+  bits_back(q)
+
+fn bits_back(q: [int])
+  let a = copy(q)
+  for i in [0, 1, 5, 6]
+    a[i] = bit_xor(a[i], -1)
+  for i in 0..8
+    q[i] = bit_xor(bit_xor(a[(i + 2) % 8], a[(i + 5) % 8]), a[(i + 7) % 8])
+
+# Opens four blocks. Doing the rows and the columns three more times takes them back to where they were, and the last of each is done here.
+fn open_blocks(a: Aes, block: bytes)
+  let q = filled(8, 0)
+  cut(block, 0, q)
+  add_key(a, q, a.rounds - 1)
+  let round = a.rounds - 2
+  while round >= 0
+    for i in 0..3
+      shift_rows(q)
+    swap_back(q)
+    add_key(a, q, round)
+    if round > 0
+      for i in 0..3
+        mix_columns(q)
+    round -= 1
+  uncut(q, block)
+
+# CTR: mixes the text with locked numbers that count up from `first`, a block of 16 bytes of which the last `bits` bits count.
+fn aes_count(a: Aes, first: bytes, bits: int, what: bytes) -> bytes
+  let out = copy(what)
+  let block = bytes(64)
+  let count = copy(first)
+  let at = 0
+  while at < length(out)
+    for i in 0..4
+      put_bytes(block, i * 16, count)
+      count_up(count, bits)
+    lock_blocks(a, block)
+    for i in 0..min(64, length(out) - at)
+      put_byte(out, at + i, bit_xor(get_byte(out, at + i), get_byte(block, i)))
+    at += 64
+  return out
+
+fn count_up(b: bytes, bits: int)
+  let i = 15
+  let left = bits
+  while i >= 0 and left > 0
+    let mask = 255
+    if left < 8
+      mask = shift_left(1, left) - 1
+    let old = get_byte(b, i)
+    let next = bit_and(old + 1, mask)
+    put_byte(b, i, bit_or(bit_and(old, 255 - mask), next))
+    if next != 0
+      return
+    left -= 8
+    i -= 1
+
+# CBC with the usual filling up at the end.
+fn aes_chain(a: Aes, first: bytes, what: bytes) -> bytes
+  let more = 16 - length(what) % 16
+  let out = bytes(length(what) + more)
+  put_bytes(out, 0, what)
+  for i in length(what)..length(out)
+    put_byte(out, i, more)
+  let block = bytes(64)
+  put_bytes(block, 0, first)
+  for k in 0..length(out) // 16
+    for i in 0..16
+      put_byte(block, i, bit_xor(get_byte(block, i), get_byte(out, k * 16 + i)))
+    lock_blocks(a, block)
+    for i in 0..16
+      put_byte(out, k * 16 + i, get_byte(block, i))
+  return out
+
+fn aes_unchain(a: Aes, first: bytes, what: bytes) -> Bytes?
+  let size = length(what)
+  if size == 0 or size % 16 != 0
+    return none
+  let out = copy(what)
+  let block = bytes(64)
+  let at = 0
+  while at < size
+    let count = min(64, size - at)
+    for i in 0..count
+      put_byte(block, i, get_byte(what, at + i))
+    open_blocks(a, block)
+    for i in 0..count
+      let before = 0
+      if at + i < 16
+        before = get_byte(first, i)
+      else
+        before = get_byte(what, at + i - 16)
+      put_byte(out, at + i, bit_xor(get_byte(block, i), before))
+    at += 64
+  # Looks at the whole last block whatever is in it.
+  let more = get_byte(out, size - 1)
+  let wrong = 0
+  if more == 0 or more > 16
+    wrong = 1
+  for i in 0..16
+    if i < more and get_byte(out, size - 1 - i) != more
+      wrong = 1
+  if wrong == 1
+    return none
+  return Bytes(b=part_of(out, 0, size - more))
+
+# GCM with a nonce of any size: the number that is locked for the tag.
+fn first_of_gcm(a: Aes, nonce: bytes) -> bytes
+  let out = bytes(16)
+  if length(nonce) == 12
+    put_bytes(out, 0, nonce)
+    put_byte(out, 15, 1)
+    return out
+  let y = [0, 0]
+  add_gcm(a, y, nonce, 0, length(nonce))
+  put_big64(out, 8, length(nonce) * 8)
+  add_gcm(a, y, out, 0, 16)
+  put_big64(out, 0, y[0])
+  put_big64(out, 8, y[1])
+  return out
+
+fn tag_of_gcm(a: Aes, first: bytes, open: bytes, what: bytes) -> bytes
+  let y = [0, 0]
+  add_gcm(a, y, open, 0, length(open))
+  add_gcm(a, y, what, 0, length(what))
+  let out = bytes(16)
+  put_big64(out, 0, length(open) * 8)
+  put_big64(out, 8, length(what) * 8)
+  add_gcm(a, y, out, 0, 16)
+  put_big64(out, 0, y[0])
+  put_big64(out, 8, y[1])
+  return aes_count(a, first, 32, out)
+
+# KW (RFC 3394), for keys that are 8 bytes long or a multiple of that.
+fn aes_wrap(a: Aes, what: bytes) -> bytes
+  let n = length(what) // 8
+  let out = joined([filled_bytes(8, 166), copy(what)])
+  let block = bytes(64)
+  for round in 0..6
+    for i in 1..n + 1
+      put_big64(block, 0, get_big64(out, 0))
+      put_big64(block, 8, get_big64(out, i * 8))
+      lock_blocks(a, block)
+      put_big64(out, 0, bit_xor(get_big64(block, 0), round * n + i))
+      put_big64(out, i * 8, get_big64(block, 8))
+  return out
+
+fn aes_unwrap(a: Aes, what: bytes) -> Bytes?
+  let n = length(what) // 8 - 1
+  if length(what) % 8 != 0 or n < 2
+    return none
+  let out = copy(what)
+  let block = bytes(64)
+  let round = 5
+  while round >= 0
+    let i = n
+    while i > 0
+      put_big64(block, 0, bit_xor(get_big64(out, 0), round * n + i))
+      put_big64(block, 8, get_big64(out, i * 8))
+      open_blocks(a, block)
+      put_big64(out, 0, get_big64(block, 0))
+      put_big64(out, i * 8, get_big64(block, 8))
+      i -= 1
+    round -= 1
+  if not is_same(part_of(out, 0, 8), filled_bytes(8, 166))
+    return none
+  return Bytes(b=part_of(out, 8, length(out)))

@@ -100,3 +100,58 @@ fn take_name(d: Der) -> text
   if count > 0
     d.wrong = true
   return out
+
+# Writes a thing of this kind that has these parts in it.
+fn der_of(kind: int, parts: [bytes]) -> bytes
+  let all = joined(parts)
+  let size = length(all)
+  let head = bytes(2)
+  if size >= 65536
+    head = bytes(5)
+    put_byte(head, 2, shift_right(size, 16))
+    put_big16(head, 3, size)
+  else if size >= 256
+    head = bytes(4)
+    put_big16(head, 2, size)
+  else if size >= 128
+    head = bytes(3)
+    put_byte(head, 2, size)
+  put_byte(head, 0, kind)
+  if size >= 128
+    put_byte(head, 1, 126 + length(head))
+  else
+    put_byte(head, 1, size)
+  return joined([head, all])
+
+# A whole number that isn't below 0, from its bytes with or without zeros in front.
+fn der_number(b: bytes) -> bytes
+  let from = 0
+  while from < length(b) - 1 and get_byte(b, from) == 0
+    from += 1
+  let part = part_of(b, from, length(b))
+  if length(part) == 0 or get_byte(part, 0) >= 128
+    part = joined([bytes(1), part])
+  return der_of(2, [part])
+
+# The other way around from `take_name`.
+fn der_name(name: text) -> bytes
+  let parts = split(name, ".")
+  let out: [int] = []
+  let n = 0
+  for i, part in parts
+    let x = int(part) else 0
+    if i == 0
+      n = x * 40
+      continue
+    n += x
+    let some = [n % 128]
+    n = n // 128
+    while n > 0
+      insert(some, 0, 128 + n % 128)
+      n = n // 128
+    push_all(out, some)
+    n = 0
+  let b = bytes(length(out))
+  for i, x in out
+    put_byte(b, i, x)
+  return der_of(6, [b])

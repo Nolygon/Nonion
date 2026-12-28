@@ -153,3 +153,94 @@ fn one_over(r: Ring, a: [int]) -> [int]
   let by = copy(r.n)
   by[0] -= 2
   return power(r, a, by)
+
+# `a` to the power of a secret. Four bits at a time, with the same steps and the same places in memory whatever they are.
+fn power_hidden(r: Ring, a: [int], by: [int]) -> [int]
+  let size = length(a)
+  let table = [copy(r.one), copy(a)]
+  for i in 2..16
+    push(table, times(r, table[i - 1], a))
+  let out = copy(r.one)
+  let bit = (length(by) * 28 + 3) // 4 * 4 - 4
+  while bit >= 0
+    for i in 0..4
+      out = times(r, out, out)
+    let which = 0
+    for i in 0..4
+      if (bit + i) // 28 < length(by)
+        which += shift_left(bit_and(shift_right(by[(bit + i) // 28], (bit + i) % 28), 1), i)
+    let one = filled(size, 0)
+    for i in 0..16
+      # All bits for the right one of the 16.
+      let takes = shift_right(bit_xor(i, which) - 1, 63)
+      let from = table[i]
+      for k in 0..size
+        one[k] = bit_or(one[k], bit_and(from[k], takes))
+    out = times(r, out, one)
+    bit -= 4
+  return out
+
+# The plain product, with as many parts as both together.
+fn big_product(a: [int], b: [int]) -> [int]
+  let out = filled(length(a) + length(b), 0)
+  for i in 0..length(a)
+    let carry = 0
+    for j in 0..length(b)
+      carry += out[i + j] + a[i] * b[j]
+      out[i + j] = bit_and(carry, 268435455)
+      carry = shift_right(carry, 28)
+    out[i + length(b)] = carry
+  return out
+
+# What is left of a number divided by a small one with less than 32 bits.
+fn small_rest(a: [int], by: int) -> int
+  let left = 0
+  let i = length(a) - 1
+  while i >= 0
+    left = (shift_left(left, 28) + a[i]) % by
+    i -= 1
+  return left
+
+# `a * times + more`, divided by `by`, where the last two are small. Nothing may be left.
+fn small_quotient(a: [int], count: int, more: int, by: int) -> [int]
+  let out: [int] = []
+  let carry = more
+  for x in a
+    carry += x * count
+    push(out, bit_and(carry, 268435455))
+    carry = shift_right(carry, 28)
+  push(out, bit_and(carry, 268435455), shift_right(carry, 28))
+  let left = 0
+  let i = length(out) - 1
+  while i >= 0
+    left = shift_left(left, 28) + out[i]
+    out[i] = left // by
+    left = left % by
+    i -= 1
+  return slice(out, 0, length(a))
+
+# `a` modulo `n` of a ring, for an `a` with up to twice as many parts. Dividing by R and taking that back is all it takes.
+fn into_smaller(r: Ring, a: [int]) -> [int]
+  let size = length(r.n)
+  let low = filled(size, 0)
+  let high = filled(size, 0)
+  for i in 0..length(a)
+    if i < size
+      low[i] = a[i]
+    else if i < size * 2
+      high[i - size] = a[i]
+  # Two products bring both halves below `n`, with the higher one R times larger.
+  let first = out_of_ring(r, into_ring(r, low))
+  let second = into_ring(r, high)
+  return plus(r, first, second)
+
+fn big_bits(a: [int]) -> int
+  let i = length(a) - 1
+  while i >= 0
+    if a[i] != 0
+      let bits = 0
+      while shift_right(a[i], bits) != 0
+        bits += 1
+      return i * 28 + bits
+    i -= 1
+  return 0

@@ -8,7 +8,9 @@ use chacha
 use cookies
 use curve
 use der
+use edwards
 use hash
+use keyforms
 use line
 use names
 use net
@@ -32,6 +34,9 @@ use x25519
 # only following within the same origin. `names_origin` says in every request to another origin who asks. `most` is how many bytes may come, or
 # 0 for any number, and with `only_https` nothing leads on to a website without encryption.
 record Request address="" from="" opens=true method="GET" type="" body="" accepts="*/*" public=false headers:[text] cookies="all" redirects="follow" names_origin=false most=0 only_https=false is_line=false protocols:[text]
+
+# Bytes from something that can also fail, and then gives none.
+record Bytes b:bytes
 
 enum Stage waiting naming connecting securing answering talking finished
 
@@ -1421,3 +1426,184 @@ fn inflated(b: bytes) -> bytes
   if out.ok
     return take out.b
   return bytes(0)
+
+# What scripts can ask for with `crypto.subtle`. The numbers for hashes are 160 for SHA-1, 256, 384 and 512. keyforms.na says how a key is written,
+# and which kinds there are. Whatever needs random bytes gets 32 of them and makes as many as it wants out of these.
+
+fn digest_of(hash: int, what: bytes) -> bytes
+  return hash_of(hash, what)
+
+# HMAC.
+fn code_of(hash: int, key: bytes, what: bytes) -> bytes
+  return hmac(hash, key, what)
+
+fn is_code(hash: int, key: bytes, what: bytes, code: bytes) -> bool
+  return is_same(hmac(hash, key, what), code)
+
+# HKDF.
+fn key_from_key(hash: int, secret: bytes, salt: bytes, info: bytes, size: int) -> bytes
+  return longer_key(hash, drawn_key(hash, salt, secret), info, size)
+
+# PBKDF2 (RFC 8018).
+fn key_from_words(hash: int, words: bytes, salt: bytes, rounds: int, size: int) -> bytes
+  return slow_key(hash, words, salt, rounds, size)
+
+# AES. `way` is "CTR", "CBC", "GCM" or "KW". `first` is what each of these begins with, and `bits` how many bits of it count up, or how many the
+# tag of GCM has. None when something was changed on its way, or doesn't fit.
+fn lock_with_aes(way: text, key: bytes, first: bytes, bits: int, open: bytes, what: bytes) -> Bytes?
+  let a = new_aes(key)
+  if way == "CTR"
+    return Bytes(b=aes_count(a, first, bits, what))
+  if way == "CBC"
+    return Bytes(b=aes_chain(a, first, what))
+  if way == "KW"
+    return Bytes(b=aes_wrap(a, what))
+  let start = first_of_gcm(a, first)
+  let next = copy(start)
+  count_up(next, 32)
+  let out = aes_count(a, next, 32, what)
+  return Bytes(b=joined([copy(out), part_of(tag_of_gcm(a, start, open, out), 0, bits // 8)]))
+
+fn unlock_with_aes(way: text, key: bytes, first: bytes, bits: int, open: bytes, what: bytes) -> Bytes?
+  let a = new_aes(key)
+  if way == "CTR"
+    return Bytes(b=aes_count(a, first, bits, what))
+  if way == "CBC"
+    return aes_unchain(a, first, what)
+  if way == "KW"
+    return aes_unwrap(a, what)
+  let end = length(what) - bits // 8
+  if end < 0
+    return none
+  let start = first_of_gcm(a, first)
+  let locked = part_of(what, 0, end)
+  if not is_same(part_of(tag_of_gcm(a, start, open, locked), 0, bits // 8), part_of(what, end, length(what)))
+    return none
+  count_up(start, 32)
+  return Bytes(b=aes_count(a, start, 32, locked))
+
+# A new key with its secret. `bits` and `e` are for RSA, and `e` has to be a prime.
+fn new_key(kind: text, bits: int, e: int, random: bytes) -> bytes
+  if kind == "RSA"
+    return new_rsa(bits, e, random)
+  let dice = new_dice(random)
+  while true
+    let out = roll(dice, secret_size(kind))
+    if kind == "P-521"
+      put_byte(out, 0, get_byte(out, 0) % 2)
+    let whole = whole_secret(kind, out, bytes(0))
+    if whole
+      return copy(whole.b)
+  return bytes(0)
+
+fn public_part(kind: text, key: bytes) -> bytes
+  if kind == "RSA"
+    return write_rsa(slice(rsa_numbers(key, true), 0, 2))
+  return point_part(kind, key)
+
+# `form` is "spki", "pkcs8" or "raw", which is only for points.
+fn key_from(kind: text, form: text, b: bytes) -> Bytes?
+  if form == "spki"
+    return read_spki(kind, b)
+  if form == "pkcs8"
+    return read_pkcs8(kind, b)
+  return good_public(kind, b)
+
+fn key_as(kind: text, form: text, key: bytes) -> bytes
+  if form == "spki"
+    return write_spki(kind, key)
+  if form == "pkcs8"
+    return write_pkcs8(kind, key)
+  return copy(key)
+
+# The numbers that a key consists of: for RSA two or eight in the order of RFC 8017, and else one or two places and the secret.
+fn numbers_of_key(kind: text, key: bytes, is_secret: bool) -> [bytes]
+  if kind == "RSA"
+    return rsa_numbers(key, is_secret)
+  let out: [bytes] = []
+  let size = secret_size(kind)
+  let from = 0
+  if is_secret
+    from = size
+  if curve_bits(kind) == 0
+    push(out, part_of(key, from, from + size))
+  else
+    push(out, part_of(key, from + 1, from + 1 + size), part_of(key, from + 1 + size, from + 1 + size * 2))
+  if is_secret
+    push(out, part_of(key, 0, size))
+  return out
+
+fn key_of_numbers(kind: text, numbers: [bytes], is_secret: bool) -> Bytes?
+  if kind == "RSA"
+    let b = write_rsa(numbers)
+    if read_rsa(b, is_secret)
+      return Bytes(b=b)
+    return none
+  let point = copy(numbers[0])
+  let size = secret_size(kind)
+  if curve_bits(kind) > 0
+    if length(numbers[0]) != size or length(numbers[1]) != size
+      return none
+    point = joined([one_byte(4), copy(numbers[0]), copy(numbers[1])])
+  if not is_secret
+    return good_public(kind, point)
+  return whole_secret(kind, numbers[length(numbers) - 1], point)
+
+# How many bits an RSA key has, and its public number.
+fn bits_of_rsa(key: bytes, is_secret: bool) -> int
+  let k = read_rsa(key, is_secret)
+  if k
+    return k.bits
+  return 0
+
+# Signs with RSA, a curve or Ed25519. `salt` is for RSA: how many random bytes go in, or -1 for the older form. Empty when the key is too short.
+fn sign_with(kind: text, key: bytes, hash: int, salt: int, what: bytes, random: bytes) -> bytes
+  if kind == "RSA"
+    let k = read_rsa(key, true)
+    if k
+      return sign_with_rsa(k, hash, hash_of(hash, what), salt, random)
+    return bytes(0)
+  let size = secret_size(kind)
+  if kind == "Ed25519"
+    return ed_sign(part_of(key, 0, 32), part_of(key, 32, 64), what)
+  let c = new_curve(curve_bits(kind))
+  return sign_with_curve(c, from_big(key, 0, size, c.parts), hash_of(hash, what), random)
+
+fn is_signed_with(kind: text, key: bytes, hash: int, salt: int, what: bytes, signature: bytes) -> bool
+  if kind == "RSA"
+    let k = read_rsa(key, false)
+    if k
+      return is_signed_with_rsa(k, hash, hash_of(hash, what), salt, signature)
+    return false
+  if kind == "Ed25519"
+    return is_ed_signed(key, what, signature)
+  return is_signed_on_curve(new_curve(curve_bits(kind)), key, hash_of(hash, what), signature)
+
+# RSA-OAEP. None when it can't be done or undone.
+fn lock_with_key(key: bytes, hash: int, label: bytes, what: bytes, random: bytes) -> Bytes?
+  let k = read_rsa(key, false)
+  if k
+    let out = lock_with_rsa(k, hash, label, what, random)
+    if length(out) > 0
+      return Bytes(b=out)
+  return none
+
+fn unlock_with_key(key: bytes, hash: int, label: bytes, what: bytes) -> Bytes?
+  let k = read_rsa(key, true)
+  if k
+    return unlock_with_rsa(k, hash, label, what)
+  return none
+
+# What two sides both know in the end: the secret of one and the public key of the other. None when that key is a bad one.
+fn shared_with(kind: text, key: bytes, other: bytes) -> Bytes?
+  let size = secret_size(kind)
+  if kind == "X25519"
+    let out = x25519(part_of(key, 0, 32), other)
+    if is_same(out, bytes(32))
+      return none
+    return Bytes(b=out)
+  let c = new_curve(curve_bits(kind))
+  let place = shared_place(c, from_big(key, 0, size, c.parts), other)
+  if length(place) == 0
+    return none
+  return Bytes(b=place)

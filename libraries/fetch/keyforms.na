@@ -1,0 +1,170 @@
+# Keys in the two forms that programs give each other: SubjectPublicKeyInfo and PKCS #8 (RFC 5280, 5208 and 5915).
+use big
+use curve
+use der
+use edwards
+use hash
+use parts
+use rsa
+use x25519
+
+# What a key is for: "RSA", the name of a curve such as "P-256", "Ed25519" or "X25519".
+#
+# The keys themselves are plain bytes. For RSA they are written as RFC 8017 has it. For the others, a public key is the point, and one with
+# the secret is the secret and then the point.
+
+fn curve_bits(kind: text) -> int
+  if kind == "P-256"
+    return 256
+  if kind == "P-384"
+    return 384
+  if kind == "P-521"
+    return 521
+  return 0
+
+fn secret_size(kind: text) -> int
+  if curve_bits(kind) == 0
+    return 32
+  return (curve_bits(kind) + 7) // 8
+
+fn point_part(kind: text, key: bytes) -> bytes
+  return part_of(key, secret_size(kind), length(key))
+
+# What a key says about its kind in both forms.
+fn kind_bytes(kind: text) -> bytes
+  if kind == "RSA"
+    return der_of(48, [der_name("1.2.840.113549.1.1.1"), der_of(5, [])])
+  if kind == "Ed25519"
+    return der_of(48, [der_name("1.3.101.112")])
+  if kind == "X25519"
+    return der_of(48, [der_name("1.3.101.110")])
+  return der_of(48, [der_name("1.2.840.10045.2.1"), der_name(curve_name(kind))])
+
+fn curve_name(kind: text) -> text
+  if kind == "P-256"
+    return "1.2.840.10045.3.1.7"
+  if kind == "P-384"
+    return "1.3.132.0.34"
+  return "1.3.132.0.35"
+
+fn write_spki(kind: text, key: bytes) -> bytes
+  return der_of(48, [kind_bytes(kind), der_of(3, [bytes(1), copy(key)])])
+
+fn write_pkcs8(kind: text, key: bytes) -> bytes
+  let inner = copy(key)
+  if kind != "RSA"
+    let secret = der_of(4, [part_of(key, 0, secret_size(kind))])
+    if curve_bits(kind) == 0
+      inner = secret
+    else
+      inner = der_of(48, [der_number(one_byte(1)), secret, der_of(161, [der_of(3, [bytes(1), point_part(kind, key)])])])
+  return der_of(48, [der_number(bytes(1)), kind_bytes(kind), der_of(4, [inner])])
+
+# Whether the next thing says this kind.
+fn takes_kind(d: Der, kind: text) -> bool
+  let wanted = kind_bytes(kind)
+  let from = d.at
+  take_any(d)
+  if d.wrong
+    return false
+  return is_same(part_of(d.b, from, d.at), wanted)
+
+# Both ways of reading give the key, or none when it is another kind or not a key at all.
+fn read_spki(kind: text, b: bytes) -> Bytes?
+  let all = new_der(b, 0, length(b))
+  let d = enter(all, 48)
+  if not takes_kind(d, kind)
+    return none
+  let place = take_kind(d, 3)
+  if d.wrong or all.wrong or d.at != d.end or all.at != all.end or place[0] == place[1] or get_byte(b, place[0]) != 0
+    return none
+  return good_public(kind, part_of(b, place[0] + 1, place[1]))
+
+fn good_public(kind: text, key: bytes) -> Bytes?
+  if kind == "RSA"
+    if read_rsa(key, false)
+      return Bytes(b=copy(key))
+    return none
+  let bits = curve_bits(kind)
+  if bits == 0
+    if length(key) != 32
+      return none
+    return Bytes(b=copy(key))
+  let point = whole_point(new_curve(bits), key)
+  if length(point) == 0
+    return none
+  return Bytes(b=point)
+
+fn read_pkcs8(kind: text, b: bytes) -> Bytes?
+  let all = new_der(b, 0, length(b))
+  let d = enter(all, 48)
+  let version = take_kind(d, 2)
+  if d.wrong or version[1] - version[0] != 1 or get_byte(b, version[0]) > 1 or not takes_kind(d, kind)
+    return none
+  let place = take_kind(d, 4)
+  if d.wrong or all.wrong or all.at != all.end
+    return none
+  # Behind it may be notes, and in newer keys the public part again.
+  while not der_done(d)
+    if next_kind(d) != 160 and next_kind(d) != 129
+      return none
+    take_any(d)
+  if d.wrong
+    return none
+  let key = part_of(b, place[0], place[1])
+  if kind == "RSA"
+    if read_rsa(key, true)
+      return Bytes(b=key)
+    return none
+  let inner = new_der(key, 0, length(key))
+  let given = bytes(0)
+  let secret = bytes(0)
+  if curve_bits(kind) == 0
+    let at = take_kind(inner, 4)
+    if inner.wrong or inner.at != inner.end
+      return none
+    secret = part_of(key, at[0], at[1])
+  else
+    let one = enter(inner, 48)
+    let number = take_kind(one, 2)
+    let at = take_kind(one, 4)
+    if one.wrong or inner.wrong or inner.at != inner.end or number[1] - number[0] != 1 or get_byte(key, number[0]) != 1
+      return none
+    secret = part_of(key, at[0], at[1])
+    if next_kind(one) == 160
+      let named = enter(one, 160)
+      if take_name(named) != curve_name(kind) or named.at != named.end
+        return none
+    if next_kind(one) == 161
+      let named = enter(one, 161)
+      let point = take_kind(named, 3)
+      if named.wrong or named.at != named.end or point[1] - point[0] < 2
+        return none
+      given = part_of(key, point[0] + 1, point[1])
+    if one.wrong or one.at != one.end
+      return none
+  return whole_secret(kind, secret, given)
+
+# A secret with its point behind it. `given` is the point if the key came with one, and has to be the right one then.
+fn whole_secret(kind: text, secret: bytes, given: bytes) -> Bytes?
+  if length(secret) != secret_size(kind)
+    return none
+  let point = bytes(0)
+  if kind == "Ed25519"
+    point = ed_public(secret)
+  else if kind == "X25519"
+    let nine = bytes(32)
+    put_byte(nine, 0, 9)
+    point = x25519(secret, nine)
+  else
+    let c = new_curve(curve_bits(kind))
+    let number = secret_number(c, secret)
+    if length(number) == 0 or not is_same(to_big(number, secret_size(kind)), secret)
+      return none
+    point = public_point(c, number)
+    if length(given) > 0 and not is_same(whole_point(c, given), point)
+      return none
+    return Bytes(b=joined([copy(secret), point]))
+  if length(given) > 0 and not is_same(given, point)
+    return none
+  return Bytes(b=joined([copy(secret), point]))

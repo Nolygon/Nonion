@@ -1,5 +1,6 @@
-# The curves P-256 and P-384 of FIPS 186-5: secrets that two sides share, and checking signatures.
+# The curves P-256, P-384 and P-521 of FIPS 186-5: secrets that two sides share, and signatures.
 use big
+use chacha
 use der
 use parts
 
@@ -21,6 +22,12 @@ fn new_curve(bits: int) -> Curve
     x = [144229014, 169055325, 187932916, 131601118, 15890179, 240532036, 133741798, 236110884, 186110450, 6]
     y = [129978869, 191104643, 22990539, 53835443, 236334030, 78102777, 193914859, 266446841, 266552034, 4]
     n = [207824209, 194817071, 127829235, 262855281, 268418278, 268435455, 16777215, 0, 268435455, 15]
+  else if bits == 521
+    p = [268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 131071]
+    b = [189808384, 72482118, 204796399, 234390482, 252130675, 198425371, 186012352, 247982391, 102316369, 252747285, 76124558, 23018379, 39557555, 250228135, 11961664, 153723418, 236755487, 65771032, 20885]
+    x = [48610662, 132637468, 172137465, 188487766, 148779848, 41562106, 150871489, 251557266, 21716599, 80993194, 145711211, 189931394, 20514111, 69846600, 102995380, 165932214, 67430861, 148925296, 50821]
+    y = [265381456, 199837545, 46284936, 117991975, 123811132, 1309392, 12931257, 99566180, 133067417, 65430217, 264050471, 71729530, 71915419, 228167508, 70024475, 97035771, 171687940, 43427721, 71737]
+    n = [20472841, 117141993, 206024379, 211519641, 97532853, 76509338, 192924673, 200472934, 25593731, 268435365, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 131071]
   else
     p = [268435455, 15, 0, 268431360, 268369919, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 1048575]
     b = [65809135, 140283613, 248618282, 60348578, 123389526, 150274360, 33756168, 266867729, 136158318, 260231569, 235236323, 243157384, 262660670, 733970]
@@ -105,7 +112,7 @@ fn choose(a: [int], b: [int], takes: int)
 
 # Reads a point that somebody sent: a 4 and its two places. None when it isn't on the curve.
 fn read_point(c: Curve, f: Ring, b: bytes, from: int, end: int) -> Point?
-  let size = c.bits // 8
+  let size = place_size(c)
   if end - from != size * 2 + 1 or get_byte(b, from) != 4
     return none
   let x = from_big(b, from + 1, from + 1 + size, c.parts)
@@ -114,22 +121,43 @@ fn read_point(c: Curve, f: Ring, b: bytes, from: int, end: int) -> Point?
     return none
   x = into_ring(f, x)
   y = into_ring(f, y)
-  # y*y has to be x*x*x - 3*x + b.
-  let right = times(f, times(f, x, x), x)
-  let more = plus(f, plus(f, x, x), x)
-  right = plus(f, minus(f, right, more), c.b)
-  if compare_big(times(f, y, y), right) != 0
+  if compare_big(times(f, y, y), curve_square(c, f, x)) != 0
     return none
   return Point(x=x, y=y, z=copy(f.one))
 
+# What y*y has to be: x*x*x - 3*x + b.
+fn curve_square(c: Curve, f: Ring, x: [int]) -> [int]
+  let more = plus(f, plus(f, x, x), x)
+  return plus(f, minus(f, times(f, times(f, x, x), x), more), c.b)
+
+# A point of which only one place came, and whether the other one is odd. All three curves count modulo a number that is 3 more than a
+# multiple of 4, so the root is a power.
+fn point_from_one(c: Curve, f: Ring, place: [int], odd: int) -> Point?
+  if compare_big(place, f.n) >= 0
+    return none
+  let x = into_ring(f, place)
+  let square = curve_square(c, f, x)
+  let y = power(f, square, small_quotient(f.n, 1, 1, 4))
+  if compare_big(times(f, y, y), square) != 0
+    return none
+  if out_of_ring(f, y)[0] % 2 != odd
+    y = minus(f, filled(c.parts, 0), y)
+  return Point(x=x, y=y, z=copy(f.one))
+
+# How many bytes a place has.
+fn place_size(c: Curve) -> int
+  return (c.bits + 7) // 8
+
 fn point_bytes(c: Curve, f: Ring, p: Point) -> bytes
-  let size = c.bits // 8
+  let size = place_size(c)
   let by = one_over(f, p.z)
   return joined([one_byte(4), to_big(out_of_ring(f, times(f, p.x, by)), size), to_big(out_of_ring(f, times(f, p.y, by)), size)])
 
 # A number from 1 up to the order, out of random bytes. Empty when they don't fit, which hardly ever happens.
 fn secret_number(c: Curve, random: bytes) -> [int]
-  let out = from_big(random, 0, c.bits // 8, c.parts)
+  let out = from_big(random, 0, place_size(c), c.parts)
+  if c.bits == 521
+    out[c.parts - 1] = bit_and(out[c.parts - 1], 131071)
   let zero = is_zero(out)
   if c.order
     if not zero and compare_big(out, c.order.n) < 0
@@ -154,7 +182,7 @@ fn place_with(c: Curve, f: Ring, secret: [int], other: bytes) -> bytes
     let out = point_times(f, c.b, p, secret, c.bits)
     if is_zero(out.z)
       return bytes(0)
-    return to_big(out_of_ring(f, times(f, out.x, one_over(f, out.z))), c.bits // 8)
+    return to_big(out_of_ring(f, times(f, out.x, one_over(f, out.z))), place_size(c))
   return bytes(0)
 
 # Whether a signature in the way of DER fits a hash and the point of who signed.
@@ -176,15 +204,17 @@ fn fits_signature(c: Curve, f: Ring, o: Ring, q: Point, hash: bytes, signature: 
   let s = positive(two)
   if d.wrong or two.wrong or d.at != d.end or two.at != two.end
     return false
-  let size = c.bits // 8
+  let size = place_size(c)
   if r[1] - r[0] > size or s[1] - s[0] > size
     return false
-  let r1 = from_big(signature, r[0], r[1], c.parts)
-  let s1 = from_big(signature, s[0], s[1], c.parts)
+  return fits_numbers(c, f, o, q, hash, from_big(signature, r[0], r[1], c.parts), from_big(signature, s[0], s[1], c.parts))
+
+# The same with both numbers of the signature.
+fn fits_numbers(c: Curve, f: Ring, o: Ring, q: Point, hash: bytes, r1: [int], s1: [int]) -> bool
   if is_zero(r1) or is_zero(s1) or compare_big(r1, o.n) >= 0 or compare_big(s1, o.n) >= 0
     return false
   # A longer hash only counts with its first bytes.
-  let e = from_big(hash, 0, min(length(hash), size), c.parts)
+  let e = from_big(hash, 0, min(length(hash), c.bits // 8), c.parts)
   less_once(o, e, 0)
   let w = one_over(o, into_ring(o, s1))
   let u = times(o, e, w)
@@ -209,3 +239,57 @@ fn fits_signature(c: Curve, f: Ring, o: Ring, q: Point, hash: bytes, signature: 
   let x = out_of_ring(f, times(f, sum.x, one_over(f, sum.z)))
   less_once(o, x, 0)
   return compare_big(x, r1) == 0
+
+# Signs a hash. The number that must never come twice is drawn from `random`, the secret and the hash together, so weak random bytes alone
+# don't give the secret away.
+fn sign_with_curve(c: Curve, secret: [int], hash: bytes, random: bytes) -> bytes
+  if c.field and c.order
+    return sign_in(c, c.field, c.order, secret, hash, random)
+  return bytes(0)
+
+fn sign_in(c: Curve, f: Ring, o: Ring, secret: [int], hash: bytes, random: bytes) -> bytes
+  let size = place_size(c)
+  let e = from_big(hash, 0, min(length(hash), c.bits // 8), c.parts)
+  less_once(o, e, 0)
+  let d = into_ring(o, secret)
+  let dice = new_dice(joined([copy(random), to_big(secret, size), copy(hash)]))
+  while true
+    let k = secret_number(c, roll(dice, size))
+    if length(k) == 0
+      continue
+    let p = point_times(f, c.b, Point(x=copy(c.x), y=copy(c.y), z=copy(f.one)), k, c.bits)
+    let r = out_of_ring(f, times(f, p.x, one_over(f, p.z)))
+    less_once(o, r, 0)
+    if is_zero(r)
+      continue
+    # s = (e + r * d) / k
+    let sum = plus(o, e, times(o, r, d))
+    let s = times(o, sum, one_over(o, into_ring(o, k)))
+    if not is_zero(s)
+      return joined([to_big(r, size), to_big(s, size)])
+  return bytes(0)
+
+fn is_signed_on_curve(c: Curve, point: bytes, hash: bytes, signature: bytes) -> bool
+  let f = c.field
+  let o = c.order
+  let size = place_size(c)
+  if f and o and length(signature) == size * 2
+    let q = read_point(c, f, point, 0, length(point))
+    if q
+      return fits_numbers(c, f, o, q, hash, from_big(signature, 0, size, c.parts), from_big(signature, size, size * 2, c.parts))
+  return false
+
+# A point with both places, or nothing when it isn't one.
+fn whole_point(c: Curve, point: bytes) -> bytes
+  let f = c.field
+  if f
+    # The short form with one place is only for keys that scripts have. TLS doesn't allow it.
+    if length(point) == place_size(c) + 1 and (get_byte(point, 0) == 2 or get_byte(point, 0) == 3)
+      let one = point_from_one(c, f, from_big(point, 1, length(point), c.parts), get_byte(point, 0) - 2)
+      if one
+        return point_bytes(c, f, one)
+      return bytes(0)
+    let q = read_point(c, f, point, 0, length(point))
+    if q
+      return point_bytes(c, f, q)
+  return bytes(0)

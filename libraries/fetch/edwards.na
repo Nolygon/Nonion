@@ -1,0 +1,237 @@
+# Ed25519 (RFC 8032): signatures on the curve of X25519, written in the form that Edwards found.
+use hash
+use parts
+use x25519
+
+# A point with places divided by `z`, and `t` is x * y / z.
+record Ed x:[int] y:[int] z:[int] t:[int]
+
+fn ed_d() -> [int]
+  return [30883, 4953, 19914, 30187, 55467, 16705, 2637, 112, 59544, 30585, 16505, 36039, 65139, 11119, 27886, 20995]
+
+# A root of -1.
+fn ed_root() -> [int]
+  return [41136, 18958, 6951, 50414, 58488, 44335, 6150, 12099, 55207, 15867, 153, 11085, 57099, 20417, 9344, 11139]
+
+fn ed_start() -> Ed
+  let x = [54554, 36645, 11616, 51542, 42930, 38181, 51040, 26924, 56412, 64982, 57905, 49316, 21502, 52590, 14035, 8553]
+  let y = [26200, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214]
+  let t = [56739, 42423, 35507, 28126, 21237, 30545, 40832, 8432, 58237, 25771, 20110, 26346, 30309, 55179, 24335, 26503]
+  return Ed(x=x, y=y, z=field_one(), t=t)
+
+fn field_one() -> [int]
+  let one = filled(16, 0)
+  one[0] = 1
+  return one
+
+# How many times the start has to be taken until it is nothing, the lowest byte first.
+fn ed_order() -> [int]
+  return [237, 211, 245, 92, 26, 99, 18, 88, 214, 156, 247, 162, 222, 249, 222, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16]
+
+# Adds `q` to `p`, with steps that are right for any two points.
+fn ed_add(p: Ed, q: Ed)
+  let a = filled(16, 0)
+  let b = filled(16, 0)
+  let c = filled(16, 0)
+  let d = filled(16, 0)
+  let one = filled(16, 0)
+  let two = filled(16, 0)
+  field_less(p.y, p.x, one)
+  field_less(q.y, q.x, two)
+  field_times(one, two, a)
+  field_sum(p.x, p.y, one)
+  field_sum(q.x, q.y, two)
+  field_times(one, two, b)
+  field_times(p.t, q.t, c)
+  field_times(c, ed_d(), c)
+  field_sum(c, c, c)
+  field_times(p.z, q.z, d)
+  field_sum(d, d, d)
+  let e = filled(16, 0)
+  let f = filled(16, 0)
+  let g = filled(16, 0)
+  let h = filled(16, 0)
+  field_less(b, a, e)
+  field_less(d, c, f)
+  field_sum(d, c, g)
+  field_sum(b, a, h)
+  field_times(e, f, p.x)
+  field_times(h, g, p.y)
+  field_times(g, f, p.z)
+  field_times(e, h, p.t)
+
+fn ed_swap(p: Ed, q: Ed, bit: int)
+  swap_when(p.x, q.x, bit)
+  swap_when(p.y, q.y, bit)
+  swap_when(p.z, q.z, bit)
+  swap_when(p.t, q.t, bit)
+
+# `q` taken as often as 32 bytes say, with the same steps whatever they are.
+fn ed_times(from: Ed, by: bytes) -> Ed
+  let q = Ed(x=copy(from.x), y=copy(from.y), z=copy(from.z), t=copy(from.t))
+  let p = Ed(x=filled(16, 0), y=field_one(), z=field_one(), t=filled(16, 0))
+  let i = 255
+  while i >= 0
+    let bit = bit_and(shift_right(get_byte(by, i // 8), i % 8), 1)
+    ed_swap(p, q, bit)
+    ed_add(q, p)
+    ed_add(p, p)
+    ed_swap(p, q, bit)
+    i -= 1
+  return p
+
+fn ed_bytes(p: Ed) -> bytes
+  let over = field_over(p.z)
+  let x = filled(16, 0)
+  let y = filled(16, 0)
+  field_times(p.x, over, x)
+  field_times(p.y, over, y)
+  let out = field_bytes(y)
+  put_byte(out, 31, bit_xor(get_byte(out, 31), get_byte(field_bytes(x), 0) % 2 * 128))
+  return out
+
+# Reads a point and turns it into its opposite. None when it isn't on the curve, or not written in the one right way.
+fn ed_opposite(b: bytes, from: int) -> Ed?
+  let y = filled(16, 0)
+  for i in 0..16
+    y[i] = get_byte(b, from + i * 2) + get_byte(b, from + i * 2 + 1) * 256
+  y[15] = bit_and(y[15], 32767)
+  let again = field_bytes(y)
+  let sign = shift_right(get_byte(b, from + 31), 7)
+  for i in 0..32
+    if bit_and(get_byte(b, from + i), 255 - i // 31 * 128) != get_byte(again, i)
+      return none
+  # x*x = (y*y - 1) / (d*y*y + 1)
+  let above = filled(16, 0)
+  let below = filled(16, 0)
+  field_times(y, y, above)
+  field_times(above, ed_d(), below)
+  field_less(above, field_one(), above)
+  field_sum(below, field_one(), below)
+  let two = filled(16, 0)
+  let four = filled(16, 0)
+  let t = filled(16, 0)
+  field_times(below, below, two)
+  field_times(two, two, four)
+  field_times(four, two, t)
+  field_times(t, above, t)
+  field_times(t, below, t)
+  # To the power of 2^252 - 3.
+  let turned = copy(t)
+  let i = 250
+  while i >= 0
+    field_times(turned, turned, turned)
+    if i != 1
+      field_times(turned, t, turned)
+    i -= 1
+  let x = copy(turned)
+  field_times(x, above, x)
+  field_times(x, below, x)
+  field_times(x, below, x)
+  field_times(x, below, x)
+  let check = filled(16, 0)
+  field_times(x, x, check)
+  field_times(check, below, check)
+  if not is_same(field_bytes(check), field_bytes(above))
+    field_times(x, ed_root(), x)
+  field_times(x, x, check)
+  field_times(check, below, check)
+  if not is_same(field_bytes(check), field_bytes(above))
+    return none
+  let plain = field_bytes(x)
+  if sign == 1 and is_same(plain, bytes(32))
+    return none
+  if get_byte(plain, 0) % 2 == sign
+    field_less(filled(16, 0), x, x)
+    settle(x)
+  let out = Ed(x=copy(x), y=copy(y), z=field_one(), t=filled(16, 0))
+  field_times(x, y, out.t)
+  return out
+
+# Whether 8 times a point is nothing. Such points fit signatures that nobody made.
+fn is_ed_small(b: bytes, from: int) -> bool
+  let p = ed_opposite(b, from)
+  if p
+    for i in 0..3
+      ed_add(p, p)
+    return is_same(field_bytes(p.x), bytes(32))
+  return true
+
+# Up to 64 parts of a number modulo the order, as 32 bytes.
+fn ed_rest(from: [int]) -> bytes
+  let x = copy(from)
+  let order = ed_order()
+  let i = 63
+  while i >= 32
+    let carry = 0
+    let j = i - 32
+    while j < i - 12
+      x[j] += carry - 16 * x[i] * order[j - i + 32]
+      carry = shift_right(x[j] + 128, 8)
+      x[j] -= carry * 256
+      j += 1
+    x[j] += carry
+    x[i] = 0
+    i -= 1
+  let carry = 0
+  for j in 0..32
+    x[j] += carry - shift_right(x[31], 4) * order[j]
+    carry = shift_right(x[j], 8)
+    x[j] = bit_and(x[j], 255)
+  for j in 0..32
+    x[j] -= carry * order[j]
+  let out = bytes(32)
+  for j in 0..32
+    x[j + 1] += shift_right(x[j], 8)
+    put_byte(out, j, bit_and(x[j], 255))
+  return out
+
+fn ed_hash(parts: [bytes]) -> bytes
+  let hash = hash_of(512, joined(parts))
+  let x: [int] = []
+  for i in 0..64
+    push(x, get_byte(hash, i))
+  return ed_rest(x)
+
+# The number that a secret of 32 bytes stands for, and behind it 32 bytes that go into each signature.
+fn ed_secret(secret: bytes) -> bytes
+  let out = hash_of(512, secret)
+  put_byte(out, 0, bit_and(get_byte(out, 0), 248))
+  put_byte(out, 31, bit_or(bit_and(get_byte(out, 31), 127), 64))
+  return out
+
+fn ed_public(secret: bytes) -> bytes
+  return ed_bytes(ed_times(ed_start(), part_of(ed_secret(secret), 0, 32)))
+
+fn ed_sign(secret: bytes, public_part: bytes, what: bytes) -> bytes
+  let both = ed_secret(secret)
+  let r = ed_hash([part_of(both, 32, 64), copy(what)])
+  let head = ed_bytes(ed_times(ed_start(), r))
+  let k = ed_hash([copy(head), copy(public_part), copy(what)])
+  let x = filled(64, 0)
+  for i in 0..32
+    x[i] = get_byte(r, i)
+  for i in 0..32
+    for j in 0..32
+      x[i + j] += get_byte(k, i) * get_byte(both, j)
+  return joined([head, ed_rest(x)])
+
+fn is_ed_signed(public_part: bytes, what: bytes, signature: bytes) -> bool
+  if length(signature) != 64 or length(public_part) != 32
+    return false
+  # The second number has to be below the order.
+  let order = ed_order()
+  let i = 31
+  while i >= 0 and get_byte(signature, 32 + i) == order[i]
+    i -= 1
+  if i < 0 or get_byte(signature, 32 + i) > order[i]
+    return false
+  if is_ed_small(public_part, 0) or is_ed_small(signature, 0)
+    return false
+  let a = ed_opposite(public_part, 0)
+  if a
+    let k = ed_hash([part_of(signature, 0, 32), copy(public_part), copy(what)])
+    let sum = ed_times(a, k)
+    ed_add(sum, ed_times(ed_start(), part_of(signature, 32, 64)))
+    return is_same(ed_bytes(sum), part_of(signature, 0, 32))
+  return false

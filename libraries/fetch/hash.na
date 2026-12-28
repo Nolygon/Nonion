@@ -236,6 +236,49 @@ fn longer_key(kind: int, key: bytes, info: bytes, size: int) -> bytes
     round += 1
   return out
 
+# PBKDF2. The two halves of the key are mixed in once, because that is most of the work with many rounds.
+fn slow_key(kind: int, words: bytes, salt: bytes, rounds: int, size: int) -> bytes
+  let long = block_size(kind)
+  let key = copy(words)
+  if length(key) > long
+    key = hash_of(kind, key)
+  let inner = new_hash(kind)
+  let outer = new_hash(kind)
+  let pads = bytes(long * 2)
+  for i in 0..long
+    let k = 0
+    if i < length(key)
+      k = get_byte(key, i)
+    put_byte(pads, i, bit_xor(k, 54))
+    put_byte(pads, long + i, bit_xor(k, 92))
+  add_hash(inner, pads, 0, long)
+  add_hash(outer, pads, long, long)
+  let out = bytes(size)
+  let at = 0
+  let count = 1
+  while at < size
+    let number = bytes(4)
+    put_big32(number, 0, count)
+    let last = code_after(inner, outer, joined([copy(salt), number]))
+    let all = copy(last)
+    for round in 1..rounds
+      last = code_after(inner, outer, last)
+      for i in 0..length(all)
+        put_byte(all, i, bit_xor(get_byte(all, i), get_byte(last, i)))
+    for i in 0..min(length(all), size - at)
+      put_byte(out, at + i, get_byte(all, i))
+    at += length(all)
+    count += 1
+  return out
+
+fn code_after(inner: Hash, outer: Hash, what: bytes) -> bytes
+  let h = copy(inner)
+  add_hash(h, what, 0, length(what))
+  let first = hash_so_far(h)
+  h = copy(outer)
+  add_hash(h, first, 0, length(first))
+  return hash_so_far(h)
+
 fn steps_256() -> [int]
   return [1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298]
 

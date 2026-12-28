@@ -1,7 +1,10 @@
 # Tests for the parts that need no server: `noira test libraries/fetch/checks.na`.
+use aes
 use certificate
 use cookies
+use edwards
 use fetch
+use hash
 use names
 use net
 use parts
@@ -186,3 +189,84 @@ fn test_random_talk()
     put_byte(noise, 8, get_byte(noise, 8) % 100)
     hear(t, noise, 0, 200, Roots())
     expect(not t.locked)
+
+fn from_hex(what: text) -> bytes
+  let out = bytes(length(what) // 2)
+  for i in 0..length(out)
+    put_byte(out, i, find("0123456789abcdef", slice(what, i * 2, i * 2 + 1)) * 16 + find("0123456789abcdef", slice(what, i * 2 + 1, i * 2 + 2)))
+  return out
+
+fn test_hashes_and_keys_from_words()
+  expect(is_same(hash_of(160, bytes_of("abc")), from_hex("a9993e364706816aba3e25717850c26c9cd0d89d")))
+  # RFC 6070.
+  expect(is_same(slow_key(160, bytes_of("password"), bytes_of("salt"), 2, 20), from_hex("ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957")))
+
+fn test_aes_in_other_ways()
+  let key = from_hex("8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b")
+  let what = from_hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51")
+  # NIST SP 800-38A, F.2.3 and F.5.3.
+  let locked = aes_chain(new_aes(key), from_hex("000102030405060708090a0b0c0d0e0f"), what)
+  expect(is_same(part_of(locked, 0, 32), from_hex("4f021db243bc633d7178183a9fa071e8b4d9ada9ad7dedf4e5e738763f69145a")))
+  let back = aes_unchain(new_aes(key), from_hex("000102030405060708090a0b0c0d0e0f"), locked)
+  if back
+    expect(is_same(back.b, what))
+  expect(is_same(aes_count(new_aes(key), from_hex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"), 128, what), from_hex("1abc932417521ca24f2b0459fe7e6e0b090339ec0aa6faefd5ccc2c6f4ce8e94")))
+  # RFC 3394, 4.1.
+  let wrapped = aes_wrap(new_aes(from_hex("000102030405060708090a0b0c0d0e0f")), from_hex("00112233445566778899aabbccddeeff"))
+  expect(is_same(wrapped, from_hex("1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5")))
+  let plain = aes_unwrap(new_aes(from_hex("000102030405060708090a0b0c0d0e0f")), wrapped)
+  if plain
+    expect(is_same(plain.b, from_hex("00112233445566778899aabbccddeeff")))
+  else
+    expect(false)
+
+fn test_ed25519()
+  # RFC 8032, 7.1, test 2.
+  let secret = from_hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+  let point = ed_public(secret)
+  expect(is_same(point, from_hex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")))
+  let signed = ed_sign(secret, point, from_hex("72"))
+  expect(is_same(signed, from_hex("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")))
+  expect(is_ed_signed(point, from_hex("72"), signed) and not is_ed_signed(point, from_hex("73"), signed))
+
+fn test_keys_of_all_kinds()
+  let random = filled_bytes(32, 7)
+  let what = bytes_of("some words")
+  for kind in ["RSA", "P-256", "P-384", "P-521", "Ed25519", "X25519"]
+    let key = new_key(kind, 1024, 65537, random)
+    let open = public_part(kind, key)
+    let again = key_from(kind, "pkcs8", key_as(kind, "pkcs8", key))
+    if again
+      expect(is_same(again.b, key))
+    else
+      expect(false)
+    let other = key_from(kind, "spki", key_as(kind, "spki", open))
+    if other
+      expect(is_same(other.b, open))
+    else
+      expect(false)
+    let made = key_of_numbers(kind, numbers_of_key(kind, key, true), true)
+    if made
+      expect(is_same(made.b, key))
+    else
+      expect(false)
+    if kind == "X25519"
+      continue
+    for salt in [-1, 20]
+      let signed = sign_with(kind, key, 256, salt, what, random)
+      expect(length(signed) > 0 and is_signed_with(kind, open, 256, salt, what, signed))
+      put_byte(signed, 9, bit_xor(get_byte(signed, 9), 1))
+      expect(not is_signed_with(kind, open, 256, salt, what, signed))
+    if kind == "RSA"
+      let locked = lock_with_key(open, 256, bytes(0), what, random)
+      if locked
+        let plain = unlock_with_key(key, 256, bytes(0), locked.b)
+        if plain
+          expect(is_same(plain.b, what))
+        else
+          expect(false)
+        let wrong = unlock_with_key(key, 256, bytes(1), locked.b)
+        if wrong
+          expect(false)
+      else
+        expect(false)

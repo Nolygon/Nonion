@@ -1,5 +1,7 @@
-# Checking RSA signatures (RFC 8017), in both ways that certificates and TLS have.
+# RSA (RFC 8017): checking signatures in both ways that certificates and TLS have, and further down all else that scripts can ask for.
 use big
+use chacha
+use der
 use hash
 use parts
 
@@ -25,7 +27,7 @@ fn is_signed_by_rsa(key: bytes, n: [int], e: [int], kind: int, hash: bytes, sign
     while top < 128
       top *= 2
       bits -= 1
-    return is_newer_form(m, bits - 1, kind, hash)
+    return is_newer_form(m, bits - 1, kind, hash, length(hash))
   return is_same(m, older_form(kind, hash, size))
 
 # What has to come out: 0, 1, many times 255, 0, the name of the hash and the hash.
@@ -38,6 +40,8 @@ fn older_form(kind: int, hash: bytes, size: int) -> bytes
     last = 3
   let long = length(hash)
   let head = [48, 17 + long, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, last, 5, 0, 4, long]
+  if kind == 160
+    head = [48, 33, 48, 9, 6, 5, 43, 14, 3, 2, 26, 5, 0, 4, 20]
   let at = size - long - length(head)
   put_byte(out, 1, 1)
   for i in 2..at - 1
@@ -47,8 +51,8 @@ fn older_form(kind: int, hash: bytes, size: int) -> bytes
   put_bytes(out, size - long, hash)
   return out
 
-# RSA-PSS with a salt as long as the hash.
-fn is_newer_form(all: bytes, bits: int, kind: int, hash: bytes) -> bool
+# RSA-PSS with a salt of `salt` bytes.
+fn is_newer_form(all: bytes, bits: int, kind: int, hash: bytes, salt: int) -> bool
   let long = length(hash)
   let size = (bits + 7) // 8
   let skipped = length(all) - size
@@ -56,7 +60,7 @@ fn is_newer_form(all: bytes, bits: int, kind: int, hash: bytes) -> bool
     if get_byte(all, i) != 0
       return false
   let m = part_of(all, skipped, length(all))
-  if size < long * 2 + 2 or get_byte(m, size - 1) != 188
+  if size < long + salt + 2 or get_byte(m, size - 1) != 188
     return false
   let room = size - long - 1
   let h = part_of(m, room, room + long)
@@ -68,12 +72,12 @@ fn is_newer_form(all: bytes, bits: int, kind: int, hash: bytes) -> bool
   for i in 0..room
     put_byte(db, i, bit_xor(get_byte(m, i), get_byte(mask, i)))
   put_byte(db, 0, bit_and(get_byte(db, 0), shift_right(255, over)))
-  for i in 0..room - long - 1
+  for i in 0..room - salt - 1
     if get_byte(db, i) != 0
       return false
-  if get_byte(db, room - long - 1) != 1
+  if get_byte(db, room - salt - 1) != 1
     return false
-  return is_same(h, hash_of(kind, joined([bytes(8), copy(hash), part_of(db, room - long, room)])))
+  return is_same(h, hash_of(kind, joined([bytes(8), copy(hash), part_of(db, room - salt, room)])))
 
 # MGF1: as many bytes as wanted out of a few.
 fn spread(kind: int, seed: bytes, size: int) -> bytes
@@ -89,3 +93,327 @@ fn spread(kind: int, seed: bytes, size: int) -> bytes
     at += length(one)
     round += 1
   return out
+
+# A key as scripts have it. `n` and `e` are there in any key, the others only in one with the secret: `d`, the two primes, what `d` is for each
+# of them, and 1 divided by the second modulo the first.
+record RsaKey size=0 bits=0 n:[int] e=0 d:[int] p:[int] q:[int] dp:[int] dq:[int] over:[int]
+
+# Reads what RFC 8017 calls RSAPublicKey and RSAPrivateKey. None when it isn't one, or when its numbers can't be right.
+fn read_rsa(b: bytes, is_secret: bool) -> RsaKey?
+  let all = new_der(b, 0, length(b))
+  let d = enter(all, 48)
+  if is_secret
+    let version = take_kind(d, 2)
+    if d.wrong or version[1] - version[0] != 1 or get_byte(b, version[0]) != 0
+      return none
+  let places: [int] = []
+  let count = 2
+  if is_secret
+    count = 8
+  for i in 0..count
+    let one = positive(d)
+    push(places, one[0], one[1])
+  if d.wrong or all.wrong or d.at != d.end or all.at != all.end
+    return none
+  let size = places[1] - places[0]
+  if size > 2048 or size < 32 or places[3] - places[2] > 4
+    return none
+  let k = RsaKey(size=size)
+  let parts = (size * 8 + 27) // 28
+  k.n = from_big(b, places[0], places[1], parts)
+  k.bits = big_bits(k.n)
+  for i in places[2]..places[3]
+    k.e = k.e * 256 + get_byte(b, i)
+  if k.n[0] % 2 == 0 or k.e % 2 == 0 or k.e < 3
+    return none
+  if not is_secret
+    return k
+  for i in 2..8
+    if places[i * 2 + 1] - places[i * 2] > size
+      return none
+  k.d = from_big(b, places[4], places[5], parts)
+  let first = from_big(b, places[6], places[7], parts)
+  let second = from_big(b, places[8], places[9], parts)
+  let half = (max(big_bits(first), big_bits(second)) + 27) // 28
+  k.p = slice(first, 0, half)
+  k.q = slice(second, 0, half)
+  if k.p[0] % 2 == 0 or k.q[0] % 2 == 0 or half * 2 > parts + 2
+    return none
+  let n = big_product(k.p, k.q)
+  while length(n) < parts
+    push(n, 0)
+  for i, x in n
+    if i < parts and x != k.n[i] or i >= parts and x != 0
+      return none
+  k.dp = slice(from_big(b, places[10], places[11], parts), 0, half)
+  k.dq = slice(from_big(b, places[12], places[13], parts), 0, half)
+  k.over = slice(from_big(b, places[14], places[15], parts), 0, half)
+  if compare_big(k.over, k.p) >= 0 or compare_big(k.dp, k.p) >= 0 or compare_big(k.dq, k.q) >= 0
+    return none
+  return k
+
+fn rsa_open_way(k: RsaKey, what: [int]) -> bytes
+  let r = new_ring(k.n)
+  let e = [bit_and(k.e, 268435455), shift_right(k.e, 28)]
+  return to_big(out_of_ring(r, power(r, into_ring(r, what), e)), k.size)
+
+# The way back, which needs the secret. It works out both halves by themselves and then checks what came out, because a mistake in one half
+# alone would give the primes away.
+fn rsa_secret_way(k: RsaKey, what: [int]) -> bytes
+  let p = new_ring(k.p)
+  let q = new_ring(k.q)
+  let m1 = out_of_ring(p, power_hidden(p, into_ring(p, into_smaller(p, what)), k.dp))
+  let m2 = out_of_ring(q, power_hidden(q, into_ring(q, into_smaller(q, what)), k.dq))
+  let h = times(p, minus(p, m1, into_smaller(p, m2)), into_ring(p, k.over))
+  let out = big_product(h, k.q)
+  let carry = 0
+  for i in 0..length(out)
+    carry += out[i]
+    if i < length(m2)
+      carry += m2[i]
+    out[i] = bit_and(carry, 268435455)
+    carry = shift_right(carry, 28)
+  while length(out) < length(k.n)
+    push(out, 0)
+  out = slice(out, 0, length(k.n))
+  if compare_big(out, k.n) >= 0 or not is_same(rsa_open_way(k, out), to_big(what, k.size))
+    return bytes(0)
+  return to_big(out, k.size)
+
+# Signs a hash. `salt` is how many random bytes go in, or -1 for the older form that has none. Empty when the key is too short.
+fn sign_with_rsa(k: RsaKey, kind: int, hash: bytes, salt: int, random: bytes) -> bytes
+  let long = length(hash)
+  let form = bytes(0)
+  if salt < 0
+    if k.size < long + 30
+      return bytes(0)
+    form = older_form(kind, hash, k.size)
+  else
+    let bits = k.bits - 1
+    let size = (bits + 7) // 8
+    if size < long + salt + 2
+      return bytes(0)
+    let grains = roll(new_dice(random), salt)
+    let h = hash_of(kind, joined([bytes(8), copy(hash), copy(grains)]))
+    let room = size - long - 1
+    let db = bytes(room)
+    put_byte(db, room - salt - 1, 1)
+    put_bytes(db, room - salt, grains)
+    mix_in(db, spread(kind, h, room))
+    put_byte(db, 0, bit_and(get_byte(db, 0), shift_right(255, size * 8 - bits)))
+    form = joined([bytes(k.size - size), db, h, one_byte(188)])
+  return rsa_secret_way(k, from_big(form, 0, k.size, length(k.n)))
+
+fn mix_in(b: bytes, more: bytes)
+  for i in 0..length(b)
+    put_byte(b, i, bit_xor(get_byte(b, i), get_byte(more, i)))
+
+fn is_signed_with_rsa(k: RsaKey, kind: int, hash: bytes, salt: int, signature: bytes) -> bool
+  if length(signature) != k.size
+    return false
+  let s = from_big(signature, 0, k.size, length(k.n))
+  if compare_big(s, k.n) >= 0
+    return false
+  let form = rsa_open_way(k, s)
+  if salt >= 0
+    return is_newer_form(form, k.bits - 1, kind, hash, salt)
+  return k.size >= length(hash) + 30 and is_same(form, older_form(kind, hash, k.size))
+
+# RSA-OAEP. Empty when the text is too long for the key.
+fn lock_with_rsa(k: RsaKey, kind: int, label: bytes, what: bytes, random: bytes) -> bytes
+  let long = hash_size(kind)
+  if length(what) > k.size - long * 2 - 2
+    return bytes(0)
+  let seed = roll(new_dice(random), long)
+  let db = bytes(k.size - long - 1)
+  put_bytes(db, 0, hash_of(kind, label))
+  put_byte(db, length(db) - length(what) - 1, 1)
+  put_bytes(db, length(db) - length(what), what)
+  mix_in(db, spread(kind, seed, length(db)))
+  mix_in(seed, spread(kind, db, long))
+  return rsa_open_way(k, from_big(joined([bytes(1), seed, db]), 0, k.size, length(k.n)))
+
+fn unlock_with_rsa(k: RsaKey, kind: int, label: bytes, what: bytes) -> Bytes?
+  let long = hash_size(kind)
+  if length(what) != k.size or k.size < long * 2 + 2
+    return none
+  let c = from_big(what, 0, k.size, length(k.n))
+  if compare_big(c, k.n) >= 0
+    return none
+  let form = rsa_secret_way(k, c)
+  if length(form) == 0
+    return none
+  let seed = part_of(form, 1, long + 1)
+  let db = part_of(form, long + 1, k.size)
+  mix_in(seed, spread(kind, db, long))
+  mix_in(db, spread(kind, seed, length(db)))
+  # All of it is looked at before anything is said, so nobody learns which part was wrong.
+  let wrong = get_byte(form, 0)
+  let name = hash_of(kind, label)
+  for i in 0..long
+    wrong = bit_or(wrong, bit_xor(get_byte(db, i), get_byte(name, i)))
+  let begins = 0
+  for i in long..length(db)
+    let x = get_byte(db, i)
+    let is_new = 0
+    if begins == 0
+      is_new = 1
+    if is_new == 1 and x == 1
+      begins = i + 1
+    else if is_new == 1
+      wrong = bit_or(wrong, x)
+  if begins == 0 or wrong != 0
+    return none
+  return Bytes(b=part_of(db, begins, length(db)))
+
+# A new key, written as RSAPrivateKey. `e` is a prime such as 65537.
+fn new_rsa(bits: int, e: int, random: bytes) -> bytes
+  let dice = new_dice(random)
+  let half = bits // 2
+  let p = new_prime(bits - half, e, dice)
+  let q = new_prime(half, e, dice)
+  while compare_big(p, q) == 0
+    q = new_prime(half, e, dice)
+  while length(q) < length(p)
+    push(q, 0)
+  if compare_big(p, q) < 0
+    let t = copy(p)
+    p = copy(q)
+    q = t
+  let size = (bits + 7) // 8
+  let less_p = copy(p)
+  less_p[0] -= 1
+  let less_q = copy(q)
+  less_q[0] -= 1
+  let ring = new_ring(p)
+  let over = out_of_ring(ring, one_over(ring, into_ring(ring, q)))
+  let numbers = [to_big(big_product(p, q), size), small_bytes(e)]
+  for one in [big_product(less_p, less_q), less_p, less_q]
+    # 1 divided by `e`, modulo that: (1 + it * count) / e for the one `count` that leaves nothing.
+    let rest = small_rest(one, e)
+    let count = 1
+    let left = (rest + 1) % e
+    if e < 100000
+      while left != 0
+        count += 1
+        left = (left + rest) % e
+    push(numbers, to_big(small_quotient(one, count, 1, e), size))
+  # The primes come before what `d` is for them.
+  insert(numbers, 3, to_big(p, size))
+  insert(numbers, 4, to_big(q, size))
+  push(numbers, to_big(over, size))
+  return write_rsa(numbers)
+
+fn small_bytes(n: int) -> bytes
+  let out = bytes(4)
+  put_big32(out, 0, n)
+  return out
+
+# Two numbers for a public key, eight for one with the secret.
+fn write_rsa(numbers: [bytes]) -> bytes
+  let parts: [bytes] = []
+  if length(numbers) > 2
+    push(parts, der_number(bytes(1)))
+  for one in numbers
+    push(parts, der_number(one))
+  return der_of(48, parts)
+
+# The numbers of a key that was written that way, without zeros in front.
+fn rsa_numbers(b: bytes, is_secret: bool) -> [bytes]
+  let d = enter(new_der(b, 0, length(b)), 48)
+  let count = 2
+  if is_secret
+    take_kind(d, 2)
+    count = 8
+  let out: [bytes] = []
+  for i in 0..count
+    let one = positive(d)
+    push(out, part_of(b, one[0], one[1]))
+  return out
+
+# A random prime whose two highest bits are 1, so the product of two has all the bits it should.
+fn new_prime(bits: int, e: int, dice: Dice) -> [int]
+  let small: [int] = [3]
+  let next = 5
+  while next < 4000
+    let fine = true
+    for x in small
+      if x * x > next
+        break
+      if next % x == 0
+        fine = false
+        break
+    if fine
+      push(small, next)
+    next += 2
+  let size = (bits + 7) // 8
+  let parts = (bits + 27) // 28
+  while true
+    let start = from_big(roll(dice, size), 0, size, parts + 1)
+    # Only the lowest `bits` bits, with the ends set.
+    for i in 0..parts + 1
+      let here = bits - i * 28
+      if here <= 0
+        start[i] = 0
+      else if here < 28
+        start[i] = bit_and(start[i], shift_left(1, here) - 1)
+    for i in [bits - 1, bits - 2, 0]
+      start[i // 28] = bit_or(start[i // 28], shift_left(1, i % 28))
+    start = slice(start, 0, parts)
+    let rests: [int] = []
+    for x in small
+      push(rests, small_rest(start, x))
+    let of_e = small_rest(start, e)
+    let step = 0
+    while step < bits * 8
+      let fine = (of_e + step) % e != 1
+      if fine
+        for i, x in small
+          if (rests[i] + step) % x == 0
+            fine = false
+            break
+      if fine
+        let one = copy(start)
+        let carry = step
+        for i in 0..parts
+          carry += one[i]
+          one[i] = bit_and(carry, 268435455)
+          carry = shift_right(carry, 28)
+        if carry == 0 and big_bits(one) == bits and is_prime_number(one, bits, dice)
+          return one
+      step += 2
+  return []
+
+# The test of Miller and Rabin, as often as FIPS 186-5 wants it for numbers that nobody chose.
+fn is_prime_number(n: [int], bits: int, dice: Dice) -> bool
+  let r = new_ring(n)
+  let less = copy(n)
+  less[0] -= 1
+  let minus_one = into_ring(r, less)
+  let twos = 0
+  while bit_and(shift_right(less[twos // 28], twos % 28), 1) == 0
+    twos += 1
+  let odd = copy(less)
+  for i in 0..twos
+    odd = small_quotient(odd, 1, 0, 2)
+  let rounds = 5
+  if bits < 1024
+    rounds = 8
+  for round in 0..rounds
+    let size = (bits + 7) // 8
+    let a = from_big(roll(dice, size), 0, size, length(n))
+    a = into_ring(r, a)
+    if is_zero(a)
+      continue
+    let x = power_hidden(r, a, odd)
+    if compare_big(x, r.one) == 0 or compare_big(x, minus_one) == 0
+      continue
+    let fine = false
+    for i in 1..twos
+      x = times(r, x, x)
+      if compare_big(x, minus_one) == 0
+        fine = true
+        break
+    if not fine
+      return false
+  return true
