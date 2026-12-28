@@ -335,6 +335,8 @@ record Document
   # How often no new places were needed, how many elements got new styles, and which part of `now_took` was for styles.
   now_kept=0
   now_elements=0
+  # Whether there ever was an element of a formula.
+  has_math=false
   now_why:{text: int}
   now_styling=0
   now_took=0
@@ -538,7 +540,10 @@ record Looks
   reach:{int: int}
   # For those that go further than their own element: what the elements that they can change are, see `target_key`.
   targets:{int: {int: bool}}
-  # The elements under the mouse, those held and those around the keys when the styles were worked out.
+  # Which names are in a `:has()`, where a change can count for others around it.
+  in_has:{int: bool}
+  # How large the containers were, and the elements under the mouse, those held and those around the keys when the styles were worked out.
+  room_sizes:{int: Size}
   warm:{int: bool}
   hot:{int: bool}
   near:{int: bool}
@@ -1244,6 +1249,10 @@ fn marked_text(page: Document, looks: Looks, plan: Plan) -> text
 fn mark_all(page: Document, plan: Plan)
   mark_everything(page, plan)
 
+# After something got another size without a change of the page, such as a film that came.
+fn places_changed(page: Document)
+  grow_state(page, true)
+
 # Shows an element above everything else, as open popovers and dialogs are, or lets it go back to its place. With `modal`, the mouse
 # meets nothing behind it. A page's own styles still decide whether and where it shows: a popover is hidden until it is raised, and a
 # dialog as long as it has no `open`.
@@ -1252,11 +1261,11 @@ fn raise_node(page: Document, node: int, modal: bool)
   push(page.raised, node)
   if modal
     page.modal[node] = true
-  grow_stale(page, 3)
+  grow_state(page, true)
 
 fn lower_node(page: Document, node: int)
   if take_down(page, node)
-    grow_stale(page, 3)
+    grow_state(page, true)
 
 # Gives an element the whole window, above everything else, or takes that back with 0. The program makes the window as large as the screen.
 # When the element leaves the page, `full` of the page is 0 again.
@@ -1268,7 +1277,7 @@ fn show_full(page: Document, node: int)
   if node > 0 and int(page.nodes[node].parent) > 0
     raise_node(page, node, false)
   page.full = node
-  grow_stale(page, 3)
+  grow_state(page, true)
 
 # The element at a place on the page.
 fn element_at(looks: Looks, plan: Plan, x: number, y: number) -> int
