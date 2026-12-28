@@ -510,8 +510,21 @@ fn build_on(p: Parser, d: Document) -> int
     let reading = p.reading
     if p.limit >= 0 and from >= p.limit
       return 0
+    if reading == Reading.cdata and p.limit >= from + 3 and slice_is(p.source, from, "]]>")
+      p.at += 3
+      p.reading = Reading.data
+      continue
+    if p.limit >= 0 and p.source[from] == ampersand and sure_end(p, d, reading, from, p.limit) == from
+      return 0
     read_token(p, d)
-    if p.limit >= 0 and p.at > p.limit
+    if p.limit >= 0 and p.at >= p.limit and p.reading == reading and p.token == Token.words
+      let end = sure_end(p, d, reading, from, p.limit)
+      if end < p.limit
+        p.at = end
+        p.size = end - from
+        if end == from
+          return 0
+    if p.limit >= 0 and (p.at > p.limit or p.token == Token.finish)
       if p.token == Token.words and p.from >= 0 and p.from < p.limit
         p.size = p.limit - p.from
         p.at = p.limit
@@ -534,6 +547,7 @@ fn build_on(p: Parser, d: Document) -> int
     use_token(p, d)
     if p.token == Token.finish
       return -1
+  p.put_at = -1
   return p.script
 
 fn letter_of(d: Document, from: int) -> int

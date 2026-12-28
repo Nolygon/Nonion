@@ -27,6 +27,8 @@ record Parser
   system_id=""
   reading=Reading.data
   last_start=0
+  # Where the content of a script or the like begins, and where it ends, or -1 when that has to be looked for.
+  raw_from=0
   raw_end=-1
   # The attributes from `spare` on belong to a tag that made no element, so the next tag can use their places.
   spare=0
@@ -58,6 +60,8 @@ record Parser
   limit=-1
   # The limits that count again later.
   limits:[int]
+  # Where the words went that a script put into the page last, up to their end, or -1 when it is a new script's turn.
+  put_at=-1
   svg_tags:{int: int}
   svg_attributes:{int: int}
   foreign_attributes:{int: int}
@@ -616,7 +620,7 @@ fn read_raw(p: Parser, d: Document) -> bool
     if p.reading == Reading.script
       p.raw_end = script_end(p, d)
     else if p.reading != Reading.plain
-      p.raw_end = closing_tag(p, d, p.at)
+      p.raw_end = closing_tag(p, d, p.raw_from)
   if p.at >= p.raw_end
     p.at += 2
     p.reading = Reading.data
@@ -647,6 +651,7 @@ fn read_raw(p: Parser, d: Document) -> bool
 
 fn read_as(p: Parser, reading: Reading)
   p.reading = reading
+  p.raw_from = p.at
   p.raw_end = -1
 
 # Whether `</name` or the like ends at a place where a tag's name can end.
@@ -655,6 +660,30 @@ fn is_tag(source: text, at: int, name: text) -> bool
     return false
   let next = letter_at(source, at + length(name))
   return next == more or next == slash or is_space(next)
+
+# Where the words end that surely are words, when more can still come at `end`: half of a tag or of `&amp;` may be there.
+fn sure_end(p: Parser, d: Document, reading: Reading, from: int, end: int) -> int
+  let first = p.source[from]
+  if first == ampersand and (reading == Reading.data or reading == Reading.references) and end - from < 33
+    let at = from + 1
+    while at < end and (is_letter(p.source[at]) or is_digit(p.source[at]) or p.source[at] == 35)
+      at += 1
+    if at == end
+      return from
+  if reading == Reading.data
+    if first == less and (end == from + 1 or end == from + 2 and p.source[from + 1] == slash)
+      return from
+    return end
+  if reading == Reading.cdata
+    for at in max(from, end - 2)..end
+      if p.source[at] == 93 and p.source[end - 1] == 93
+        return at
+    return end
+  let name = "</" + d.names[p.last_start]
+  for at in max(from, end - length(name))..end
+    if p.source[at] == less and same_word(slice(name, 0, end - at), 0, slice(p.source, at, end))
+      return at
+  return end
 
 # Where the tag is that closes the last opened element.
 fn closing_tag(p: Parser, d: Document, start: int) -> int
@@ -671,7 +700,7 @@ fn script_end(p: Parser, d: Document) -> int
   let name = "</" + d.names[p.last_start]
   let hidden = false
   let inner = false
-  let at = p.at
+  let at = p.raw_from
   while at < length(p.source)
     let letter = p.source[at]
     if letter == less

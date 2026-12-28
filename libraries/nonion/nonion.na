@@ -1635,18 +1635,27 @@ fn is_read(page: Document) -> bool
 fn put_words(page: Document, words: text)
   let p = page.readers[0]
   let what = clean_source(words)
+  # Behind what the same script put there before, which may end with half a tag.
+  let at = max(p.at, p.put_at)
   for i in 0..length(p.limits)
     if p.limits[i] >= 0
       p.limits[i] += length(what)
-  p.source = slice(p.source, 0, p.at) + what + slice(p.source, p.at, length(p.source))
+  p.source = slice(p.source, 0, at) + what + slice(p.source, at, length(p.source))
+  p.raw_end = -1
   page.source = p.source
   push(p.limits, p.limit)
   if p.limit >= 0
     p.limits[length(p.limits) - 1] += length(what)
-  p.limit = p.at + length(what)
+  p.limit = at + length(what)
+
+# Lets the next `put_words` go to where the page is read now. For a script that runs there although another one wrote behind it.
+fn write_here(page: Document)
+  if length(page.readers) > 0
+    page.readers[0].put_at = -1
 
 fn leave_words(page: Document)
   if length(page.readers) > 0 and length(page.readers[0].limits) > 0
+    page.readers[0].put_at = page.readers[0].limit
     page.readers[0].limit = pop(page.readers[0].limits)
 
 # Begins a new page in place of this one, for `document.open`. It goes on until `end_writing`.

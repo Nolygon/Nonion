@@ -223,7 +223,8 @@ fn read_more(e: Engine, p: Page, d: nonion.Document) -> int
 # `document.write`.
 fn write_into(e: Engine, p: Page, d: nonion.Document, words: text)
   if nonion.is_read(d)
-    if p.current_script > 0 or not p.is_ready
+    # Between the end of the page and `DOMContentLoaded`, only modules and scripts with `defer` run.
+    if p.current_script > 0 or not p.is_ready and p.ready_word == "interactive"
       say(p, "warn", "`document.write` came too late, so nothing was written")
       return
     open_or_close(e, p, d, true)
@@ -241,8 +242,12 @@ fn open_or_close(e: Engine, p: Page, d: nonion.Document, opens: bool)
     if p.is_writing
       p.is_writing = false
       nonion.end_writing(d)
+      # Scripts may look at the end of it right away.
+      while not e.stopped and p.current_script == 0 and length(p.blocking) == 0 and not nonion.is_read(d)
+        if read_more(e, p, d) < 0
+          all_is_read(e, p, d)
     return
-  if not nonion.is_read(d)
+  if not nonion.is_read(d) and (not p.is_writing or p.current_script > 0)
     return
   while first_child(d, 0) > 0
     remove_from(e, p, d, first_child(d, 0))
@@ -253,6 +258,12 @@ fn open_or_close(e: Engine, p: Page, d: nonion.Document, opens: bool)
   p.is_ready = false
   p.is_loaded = false
   p.ready_word = "loading"
+
+fn all_is_read(e: Engine, p: Page, d: nonion.Document)
+  p.ready_word = "interactive"
+  p.ready_at = max(page_time(p), 0.1)
+  fire(e, p, d, object_of(e, p, 0), "readystatechange", 0)
+  after_callback(e, p)
 
 # Files of elements.
 
@@ -776,15 +787,13 @@ fn begin_step(e: Engine, p: Page, d: nonion.Document) -> bool
       return false
     let which = copy(p.blocking[0])
     remove(p.blocking, 0)
+    nonion.write_here(d)
     run_script_now(e, p, d, which)
     return true
   if not nonion.is_read(d)
     let n = read_more(e, p, d)
     if n < 0
-      p.ready_word = "interactive"
-      p.ready_at = max(page_time(p), 0.1)
-      fire(e, p, d, object_of(e, p, 0), "readystatechange", 0)
-      after_callback(e, p)
+      all_is_read(e, p, d)
     return n != 0
   if p.is_loaded
     return false
