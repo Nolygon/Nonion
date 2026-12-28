@@ -703,7 +703,9 @@ fn answer(e: script.Engine, p: script.Page, root: text, site: Site, want: script
   else if want.what == script.Wants.frame
     answer_frame(e, root, want)
   else if want.what == script.Wants.load
-    answer_with(e, want, from_server(root, want.address))
+    let came = from_server(root, want.address)
+    cut_range(want, came)
+    answer_with(e, want, came)
   else if want.what == script.Wants.sheet
     let sheet = local_sheet(root, nonion.base(p.documents[0]), want.address)
     script.got_sheet(e, want.address, sheet, sheet != "\n")
@@ -711,6 +713,19 @@ fn answer(e: script.Engine, p: script.Page, root: text, site: Site, want: script
     hand_picture(e, root, want.address, want.words)
   else if root == ""
     print("wants " + text(want.what) + " " + want.address + want.words)
+
+# Films ask for a stretch of a file, from one byte to another one.
+fn cut_range(want: script.Want, came: Came)
+  for i in 0..length(want.headers) // 2
+    if want.headers[i * 2] != "range" or came.status != 200 or contains(want.address, "whole")
+      continue
+    let ends = split(slice(want.headers[i * 2 + 1], 6, length(want.headers[i * 2 + 1])), "-")
+    let from = int(ends[0]) else 0
+    let to = int(ends[1]) else 0
+    to = min(to + 1, length(came.body))
+    came.status = 206
+    push(came.headers, "Content-Range", f"bytes {from}-{to - 1}/{length(came.body)}")
+    came.body = slice(came.body, from, to)
 
 # In the browser, Nofu and Noice read pictures. Here only .png files are read, and others get a usual size.
 fn hand_picture(e: script.Engine, root: text, address: text, asks: text)

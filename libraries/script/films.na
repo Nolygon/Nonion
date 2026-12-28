@@ -6,7 +6,7 @@ use media
 
 enum FilmDo
   currentTime duration paused ended seeking mediaReady networkState mediaError buffered seekable played muted volume playbackRate
-  defaultPlaybackRate play pause loadMedia canPlayType videoWidth videoHeight fastSeek srcObject preservesPitch videoQuality
+  defaultPlaybackRate play pause loadMedia canPlayType videoWidth videoHeight fastSeek srcObject preservesPitch videoQuality filmAddress
   timesCount rangeStart rangeEnd filmErrorCode filmErrorWords
   qualityTime qualityAll qualityLost qualityBad
   feedState feedDuration feedBuffers feedActive feedAdd feedRemove feedEnd feedLive feedSupports
@@ -66,6 +66,18 @@ record Film
   played_from=-1
   shown=0
   has_data=false
+  # For a file that the page names: what else it offers, the `source` that is being tried, or 0, and only one file. Then the load that is on
+  # its way, what the last one asked for, how often that brought nothing, and when to try again.
+  choices:[Choice]
+  choice=0
+  files:[media.Whole]
+  loading=0
+  asked_at=-1
+  asked_changes=-1
+  tries=0
+  retry_at: number64 = 0.0
+
+record Choice node=0 address=""
 
 fn seconds_of(n: int) -> number64
   if n >= forever
@@ -154,6 +166,13 @@ fn knows_type(e: Engine, type: text) -> int
       return 0
   return 2
 
+# The same for what a page names by its address, where MP3 can be played too.
+fn plays_type(e: Engine, type: text) -> int
+  let kind = trim(split(lower_ascii(type), ";")[0])
+  if e.plays_films and (kind == "audio/mpeg" or kind == "audio/mp3" or kind == "audio/x-mp3" or kind == "audio/mpeg3")
+    return 2
+  return knows_type(e, type)
+
 fn knows_codec(what: text) -> bool
   let name = lower_ascii(what)
   if name == "mp4a.40.2" or name == "mp4a.40.02" or name == "mp4a.40.5" or name == "mp4a.40.05" or name == "mp4a.40.29"
@@ -179,6 +198,8 @@ fn new_ranges(e: Engine, p: Page, ranges: [int]) -> int
 
 # What of the film is there: what all of its tracks have. After the end was said, the shorter one counts as if it went on.
 fn film_ranges(e: Engine, p: Page, f: Film) -> [int]
+  if length(f.files) > 0
+    return media.whole_ranges(f.files[0])
   if f.source == undefined
     return []
   return source_ranges(e, p, f.source)
@@ -247,6 +268,8 @@ fn film_do(e: Engine, p: Page, d: nonion.Document, what: FilmDo, o: int, n: int,
       if film.source != undefined and film.address == ""
         return film.source
       return null_value
+    FilmDo.filmAddress
+      return text_value(e, film.address)
     FilmDo.play
       return play_film(e, p, d, film)
     FilmDo.pause
@@ -261,7 +284,7 @@ fn film_do(e: Engine, p: Page, d: nonion.Document, what: FilmDo, o: int, n: int,
         seek_film(e, p, film, steps_of(to_number(e, arg(e, f, 0))))
       return undefined
     FilmDo.canPlayType
-      let known = knows_type(e, text_arg(e, f, 0))
+      let known = plays_type(e, text_arg(e, f, 0))
       if known == 2
         return text_value(e, "probably")
       if known == 1
@@ -390,7 +413,7 @@ fn play_film(e: Engine, p: Page, d: nonion.Document, f: Film) -> int
   if not (f.muted or f.volume == 0.0) and not may_be_heard(e, p)
     reject_promise(e, out, new_mistake(e, p, "NotAllowedError", "the person has to click on the page before it may play sound"))
     return out
-  if f.error != 0
+  if f.error != 0 or f.network == 3
     reject_promise(e, out, new_mistake(e, p, "NotSupportedError", "there is nothing here that can be played"))
     return out
   push(f.promises, out)
@@ -445,7 +468,7 @@ fn pause_film(e: Engine, p: Page, f: Film)
 
 # Tells the program whether it should play, when that isn't what it knows.
 fn drive_film(p: Page, f: Film)
-  let should = not f.paused and not f.ended and f.source != undefined and f.error == 0
+  let should = not f.paused and not f.ended and has_source(f) and f.error == 0
   if should != f.told_play
     f.told_play = should
     if should
@@ -510,6 +533,13 @@ fn load_film(e: Engine, p: Page, d: nonion.Document, f: Film)
   if f.network == 1 or f.network == 2
     tell_film(e, p, f, "abort")
   detach_source(e, p, f)
+  end_film_load(p, f)
+  f.files = []
+  f.choices = []
+  f.choice = 0
+  f.tries = 0
+  f.asked_at = -1
+  f.retry_at = 0.0
   if f.network != 0
     tell_film(e, p, f, "emptied")
     if f.time != 0
@@ -562,32 +592,22 @@ fn note_film_size(d: nonion.Document, f: Film)
 # Looks for something to play: https://html.spec.whatwg.org/multipage/media.html#concept-media-load-algorithm
 fn choose_film(e: Engine, p: Page, d: nonion.Document, f: Film)
   f.chooses = false
-  let all: [text] = []
+  let all: [Choice] = []
   if nonion.has_attribute(d, f.node, "src")
-    push(all, nonion.attribute(d, f.node, "src"))
+    push(all, Choice(address=nonion.attribute(d, f.node, "src")))
   else
     let at = int(d.nodes[f.node].first)
     while at > 0
-      if is_html(d, at, "source") and (not nonion.has_attribute(d, at, "type") or knows_type(e, nonion.attribute(d, at, "type")) > 0)
-        push(all, nonion.attribute(d, at, "src"))
+      if is_html(d, at, "source") and (not nonion.has_attribute(d, at, "type") or plays_type(e, nonion.attribute(d, at, "type")) > 0)
+        push(all, Choice(node=at, address=nonion.attribute(d, at, "src")))
       at = int(d.nodes[at].next)
     if length(all) == 0
       f.network = 0
       return
   f.network = 2
   tell_film(e, p, f, "loadstart")
-  for one in all
-    let to = full_address(p, d, one)
-    f.address = to
-    let there = f.offered
-    if there == undefined
-      there = source_at(e, p, d, one)
-    if e.plays_films and there != undefined and field(e, there, 0) == whole_0
-      f.offered = undefined
-      attach_source(e, p, f, there)
-      return
-  # shortcut: only what scripts append can be played, and not a file that `src` names.
-  fail_film(e, p, f, 4)
+  f.choices = all
+  next_choice(e, p, d, f)
 
 # 2 the network, 3 broken, 4 nothing that can be played.
 fn fail_film(e: Engine, p: Page, f: Film, code: int)
@@ -613,7 +633,7 @@ fn step_films(e: Engine, p: Page, d: nonion.Document) -> bool
     if f.chooses
       choose_film(e, p, d, f)
       did = true
-    if f.source != undefined and f.error == 0
+    if has_source(f) and f.error == 0
       if step_film(e, p, d, f)
         did = true
   return did
@@ -623,12 +643,23 @@ fn step_film(e: Engine, p: Page, d: nonion.Document, f: Film) -> bool
   let now = film_time(p, f)
   let ranges = film_ranges(e, p, f)
   let end = media.end_of_range(ranges, now)
-  let says_end = source_ended(e, f.source)
+  let is_whole_file = length(f.files) > 0
+  let says_end = false
+  if is_whole_file
+    did = load_more(e, p, d, f, now)
+    if length(f.files) == 0 or f.error != 0
+      return true
+    says_end = f.files[0].ready and has_whole_end(f, end)
+  else
+    says_end = source_ended(e, f.source)
   let ready = f.ready
   # At its end nothing is missing.
   let is_done = false
   if ready == 0
-    if not source_begun(e, p, f)
+    if is_whole_file
+      if not has_whole_begun(p, f)
+        return did
+    else if not source_begun(e, p, f)
       return false
     ready = 1
     f.ready = 1
@@ -677,7 +708,10 @@ fn step_film(e: Engine, p: Page, d: nonion.Document, f: Film) -> bool
     tell_film(e, p, f, "seeked")
     if not f.paused and ready >= 3
       tell_film(e, p, f, "playing")
-  if feed_film(e, p, f, now)
+  if is_whole_file
+    if feed_whole(p, f, now)
+      did = true
+  else if feed_film(e, p, f, now)
     did = true
   drive_film(p, f)
   if f.moves
@@ -739,7 +773,7 @@ fn feed_film(e: Engine, p: Page, f: Film, now: int) -> bool
 # News from the program: the film plays or waits, and where it is.
 fn hear_film(e: Engine, p: Page, number: int, turn: int, state: FilmState, at: int)
   for f in p.films
-    if f.node == 0 or f.number != number or f.turn != turn or f.source == undefined
+    if f.node == 0 or f.number != number or f.turn != turn or not has_source(f)
       continue
     if state == FilmState.failed
       fail_film(e, p, f, 3)
@@ -773,6 +807,8 @@ fn film_rest(p: Page) -> number64
   for f in p.films
     if f.chooses
       return 0.0
+    if f.retry_at > page_time(p)
+      return f.retry_at - page_time(p)
     if f.moves
       return max(f.ticked + tick - page_time(p), 1.0)
   return -1.0
@@ -782,6 +818,7 @@ fn mark_films(e: Engine, p: Page)
     let n = f.node
     if f.source != undefined
       mark_value(e, f.source)
+    if has_source(f)
       # A film that plays stays, even when it's in no page.
       if n < length(p.objects) and p.objects[n] != 0
         mark_value(e, p.objects[n])
@@ -795,6 +832,8 @@ fn forget_film(p: Page, d: nonion.Document, n: int)
   if i >= 0
     let f = p.films[i]
     order_film(p, f, FilmOrder(what=FilmWish.close))
+    end_film_load(p, f)
+    f.files = []
     f.node = 0
     f.chooses = false
     f.source = undefined

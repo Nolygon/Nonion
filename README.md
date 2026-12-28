@@ -126,7 +126,7 @@ What it doesn't do yet:
 
 `libraries/canvas` draws what a page puts into a `<canvas>`, into plain dots and without a graphics card. It has paths, lines with corners and dashes, gradients, patterns, pictures, shadows, all 26 ways to mix colors, clipping, text from TrueType fonts and `.png` files. `tests_canvas.na` draws a picture with most of that, and `tests/canvas/sample.html` draws the same in other browsers. Letters stand without the font's rules for pairs, and 3D isn't there.
 
-`libraries/media` takes MP4 films in pieces apart, the way websites with video send them, and keeps the packed pictures and sounds in order, also when the quality changes in the middle. It doesn't unpack them, because that needs the system. `tests_media.na` tests it, with two small files that ffmpeg made.
+`libraries/media` takes MP4 films in pieces apart, the way websites with video send them, and keeps the packed pictures and sounds in order, also when the quality changes in the middle. It doesn't unpack them, because that needs the system. It also reads whole MP4 and MP3 files in any order. `tests_media.na` tests it, with small files that ffmpeg made.
 
 `libraries/script` runs JavaScript. It is written in Noira too, and doesn't use another engine:
 
@@ -175,7 +175,7 @@ Streams work too, with 1,095 of 1,303 public tests right. Most of the others nee
 
 `importScripts`, an `XMLHttpRequest` that isn't `async`, `confirm` and `prompt` make a script wait in the middle of a function. The program gives `asks_now` the address of a function for that, which the engine calls and which comes back with the answer. `question_at` in `script.na` says how.
 
-`<video>` and `<audio>` play what scripts hand over in pieces through Media Source Extensions, which is how YouTube and most large video sites send their films. Nonion reads MP4 with H.264 and AAC, keeps the pieces, sends the events and does the waiting and jumping. Unpacking and showing them is the program's part: it sets `plays_films`, carries out what `film_orders` asks for and reports back with `film_told`. Of the public tests for Media Source, 256 of 337 are right. Many of the others need WebM. A film that `src` names as a plain file doesn't play yet.
+`<video>` and `<audio>` play what scripts hand over in pieces through Media Source Extensions, which is how YouTube and most large video sites send their films. Nonion reads MP4 with H.264 and AAC, keeps the pieces, sends the events and does the waiting and jumping. Unpacking and showing them is the program's part: it sets `plays_films`, carries out what `film_orders` asks for and reports back with `film_told`. Of the public tests for Media Source, 256 of 337 are right. Many of the others need WebM. Films and sounds that a page names by their address play too, as MP4 or MP3. Nonion loads them in stretches of about a megabyte, so a jump only needs what stands there.
 
 ### How well it does
 

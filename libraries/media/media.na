@@ -4,6 +4,7 @@
 # All times are whole numbers of 100 nanoseconds, which is what Windows counts in.
 use mp4
 use stock
+use whole
 
 const second = 10000000
 
@@ -138,3 +139,69 @@ fn start_for(s: Stock, at: int) -> int
 # The place of the sample after the one with this number and `order`, or -1 while it isn't there yet.
 fn next_after(s: Stock, number: int, order: int) -> int
   return do_next_after(s, number, order)
+
+# What kind of file it is.
+enum Form unknown mp4 pieces mp3
+
+# One track of a whole file, which `about` has as its only one. A sample is there when its `number` is 1, and until then its data is empty. `places` and `sizes` say where each
+# stands in the file, and a place is -1 while nobody knows it.
+record Row
+  about:[Track]
+  samples:[Sample]
+  places:[int]
+  sizes:[int]
+  # Whether the places only go up, or -1 while nobody looked.
+  sorted=-1
+
+# A file that a page names by its address.
+#   size         how many bytes it has, or -1. The program sets it as soon as it knows
+#   ready        whether `rows` and `long` are known
+#   problem      why it can't be played, or ""
+#   kept         how many bytes the samples have that are there
+#   all_there    for a file in pieces: whether its end came
+record Whole
+  size=-1
+  kind=Form.unknown
+  ready=false
+  problem=""
+  rows:[Row]
+  long=0
+  kept=0
+  changes=0
+  all_there=false
+  wanted_size=0
+  # For whole.na: the box that is being looked at, and where it began. `next` is the first byte that nobody used yet.
+  next=0
+  head:bytes
+  head_from=0
+  readers:[Reader]
+  # For MP3: how many values a frame has, how many to leave out at the start, how many bytes a frame has about, where the first one stands,
+  # and which one was asked for.
+  values=1152
+  skip=0
+  each:number64=0.0
+  first=0
+  asked=-1
+  ranges:[int]
+  ranges_for=-1
+
+# Takes a stretch of the file that begins at `from`.
+fn take_bytes(w: Whole, data: bytes, from: int)
+  do_take(w, data, from)
+
+# The first byte that has to come so that what shows from `now` on, and `ahead` more, can be played. -1 when all of it is there.
+# `wanted_size` says how many bytes are needed at least, or 0.
+fn wanted(w: Whole, now: int, ahead: int) -> int
+  return do_wanted(w, now, ahead)
+
+# The stretches that can be played: start, end, start, end.
+fn whole_ranges(w: Whole) -> [int]
+  return do_whole_ranges(w)
+
+# The place of the sample in a row where unpacking has to begin to show `at`.
+fn begin_for(w: Whole, row: Row, at: int) -> int
+  return do_begin_for(w, row, at)
+
+# Lets go of what is far from `now` when more than `most` bytes are there.
+fn forget_far(w: Whole, now: int, most: int)
+  do_forget_far(w, now, most)

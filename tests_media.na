@@ -203,3 +203,110 @@ fn test_files()
   expect(sound.problem == "" and length(sound.tracks) == 1)
   expect(sound.tracks[0].codec == "mp4a.40.2" and sound.tracks[0].hertz == 44100 and sound.tracks[0].channels == 2)
   expect(length(sound.tracks[0].setup) >= 2 and length(sound.samples) > 125)
+
+# A film that is loaded in small stretches, as the page does it, from `now` to the end. Gives back how many bytes came.
+fn load_from(w: media.Whole, data: bytes, now: int, each: int) -> int
+  let all = 0
+  for turn in 0..2000
+    let at = media.wanted(w, now, 100 * media.second)
+    if at < 0
+      return all
+    let end = min(at + max(each, w.wanted_size), length(data))
+    let part = bytes(end - at)
+    for i in 0..end - at
+      put_byte(part, i, get_byte(data, at + i))
+    w.size = length(data)
+    media.take_bytes(w, part, at)
+    all += end - at
+  return -1
+
+fn read_bytes(file: text) -> bytes or mistake
+  let what = try read_file(file)
+  let out = bytes(length(what))
+  for i in 0..length(what)
+    put_byte(out, i, what[i])
+  return out
+
+fn test_whole_files()
+  # The same film with its list in front, with the list behind it, and in pieces.
+  let films: [media.Whole] = []
+  for name in ["front.mp4", "back.mp4", "pieces.mp4"]
+    let data = try read_bytes("tests/media/" + name)
+    let w = media.Whole()
+    let came = load_from(w, data, 0, 700)
+    expect(came > 0 and came < length(data) * 3 // 2 and w.problem == "" and w.ready)
+    expect(length(w.rows) == 2 and abs(w.long - 8 * media.second) < media.second // 10)
+    let ranges = media.whole_ranges(w)
+    expect(length(ranges) == 2 and ranges[0] == 0 and abs(ranges[1] - 8 * media.second) < media.second // 10)
+    push(films, w)
+  for k in 0..2
+    let one = films[0].rows[k]
+    for w in films
+      let two = w.rows[k]
+      expect(length(two.samples) == length(one.samples))
+      for i in 0..length(one.samples)
+        expect(two.samples[i].data == one.samples[i].data and two.samples[i].key == one.samples[i].key)
+        # The program that made the pieces left a hole behind the first sound.
+        if i > 1
+          expect(abs(two.samples[i].at - two.samples[2].at - one.samples[i].at + one.samples[2].at) <= 1)
+  let pictures = films[0].rows[0]
+  expect(length(pictures.samples) == 200 and pictures.samples[0].at == 0 and pictures.samples[1].at == 1200000 and pictures.samples[50].key and not pictures.samples[49].key)
+  # A jump only takes what is there.
+  for name in ["front.mp4", "back.mp4"]
+    let data = try read_bytes("tests/media/" + name)
+    let w = media.Whole()
+    let came = load_from(w, data, 6 * media.second, 700)
+    let ranges = media.whole_ranges(w)
+    expect(came > 0 and came < length(data) * 3 // 4 and media.end_of_range(ranges, 6 * media.second) > 7 * media.second and media.end_of_range(ranges, 3 * media.second) < 0)
+    # And the rest can come later.
+    load_from(w, data, 0, 5000)
+    expect(length(media.whole_ranges(w)) == 2)
+
+fn test_mp3()
+  for name in ["vbr.mp3", "cbr.mp3"]
+    let data = try read_bytes("tests/media/" + name)
+    let all = media.Whole()
+    expect(load_from(all, data, 0, 900) > 0 and all.ready and all.problem == "")
+    expect(abs(all.long - 8 * media.second) < media.second // 5)
+    let row = all.rows[0]
+    expect(length(media.whole_ranges(all)) == 2 and row.about[0].hertz == 44100 and row.about[0].channels == 1)
+    let size = 0
+    for one in row.samples
+      expect(one.number == 1 and get_byte(one.data, 0) == 255)
+      size += length(one.data)
+    expect(size > length(data) - 1000)
+    # After a jump into the middle, the frames have about the right time.
+    let some = media.Whole()
+    let came = load_from(some, data, 5 * media.second, 900)
+    expect(came > 0 and came < length(data) * 3 // 4)
+    expect(media.end_of_range(media.whole_ranges(some), 5 * media.second) > 7 * media.second)
+    let other = some.rows[0]
+    let at = media.begin_for(some, other, 6 * media.second)
+    let found = -1
+    for i, one in row.samples
+      if one.data == other.samples[at].data
+        found = i
+    expect(found >= 0 and abs(found - at) <= 8)
+
+# Damaged files say what is wrong or show less, and never end the program.
+fn test_damaged_whole_files()
+  let seed = 7
+  for name in ["front.mp4", "back.mp4", "pieces.mp4", "vbr.mp3", "cbr.mp3"]
+    let right = try read_bytes("tests/media/" + name)
+    for turn in 0..60
+      let data = copy(right)
+      for k in 0..1 + turn % 12
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let at = seed // 7 % length(data)
+        if turn % 2 == 0
+          # The lists stand here.
+          at = at % 6000
+          if name == "back.mp4"
+            at = length(data) - 1 - at
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        put_byte(data, at, seed // 64 % 256)
+      let w = media.Whole()
+      load_from(w, data, turn % 8 * media.second, 3000)
+      media.whole_ranges(w)
+      media.forget_far(w, 0, 10000)
+      load_from(w, data, 0, 3000)

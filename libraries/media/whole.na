@@ -1,0 +1,676 @@
+# Files that a page names by their address: MP4 with a list of all samples, MP4 in pieces, and MP3. The page loads them in stretches, in any
+# order, and `wanted` says which one has to come next. So a jump needs only what stands there, and not all that is before it.
+#
+# All of this comes from strangers, so every number is checked before it is used.
+use media
+use mp4
+
+const most_list = 67108864
+const most_parts = 1500000
+
+const box_stts = 1937011827
+const box_ctts = 1668576371
+const box_stsc = 1937011555
+const box_stsz = 1937011578
+const box_stco = 1937007471
+const box_co64 = 1668232756
+const box_stss = 1937011571
+const box_ftyp = 1718909296
+
+# Some frames of MP3 have to go to the decoder before the one that is wanted, because each needs what the ones before it left behind.
+const frames_before = 10
+
+fn do_take(w: Whole, data: bytes, from: int)
+  if w.problem != "" or length(data) == 0
+    return
+  if w.kind == Form.unknown
+    if from != 0
+      return
+    look_at_start(w, data)
+  if w.problem != ""
+    return
+  match w.kind
+    Form.mp4
+      if not w.ready
+        look_for_list(w, data, from)
+      if w.ready
+        take_listed(w, data, from)
+    Form.pieces
+      take_in_order(w, data, from)
+    Form.mp3
+      if not w.ready
+        look_for_frame(w, data, from)
+      if w.ready
+        take_frames(w, data, from)
+    else
+      return
+
+fn look_at_start(w: Whole, data: bytes)
+  let size = length(data)
+  if size >= 12 and (big32(data, 4) == box_ftyp or big32(data, 4) == box_moov or big32(data, 4) == box_mdat)
+    w.kind = Form.mp4
+  else if size >= 10 and get_byte(data, 0) == 73 and get_byte(data, 1) == 68 and get_byte(data, 2) == 51
+    w.kind = Form.mp3
+    w.next = 10 + (get_byte(data, 6) % 128) * 2097152 + (get_byte(data, 7) % 128) * 16384 + (get_byte(data, 8) % 128) * 128 + get_byte(data, 9) % 128
+  else if size >= 4 and mp3_frame(data, 0) > 0
+    w.kind = Form.mp3
+  else
+    w.problem = "nobody here knows this kind of file"
+
+# MP4: goes from box to box until the one with the lists is there. It can stand at the end of the file.
+fn look_for_list(w: Whole, data: bytes, from: int)
+  let have = length(w.head)
+  if have > 0 and w.head_from + have == from
+    let both = bytes(have + length(data))
+    copy_part(both, 0, w.head, 0, have)
+    copy_part(both, have, data, 0, length(data))
+    w.head = both
+  else if from <= w.next and w.next < from + length(data)
+    w.head = part_of(data, w.next - from, length(data))
+    w.head_from = w.next
+  else
+    return
+  while not w.ready and w.problem == ""
+    let at = w.next - w.head_from
+    let there = length(w.head) - at
+    if there < 16
+      break
+    let size = big32(w.head, at)
+    let head = 8
+    if size == 1
+      size = big64(w.head, at + 8)
+      head = 16
+    if size == 0 and w.size >= 0
+      size = w.size - w.next
+    if size < head
+      w.problem = "a box has a wrong size"
+      return
+    if big32(w.head, at + 4) != box_moov
+      w.next += size
+      if w.size >= 0 and w.next + 8 > w.size
+        w.problem = "the file has no list of its samples"
+        return
+      if w.next >= w.head_from + length(w.head)
+        w.head = bytes(0)
+        return
+      continue
+    if size > most_list
+      w.problem = "a list of samples is too long"
+      return
+    if there < size
+      return
+    read_lists(w, at + head, at + size)
+    w.head = bytes(0)
+    return
+  if w.next > w.head_from and length(w.head) > 0
+    w.head = part_of(w.head, w.next - w.head_from, length(w.head))
+    w.head_from = w.next
+
+fn read_lists(w: Whole, from: int, end: int)
+  let r = Reader(held=take w.head)
+  w.head = bytes(0)
+  read_moov(r, from, end)
+  if r.problem != ""
+    w.problem = r.problem
+    return
+  w.long = max(r.long, 0)
+  let at = from
+  let any = false
+  while w.problem == ""
+    let next = box_end(r.held, at, end)
+    if next < 0
+      break
+    if big32(r.held, at + 4) == box_trak
+      if read_table(w, r, at + 8, next)
+        any = true
+    at = next
+  if w.problem != ""
+    return
+  if not any and find_box(r.held, from, end, box_mvex) >= 0
+    # The samples come in pieces between the bytes, so the file is read from its start.
+    w.kind = Form.pieces
+    w.rows = []
+    w.next = 0
+    return
+  if length(w.rows) == 0
+    w.problem = "the file has nothing that can be played"
+    return
+  if w.long == 0
+    for row in w.rows
+      w.long = max(w.long, end_of_row(row))
+  w.ready = true
+
+fn end_of_row(row: Row) -> int
+  let count = length(row.samples)
+  let out = 0
+  for i in max(count - 20, 0)..count
+    out = max(out, row.samples[i].at + row.samples[i].long)
+  return out
+
+# How many numbers a list has, of `each` bytes, from `at + skip` on. -1 when they aren't all there.
+fn counted(b: bytes, at: int, end: int, skip: int, each: int) -> int
+  if at < 0
+    return 0
+  let last = box_end(b, at, end)
+  if last - at < skip
+    return -1
+  let count = big32(b, at + skip - 4)
+  if count > (last - at - skip) // max(each, 1) and each > 0
+    return -1
+  return count
+
+# The samples of one track: how long each stays, how large it is and in which chunk of the file it stands.
+# https://developer.apple.com/documentation/quicktime-file-format/sample_table_atom
+fn read_table(w: Whole, r: Reader, from: int, end: int) -> bool
+  let b = r.held
+  let head = find_box(b, from, end, box_tkhd)
+  let inner = find_box(b, from, end, box_mdia)
+  if head < 0 or inner < 0 or box_end(b, head, end) - head < 40
+    return false
+  let id = big32(b, head + 20)
+  if get_byte(b, head + 8) == 1
+    id = big32(b, head + 28)
+  let found = track_with(r, id)
+  if not found
+    return false
+  if found.codec == "" or found.kind == Kind.other
+    return false
+  for row in w.rows
+    if row.about[0].kind == found.kind
+      return false
+  let inner_end = box_end(b, inner, end)
+  let info = find_box(b, inner + 8, inner_end, box_minf)
+  if info < 0
+    return false
+  let info_end = box_end(b, info, inner_end)
+  let list = find_box(b, info + 8, info_end, box_stbl)
+  if list < 0
+    return false
+  let last = box_end(b, list, info_end)
+  let times = find_box(b, list + 8, last, box_stts)
+  let later = find_box(b, list + 8, last, box_ctts)
+  let groups = find_box(b, list + 8, last, box_stsc)
+  let sizes = find_box(b, list + 8, last, box_stsz)
+  let keys = find_box(b, list + 8, last, box_stss)
+  let chunks = find_box(b, list + 8, last, box_stco)
+  let wide = 4
+  if chunks < 0
+    chunks = find_box(b, list + 8, last, box_co64)
+    wide = 8
+  if times < 0 or groups < 0 or sizes < 0 or chunks < 0
+    return false
+  let time_count = counted(b, times, last, 16, 8)
+  let later_count = counted(b, later, last, 16, 8)
+  let group_count = counted(b, groups, last, 16, 12)
+  let key_count = counted(b, keys, last, 16, 4)
+  let chunk_count = counted(b, chunks, last, 16, wide)
+  if box_end(b, sizes, last) - sizes < 20
+    return false
+  let same = big32(b, sizes + 12)
+  let count = big32(b, sizes + 16)
+  if same == 0
+    count = counted(b, sizes, last, 20, 4)
+  if count == 0
+    return false
+  if time_count < 0 or later_count < 0 or group_count < 0 or key_count < 0 or chunk_count < 0 or count < 0 or count > most_parts
+    w.problem = "a list of samples is cut off"
+    return false
+  let row = Row(about=[copy(found)])
+  let rate = found.rate
+  let clock = 0 - found.shift
+  let time_at = 0
+  let time_left = 0
+  let steps = 0
+  let later_at = 0
+  let later_left = 0
+  let late = 0
+  let key_at = 0
+  let group_at = 0
+  let each = 0
+  let chunk = 0
+  let left = 0
+  let place = 0
+  for i in 0..count
+    while time_left == 0 and time_at < time_count
+      time_left = big32(b, times + 16 + time_at * 8)
+      steps = big32(b, times + 20 + time_at * 8)
+      time_at += 1
+    time_left = max(time_left - 1, 0)
+    while later_left == 0 and later_at < later_count
+      later_left = big32(b, later + 16 + later_at * 8)
+      late = signed32(b, later + 20 + later_at * 8)
+      later_at += 1
+    if later_count == 0 or later_left == 0
+      late = 0
+    later_left = max(later_left - 1, 0)
+    while left == 0
+      # The next chunk. Each group says from which one on how many samples stand in one.
+      if chunk >= chunk_count
+        break
+      while group_at < group_count and big32(b, groups + 16 + group_at * 12) <= chunk + 1
+        each = big32(b, groups + 20 + group_at * 12)
+        group_at += 1
+      place = big32(b, chunks + 16 + chunk * wide)
+      if wide == 8
+        place = big64(b, chunks + 16 + chunk * 8)
+      left = each
+      chunk += 1
+    if left == 0 or place < 0
+      # What the list promises beyond the chunks isn't there.
+      break
+    left -= 1
+    let size = same
+    if same == 0
+      size = big32(b, sizes + 20 + i * 4)
+    if size > most_sample
+      w.problem = "a sample is too large"
+      return false
+    let is_key = keys < 0
+    if key_at < key_count and big32(b, keys + 16 + key_at * 4) == i + 1
+      is_key = true
+      key_at += 1
+    let at = in_steps(clock + late, rate)
+    push(row.samples, Sample(track=id, at=at, order=in_steps(clock, rate), long=in_steps(clock + late + steps, rate) - at, key=is_key))
+    push(row.places, place)
+    push(row.sizes, size)
+    place += size
+    clock += steps
+    if clock > most_time
+      w.problem = "a time is too large"
+      return false
+  if length(row.samples) == 0
+    return false
+  push(w.rows, row)
+  return true
+
+# Every sample that stands completely in this stretch.
+fn take_listed(w: Whole, data: bytes, from: int)
+  let end = from + length(data)
+  for row in w.rows
+    # Chunks can stand in any order, but nearly always they follow each other. So it begins at the first that fits and goes on.
+    let i = 0
+    let count = length(row.samples)
+    if row.sorted < 0
+      row.sorted = 1
+      for k in 1..count
+        if row.places[k] < row.places[k - 1]
+          row.sorted = 0
+    if row.sorted == 1
+      let high = count
+      while i < high
+        let middle = (i + high) // 2
+        if row.places[middle] < from
+          i = middle + 1
+        else
+          high = middle
+    while i < count
+      let place = row.places[i]
+      let size = row.sizes[i]
+      if place >= end and row.sorted == 1
+        break
+      if place >= from and place + size <= end and row.samples[i].number == 0
+        put_sample(w, row, i, data, place - from, size)
+        if w.problem != ""
+          return
+      i += 1
+
+fn put_sample(w: Whole, row: Row, i: int, data: bytes, at: int, size: int)
+  let what = bytes(0)
+  if row.about[0].kind == Kind.picture
+    what = picture_data(row.about[0], data, at, at + size, row.samples[i].key)
+    if length(what) == 0 and size > 0
+      w.problem = "a picture has a part with a wrong length"
+      return
+  else
+    what = part_of(data, at, at + size)
+  w.kept += length(what)
+  w.changes += 1
+  row.samples[i].data = what
+  row.samples[i].number = 1
+
+# MP4 in pieces, from the start to the end.
+fn take_in_order(w: Whole, data: bytes, from: int)
+  if length(w.readers) == 0
+    push(w.readers, Reader())
+  if from > w.next or from + length(data) <= w.next
+    return
+  let r = w.readers[0]
+  do_feed(r, data, w.next - from, length(data))
+  w.next = from + length(data)
+  if r.problem != "" and not w.ready
+    w.problem = r.problem
+    return
+  if r.begins > 0 and length(w.rows) == 0
+    for track in r.tracks
+      let twice = false
+      for row in w.rows
+        if row.about[0].kind == track.kind
+          twice = true
+      if track.codec != "" and track.kind != Kind.other and not twice
+        push(w.rows, Row(about=[copy(track)]))
+    if length(w.rows) == 0
+      w.problem = "the file has nothing that can be played"
+      return
+    w.ready = true
+  let all = take r.samples
+  r.samples = []
+  for take one in all
+    for row in w.rows
+      if row.about[0].id == one.track
+        one.number = 1
+        w.kept += length(one.data)
+        push(row.samples, copy(one))
+  w.changes += 1
+  if r.problem != "" or w.size >= 0 and w.next >= w.size
+    # shortcut: what is broken ends the film there.
+    w.all_there = true
+    w.long = 0
+    for row in w.rows
+      w.long = max(w.long, end_of_row(row))
+  else
+    for row in w.rows
+      w.long = max(w.long, end_of_row(row))
+
+# How many bytes the frame of MP3 at `at` has, or 0 when none begins there.
+fn mp3_frame(b: bytes, at: int) -> int
+  if at < 0 or at + 4 > length(b)
+    return 0
+  let kind = get_byte(b, at + 1)
+  let third = get_byte(b, at + 2)
+  if get_byte(b, at) != 255 or kind < 240 and kind // 2 != 113 or kind // 2 % 4 != 1 or third // 16 == 15 or third // 16 == 0 or third // 4 % 4 == 3
+    return 0
+  let speed = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160][third // 16]
+  let values = 576
+  if kind // 8 % 2 == 1
+    speed = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320][third // 16]
+    values = 1152
+  return values * speed * 125 // mp3_hertz(b, at) + third // 2 % 2
+
+fn mp3_hertz(b: bytes, at: int) -> int
+  let out = [44100, 48000, 32000, 32000][get_byte(b, at + 2) // 4 % 4]
+  if get_byte(b, at + 1) // 8 % 2 == 0
+    out = out // 2
+  if get_byte(b, at + 1) // 16 % 2 == 0
+    out = out // 2
+  return out
+
+fn is_like(b: bytes, one: int, two: int) -> bool
+  return get_byte(b, one + 1) // 2 == get_byte(b, two + 1) // 2 and get_byte(b, one + 2) // 4 % 4 == get_byte(b, two + 2) // 4 % 4 and (get_byte(b, one + 3) // 64 == 3) == (get_byte(b, two + 3) // 64 == 3)
+
+# The first frame from `at` on that another one of the same kind follows, or -1.
+fn find_frame(b: bytes, from: int) -> int
+  let at = from
+  while at + 4 <= length(b)
+    let size = mp3_frame(b, at)
+    if size > 0
+      let next = at + size
+      if next == length(b) or mp3_frame(b, next) > 0 and is_like(b, at, next)
+        return at
+    at += 1
+  return -1
+
+fn look_for_frame(w: Whole, data: bytes, from: int)
+  if w.next < from or w.next >= from + length(data)
+    return
+  let at = find_frame(data, w.next - from)
+  if at < 0
+    if from + length(data) - w.next > 1048576 or w.size >= 0 and from + length(data) >= w.size
+      w.problem = "the file has no sound that can be played"
+    else
+      w.next = max(from + length(data) - 4, w.next + 1)
+    return
+  let track = Track(id=1, kind=Kind.sound, codec="mp3", channels=2, hertz=mp3_hertz(data, at), setup=part_of(data, at, at + 4), rate=1)
+  let is_one = get_byte(data, at + 1) // 8 % 2 == 1
+  let values = 576
+  let note = at + 4 + 17
+  if is_one
+    values = 1152
+  if get_byte(data, at + 3) // 64 == 3
+    track.channels = 1
+    if not is_one
+      note = at + 4 + 9
+  else if is_one
+    note = at + 4 + 32
+  let size = mp3_frame(data, at)
+  let first = at
+  let count = 0
+  let each = number64(size)
+  let skip = 0
+  # The program that made the file can say in the first frame how many there are.
+  if note + 148 <= length(data) and (big32(data, note) == 1483304551 or big32(data, note) == 1231971951)
+    first = at + size
+    let has = big32(data, note + 4)
+    let place = note + 8
+    if has % 2 == 1
+      count = big32(data, place)
+      place += 4
+    if has // 2 % 2 == 1
+      if count > 0
+        each = number64(big32(data, place)) / number64(count)
+      place += 4
+    if has // 4 % 2 == 1
+      place += 100
+    if has // 8 % 2 == 1
+      place += 4
+    if place + 24 <= length(data) and get_byte(data, place) != 0
+      # The way back to a sound comes 529 values late.
+      skip = get_byte(data, place + 21) * 16 + get_byte(data, place + 22) // 16 + 529
+  else
+    # Without such a note, the frames here say how large one is.
+    let next = first
+    let some = 0
+    while some < 200
+      let one = mp3_frame(data, next)
+      if one == 0
+        break
+      next += one
+      some += 1
+    if some > 0
+      each = number64(next - first) / number64(some)
+  each = clamp(each, 24.0, 2000.0)
+  if count == 0 and w.size >= 0
+    count = int(number64(w.size - from - first) / each)
+  if count < 1 or count > most_parts
+    # Its end isn't known, as with a radio station.
+    w.problem = "nobody knows how long this sound is"
+    return
+  let row = Row(about=[track])
+  w.values = values
+  w.skip = skip
+  w.each = each
+  w.first = from + first
+  for i in 0..count
+    add_frame(w, row, i)
+  row.places[0] = w.first
+  push(w.rows, row)
+  w.long = end_of_row(row)
+  w.ready = true
+
+fn add_frame(w: Whole, row: Row, i: int)
+  let hertz = row.about[0].hertz
+  let at = in_steps(i * w.values - w.skip, hertz)
+  push(row.samples, Sample(track=1, at=at, order=at, long=in_steps((i + 1) * w.values - w.skip, hertz) - at, key=true))
+  push(row.places, -1)
+  push(row.sizes, 0)
+
+# Where a frame should be, when nobody has seen it yet.
+fn guessed(w: Whole, i: int) -> int
+  return w.first + int(number64(i) * w.each)
+
+fn take_frames(w: Whole, data: bytes, from: int)
+  let row = w.rows[0]
+  let end = from + length(data)
+  let at = -1
+  let i = 0
+  # The one that was asked for, when its place is known.
+  if w.asked >= 0 and w.asked < length(row.places) and row.places[w.asked] >= from and row.places[w.asked] < end
+    i = w.asked
+    at = row.places[i] - from
+  else if from <= w.first
+    at = w.first - from
+  else
+    at = find_frame(data, 0)
+    if at < 0
+      return
+    # About where the one that was asked for should be, so it counts as that one.
+    i = max(w.asked, 0)
+  while at + 4 <= length(data)
+    let size = mp3_frame(data, at)
+    if size == 0
+      # Something else stands in between, or this is the end.
+      let next = find_frame(data, at)
+      if next < 0
+        break
+      at = next
+      continue
+    if i >= length(row.samples)
+      if length(row.samples) >= most_parts
+        break
+      add_frame(w, row, i)
+    row.places[i] = from + at
+    if at + size > length(data)
+      if w.size >= 0 and end >= w.size
+        break
+      return
+    if row.samples[i].number == 0
+      row.samples[i].data = part_of(data, at, at + size)
+      row.samples[i].number = 1
+      row.sizes[i] = size
+      w.kept += size
+      w.changes += 1
+    at += size
+    i += 1
+  if w.size >= 0 and end >= w.size and i > 0
+    while length(row.samples) > i
+      w.kept -= length(row.samples[length(row.samples) - 1].data)
+      pop(row.samples)
+      pop(row.places)
+      pop(row.sizes)
+    w.changes += 1
+  else if i < length(row.places) and row.places[i] < 0
+    row.places[i] = from + min(at, length(data))
+  w.long = end_of_row(row)
+
+# The place of the sample where unpacking begins for `at`: the last key that shows by then.
+fn do_begin_for(w: Whole, row: Row, at: int) -> int
+  let low = 0
+  let high = length(row.samples)
+  while low < high
+    let middle = (low + high) // 2
+    if row.samples[middle].order <= at
+      low = middle + 1
+    else
+      high = middle
+  let i = low - 1
+  while i > 0 and not (row.samples[i].key and row.samples[i].at <= at)
+    i -= 1
+  if w.kind == Form.mp3
+    i -= frames_before
+  else if row.about[0].kind == Kind.sound
+    # AAC lays each stretch over the one before.
+    i -= 1
+  return max(i, 0)
+
+fn do_wanted(w: Whole, now: int, ahead: int) -> int
+  let out = first_wanted(w, now, ahead)
+  if w.size >= 0 and out >= w.size
+    # shortcut: a file that was cut off ends here, although what comes before could still be played.
+    w.problem = "the file is cut off"
+    return -1
+  return out
+
+# The first byte that has to come so that `now` and `ahead` more can be played, or -1 when it is all there. `size` gets how many at least.
+fn first_wanted(w: Whole, now: int, ahead: int) -> int
+  w.asked = -1
+  w.wanted_size = 0
+  if w.problem != ""
+    return -1
+  if not w.ready
+    if length(w.head) > 0
+      if w.next == w.head_from and length(w.head) >= 8
+        w.wanted_size = big32(w.head, 0) - length(w.head)
+      return w.head_from + length(w.head)
+    return w.next
+  if w.kind == Form.pieces
+    if w.all_there
+      return -1
+    for row in w.rows
+      if length(row.samples) == 0 or end_of_row(row) < now + ahead
+        return w.next
+    return -1
+  let out = -1
+  for row in w.rows
+    let i = do_begin_for(w, row, now)
+    while i < length(row.samples) and row.samples[i].number != 0 and row.samples[i].order < now + ahead
+      i += 1
+    if i >= length(row.samples) or row.samples[i].number != 0
+      continue
+    if row.samples[i].order >= now + ahead
+      continue
+    let place = row.places[i]
+    if w.kind == Form.mp3
+      w.asked = i
+      if place < 0
+        place = guessed(w, i)
+        if w.size >= 0 and place >= w.size - 4
+          place = max(w.size - 4096, w.first)
+    if out < 0 or place < out
+      out = place
+      w.wanted_size = row.sizes[i]
+  return out
+
+# The stretches that all tracks have.
+fn do_whole_ranges(w: Whole) -> [int]
+  if w.ranges_for == w.changes
+    return copy(w.ranges)
+  let out: [int] = []
+  for k, row in w.rows
+    let own: [int] = []
+    let from = -1
+    let to = 0
+    let begins = false
+    for i, one in row.samples
+      if one.number == 0
+        if begins
+          push(own, from, to)
+        begins = false
+        continue
+      if not begins
+        if not one.key
+          continue
+        begins = true
+        from = max(one.at, 0)
+        if i == 0
+          from = 0
+        to = from
+      to = max(to, one.at + one.long)
+    if begins
+      if w.kind != Form.pieces or w.all_there
+        # The last one counts up to the end of the film.
+        to = max(to, w.long)
+      push(own, from, to)
+    if k == 0
+      out = own
+    else
+      out = in_both(out, own)
+  w.ranges = copy(out)
+  w.ranges_for = w.changes
+  return out
+
+# Lets go of what is far from `now` when there is too much.
+fn do_forget_far(w: Whole, now: int, most: int)
+  if w.kept <= most or w.kind == Form.pieces
+    if w.kept > most * 4
+      w.problem = "the film is too long to keep"
+    return
+  for turn in 0..2
+    for row in w.rows
+      let first = do_begin_for(w, row, max(now - 10 * second, 0))
+      for i in 0..length(row.samples)
+        if row.samples[i].number != 0 and (turn == 0 and i < first or turn == 1 and row.samples[i].order > now + 60 * second)
+          w.kept -= length(row.samples[i].data)
+          row.samples[i].data = bytes(0)
+          row.samples[i].number = 0
+    w.changes += 1
+    if w.kept <= most // 2
+      return

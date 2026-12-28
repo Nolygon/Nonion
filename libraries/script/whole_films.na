@@ -1,0 +1,235 @@
+# Films and sounds that a page names by their address. The page asks for stretches of the file, `media` finds the samples in them, and from
+# there on it goes as with those that scripts append.
+use media
+
+# How much one load brings: a little at first, because the start says what else is needed.
+const first_stretch = 524288
+const usual_stretch = 1048576
+
+# How much of a film the page keeps, and how far ahead it loads: while it plays, and before that.
+const most_of_film = 50331648
+const loads_ahead = 30 * media.second
+const loads_first = 3 * media.second
+
+const most_tries = 4
+
+fn has_source(f: Film) -> bool
+  return f.source != undefined or length(f.files) > 0
+
+# The next address that the page offers for this film.
+fn next_choice(e: Engine, p: Page, d: nonion.Document, f: Film)
+  end_film_load(p, f)
+  f.files = []
+  f.tries = 0
+  while length(f.choices) > 0
+    let one = copy(f.choices[0])
+    remove(f.choices, 0)
+    f.choice = one.node
+    let to = full_address(p, d, one.address)
+    f.address = to
+    let there = f.offered
+    if there == undefined
+      there = source_at(e, p, d, one.address)
+    if e.plays_films and there != undefined and field(e, there, 0) == whole_0
+      f.offered = undefined
+      attach_source(e, p, f, there)
+      return
+    if e.plays_films and one.address != "" and there == undefined
+      push(f.files, media.Whole())
+      return
+    choice_failed(e, p, f)
+  if f.choice > 0
+    # None of the `source` elements works. Another one can still come.
+    f.network = 3
+    settle_plays(e, p, f, "NotSupportedError")
+    return
+  fail_film(e, p, f, 4)
+
+fn choice_failed(e: Engine, p: Page, f: Film)
+  if f.choice > 0
+    fire_later(e, p, object_of(e, p, f.choice), "error")
+
+fn end_film_load(p: Page, f: Film)
+  if f.loading == 0
+    return
+  drop_transfer(p, f.loading)
+  f.loading = 0
+
+# The file can't be played. Before anything is known of it, the next one gets its turn.
+fn lose_file(e: Engine, p: Page, d: nonion.Document, f: Film, code: int, why: text)
+  if f.ready > 0
+    end_film_load(p, f)
+    fail_film(e, p, f, code)
+    return
+  if why != ""
+    say(p, "warn", "a film can't be played: " + why)
+  choice_failed(e, p, f)
+  next_choice(e, p, d, f)
+
+fn has_whole_begun(p: Page, f: Film) -> bool
+  let w = f.files[0]
+  if not w.ready
+    return false
+  f.long = w.long
+  for row in w.rows
+    if row.about[0].kind == media.Kind.picture
+      f.w = row.about[0].w
+      f.h = row.about[0].h
+      note_film_size(p.documents[0], f)
+  return true
+
+# Asks for the next stretch when something is missing. True when it did.
+fn load_more(e: Engine, p: Page, d: nonion.Document, f: Film, now: int) -> bool
+  if f.loading != 0 or page_time(p) < f.retry_at
+    return false
+  let w = f.files[0]
+  let early = f.paused and length(f.played) == 0
+  if early and w.size < 0 and not nonion.has_attribute(d, f.node, "autoplay") and lower_ascii(nonion.attribute(d, f.node, "preload")) == "none"
+    f.network = 1
+    return false
+  let ahead = loads_ahead
+  if early
+    ahead = loads_first
+  else if f.network == 1 and f.ready > 2
+    # Not for every sample, but when half of it is used up.
+    ahead = loads_ahead // 2
+  let at = media.wanted(w, now, ahead)
+  if w.problem != ""
+    lose_file(e, p, d, f, 3, w.problem)
+    return true
+  if at < 0
+    if f.network == 2
+      f.network = 1
+      tell_film(e, p, f, "suspend")
+    return false
+  let size = usual_stretch
+  if w.size < 0
+    size = first_stretch
+  size = max(size, w.wanted_size)
+  let end = at + size - 1
+  if w.size >= 0
+    end = min(end, w.size - 1)
+  if at == f.asked_at and w.changes == f.asked_changes
+    # The same once more, and nothing came of it.
+    f.tries += 1
+    if f.tries >= most_tries
+      lose_file(e, p, d, f, 3, "a part of it never comes")
+      return true
+  f.asked_at = at
+  f.asked_changes = w.changes
+  f.network = 2
+  let mode = "no-cors"
+  let credentials = "include"
+  if nonion.has_attribute(d, f.node, "crossorigin")
+    mode = "cors"
+    if lower_ascii(nonion.attribute(d, f.node, "crossorigin")) != "use-credentials"
+      credentials = "same-origin"
+  f.loading = begin_load(e, p, d, Transfer(what=Transfers.film, target=undefined, value=undefined, words=text(f.number)), "GET", f.address, ["range", f"bytes={at}-{end}"], "", mode, credentials, "follow")
+  return true
+
+# Where the stretch begins and how long the whole file is, out of `bytes 0-99/1234`. -1 for what it doesn't say.
+fn read_range(what: text) -> [int]
+  let words = split(trim(what), " ")
+  if length(words) != 2 or lower_ascii(words[0]) != "bytes"
+    return [-1, -1]
+  let parts = split(words[1], "/")
+  if length(parts) != 2 or length(parts[1]) > 15 or length(parts[0]) > 31
+    return [-1, -1]
+  let from = int(split(parts[0], "-")[0]) else -1
+  let size = int(parts[1]) else -1
+  return [from, size]
+
+fn film_arrived(e: Engine, p: Page, d: nonion.Document, t: Transfer, one: Arrival)
+  let number = int(t.words) else 0
+  for f in p.films
+    if f.number != number or f.node == 0 or f.loading != t.number or length(f.files) == 0
+      continue
+    f.loading = 0
+    let w = f.files[0]
+    let from = 0
+    let size = length(one.body)
+    let fine = not one.failed and size > 0 and (one.status == 200 or one.status == 206)
+    if fine and one.status == 206
+      let range = read_range(arrival_header(one, "content-range"))
+      from = range[0]
+      size = range[1]
+      if from < 0 or size >= 0 and from + length(one.body) > size
+        fine = false
+    if not fine
+      f.tries += 1
+      if one.status >= 400 and one.status < 500 or f.tries >= most_tries
+        lose_file(e, p, d, f, 2, "")
+      else
+        f.retry_at = page_time(p) + 500.0 * number64(f.tries)
+      return
+    if size >= 0
+      w.size = size
+    let data = bytes(length(one.body))
+    for i in 0..length(data)
+      put_byte(data, i, one.body[i])
+    let was_ready = w.ready
+    let changes = w.changes
+    media.take_bytes(w, data, from)
+    if w.changes != changes
+      f.tries = 0
+    if w.ready and not was_ready
+      for row in w.rows
+        if row.about[0].codec != "mp3" and not knows_codec(row.about[0].codec)
+          w.problem = "it is packed as " + row.about[0].codec
+    if w.problem != ""
+      lose_file(e, p, d, f, 3, w.problem)
+      return
+    media.forget_far(w, film_time(p, f), most_of_film)
+    if f.ready > 0 and w.long != f.long
+      f.long = w.long
+      tell_film(e, p, f, "durationchange")
+    tell_film(e, p, f, "progress")
+    return
+
+# Whether the end of the film is there, and nothing between `end` and that is missing.
+fn has_whole_end(f: Film, end: int) -> bool
+  let w = f.files[0]
+  if w.kind == media.Form.pieces and not w.all_there
+    return false
+  for row in w.rows
+    if row.samples[length(row.samples) - 1].number == 0
+      return false
+  return end < 0 or end >= f.long - enough
+
+# Hands the next samples of a file to the program.
+fn feed_whole(p: Page, f: Film, now: int) -> bool
+  let did = false
+  let w = f.files[0]
+  for row in w.rows
+    let k = 0
+    if row.about[0].kind == media.Kind.sound
+      k = 1
+    let fed = f.fed[k]
+    while fed.until < now + fed_ahead or not fed.begun
+      let i = fed.number + 1
+      if not fed.begun
+        i = media.begin_for(w, row, now)
+      if i >= length(row.samples)
+        if not fed.over and (w.kind != media.Form.pieces or w.all_there)
+          fed.over = true
+          order_film(p, f, FilmOrder(what=FilmWish.over, is_sound=k == 1))
+          did = true
+        break
+      let one = row.samples[i]
+      if one.number == 0
+        break
+      if fed.setup < 0
+        fed.setup = 0
+        let track = row.about[0]
+        let pack = Pack.usual
+        if track.codec == "mp3"
+          pack = Pack.mp3
+        order_film(p, f, FilmOrder(what=FilmWish.setup, is_sound=k == 1, pack=pack, w=track.w, h=track.h, channels=track.channels, hertz=track.hertz, data=copy(track.setup)))
+      order_film(p, f, FilmOrder(what=FilmWish.sample, is_sound=k == 1, at=one.at, long=one.long, data=copy(one.data)))
+      if k == 0
+        f.shown += 1
+      fed.begun = true
+      fed.number = i
+      fed.until = one.order + one.long
+      did = true
+  return did

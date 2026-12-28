@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<video id="v" muted></video>
+<script>
+const say = (...all) => console.log(all.join(' '));
+const once = (o, type) => new Promise(done => o.addEventListener(type, done, { once: true }));
+const ranges = r => [...Array(r.length).keys()].map(i => r.start(i).toFixed(1) + '-' + r.end(i).toFixed(1)).join(' ') || 'nothing';
+const v = document.getElementById('v');
+say('types', v.canPlayType('audio/mpeg'), v.canPlayType('video/mp4'), MediaSource.isTypeSupported('audio/mpeg'), '[' + v.canPlayType('video/webm') + ']');
+(async () => {
+  for (const name of ['front.mp4', 'back.mp4', 'pieces.mp4', 'vbr.mp3', 'cbr.mp3', 'front.mp4?whole']) {
+    v.src = '/media/' + name;
+    await once(v, 'loadedmetadata');
+    await once(v, 'canplay');
+    say(name, v.readyState >= 3, v.videoWidth, v.videoHeight, v.duration.toFixed(1), ranges(v.buffered), ranges(v.seekable), v.error, v.currentSrc.endsWith(name));
+    v.currentTime = 6.5;
+    await once(v, 'seeked');
+    await v.play();
+    await once(v, 'ended');
+    say('ended', v.currentTime.toFixed(1), v.paused, v.ended);
+  }
+  const lost = document.createElement('video');
+  lost.muted = true;
+  lost.src = '/media/nothing.mp4';
+  const why = lost.play().catch(e => say('lost', e.name));
+  await once(lost, 'error');
+  await why;
+  say(lost.error.code, lost.networkState);
+  const text = document.createElement('audio');
+  text.src = '/named_films.txt';
+  await once(text, 'error');
+  say('no film', text.error.code);
+  const some = document.createElement('audio');
+  some.innerHTML = '<source src="/media/x.ogg" type="audio/ogg"><source id="gone" src="/media/nothing.mp3"><source src="/media/vbr.mp3" type="audio/mpeg">';
+  const gone = once(some.querySelector('#gone'), 'error');
+  some.preload = 'auto';
+  some.load();
+  await gone;
+  await once(some, 'canplay');
+  say('third', some.currentSrc.endsWith('vbr.mp3'), some.error);
+  const lazy = document.createElement('audio');
+  lazy.preload = 'none';
+  lazy.src = '/media/cbr.mp3';
+  await new Promise(done => setTimeout(done, 200));
+  say('lazy', lazy.readyState, lazy.networkState);
+  lazy.muted = true;
+  await lazy.play();
+  say('plays', lazy.paused, lazy.readyState >= 3);
+  const got = await (await fetch('/media/vbr.mp3')).blob();
+  const sound = new Audio(URL.createObjectURL(got));
+  await once(sound, 'canplaythrough');
+  say('blob', sound.duration.toFixed(1));
+  say('DONE');
+})().catch(e => say('wrong', e, e.stack));
+</script>
