@@ -1,0 +1,873 @@
+# Commonly expected browser interfaces: Notification, Permissions, StorageManager, MediaDevices, Geolocation, MediaSession,
+# MediaCapabilities, and Document storage access.
+
+enum AccessDo
+  notifyPermission notifyMaxActions notifyAsk
+  notifyTitle notifyDir notifyLang notifyBody notifyTag notifyIcon notifyBadge notifyImage
+  notifySilent notifyRequire notifyRenotify notifyTimestamp notifyData notifyVibrate notifyActions notifyClose
+  navPermissions permQuery permState permName
+  navStorage storeEstimate storePersisted storePersist storeDirectory
+  navMediaDevices devicesList devicesUser devicesDisplay devicesConstraints
+  navGeolocation geoCurrent geoWatch geoClear geoCode geoMessage
+  navMediaSession sessionMetadata sessionState sessionAction sessionPosition
+  metaTitle metaArtist metaAlbum metaArtwork
+  navMediaCapabilities capDecode capEncode
+  docHasStorageAccess docRequestStorageAccess
+  end_of_access
+
+# Matches `most_of_site` in libraries/fetch/keeper.na (4 GiB per website).
+const storage_quota = 4294967296
+
+# Where these navigator singletons live in `Page.names`, away from WindowDo and StreamDo keys.
+const access_names_from = 6000
+
+# Fields of a Notification object.
+const nf_title = 0
+const nf_dir = 1
+const nf_lang = 2
+const nf_body = 3
+const nf_tag = 4
+const nf_icon = 5
+const nf_badge = 6
+const nf_image = 7
+const nf_silent = 8
+const nf_require = 9
+const nf_renotify = 10
+const nf_timestamp = 11
+const nf_data = 12
+const nf_vibrate = 13
+const nf_actions = 14
+const nf_fields = 15
+
+# Fields of a MediaSession object: 0 metadata, 1 playbackState, 2 action handlers map, 3 position state.
+const ms_metadata = 0
+const ms_state = 1
+const ms_handlers = 2
+const ms_position = 3
+const ms_fields = 4
+
+fn access_gives_promise(what: AccessDo) -> bool
+  match what
+    AccessDo.notifyAsk, AccessDo.permQuery, AccessDo.storeEstimate, AccessDo.storePersisted, AccessDo.storePersist, AccessDo.storeDirectory, AccessDo.devicesList, AccessDo.devicesUser, AccessDo.devicesDisplay, AccessDo.capDecode, AccessDo.capEncode, AccessDo.docHasStorageAccess, AccessDo.docRequestStorageAccess
+      return true
+    else
+      return false
+
+# Navigator singletons, made only when a script first asks for them.
+fn access_one(e: Engine, p: Page, what: AccessDo) -> int
+  let key = access_names_from + int(what)
+  let there = get(p.names, key, 0)
+  if there != 0
+    return there
+  let out = undefined
+  match what
+    AccessDo.navPermissions
+      out = new_thing(e, p, "Permissions", 0)
+    AccessDo.navStorage
+      out = new_thing(e, p, "StorageManager", 0)
+    AccessDo.navMediaDevices
+      out = new_thing(e, p, "MediaDevices", 0)
+    AccessDo.navGeolocation
+      out = new_thing(e, p, "Geolocation", 1)
+      set_field(e, out, 0, whole_0)
+    AccessDo.navMediaSession
+      out = new_thing(e, p, "MediaSession", ms_fields)
+      keep(e, out)
+      set_field(e, out, ms_metadata, null_value)
+      set_field(e, out, ms_state, text_value(e, "none"))
+    AccessDo.navMediaCapabilities
+      out = new_thing(e, p, "MediaCapabilities", 0)
+    else
+      return undefined
+  p.names[key] = out
+  return out
+
+fn access_do(e: Engine, p: Page, d: nonion.Document, what: AccessDo, o: int, n: int, f: int, sets: bool) -> int
+  match what
+    AccessDo.navPermissions, AccessDo.navStorage, AccessDo.navMediaDevices, AccessDo.navGeolocation, AccessDo.navMediaSession, AccessDo.navMediaCapabilities
+      return access_one(e, p, what)
+
+    # Notification: https://notifications.spec.whatwg.org/
+    AccessDo.notifyPermission
+      return text_value(e, "denied")
+    AccessDo.notifyMaxActions
+      return whole_0
+    AccessDo.notifyAsk
+      let callback = arg(e, f, 0)
+      if callback != undefined and not need_function(e, callback, "requestPermission")
+        return as_promise(e)
+      let promise = new_promise(e)
+      push(p.tasks, Task(what=Tasks.notify_ask, target=promise, value=callback))
+      return promise
+    AccessDo.notifyTitle
+      return field(e, o, nf_title)
+    AccessDo.notifyDir
+      return field(e, o, nf_dir)
+    AccessDo.notifyLang
+      return field(e, o, nf_lang)
+    AccessDo.notifyBody
+      return field(e, o, nf_body)
+    AccessDo.notifyTag
+      return field(e, o, nf_tag)
+    AccessDo.notifyIcon
+      return field(e, o, nf_icon)
+    AccessDo.notifyBadge
+      return field(e, o, nf_badge)
+    AccessDo.notifyImage
+      return field(e, o, nf_image)
+    AccessDo.notifySilent
+      return field(e, o, nf_silent)
+    AccessDo.notifyRequire
+      return field(e, o, nf_require)
+    AccessDo.notifyRenotify
+      return field(e, o, nf_renotify)
+    AccessDo.notifyTimestamp
+      return field(e, o, nf_timestamp)
+    AccessDo.notifyData
+      return field(e, o, nf_data)
+    AccessDo.notifyVibrate
+      return field(e, o, nf_vibrate)
+    AccessDo.notifyActions
+      return field(e, o, nf_actions)
+    AccessDo.notifyClose
+      return undefined
+
+    # Permissions: https://w3c.github.io/permissions/
+    AccessDo.permQuery
+      return query_permission(e, p, f)
+    AccessDo.permState
+      return field(e, o, 0)
+    AccessDo.permName
+      return field(e, o, 1)
+
+    # StorageManager: https://storage.spec.whatwg.org/
+    AccessDo.storeEstimate, AccessDo.storePersisted, AccessDo.storePersist, AccessDo.storeDirectory
+      return storage_do(e, p, d, what)
+
+    # MediaDevices: https://w3c.github.io/mediacapture-main/
+    AccessDo.devicesList
+      return fine_promise(e, new_list_object(e, []))
+    AccessDo.devicesConstraints
+      return plain_object(e)
+    AccessDo.devicesUser
+      return ask_user_media(e, p, f)
+    AccessDo.devicesDisplay
+      return ask_display_media(e, p, f)
+
+    # Geolocation: https://w3c.github.io/geolocation/
+    AccessDo.geoCurrent
+      return ask_location(e, p, o, f, false)
+    AccessDo.geoWatch
+      return ask_location(e, p, o, f, true)
+    AccessDo.geoClear
+      let id = to_int32(e, arg(e, f, 0))
+      if not e.thrown and id > 0
+        let i = 0
+        while i < length(p.tasks)
+          if p.tasks[i].what == Tasks.geo_error and p.tasks[i].by == id
+            remove(p.tasks, i)
+          else
+            i += 1
+      return undefined
+    AccessDo.geoCode
+      return field(e, o, 0)
+    AccessDo.geoMessage
+      return field(e, o, 1)
+
+    # MediaSession & MediaMetadata: https://w3c.github.io/mediasession/
+    AccessDo.sessionMetadata
+      if sets
+        let v = arg(e, f, 0)
+        if is_nullish(v)
+          set_field(e, o, ms_metadata, null_value)
+        else if is_named(e, p, v, "MediaMetadata")
+          set_field(e, o, ms_metadata, v)
+        else
+          throw_type(e, "`metadata` must be a MediaMetadata or null")
+        return undefined
+      return field(e, o, ms_metadata)
+    AccessDo.sessionState
+      if sets
+        let v = to_text(e, arg(e, f, 0))
+        if not e.thrown
+          let word = text_from(e, v)
+          if word == "none" or word == "paused" or word == "playing"
+            set_field(e, o, ms_state, v)
+        return undefined
+      return field(e, o, ms_state)
+    AccessDo.sessionAction
+      set_media_action(e, o, f)
+      return undefined
+    AccessDo.sessionPosition
+      set_media_position(e, o, f)
+      return undefined
+    AccessDo.metaTitle, AccessDo.metaArtist, AccessDo.metaAlbum
+      let slot = int(what) - int(AccessDo.metaTitle)
+      if sets
+        let v = to_text(e, arg(e, f, 0))
+        if not e.thrown
+          set_field(e, o, slot, v)
+        return undefined
+      return field(e, o, slot)
+    AccessDo.metaArtwork
+      if sets
+        let list = read_media_artwork(e, p, d, arg(e, f, 0))
+        if not e.thrown
+          set_field(e, o, 3, list)
+        return undefined
+      return field(e, o, 3)
+
+    # MediaCapabilities: https://w3c.github.io/media-capabilities/
+    AccessDo.capDecode
+      return media_capabilities_info(e, f, false)
+    AccessDo.capEncode
+      return media_capabilities_info(e, f, true)
+
+    # Storage Access API: https://privacycg.github.io/storage-access/
+    AccessDo.docHasStorageAccess
+      return fine_promise(e, truth(has_storage_access(e, p, d, n)))
+    AccessDo.docRequestStorageAccess
+      if has_storage_access(e, p, d, n)
+        return fine_promise(e, undefined)
+      return refused_promise(e, new_mistake(e, p, "NotAllowedError", "storage access is not allowed"))
+
+    else
+      return undefined
+
+# Notification.
+
+fn make_notification(e: Engine, p: Page, d: nonion.Document, f: int) -> int
+  if arg_count(e, f) < 1
+    throw_type(e, "`Notification` needs a title")
+    return undefined
+  let title = to_text(e, arg(e, f, 0))
+  if e.thrown
+    return undefined
+  keep(e, title)
+  let options = arg(e, f, 1)
+  if not check_web_options(e, options)
+    return undefined
+  let dir = "auto"
+  let lang = ""
+  let body = ""
+  let tag = ""
+  let icon = ""
+  let badge = ""
+  let image = ""
+  let silent = null_value
+  let require_interaction = false_value
+  let renotify = false_value
+  let timestamp = number_value(floor_of(time_now()))
+  let data = null_value
+  let vibrate_vals: [int] = []
+  let has_vibrate = false
+  if is_object(options)
+    let v = option(e, options, "dir")
+    if v != undefined and not e.thrown
+      let w = to_text(e, v)
+      if not e.thrown
+        dir = text_from(e, w)
+        if dir != "auto" and dir != "ltr" and dir != "rtl"
+          throw_type(e, "invalid notification direction")
+          return undefined
+    v = option(e, options, "lang")
+    if v != undefined and not e.thrown
+      let w = to_text(e, v)
+      if not e.thrown
+        lang = text_from(e, w)
+    v = option(e, options, "body")
+    if v != undefined and not e.thrown
+      let w = to_text(e, v)
+      if not e.thrown
+        body = text_from(e, w)
+    v = option(e, options, "tag")
+    if v != undefined and not e.thrown
+      let w = to_text(e, v)
+      if not e.thrown
+        tag = text_from(e, w)
+    v = option(e, options, "icon")
+    if v != undefined and not e.thrown
+      let w = to_text(e, v)
+      if not e.thrown and text_from(e, w) != ""
+        icon = whole_address(p, d, text_from(e, w))
+    v = option(e, options, "badge")
+    if v != undefined and not e.thrown
+      let w = to_text(e, v)
+      if not e.thrown and text_from(e, w) != ""
+        badge = whole_address(p, d, text_from(e, w))
+    v = option(e, options, "image")
+    if v != undefined and not e.thrown
+      let w = to_text(e, v)
+      if not e.thrown and text_from(e, w) != ""
+        image = whole_address(p, d, text_from(e, w))
+    v = option(e, options, "silent")
+    if not is_nullish(v) and not e.thrown
+      silent = truth(to_bool(e, v))
+    require_interaction = truth(option_on(e, options, "requireInteraction"))
+    renotify = truth(option_on(e, options, "renotify"))
+    v = option(e, options, "timestamp")
+    if v != undefined and not e.thrown
+      let n = to_number(e, v)
+      if not e.thrown
+        if n != n or is_infinite(n)
+          timestamp = whole_0
+        else
+          timestamp = number_value(cut_off(n))
+    v = option(e, options, "data")
+    if not is_nullish(v) and not e.thrown
+      data = clone_value(e, p, v, undefined)
+      keep(e, data)
+    v = option(e, options, "vibrate")
+    if v != undefined and not e.thrown
+      has_vibrate = true
+      if is_object(v)
+        let list = list_from_walk(e, v)
+        keep(e, list)
+        if not e.thrown
+          for item in items_of(e, list)
+            let num = to_int32(e, item)
+            if e.thrown
+              return undefined
+            push(vibrate_vals, int_value(bit_and(num, 4294967295)))
+      else
+        let num = to_int32(e, v)
+        if not e.thrown
+          push(vibrate_vals, int_value(bit_and(num, 4294967295)))
+    v = option(e, options, "actions")
+    if v != undefined and not e.thrown
+      let list = list_from_walk(e, v)
+      if not e.thrown and length(items_of(e, list)) > 0
+        throw_type(e, "actions are only supported for persistent notifications")
+        return undefined
+    if e.thrown
+      return undefined
+    if silent == true_value and has_vibrate
+      throw_type(e, "a silent notification can't vibrate")
+      return undefined
+    if renotify == true_value and tag == ""
+      throw_type(e, "renotify needs a non-empty tag")
+      return undefined
+  let out = new_thing(e, p, "Notification", nf_fields)
+  keep(e, out)
+  let vibrate_list = new_list_object(e, vibrate_vals)
+  keep(e, vibrate_list)
+  freeze(e, vibrate_list)
+  let actions_list = new_list_object(e, [])
+  keep(e, actions_list)
+  freeze(e, actions_list)
+  set_field(e, out, nf_title, title)
+  set_field(e, out, nf_dir, text_value(e, dir))
+  set_field(e, out, nf_lang, text_value(e, lang))
+  set_field(e, out, nf_body, text_value(e, body))
+  set_field(e, out, nf_tag, text_value(e, tag))
+  set_field(e, out, nf_icon, text_value(e, icon))
+  set_field(e, out, nf_badge, text_value(e, badge))
+  set_field(e, out, nf_image, text_value(e, image))
+  set_field(e, out, nf_silent, silent)
+  set_field(e, out, nf_require, require_interaction)
+  set_field(e, out, nf_renotify, renotify)
+  set_field(e, out, nf_timestamp, timestamp)
+  set_field(e, out, nf_data, data)
+  set_field(e, out, nf_vibrate, vibrate_list)
+  set_field(e, out, nf_actions, actions_list)
+  fire_later(e, p, out, "error")
+  return out
+
+# "" for one that can't be read.
+fn whole_address(p: Page, d: nonion.Document, what: text) -> text
+  let to = Address()
+  if not address_from(what, base_of(p, d), to)
+    return ""
+  return address_text(to)
+
+fn do_notify_ask(e: Engine, p: Page, one: Task)
+  let denied = text_value(e, "denied")
+  keep(e, denied)
+  if one.value != undefined
+    call_back(e, p, one.value, [denied])
+  if not e.stopped
+    resolve_promise(e, one.target, denied)
+
+# Permissions.
+
+fn query_permission(e: Engine, p: Page, f: int) -> int
+  let desc = arg(e, f, 0)
+  if not is_object(desc)
+    throw_type(e, "`query` needs a permission descriptor")
+    return as_promise(e)
+  let raw = option(e, desc, "name")
+  if e.thrown
+    return as_promise(e)
+  if raw == undefined
+    throw_type(e, "a permission descriptor needs a name")
+    return as_promise(e)
+  let name_v = to_text(e, raw)
+  if e.thrown
+    return as_promise(e)
+  keep(e, name_v)
+  let name = text_from(e, name_v)
+  let state = ""
+  if name == "notifications" or name == "geolocation" or name == "camera" or name == "microphone" or name == "push" or name == "persistent-storage" or name == "clipboard-read"
+    # handing.na never allows pages to read the clipboard by themselves, so clipboard-read is denied.
+    state = "denied"
+  else if name == "clipboard-write"
+    # It only works after a click or a key, and "granted" would mean always.
+    if locks_are_exposed(e, p)
+      state = "prompt"
+    else
+      state = "denied"
+  else
+    throw_type(e, "unknown permission name: " + name)
+    return as_promise(e)
+  let status = new_thing(e, p, "PermissionStatus", 2)
+  keep(e, status)
+  set_field(e, status, 0, text_value(e, state))
+  set_field(e, status, 1, name_v)
+  return fine_promise(e, status)
+
+# StorageManager.
+
+fn storage_do(e: Engine, p: Page, d: nonion.Document, what: AccessDo) -> int
+  if what == AccessDo.storeDirectory
+    return refused_promise(e, new_mistake(e, p, "SecurityError", "origin private file system is not available"))
+  let origin = origin_text(own_parts(p, d))
+  if origin == "null" or has_no_website(p)
+    throw_type(e, "storage is not available for an opaque origin")
+    return as_promise(e)
+  if what == AccessDo.storePersisted or what == AccessDo.storePersist
+    return fine_promise(e, false_value)
+  # The program doesn't tell pages yet how much the website keeps.
+  let out = plain_object(e)
+  keep(e, out)
+  put_named(e, out, "usage", whole_0, all_flags)
+  put_named(e, out, "quota", int_value(storage_quota), all_flags)
+  return fine_promise(e, out)
+
+# MediaDevices.
+
+fn ask_user_media(e: Engine, p: Page, f: int) -> int
+  let constraints = arg(e, f, 0)
+  if not check_web_options(e, constraints)
+    return as_promise(e)
+  let has_audio = false
+  let has_video = false
+  if is_object(constraints)
+    let audio = option(e, constraints, "audio")
+    if e.thrown
+      return as_promise(e)
+    let video = option(e, constraints, "video")
+    if e.thrown
+      return as_promise(e)
+    has_audio = to_bool(e, audio)
+    has_video = to_bool(e, video)
+  if not has_audio and not has_video
+    throw_type(e, "at least one of audio and video must be requested")
+    return as_promise(e)
+  return refused_promise(e, new_mistake(e, p, "NotAllowedError", "media capture is not allowed"))
+
+fn ask_display_media(e: Engine, p: Page, f: int) -> int
+  if not person_acted(e)
+    return refused_promise(e, new_mistake(e, p, "InvalidStateError", "`getDisplayMedia` only works after a click or a key"))
+  let options = arg(e, f, 0)
+  if not check_web_options(e, options)
+    return as_promise(e)
+  let has_video = true
+  if is_object(options)
+    let video = option(e, options, "video")
+    if e.thrown
+      return as_promise(e)
+    if video != undefined
+      has_video = to_bool(e, video)
+  if not has_video
+    throw_type(e, "video must be requested for display capture")
+    return as_promise(e)
+  return refused_promise(e, new_mistake(e, p, "NotAllowedError", "display capture is not allowed"))
+
+# Geolocation.
+
+fn ask_location(e: Engine, p: Page, o: int, f: int, watches: bool) -> int
+  let success = arg(e, f, 0)
+  if not need_function(e, success, "geolocation")
+    return undefined
+  let on_error = arg(e, f, 1)
+  if not is_nullish(on_error) and not need_function(e, on_error, "geolocation")
+    return undefined
+  if not check_web_options(e, arg(e, f, 2))
+    return undefined
+  let id = 0
+  if watches
+    id = field_int(e, o, 0) + 1
+    set_field(e, o, 0, whole_0 + id)
+  if is_function(e, on_error)
+    push(p.tasks, Task(what=Tasks.geo_error, target=on_error, by=id))
+  if watches
+    return whole_0 + id
+  return undefined
+
+fn do_geo_error(e: Engine, p: Page, one: Task)
+  let err = new_thing(e, p, "GeolocationPositionError", 2)
+  keep(e, err)
+  set_field(e, err, 0, whole_0 + 1)
+  set_field(e, err, 1, text_value(e, "User denied Geolocation"))
+  call_back(e, p, one.target, [err])
+
+# MediaSession & MediaMetadata.
+
+fn make_media_metadata(e: Engine, p: Page, d: nonion.Document, f: int) -> int
+  let init = arg(e, f, 0)
+  if not check_web_options(e, init)
+    return undefined
+  let title = letters_of_nothing(e)
+  let artist = letters_of_nothing(e)
+  let album = letters_of_nothing(e)
+  let artwork = new_list_object(e, [])
+  keep(e, artwork)
+  freeze(e, artwork)
+  if is_object(init)
+    let v = option(e, init, "title")
+    if v != undefined and not e.thrown
+      title = to_text(e, v)
+      keep(e, title)
+    v = option(e, init, "artist")
+    if v != undefined and not e.thrown
+      artist = to_text(e, v)
+      keep(e, artist)
+    v = option(e, init, "album")
+    if v != undefined and not e.thrown
+      album = to_text(e, v)
+      keep(e, album)
+    v = option(e, init, "artwork")
+    if v != undefined and not e.thrown
+      artwork = read_media_artwork(e, p, d, v)
+      keep(e, artwork)
+    if e.thrown
+      return undefined
+  let out = new_thing(e, p, "MediaMetadata", 4)
+  keep(e, out)
+  set_field(e, out, 0, title)
+  set_field(e, out, 1, artist)
+  set_field(e, out, 2, album)
+  set_field(e, out, 3, artwork)
+  return out
+
+fn read_media_artwork(e: Engine, p: Page, d: nonion.Document, v: int) -> int
+  let raw_list = list_from_walk(e, v)
+  if e.thrown
+    return undefined
+  keep(e, raw_list)
+  let out_items: [int] = []
+  for item in items_of(e, raw_list)
+    if not is_object(item)
+      throw_type(e, "artwork entries must be objects")
+      return undefined
+    let src_v = option(e, item, "src")
+    if e.thrown
+      return undefined
+    if src_v == undefined
+      throw_type(e, "artwork entry needs a src")
+      return undefined
+    let src_t = to_text(e, src_v)
+    if e.thrown
+      return undefined
+    let to = Address()
+    if not address_from(text_from(e, src_t), base_of(p, d), to)
+      throw_type(e, "artwork src isn't a valid URL")
+      return undefined
+    let resolved = address_text(to)
+    let sizes = ""
+    let sizes_v = option(e, item, "sizes")
+    if sizes_v != undefined and not e.thrown
+      let w = to_text(e, sizes_v)
+      if not e.thrown
+        sizes = text_from(e, w)
+    let kind = ""
+    let kind_v = option(e, item, "type")
+    if kind_v != undefined and not e.thrown
+      let w = to_text(e, kind_v)
+      if not e.thrown
+        kind = text_from(e, w)
+    if e.thrown
+      return undefined
+    let entry = plain_object(e)
+    keep(e, entry)
+    put_named(e, entry, "src", text_value(e, resolved), all_flags)
+    put_named(e, entry, "sizes", text_value(e, sizes), all_flags)
+    put_named(e, entry, "type", text_value(e, kind), all_flags)
+    freeze(e, entry)
+    push(out_items, entry)
+  let out = new_list_object(e, out_items)
+  keep(e, out)
+  freeze(e, out)
+  return out
+
+fn is_media_session_action(word: text) -> bool
+  return contains(["play", "pause", "seekbackward", "seekforward", "previoustrack", "nexttrack", "skipad", "stop", "seekto", "togglemicrophone", "togglecamera", "hangup", "previousslide", "nextslide", "enterpictureinpicture", "voiceactivity"], word)
+
+fn set_media_action(e: Engine, o: int, f: int)
+  let action_v = to_text(e, arg(e, f, 0))
+  if e.thrown
+    return
+  let action = text_from(e, action_v)
+  if not is_media_session_action(action)
+    throw_type(e, "unknown media session action: " + action)
+    return
+  let handler = arg(e, f, 1)
+  if not is_nullish(handler) and not need_function(e, handler, "setActionHandler")
+    return
+  let store = field(e, o, ms_handlers)
+  if not is_object(store)
+    store = new_object(e, null_value, plain_class)
+    keep(e, store)
+    set_field(e, o, ms_handlers, store)
+  if is_nullish(handler)
+    delete_key(e, store, named(e, action))
+  else
+    put_named(e, store, action, handler, all_flags)
+
+fn set_media_position(e: Engine, o: int, f: int)
+  let state = arg(e, f, 0)
+  if is_nullish(state)
+    set_field(e, o, ms_position, undefined)
+    return
+  if not check_web_options(e, state)
+    return
+  let dur_v = option(e, state, "duration")
+  let rate_v = option(e, state, "playbackRate")
+  let pos_v = option(e, state, "position")
+  if e.thrown
+    return
+  if dur_v == undefined and rate_v == undefined and pos_v == undefined
+    set_field(e, o, ms_position, undefined)
+    return
+  if dur_v == undefined
+    throw_type(e, "position state needs a duration")
+    return
+  let duration = to_number(e, dur_v)
+  if e.thrown
+    return
+  if duration != duration or duration < 0.0
+    throw_type(e, "duration must be non-negative")
+    return
+  let position: number64 = 0.0
+  if pos_v != undefined
+    position = to_number(e, pos_v)
+    if e.thrown
+      return
+    if position != position or is_infinite(position)
+      throw_type(e, "position must be a finite number")
+      return
+  if position < 0.0 or position > duration
+    throw_type(e, "position must be between 0 and duration")
+    return
+  let rate: number64 = 1.0
+  if rate_v != undefined
+    rate = to_number(e, rate_v)
+    if e.thrown
+      return
+    if rate != rate or is_infinite(rate)
+      throw_type(e, "playbackRate must be a finite number")
+      return
+  if rate == 0.0
+    throw_type(e, "playbackRate can't be zero")
+    return
+  let saved = plain_object(e)
+  keep(e, saved)
+  put_named(e, saved, "duration", number_value(duration), all_flags)
+  put_named(e, saved, "playbackRate", number_value(rate), all_flags)
+  put_named(e, saved, "position", number_value(position), all_flags)
+  set_field(e, o, ms_position, saved)
+
+# MediaCapabilities.
+
+fn is_mime_token_char(c: int) -> bool
+  return is_letter_ascii(c) or is_digit_ascii(c) or c == 33 or c == 35 or c == 36 or c == 37 or c == 38 or c == 39 or c == 42 or c == 43 or c == 45 or c == 46 or c == 94 or c == 95 or c == 96 or c == 124 or c == 126
+
+fn is_valid_media_mime(content_type: text, wanted_type: text) -> bool
+  let parts = split(content_type, ";")
+  let essence = trim(parts[0])
+  let slash = find(essence, "/")
+  if slash <= 0 or slash >= length(essence) - 1
+    return false
+  let group = lower_ascii(slice(essence, 0, slash))
+  if group != wanted_type and group != "application"
+    return false
+  let sub = slice(essence, slash + 1, length(essence))
+  for i in 0..length(sub)
+    if not is_mime_token_char(sub[i])
+      return false
+  for i in 1..length(parts)
+    let part = trim(parts[i])
+    if part == ""
+      continue
+    let eq = find(part, "=")
+    if eq <= 0
+      return false
+    let key = lower_ascii(trim(slice(part, 0, eq)))
+    let val = trim(slice(part, eq + 1, length(part)))
+    if starts_with(val, "\"")
+      if length(val) < 2 or not ends_with(val, "\"")
+        return false
+      val = slice(val, 1, length(val) - 1)
+    if key == "codecs"
+      if trim(val) == "" or contains(val, ",")
+        return false
+  return true
+
+fn media_capabilities_info(e: Engine, f: int, encodes: bool) -> int
+  let config = arg(e, f, 0)
+  if not is_object(config)
+    throw_type(e, "media capabilities needs a configuration object")
+    return as_promise(e)
+  let type_v = option(e, config, "type")
+  if e.thrown
+    return as_promise(e)
+  if type_v == undefined
+    throw_type(e, "media configuration needs a type")
+    return as_promise(e)
+  let type_t = to_text(e, type_v)
+  if e.thrown
+    return as_promise(e)
+  let kind = text_from(e, type_t)
+  if encodes
+    if kind != "record" and kind != "webrtc"
+      throw_type(e, "invalid media encoding type: " + kind)
+      return as_promise(e)
+  else if kind != "file" and kind != "media-source" and kind != "webrtc"
+    throw_type(e, "invalid media decoding type: " + kind)
+    return as_promise(e)
+  let video = option(e, config, "video")
+  let audio = option(e, config, "audio")
+  if e.thrown
+    return as_promise(e)
+  if video == undefined and audio == undefined
+    throw_type(e, "media configuration needs video or audio")
+    return as_promise(e)
+  let video_type = ""
+  let audio_type = ""
+  # Protected films, sound placed around the head and colors for bright screens can't be played.
+  let is_special = is_object(option(e, config, "keySystemConfiguration"))
+  let is_smooth = true
+  if video != undefined
+    if not is_object(video)
+      throw_type(e, "video configuration must be an object")
+      return as_promise(e)
+    let ct = option(e, video, "contentType")
+    if e.thrown or ct == undefined
+      if not e.thrown
+        throw_type(e, "video configuration needs contentType")
+      return as_promise(e)
+    let ct_t = to_text(e, ct)
+    if e.thrown
+      return as_promise(e)
+    video_type = text_from(e, ct_t)
+    if not is_valid_media_mime(video_type, "video")
+      throw_type(e, "invalid video contentType")
+      return as_promise(e)
+    let w = option(e, video, "width")
+    let h = option(e, video, "height")
+    let br = option(e, video, "bitrate")
+    let fr = option(e, video, "framerate")
+    if e.thrown
+      return as_promise(e)
+    if w == undefined or h == undefined or br == undefined or fr == undefined
+      throw_type(e, "video configuration needs width, height, bitrate and framerate")
+      return as_promise(e)
+    to_number(e, w)
+    if not e.thrown
+      to_number(e, h)
+    if not e.thrown
+      to_number(e, br)
+    if e.thrown
+      return as_promise(e)
+    let fps = to_number(e, fr)
+    if e.thrown
+      return as_promise(e)
+    if fps != fps or is_infinite(fps) or fps <= 0.0
+      throw_type(e, "video framerate must be a positive finite number")
+      return as_promise(e)
+    # A guess on the careful side: 1080p with 60 pictures a second.
+    is_smooth = to_number(e, w) * to_number(e, h) * fps <= 124416000.0
+    for name in ["hdrMetadataType", "transferFunction", "colorGamut"]
+      let special = option(e, video, name)
+      if e.thrown
+        return as_promise(e)
+      if special != undefined
+        let word = text_from(e, to_text(e, special))
+        if e.thrown
+          return as_promise(e)
+        if word != "srgb"
+          is_special = true
+  if audio != undefined
+    if not is_object(audio)
+      throw_type(e, "audio configuration must be an object")
+      return as_promise(e)
+    let ct = option(e, audio, "contentType")
+    if e.thrown or ct == undefined
+      if not e.thrown
+        throw_type(e, "audio configuration needs contentType")
+      return as_promise(e)
+    let ct_t = to_text(e, ct)
+    if e.thrown
+      return as_promise(e)
+    audio_type = text_from(e, ct_t)
+    if not is_valid_media_mime(audio_type, "audio")
+      throw_type(e, "invalid audio contentType")
+      return as_promise(e)
+    let br = option(e, audio, "bitrate")
+    if br != undefined and not e.thrown
+      to_number(e, br)
+    let sr = option(e, audio, "samplerate")
+    if sr != undefined and not e.thrown
+      to_number(e, sr)
+    let ch = option(e, audio, "channels")
+    if ch != undefined and not e.thrown
+      to_text(e, ch)
+    if option_on(e, audio, "spatialRendering")
+      is_special = true
+    if e.thrown
+      return as_promise(e)
+  let supported = false
+  if not encodes and kind != "webrtc" and not is_special
+    supported = true
+    if video_type != "" and knows_type(e, video_type) <= 0
+      supported = false
+    let hears = 0
+    if kind == "file"
+      hears = plays_type(e, audio_type)
+    else
+      hears = knows_type(e, audio_type)
+    if audio_type != "" and hears <= 0
+      supported = false
+  let out = plain_object(e)
+  keep(e, out)
+  put_named(e, out, "supported", truth(supported), all_flags)
+  put_named(e, out, "smooth", truth(supported and is_smooth), all_flags)
+  put_named(e, out, "powerEfficient", false_value, all_flags)
+  if not encodes
+    put_named(e, out, "keySystemAccess", null_value, all_flags)
+  return fine_promise(e, out)
+
+# Document storage access.
+
+fn has_storage_access(e: Engine, p: Page, d: nonion.Document, n: int) -> bool
+  if n != 0 or not locks_are_exposed(e, p) or not p.in_use or p.is_closed or p.is_gone or has_no_website(p)
+    return false
+  let origin = origin_text(own_parts(p, d))
+  if origin == "null"
+    return false
+  let at = p.parent
+  while at >= 0
+    if not is_at_work(e, at)
+      return false
+    let q = e.pages[at]
+    if has_no_website(q) or origin_text(own_parts(q, q.documents[0])) != origin
+      return false
+    at = q.parent
+  if length(e.around) > 0 and e.around[0].depth > 0
+    if length(e.around[0].origins) < e.around[0].depth
+      return false
+    for anc in e.around[0].origins
+      let parts = Address()
+      if not read_address(anc, [], parts) or origin_text(parts) != origin
+        return false
+  return true

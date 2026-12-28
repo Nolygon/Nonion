@@ -1,0 +1,193 @@
+<!doctype html>
+<body>
+<script>
+const say = (...all) => console.log(...all);
+const tag = x => Object.prototype.toString.call(x);
+const error = p => p.then(() => 'accepted', e => e.name);
+const throws = fn => {
+  try { fn(); return 'accepted'; } catch (e) { return e.name; }
+};
+
+(async () => {
+  if (location.search === '?child') {
+    const has = await document.hasStorageAccess();
+    const req = await error(document.requestStorageAccess());
+    parent.postMessage([has, req], '*');
+    return;
+  }
+
+  // a) Notification
+  say('a-static', Notification.permission, typeof Notification.maxActions, Notification.maxActions >= 0, Notification.length, Notification.requestPermission.length, 'permission' in Notification);
+  let cbVal = 'before';
+  let cbResolve;
+  const cbDone = new Promise(r => { cbResolve = r; });
+  const reqP = Notification.requestPermission(v => { cbVal = v; cbResolve(v); });
+  say('a-req-sync', cbVal);
+  const [pRes, cbRes] = await Promise.all([reqP, cbDone]);
+  say('a-req', pRes, cbRes, await error(Notification.requestPermission(123)), await (0, Notification.requestPermission)());
+  let nErr = 'before';
+  const n = new Notification('Hi', { body: 'there', dir: 'ltr', tag: 't1', silent: true, data: { x: 1 } });
+  const nFired = new Promise(done => { n.onerror = e => { nErr = e.type + ':' + e.isTrusted; done(); }; });
+  say('a-new-sync', tag(n), n instanceof Notification, n instanceof EventTarget, n.title, n.body, n.dir, n.tag, n.silent, n.data.x, nErr);
+  await nFired;
+  n.close();
+  say('a-new-err', nErr, throws(() => new Notification()), throws(() => Notification('x')), throws(() => new Notification('x', { dir: 'bad' })), throws(() => new Notification('x', { silent: true, vibrate: [100] })));
+
+  // b) Permissions
+  const perms = navigator.permissions;
+  const deniedNames = ['notifications', 'geolocation', 'camera', 'microphone', 'push', 'persistent-storage'];
+  const deniedStates = [];
+  for (const name of deniedNames) {
+    const st = await perms.query({ name });
+    deniedStates.push(st.name + '=' + st.state);
+  }
+  const st0 = await perms.query({ name: 'notifications' });
+  const cw = await perms.query({ name: 'clipboard-write' });
+  const cr = await perms.query({ name: 'clipboard-read' });
+  say('b-perm', perms === navigator.permissions, tag(perms), tag(st0), st0 instanceof PermissionStatus, st0 instanceof EventTarget, 'onchange' in PermissionStatus.prototype, st0.onchange);
+  say('b-states', deniedStates.join(','), cw.state, cr.state);
+  say('b-err', await error(perms.query()), await error(perms.query({})), await error(perms.query({ name: 'unknown-perm' })), await error(Permissions.prototype.query.call({}, { name: 'notifications' })), throws(() => new Permissions()), throws(() => new PermissionStatus()));
+
+  // c) StorageManager (window and worker)
+  const st = navigator.storage;
+  const est = await st.estimate();
+  say('c-win', st === navigator.storage, tag(st), st instanceof StorageManager, est.usage, est.quota, await st.persisted(), await st.persist(), await error(st.getDirectory()));
+  say('c-err', await error(StorageManager.prototype.estimate.call({})), throws(() => new StorageManager()));
+  const wUrl = URL.createObjectURL(new Blob([`
+    (async () => {
+      const st = navigator.storage;
+      const est = await st.estimate();
+      const dirErr = await st.getDirectory().then(() => 'accepted', e => e.name);
+      postMessage([
+        st === navigator.storage,
+        Object.prototype.toString.call(st),
+        st instanceof StorageManager,
+        est.usage,
+        est.quota,
+        await st.persisted(),
+        'persist' in st,
+        dirErr
+      ]);
+    })();
+  `]));
+  const worker = new Worker(wUrl);
+  const wRes = await new Promise(done => { worker.onmessage = e => done(e.data); });
+  worker.terminate();
+  URL.revokeObjectURL(wUrl);
+  say('c-worker', ...wRes);
+
+  // d) MediaDevices
+  const md = navigator.mediaDevices;
+  const devs = await md.enumerateDevices();
+  const cons = md.getSupportedConstraints();
+  say('d-dev', md === navigator.mediaDevices, tag(md), md instanceof MediaDevices, md instanceof EventTarget, 'ondevicechange' in MediaDevices.prototype, Array.isArray(devs), devs.length, typeof cons === 'object' && cons !== null);
+  say('d-err', await error(md.getUserMedia()), await error(md.getUserMedia({})), await error(md.getUserMedia({ audio: false, video: false })), await error(md.getUserMedia({ audio: true })), await error(md.getDisplayMedia()), await error(md.getDisplayMedia({ video: false })), await error(MediaDevices.prototype.enumerateDevices.call({})), throws(() => new MediaDevices()));
+
+  // e) Geolocation
+  const geo = navigator.geolocation;
+  let geoOrder = 'before';
+  const g1 = await new Promise(done => {
+    geo.getCurrentPosition(() => done('ok'), err => { geoOrder = 'after'; done(err); });
+    say('e-sync', geoOrder);
+  });
+  let cancelledCalled = false;
+  const wid1 = geo.watchPosition(() => {}, () => { cancelledCalled = true; });
+  geo.clearWatch(wid1);
+  const g2 = await new Promise(done => {
+    const wid2 = geo.watchPosition(() => done('ok'), err => done([wid2, err]));
+  });
+  say('e-geo', geo === navigator.geolocation, tag(geo), tag(g1), g1 instanceof GeolocationPositionError, g1.code, typeof g1.message, g1.PERMISSION_DENIED, GeolocationPositionError.PERMISSION_DENIED, GeolocationPositionError.POSITION_UNAVAILABLE, GeolocationPositionError.TIMEOUT, g2[0] > wid1, g2[1].code, cancelledCalled);
+  say('e-err', throws(() => geo.getCurrentPosition()), throws(() => geo.getCurrentPosition(1)), throws(() => geo.getCurrentPosition(() => {}, 1)), throws(() => geo.clearWatch()), throws(() => Geolocation.prototype.clearWatch.call({}, 1)), throws(() => new Geolocation()), throws(() => new GeolocationPositionError()));
+
+  // f) MediaSession & MediaMetadata
+  const ms = navigator.mediaSession;
+  const meta = new MediaMetadata({ title: 'Song', artist: 'Band', album: 'LP', artwork: [{ src: '/cover.png', sizes: '96x96', type: 'image/png' }] });
+  ms.metadata = meta;
+  ms.playbackState = 'playing';
+  ms.playbackState = 'bogus';
+  ms.setActionHandler('play', () => {});
+  ms.setActionHandler('play', null);
+  ms.setPositionState({ duration: 100, playbackRate: 1, position: 10 });
+  ms.setPositionState({ duration: Infinity });
+  ms.setPositionState({});
+  ms.setPositionState();
+  say('f-ms', ms === navigator.mediaSession, tag(ms), tag(meta), ms.metadata === meta, meta.title, meta.artist, meta.album, meta.artwork.length, meta.artwork[0].src.endsWith('/cover.png'), meta.artwork[0].sizes, Object.isFrozen(meta.artwork), ms.playbackState);
+  say('f-err', throws(() => { ms.metadata = {}; }), throws(() => ms.setActionHandler('unknown', () => {})), throws(() => ms.setActionHandler('play', 123)), throws(() => ms.setPositionState({ duration: -1 })), throws(() => ms.setPositionState({ duration: NaN })), throws(() => ms.setPositionState({ duration: 10, position: 20 })), throws(() => ms.setPositionState({ duration: 10, playbackRate: 0 })), throws(() => ms.setPositionState({ position: 5 })), throws(() => new MediaMetadata({ artwork: [{}] })), throws(() => new MediaSession()));
+
+  // g) MediaCapabilities
+  const mc = navigator.mediaCapabilities;
+  const h264 = 'video/mp4; codecs="avc1.42E01E"';
+  const dec1 = await mc.decodingInfo({ type: 'media-source', video: { contentType: h264, width: 640, height: 360, bitrate: 1000000, framerate: 30 } });
+  const decBad = await mc.decodingInfo({ type: 'file', video: { contentType: 'video/x-unknown', width: 640, height: 360, bitrate: 1000000, framerate: 30 } });
+  const enc = await mc.encodingInfo({ type: 'record', video: { contentType: h264, width: 640, height: 360, bitrate: 1000000, framerate: 30 } });
+  say('g-mc', mc === navigator.mediaCapabilities, tag(mc), dec1.supported === MediaSource.isTypeSupported(h264), decBad.supported, decBad.smooth, decBad.powerEfficient, enc.supported, enc.smooth, enc.powerEfficient);
+  const film = { contentType: h264, width: 640, height: 360, bitrate: 1000000, framerate: 30 };
+  const locked = await mc.decodingInfo({ type: 'media-source', video: film, keySystemConfiguration: { keySystem: 'com.widevine.alpha' } });
+  const bright = await mc.decodingInfo({ type: 'media-source', video: { ...film, transferFunction: 'pq' } });
+  say('g-more', locked.supported, bright.supported, dec1.keySystemAccess);
+  say('g-err', await error(mc.decodingInfo()), await error(mc.decodingInfo({ type: 'file' })), await error(mc.decodingInfo({ type: 'bad', video: { contentType: h264, width: 640, height: 360, bitrate: 1000, framerate: 30 } })), await error(mc.decodingInfo({ type: 'file', video: { contentType: 'audio/mp4', width: 640, height: 360, bitrate: 1000, framerate: 30 } })), await error(mc.decodingInfo({ type: 'file', video: { contentType: h264, width: 640, height: 360, bitrate: 1000, framerate: 0 } })), await error(mc.encodingInfo({ type: 'file', video: { contentType: h264, width: 640, height: 360, bitrate: 1000, framerate: 30 } })), throws(() => new MediaCapabilities()));
+
+  // h) Storage Access API
+  const topHas = await document.hasStorageAccess();
+  const topReq = await error(document.requestStorageAccess());
+  const sameFrame = document.createElement('iframe');
+  document.body.appendChild(sameFrame);
+  const sameHas = await sameFrame.contentDocument.hasStorageAccess();
+  const sameReq = await error(sameFrame.contentDocument.requestStorageAccess());
+  sameFrame.remove();
+  const sand = document.createElement('iframe');
+  sand.setAttribute('sandbox', 'allow-scripts');
+  sand.srcdoc = '<script>(async () => { const h = await document.hasStorageAccess(); const r = await document.requestStorageAccess().then(() => "accepted", e => e.name); parent.postMessage([h, r], "*"); })();</scr' + 'ipt>';
+  const sandMsg = new Promise(done => window.onmessage = e => done(e.data));
+  document.body.appendChild(sand);
+  const sandRes = await sandMsg;
+  sand.remove();
+  const other = 'https://www.web-platform.test:8443';
+  const crossMsg = new Promise(done => window.onmessage = e => { if (e.origin === other) done(e.data); });
+  const cross = document.createElement('iframe');
+  cross.src = other + '/asked_often.https.html?child';
+  document.body.appendChild(cross);
+  const crossRes = await crossMsg;
+  cross.remove();
+  say('h-sa', topHas, topReq, sameHas, sameReq, ...sandRes, ...crossRes, await error(Document.prototype.hasStorageAccess.call({})));
+
+  // i) Element.part, HTMLElement.autocapitalize, HTMLElement.writingSuggestions
+  const div = document.createElement('div');
+  div.part.add('a', 'b');
+  div.part.toggle('a');
+  const pSame = div.part === div.part;
+  const pTag = tag(div.part);
+  const pAttr1 = div.getAttribute('part');
+  div.part = 'x y';
+  const pAttr2 = div.getAttribute('part');
+  const pLen = div.part.length;
+  const pSupp = throws(() => div.part.supports('x'));
+  say('i-part', pSame, pTag, div.part instanceof DOMTokenList, pAttr1, pAttr2, pLen, pSupp);
+  const form = document.createElement('form');
+  form.autocapitalize = 'words';
+  const inp = document.createElement('input');
+  form.appendChild(inp);
+  const acInit = div.autocapitalize;
+  div.autocapitalize = 'OFF';
+  const acOff = div.autocapitalize + ':' + div.getAttribute('autocapitalize');
+  div.autocapitalize = 'on';
+  const acOn = div.autocapitalize;
+  div.autocapitalize = 'bogus';
+  const acBad = div.autocapitalize;
+  const acInherit = inp.autocapitalize;
+  const wsInit = div.writingSuggestions;
+  div.writingSuggestions = 'FALSE';
+  const wsFalse = div.writingSuggestions + ':' + div.getAttribute('writingsuggestions');
+  div.writingSuggestions = 'bogus';
+  const wsBad = div.writingSuggestions;
+  div.writingSuggestions = false;
+  const wsInside = div.appendChild(document.createElement('p')).writingSuggestions;
+  say('i-html', JSON.stringify(acInit), acOff, acOn, JSON.stringify(acBad), acInherit, wsInit, wsFalse, wsBad, wsInside);
+
+  // j) webkitRequestAnimationFrame / webkitCancelAnimationFrame
+  let rafCanceled = false;
+  const rid = webkitRequestAnimationFrame(() => { rafCanceled = true; });
+  webkitCancelAnimationFrame(rid);
+  say('j-raf', webkitRequestAnimationFrame === requestAnimationFrame, webkitCancelAnimationFrame === cancelAnimationFrame, typeof rid === 'number', rafCanceled);
+})();
+</script>

@@ -7,13 +7,13 @@ enum ElementDo
   innerHTML outerHTML getHTML setHTMLUnsafe
   getBoundingClientRect getClientRects checkVisibility scrollIntoView scrollTo scrollBy scrollTop scrollLeft scrollWidth scrollHeight
   clientTop clientLeft clientWidth clientHeight setPointerCapture releasePointerCapture hasPointerCapture
-  elementNonce elementDir dataset innerText outerText draggable spellcheck contentEditable isContentEditable tabIndex
+  elementNonce elementDir elementAutocapitalize elementSuggestions dataset innerText outerText draggable spellcheck contentEditable isContentEditable tabIndex
   offsetParent offsetTop offsetLeft offsetWidth offsetHeight style click focus blur askFull askFullOld
   ownerSVGElement viewportElement svgById svgNothing
   assignedNodes assignedElements assignSlot templateContent ownText
   elementHidden allItem listLength listItem listNamed listContains radioValue
   traitCount traitAt traitNamed traitNamedNS putTrait dropTrait dropTraitNS
-  tokenCount tokenAt hasToken addTokens removeTokens toggleToken replaceToken supportsToken tokenText tokenString relList sizes frameSandbox outputFor
+  tokenCount tokenAt hasToken addTokens removeTokens toggleToken replaceToken supportsToken tokenText tokenString elementPart relList sizes frameSandbox outputFor
   cssText styleLength styleItem getPropertyValue getPropertyPriority setProperty removeProperty parentRule cssFloat
   rectX rectY rectWidth rectHeight rectTop rectRight rectBottom rectLeft rectJson rectFrom
   end_of_elements
@@ -36,6 +36,8 @@ fn element_do(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, n
       return tag_name(e, p, d, n)
     ElementDo.classList
       return tokens_of(e, p, o, Extra.classes, "class")
+    ElementDo.elementPart
+      return tokens_of(e, p, o, Extra.part_tokens, "part")
     ElementDo.relList
       return tokens_of(e, p, o, Extra.rels, "rel")
     ElementDo.sizes
@@ -284,6 +286,13 @@ fn element_do(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, n
       if v != "ltr" and v != "rtl" and v != "auto"
         v = ""
       return text_value(e, v)
+    ElementDo.elementAutocapitalize
+      let out = autocapitalize_of(d, n)
+      if out == "" and d.nodes[n].space == nonion.Space.html and contains(["button", "fieldset", "input", "output", "select", "textarea"], d.names[d.nodes[n].name])
+        let form = nonion.form_around(d, n)
+        if form > 0
+          out = autocapitalize_of(d, form)
+      return text_value(e, out)
     ElementDo.elementHidden
       if lower_ascii(nonion.attribute(d, n, "hidden")) == "until-found"
         return text_value(e, "until-found")
@@ -310,6 +319,14 @@ fn element_do(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, n
     ElementDo.draggable
       let v = lower_ascii(nonion.attribute(d, n, "draggable"))
       return truth(v == "true" or v != "false" and (is_html(d, n, "img") or is_html(d, n, "a") and nonion.has_attribute(d, n, "href")))
+    ElementDo.elementSuggestions
+      # Without the attribute, the element around says it.
+      let at = n
+      while at > 0 and not nonion.has_attribute(d, at, "writingsuggestions")
+        at = d.nodes[at].parent
+      if at > 0 and lower_ascii(nonion.attribute(d, at, "writingsuggestions")) == "false"
+        return text_value(e, "false")
+      return text_value(e, "true")
     ElementDo.spellcheck
       return truth(lower_ascii(nonion.attribute(d, n, "spellcheck")) != "false")
     ElementDo.contentEditable
@@ -429,6 +446,8 @@ fn element_set(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, 
       node_set(e, p, d, NodeDo.textContent, o, n, to_text(e, v))
     ElementDo.classList
       set_from(e, p, d, n, "class", v)
+    ElementDo.elementPart
+      set_from(e, p, d, n, "part", v)
     ElementDo.relList
       set_from(e, p, d, n, "rel", v)
     ElementDo.sizes
@@ -441,6 +460,10 @@ fn element_set(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, 
       p.nonces[n] = text_from(e, to_text(e, v))
     ElementDo.elementDir
       set_from(e, p, d, n, "dir", v)
+    ElementDo.elementSuggestions
+      set_from(e, p, d, n, "writingsuggestions", v)
+    ElementDo.elementAutocapitalize
+      set_from(e, p, d, n, "autocapitalize", v)
     ElementDo.elementHidden
       if is_string(v) and lower_ascii(text_from(e, v)) == "until-found"
         change_attribute(e, p, d, n, "hidden", nonion.Space.plain, "until-found")
@@ -489,6 +512,16 @@ fn set_from(e: Engine, p: Page, d: nonion.Document, n: int, name: text, v: int)
   let words = to_text(e, v)
   if not e.thrown
     change_attribute(e, p, d, n, name, nonion.Space.plain, text_from(e, words))
+
+fn autocapitalize_of(d: nonion.Document, n: int) -> text
+  let v = lower_ascii(nonion.attribute(d, n, "autocapitalize"))
+  if v == "none" or v == "off"
+    return "none"
+  if v == "sentences" or v == "on"
+    return "sentences"
+  if v == "words" or v == "characters" or v == ""
+    return v
+  return "sentences"
 
 fn text_option(e: Engine, o: int, name: text) -> text
   let v = option(e, o, name)

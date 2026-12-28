@@ -22,7 +22,7 @@ enum Member method getter flag words whole address handler style maker constant 
 # words. `-` is null, and then setting null takes the attribute away. `*` stands for any words, and `null` for them gives "" there.
 
 # The areas. Each has an enum of what it can do.
-enum Area node element watch event window field stream shape drawing canvas motion film work base hand url_pattern cache packing lock scheduling
+enum Area node element watch event window field stream shape drawing canvas motion film work base hand url_pattern cache packing lock scheduling access
 
 # Gives the engine a page. The program keeps the styles and places in it up to date.
 fn set_up_page(e: Engine, take page: nonion.Document, take looks: nonion.Looks)
@@ -91,6 +91,8 @@ fn read_interfaces(e: Engine, p: Page)
   add_area(known, Area.packing, int(PackingDo.end_of_packing))
   add_area(known, Area.lock, int(LockDo.end_of_locks))
   add_area(known, Area.scheduling, int(ScheduleDo.end_of_scheduling))
+  add_area(known, Area.access, int(AccessDo.end_of_access))
+  let strict_names = ["AbortController", "AbortSignal", "TaskSignal", "Notification", "PermissionStatus", "MediaDevices"]
   let all: [Line] = []
   for line in lines(embed("interfaces.txt"))
     if line == "" or line[0] == 35
@@ -127,9 +129,9 @@ fn read_interfaces(e: Engine, p: Page)
     push(p.own_things, proto)
     one.proto = proto
     set_tag(e, proto, line.name)
-    one.is_strict = contains(["AbortController", "AbortSignal", "TaskSignal"], line.name)
+    one.is_strict = contains(strict_names, line.name)
     let count = 0
-    if is_packing_name(line.name)
+    if is_packing_name(line.name) or line.name == "Notification"
       count = 1
     else if line.name == "TaskPriorityChangeEvent"
       count = 2
@@ -232,6 +234,8 @@ fn area_word(area: Area, i: int) -> text
       return text(LockDo(i))
     Area.scheduling
       return text(ScheduleDo(i))
+    Area.access
+      return text(AccessDo(i))
 
 # Adds one to the lists of members, and gives back the number of its function.
 fn add_member(e: Engine, p: Page, one: Entry, interface: int) -> int
@@ -420,7 +424,7 @@ fn field_int(e: Engine, o: int, i: int) -> int
   return 0
 
 # Other objects that belong to this one, such as its `style`. They stay the same for as long as it's there.
-enum Extra kids parts style classes dataset traits rels sheet shadow options fields rows cells bodies sizes sandbox chosen labels areas outputs elements internals context files validity observed definition events streams tracks every
+enum Extra kids parts part_tokens style classes dataset traits rels sheet shadow options fields rows cells bodies sizes sandbox chosen labels areas outputs elements internals context files validity observed definition events streams tracks every
 
 fn extra(e: Engine, o: int, what: Extra) -> int
   let block = own_cell(e, o, 3)
@@ -566,7 +570,7 @@ fn page_call_now(e: Engine, id: int, f: int) -> int
     return make_thing(e, p, d, interface, f)
   let o = e.stack[f + 1]
   let area = shift_right(p.does[i], 10)
-  let strict_brand = area == int(Area.lock) or area == int(Area.scheduling) or p.interfaces[interface].is_strict
+  let strict_brand = area == int(Area.lock) or area == int(Area.scheduling) or area == int(Area.access) or p.interfaces[interface].is_strict
   let is_static = false
   if is_nullish(o) and not strict_brand
     o = e.global
@@ -590,9 +594,10 @@ fn page_call_now(e: Engine, id: int, f: int) -> int
         return as_promise(e)
       return undefined
   let n = -1
-  let own = own_cell(e, o, 0)
-  if is_whole(own) and not is_static
-    n = own - whole_0
+  if not is_static and is_object(o)
+    let own = own_cell(e, o, 0)
+    if is_whole(own)
+      n = own - whole_0
   if how == Member.getter or how == Member.method
     if how == Member.method and e.stack[f + 6] < p.counts[i]
       throw_type(e, "`" + p.shown[i] + f"` needs {p.counts[i]} values, not {e.stack[f + 6]}")
@@ -645,6 +650,8 @@ fn page_call_now(e: Engine, id: int, f: int) -> int
         return lock_do(e, p, d, LockDo(bit_and(what, 1023)), o, f)
       Area.scheduling
         return schedule_do(e, p, d, ScheduleDo(bit_and(what, 1023)), o, f, sets)
+      Area.access
+        return access_do(e, p, d, AccessDo(bit_and(what, 1023)), o, n, f, sets)
       Area.base
         if sets
           base_set(e, p, BaseDo(bit_and(what, 1023)), o, v)
@@ -783,6 +790,8 @@ fn fails_later(p: Page, i: int) -> bool
   let what = bit_and(p.does[i], 1023)
   if area == int(Area.scheduling)
     return what == int(ScheduleDo.postTask) or what == int(ScheduleDo.yieldTask)
+  if area == int(Area.access)
+    return p.how[i] == int(Member.method) and access_gives_promise(AccessDo(what))
   return area == int(Area.stream) and gives_promise(StreamDo(what)) or area == int(Area.hand) and what >= int(HandDo.clipRead) and what <= int(HandDo.clipWriteText)
 
 fn reflect_attribute(e: Engine, p: Page, d: nonion.Document, n: int, how: Member, name: text, v: int, default: int) -> int

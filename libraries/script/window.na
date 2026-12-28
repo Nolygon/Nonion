@@ -524,9 +524,13 @@ fn is_safe_page(p: Page, d: nonion.Document) -> bool
 # Takes away what pages without encryption don't have.
 fn hide_unsafe(e: Engine, p: Page, window: int)
   if not locks_are_exposed(e, p)
-    for name in ["LockManager", "Lock"]
+    for name in ["LockManager", "Lock", "StorageManager"]
       delete_key(e, window, named(e, name))
     delete_key(e, p.interfaces[p.numbers[name_in(p, "Navigator")]].proto, named(e, "locks"))
+    delete_key(e, p.interfaces[p.numbers[name_in(p, "Navigator")]].proto, named(e, "storage"))
+    if not p.is_worker
+      delete_key(e, window, named(e, "MediaDevices"))
+      delete_key(e, p.interfaces[p.numbers["Navigator"]].proto, named(e, "mediaDevices"))
   if not may_cache(e, p)
     for name in ["caches", "Cache", "CacheStorage"]
       delete_key(e, window, named(e, name))
@@ -647,6 +651,8 @@ fn set_up_window(e: Engine, p: Page)
   # Old names that pages still use.
   for pair in [["WebKitMutationObserver", "MutationObserver"], ["webkitURL", "URL"]]
     put_named(e, window, pair[0], p.interfaces[p.numbers[pair[1]]].maker, hidden_flags)
+  put_named(e, window, "webkitRequestAnimationFrame", get_named_text(e, window, "requestAnimationFrame"), all_flags)
+  put_named(e, window, "webkitCancelAnimationFrame", get_named_text(e, window, "cancelAnimationFrame"), all_flags)
   let maker = new_native(e, add_member(e, p, Entry(how=Member.maker, name="Image", word="img"), p.numbers["HTMLImageElement"]))
   add_old_maker(e, p, maker, "Image", "HTMLImageElement")
   maker = new_native(e, add_member(e, p, Entry(how=Member.maker, name="Audio", word="audio"), p.numbers["HTMLAudioElement"]))
@@ -666,6 +672,8 @@ fn set_up_worker(e: Engine, p: Page)
   put_named(e, window, "performance", the_one(e, p, WindowDo.performance), all_flags)
   put_named(e, window, "crypto", the_one(e, p, WindowDo.crypto), all_flags)
   hide_unsafe(e, p, window)
+  delete_key(e, p.interfaces[p.numbers["StorageManager"]].proto, named(e, "persist"))
+  delete_key(e, p.interfaces[p.numbers["Notification"]].maker, named(e, "requestPermission"))
   put_named(e, window, "console", new_thing(e, p, "Console", 1), hidden_flags)
   p.console = p.numbers["Console"]
   give_proto(e, p.interfaces[p.numbers["PairIterator"]].proto - object_0, built(e, Built.iterator_proto))
