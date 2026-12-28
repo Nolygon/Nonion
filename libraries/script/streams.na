@@ -1,0 +1,852 @@
+# Streams to read from: https://streams.spec.whatwg.org/. Streams to write to are in `sinks.na`.
+#
+# What each thing remembers in its fields:
+#   ReadableStream    0 its state, 1 the mistake that ended it, 2 its reader, 3 its controller, 4 whether anybody ever read or stopped it
+#   its controller    0 the stream, 1 what waits to be read, 2 the size of each, 3 all sizes together, 4 whether it has begun, 5 whether it
+#                     closes after the last piece, 6 whether it asks for more right now, 7 whether it has to ask again, 8 how much it wants to
+#                     have ready, 9 what to call for more, 10 when somebody stops it, 11 for the size of a piece, 12 `this` for those,
+#                     13 whether it's for bytes
+#   its reader        0 the stream, 1 the promise for the end, 2 a list of those who wait for a piece
+# Who waits is either a promise, for `read`, or a list with three functions: for a piece, for the end, and for a mistake.
+
+enum StreamDo
+  rsCancel rsReader rsPipeThrough rsPipeTo rsTee rsLocked rsValues rsFrom
+  itNext itReturn
+  rdRead rdRelease rdCancel rdClosed
+  rcSize rcClose rcEnqueue rcError rcByob
+  wsLocked wsAbort wsClose wsWriter
+  wrClosed wrReady wrSize wrAbort wrClose wrWrite wrRelease
+  wcError wcSignal
+  tsReadable tsWritable
+  tcSize tcEnqueue tcError tcEnd
+  stMark stCount stBytes
+  end_of_streams
+
+# Functions that streams wait with. Each remembers up to three values.
+enum StreamStep
+  started startFailed pulled pullFailed gone
+  teePiece teeEnd teeMistake teeLater teePull teeStop1 teeStop2 teeBroke
+  nextPiece nextEnd nextMistake askNext nextOver
+  listNext listGot listStop
+  gatherPiece gatherEnd gatherMistake
+  bytesPull bodyRead
+  sinkStarted sinkStartFailed sinkWritten sinkWriteFailed sinkClosed sinkCloseFailed abortDone abortFailed
+  pipeReady pipePiece pipeEnd pipeMistake pipeSourceBroke pipeSourceClosed pipeSinkBroke pipeSettled pipeActed pipeActFailed pipeStopped
+  bothFine bothFailed
+  changeStart changeWrite changeAbort changeClose changePull changeCancel changeReady changed changeFailed changeEnded changeEndFailed
+  encodePiece encodeEnd decodePiece decodeEnd
+  countSize bytesSize
+  end_of_steps
+
+const can_read = whole_0
+const is_closed_now = whole_0 + 1
+const is_broken = whole_0 + 2
+
+fn set_up_streams(e: Engine, p: Page)
+  for i in 0..int(StreamStep.end_of_steps)
+    describe_native(e, native_id(Group.stream, i), "", 0)
+  describe_native(e, native_id(Group.stream, int(StreamStep.countSize)), "size", 0)
+  describe_native(e, native_id(Group.stream, int(StreamStep.bytesSize)), "size", 1)
+  let proto = p.interfaces[p.numbers["ReadableStream"]].proto
+  put(e, proto, built(e, Built.sym_async_iterator), get_from(e, proto, named(e, "values"), undefined), hidden_flags)
+  let walker = p.interfaces[p.numbers["ReadableStreamAsyncIterator"]].proto
+  give_proto(e, walker - object_0, built(e, Built.async_iterator_proto))
+  delete_key(e, walker, built(e, Built.key_constructor))
+  delete_key(e, e.global, named(e, "ReadableStreamAsyncIterator"))
+
+fn step_with(e: Engine, what: StreamStep, a: int, b: int, c: int) -> int
+  return native_with(e, Group.stream, int(what), a, b, c)
+
+# Calls one of two functions when a promise is settled.
+fn after(e: Engine, promise: int, good: StreamStep, bad: StreamStep, a: int, b: int)
+  wait_for(e, promise, for_promise, undefined, step_with(e, good, a, b, undefined), step_with(e, bad, a, b, undefined))
+
+fn never_mind(e: Engine, promise: int)
+  set_own_cell(e, promise, 3, true_value)
+
+fn settled_with(e: Engine, v: int) -> int
+  let out = new_promise(e)
+  resolve_promise(e, out, v)
+  return out
+
+# Calls a function of the page, or of ours, and gives back a promise for what comes out.
+fn ask_for(e: Engine, what: int, this: int, args: [int]) -> int
+  if what == undefined
+    return settled_with(e, undefined)
+  let v = call(e, what, this, args)
+  if e.stopped
+    return new_promise(e)
+  if e.thrown
+    return as_promise(e)
+  return settled_with(e, v)
+
+# A promise like another one, but with nothing in it.
+fn without_value(e: Engine, promise: int) -> int
+  let capability = new_capability(e, built(e, Built.promise_maker))
+  wait_for(e, promise, for_promise, capability, step_with(e, StreamStep.gone, undefined, undefined, undefined), undefined)
+  return promise_in(e, capability)
+
+fn type_mistake(e: Engine, message: text) -> int
+  return new_error(e, Built.type_error_proto, message)
+
+# A function in what a page describes a stream with, or undefined.
+fn function_option(e: Engine, o: int, name: text) -> int
+  let v = option(e, o, name)
+  if v != undefined and not e.thrown
+    need_function(e, v, "`" + name + "`")
+  return v
+
+# How a stream weighs its pieces, and how much of them it wants to have ready.
+record Weight most=undefined size=undefined
+
+fn read_weight(e: Engine, how: int, default: int) -> Weight
+  let out = Weight(most=default)
+  if is_nullish(how)
+    return out
+  if not need_object(e, how, "the strategy of a stream")
+    return out
+  let v = option(e, how, "highWaterMark")
+  if v != undefined and not e.thrown
+    out.most = number_value(to_number(e, v))
+  out.size = function_option(e, how, "size")
+  return out
+
+fn good_weight(e: Engine, w: Weight)
+  if e.thrown
+    return
+  let most = as_number64(w.most)
+  if most != most or most < 0.0
+    throw_range(e, "`highWaterMark` can't be " + text_from(e, to_text(e, w.most)))
+
+fn number_in(e: Engine, o: int, i: int) -> number64
+  return as_number64(field(e, o, i))
+
+fn waiting_in(e: Engine, list: int) -> int
+  return e.cells[list - object_0 + 4]
+
+# Takes the first out of a list.
+fn take_first(e: Engine, list: int) -> int
+  let v = quick_item(e, list - object_0, 0)
+  keep(e, v)
+  drop_first(e, list - object_0, 1)
+  return v
+
+# Making one.
+
+fn make_readable(e: Engine, p: Page, f: int) -> int
+  let source = arg(e, f, 0)
+  let weight = read_weight(e, arg(e, f, 1), undefined)
+  if e.thrown
+    return undefined
+  if source != undefined and not need_object(e, source, "a stream")
+    return undefined
+  option(e, source, "autoAllocateChunkSize")
+  let cancel = function_option(e, source, "cancel")
+  let pull = function_option(e, source, "pull")
+  let start = function_option(e, source, "start")
+  let type = option(e, source, "type")
+  let is_bytes = type != undefined
+  if is_bytes and not e.thrown
+    let word = text_from(e, to_text(e, type))
+    if word != "bytes" and not e.thrown
+      throw_type(e, "a stream can't be of the type `" + word + "`")
+  if is_bytes and weight.size != undefined and not e.thrown
+    throw_range(e, "a stream of bytes weighs its pieces itself")
+  if e.thrown
+    return undefined
+  if weight.most == undefined
+    weight.most = whole_0 + 1
+    if is_bytes
+      weight.most = whole_0
+  good_weight(e, weight)
+  if e.thrown
+    return undefined
+  let out = new_thing(e, p, "ReadableStream", 5)
+  begin_readable(e, p, out, source, start, pull, cancel, weight, is_bytes)
+  if e.thrown
+    return undefined
+  return out
+
+fn begin_readable(e: Engine, p: Page, stream: int, source: int, start: int, pull: int, cancel: int, weight: Weight, is_bytes: bool)
+  let name = "ReadableStreamDefaultController"
+  if is_bytes
+    name = "ReadableByteStreamController"
+  let c = new_thing(e, p, name, 14)
+  set_field(e, stream, 0, can_read)
+  set_field(e, stream, 3, c)
+  set_field(e, stream, 4, false_value)
+  set_field(e, c, 0, stream)
+  empty_queue(e, c)
+  for i in 4..8
+    set_field(e, c, i, false_value)
+  set_field(e, c, 8, weight.most)
+  set_field(e, c, 9, pull)
+  set_field(e, c, 10, cancel)
+  set_field(e, c, 11, weight.size)
+  set_field(e, c, 12, source)
+  set_field(e, c, 13, truth(is_bytes))
+  let v = undefined
+  if start != undefined
+    v = call(e, start, source, [c])
+    if e.thrown
+      return
+  after(e, settled_with(e, v), StreamStep.started, StreamStep.startFailed, c, undefined)
+
+# A stream of our own, with two of our functions.
+fn own_readable(e: Engine, p: Page, pull: int, cancel: int, most: int) -> int
+  let out = new_thing(e, p, "ReadableStream", 5)
+  begin_readable(e, p, out, undefined, undefined, pull, cancel, Weight(most=whole_0 + most), false)
+  return out
+
+# What waits in a stream. The controllers of both kinds have it in the same fields.
+
+fn empty_queue(e: Engine, c: int)
+  set_field(e, c, 1, new_list_with(e, 4))
+  set_field(e, c, 2, new_list_with(e, 4))
+  set_field(e, c, 3, whole_0)
+
+fn add_to_queue(e: Engine, c: int, v: int, size: number64) -> bool
+  if size != size or size < 0.0 or size - size != 0.0
+    throw_range(e, "a piece of a stream can't have this size")
+    return false
+  push_to_list(e, field(e, c, 1), v)
+  push_to_list(e, field(e, c, 2), number_value(size))
+  set_field(e, c, 3, number_value(number_in(e, c, 3) + size))
+  return true
+
+fn take_from_queue(e: Engine, c: int) -> int
+  let v = take_first(e, field(e, c, 1))
+  let rest = number_in(e, c, 3) - as_number64(take_first(e, field(e, c, 2)))
+  if rest < 0.0
+    rest = 0.0
+  set_field(e, c, 3, number_value(rest))
+  return v
+
+# How much a piece weighs, for the function in field `i`. After a mistake, it's in `e.error`.
+fn size_of_piece(e: Engine, c: int, i: int, v: int) -> number64
+  let size = field(e, c, i)
+  if size == undefined
+    return 1.0
+  let out = call(e, size, undefined, [v])
+  if e.thrown
+    return 0.0
+  return to_number(e, out)
+
+# The controller.
+
+fn wants_more(e: Engine, c: int) -> bool
+  let stream = field(e, c, 0)
+  if field(e, stream, 0) != can_read or field(e, c, 5) == true_value or field(e, c, 4) != true_value
+    return false
+  let reader = field(e, stream, 2)
+  if reader != undefined and waiting_in(e, field(e, reader, 2)) > 0
+    return true
+  return number_in(e, c, 8) - number_in(e, c, 3) > 0.0
+
+fn ask_for_more(e: Engine, c: int)
+  if not wants_more(e, c)
+    return
+  if field(e, c, 6) == true_value
+    set_field(e, c, 7, true_value)
+    return
+  set_field(e, c, 6, true_value)
+  let promise = ask_for(e, field(e, c, 9), field(e, c, 12), [c])
+  after(e, promise, StreamStep.pulled, StreamStep.pullFailed, c, undefined)
+
+fn forget_functions(e: Engine, c: int)
+  for i in 9..12
+    set_field(e, c, i, undefined)
+
+fn break_controller(e: Engine, c: int, why: int)
+  let stream = field(e, c, 0)
+  if field(e, stream, 0) != can_read
+    return
+  empty_queue(e, c)
+  forget_functions(e, c)
+  break_readable(e, stream, why)
+
+fn can_add(e: Engine, c: int) -> bool
+  return field(e, c, 5) != true_value and field(e, field(e, c, 0), 0) == can_read
+
+fn add_piece(e: Engine, c: int, v: int)
+  if not can_add(e, c)
+    throw_type(e, "this stream is closed")
+    return
+  let stream = field(e, c, 0)
+  let reader = field(e, stream, 2)
+  if reader != undefined and waiting_in(e, field(e, reader, 2)) > 0
+    answer_piece(e, take_first(e, field(e, reader, 2)), v)
+  else
+    let size: number64 = 1.0
+    if field(e, c, 13) == true_value
+      size = number64(letter_count(e, bytes_seen(e, v)))
+    else
+      size = size_of_piece(e, c, 11, v)
+    if e.thrown or not add_to_queue(e, c, v, size)
+      if e.stopped
+        return
+      let why = e.error
+      e.thrown = false
+      break_controller(e, c, why)
+      throw_value(e, why)
+      return
+  ask_for_more(e, c)
+
+fn close_controller(e: Engine, c: int)
+  if not can_add(e, c)
+    throw_type(e, "this stream is closed")
+    return
+  set_field(e, c, 5, true_value)
+  if waiting_in(e, field(e, c, 1)) == 0
+    forget_functions(e, c)
+    close_readable(e, field(e, c, 0))
+
+# The stream.
+
+fn close_readable(e: Engine, stream: int)
+  set_field(e, stream, 0, is_closed_now)
+  let reader = field(e, stream, 2)
+  if reader == undefined
+    return
+  resolve_promise(e, field(e, reader, 1), undefined)
+  let waiting = items_of(e, field(e, reader, 2))
+  set_field(e, reader, 2, new_list_with(e, 1))
+  for one in waiting
+    keep(e, one)
+  for one in waiting
+    answer_end(e, one)
+
+fn break_readable(e: Engine, stream: int, why: int)
+  set_field(e, stream, 0, is_broken)
+  set_field(e, stream, 1, why)
+  let reader = field(e, stream, 2)
+  if reader == undefined
+    return
+  never_mind(e, field(e, reader, 1))
+  reject_promise(e, field(e, reader, 1), why)
+  break_requests(e, reader, why)
+
+fn break_requests(e: Engine, reader: int, why: int)
+  let waiting = items_of(e, field(e, reader, 2))
+  set_field(e, reader, 2, new_list_with(e, 1))
+  for one in waiting
+    keep(e, one)
+  for one in waiting
+    answer_failed(e, one, why)
+
+fn answer_piece(e: Engine, one: int, v: int)
+  if is_class(e, one, promise_class)
+    resolve_promise(e, one, iter_result(e, v, false))
+  else
+    call(e, quick_item(e, one - object_0, 0), undefined, [v])
+
+fn answer_end(e: Engine, one: int)
+  if is_class(e, one, promise_class)
+    resolve_promise(e, one, iter_result(e, undefined, true))
+  else
+    call(e, quick_item(e, one - object_0, 1), undefined, [])
+
+fn answer_failed(e: Engine, one: int, why: int)
+  if is_class(e, one, promise_class)
+    reject_promise(e, one, why)
+  else
+    call(e, quick_item(e, one - object_0, 2), undefined, [why])
+
+fn cancel_readable(e: Engine, stream: int, why: int) -> int
+  set_field(e, stream, 4, true_value)
+  if field(e, stream, 0) == is_closed_now
+    return settled_with(e, undefined)
+  if field(e, stream, 0) == is_broken
+    return refused_promise(e, field(e, stream, 1))
+  close_readable(e, stream)
+  let c = field(e, stream, 3)
+  empty_queue(e, c)
+  let cancel = field(e, c, 10)
+  let out = ask_for(e, cancel, field(e, c, 12), [why])
+  forget_functions(e, c)
+  return without_value(e, out)
+
+# Readers.
+
+fn new_reader(e: Engine, p: Page, stream: int) -> int
+  if not is_named(e, p, stream, "ReadableStream")
+    throw_type(e, "a reader needs a stream")
+    return undefined
+  if field(e, stream, 2) != undefined
+    throw_type(e, "somebody else reads this stream already")
+    return undefined
+  let out = new_thing(e, p, "ReadableStreamDefaultReader", 3)
+  set_field(e, stream, 2, out)
+  set_field(e, out, 0, stream)
+  set_field(e, out, 2, new_list_with(e, 2))
+  let promise = new_promise(e)
+  set_field(e, out, 1, promise)
+  if field(e, stream, 0) == is_closed_now
+    resolve_promise(e, promise, undefined)
+  else if field(e, stream, 0) == is_broken
+    never_mind(e, promise)
+    reject_promise(e, promise, field(e, stream, 1))
+  return out
+
+fn read_piece(e: Engine, reader: int, one: int)
+  let stream = field(e, reader, 0)
+  set_field(e, stream, 4, true_value)
+  if field(e, stream, 0) == is_closed_now
+    answer_end(e, one)
+    return
+  if field(e, stream, 0) == is_broken
+    answer_failed(e, one, field(e, stream, 1))
+    return
+  let c = field(e, stream, 3)
+  if waiting_in(e, field(e, c, 1)) == 0
+    push_to_list(e, field(e, reader, 2), one)
+    ask_for_more(e, c)
+    return
+  let v = take_from_queue(e, c)
+  if field(e, c, 5) == true_value and waiting_in(e, field(e, c, 1)) == 0
+    forget_functions(e, c)
+    close_readable(e, stream)
+  else
+    ask_for_more(e, c)
+  answer_piece(e, one, v)
+
+fn read_with(e: Engine, reader: int, piece: StreamStep, end: StreamStep, mistake: StreamStep, a: int, b: int)
+  read_piece(e, reader, new_list_object(e, [step_with(e, piece, a, b, undefined), step_with(e, end, a, b, undefined), step_with(e, mistake, a, b, undefined)]))
+
+fn release_reader(e: Engine, reader: int)
+  let stream = field(e, reader, 0)
+  if stream == undefined
+    return
+  let why = type_mistake(e, "the reader let go of its stream")
+  if field(e, stream, 0) != can_read
+    set_field(e, reader, 1, new_promise(e))
+  never_mind(e, field(e, reader, 1))
+  reject_promise(e, field(e, reader, 1), why)
+  set_field(e, stream, 2, undefined)
+  set_field(e, reader, 0, undefined)
+  break_requests(e, reader, why)
+
+# Two streams out of one. The block has 1 the reader, 2 whether it reads right now, 3 whether it has to read again, 4 and 5 whether a half
+# was stopped, 6 and 7 why, 8 and 9 the halves, and 10 the promise for the end of both.
+
+fn split_stream(e: Engine, p: Page, stream: int) -> int
+  let reader = new_reader(e, p, stream)
+  if e.thrown
+    return undefined
+  let at = new_values(e, 11, false_value)
+  let shared = at + block_0
+  e.cells[at + 1] = reader
+  e.cells[at + 6] = undefined
+  e.cells[at + 7] = undefined
+  e.cells[at + 10] = new_promise(e)
+  let pull = step_with(e, StreamStep.teePull, shared, undefined, undefined)
+  e.cells[at + 8] = own_readable(e, p, pull, step_with(e, StreamStep.teeStop1, shared, undefined, undefined), 1)
+  e.cells[at + 9] = own_readable(e, p, pull, step_with(e, StreamStep.teeStop2, shared, undefined, undefined), 1)
+  after(e, field(e, reader, 1), StreamStep.gone, StreamStep.teeBroke, shared, undefined)
+  return new_list_object(e, [e.cells[at + 8], e.cells[at + 9]])
+
+fn pull_half(e: Engine, shared: int)
+  let at = shared - block_0
+  if e.cells[at + 2] == true_value
+    e.cells[at + 3] = true_value
+    return
+  e.cells[at + 2] = true_value
+  read_with(e, e.cells[at + 1], StreamStep.teePiece, StreamStep.teeEnd, StreamStep.teeMistake, shared, undefined)
+
+fn tee_step(e: Engine, what: StreamStep, f: int) -> int
+  let shared = kept_value(e, f, 1)
+  let at = shared - block_0
+  let v = arg(e, f, 0)
+  match what
+    StreamStep.teePull
+      pull_half(e, shared)
+    StreamStep.teePiece
+      add_job(e, for_promise, undefined, step_with(e, StreamStep.teeLater, shared, v, undefined), 1, undefined)
+    StreamStep.teeLater
+      e.cells[at + 3] = false_value
+      for i in 0..2
+        if e.cells[at + 4 + i] != true_value
+          let c = field(e, e.cells[at + 8 + i], 3)
+          if can_add(e, c)
+            add_piece(e, c, kept_value(e, f, 2))
+      e.cells[at + 2] = false_value
+      if e.cells[at + 3] == true_value
+        pull_half(e, shared)
+    StreamStep.teeEnd
+      e.cells[at + 2] = false_value
+      for i in 0..2
+        if e.cells[at + 4 + i] != true_value
+          let c = field(e, e.cells[at + 8 + i], 3)
+          if can_add(e, c)
+            close_controller(e, c)
+      if e.cells[at + 4] != true_value or e.cells[at + 5] != true_value
+        resolve_promise(e, e.cells[at + 10], undefined)
+    StreamStep.teeMistake
+      e.cells[at + 2] = false_value
+    StreamStep.teeStop1, StreamStep.teeStop2
+      let i = int(what) - int(StreamStep.teeStop1)
+      e.cells[at + 4 + i] = true_value
+      e.cells[at + 6 + i] = v
+      if e.cells[at + 5 - i] == true_value
+        let stream = field(e, e.cells[at + 1], 0)
+        resolve_promise(e, e.cells[at + 10], cancel_readable(e, stream, new_list_object(e, [e.cells[at + 6], e.cells[at + 7]])))
+      return e.cells[at + 10]
+    else
+      break_controller(e, field(e, e.cells[at + 8], 3), v)
+      break_controller(e, field(e, e.cells[at + 9], 3), v)
+      if e.cells[at + 4] != true_value or e.cells[at + 5] != true_value
+        resolve_promise(e, e.cells[at + 10], undefined)
+  return undefined
+
+# `for await (const piece of stream)`. The iterator has 0 its reader, 1 whether the stream goes on after the loop, 2 the last promise, and
+# 3 whether it's over.
+
+fn next_round(e: Engine, it: int) -> int
+  if field(e, it, 3) == true_value
+    return settled_with(e, iter_result(e, undefined, true))
+  let out = new_promise(e)
+  read_with(e, field(e, it, 0), StreamStep.nextPiece, StreamStep.nextEnd, StreamStep.nextMistake, it, out)
+  # What pages get is one step later, as the standard for these iterators wants it.
+  let capability = new_capability(e, built(e, Built.promise_maker))
+  wait_for(e, out, for_promise, capability, undefined, undefined)
+  return promise_in(e, capability)
+
+fn return_step(e: Engine, it: int, v: int) -> int
+  if field(e, it, 3) == true_value
+    return settled_with(e, iter_result(e, v, true))
+  set_field(e, it, 3, true_value)
+  let reader = field(e, it, 0)
+  let stream = field(e, reader, 0)
+  let out = settled_with(e, undefined)
+  if stream != undefined
+    if field(e, it, 1) != true_value
+      out = cancel_readable(e, stream, v)
+    release_reader(e, reader)
+  let capability = new_capability(e, built(e, Built.promise_maker))
+  wait_for(e, out, for_promise, capability, step_with(e, StreamStep.nextOver, v, undefined, undefined), undefined)
+  return promise_in(e, capability)
+
+fn walk_step(e: Engine, what: StreamStep, f: int) -> int
+  let it = kept_value(e, f, 1)
+  let v = arg(e, f, 0)
+  match what
+    StreamStep.nextPiece
+      resolve_promise(e, kept_value(e, f, 2), iter_result(e, v, false))
+    StreamStep.nextEnd, StreamStep.nextMistake
+      set_field(e, it, 3, true_value)
+      release_reader(e, field(e, it, 0))
+      if what == StreamStep.nextEnd
+        resolve_promise(e, kept_value(e, f, 2), iter_result(e, undefined, true))
+      else
+        reject_promise(e, kept_value(e, f, 2), v)
+    StreamStep.nextOver
+      return iter_result(e, it, true)
+    else
+      # Another step was still on its way.
+      if kept_value(e, f, 2) == true_value
+        return return_step(e, it, kept_value(e, f, 3))
+      return next_round(e, it)
+  return undefined
+
+# `ReadableStream.from`: a stream out of anything that a loop can go through. The block has 1 the iterator, 2 its `next`, and 3 whether it
+# gives promises.
+fn stream_from(e: Engine, p: Page, v: int) -> int
+  let method = undefined
+  let is_async = true
+  if is_object(v)
+    method = method_of(e, v, built(e, Built.sym_async_iterator))
+    if method == undefined and not e.thrown
+      is_async = false
+      method = method_of(e, v, built(e, Built.sym_iterator))
+  if e.thrown
+    return undefined
+  if method == undefined
+    throw_type(e, "nobody can go through " + shown_simple(e, v))
+    return undefined
+  let it = call(e, method, v, [])
+  if e.thrown or not need_object(e, it, "an iterator")
+    return undefined
+  let at = new_values(e, 4, undefined)
+  e.cells[at + 1] = it
+  e.cells[at + 2] = get_named(e, it, Built.key_next)
+  e.cells[at + 3] = truth(is_async)
+  if e.thrown
+    return undefined
+  let out = own_readable(e, p, step_with(e, StreamStep.listNext, at + block_0, undefined, undefined), step_with(e, StreamStep.listStop, at + block_0, undefined, undefined), 0)
+  return out
+
+fn list_step(e: Engine, what: StreamStep, f: int) -> int
+  let shared = kept_value(e, f, 1)
+  let at = shared - block_0
+  let v = arg(e, f, 0)
+  match what
+    StreamStep.listNext
+      let one = call(e, e.cells[at + 2], e.cells[at + 1], [])
+      if e.thrown
+        return undefined
+      if e.cells[at + 3] != true_value
+        # The values of a plain iterator are waited for one by one.
+        if not need_object(e, one, "what an iterator gives")
+          return undefined
+        let is_done = to_bool(e, get_named(e, one, Built.key_done))
+        let value = undefined
+        if not e.thrown
+          value = get_named(e, one, Built.key_value)
+        if e.thrown
+          return undefined
+        let capability = new_capability(e, built(e, Built.promise_maker))
+        wait_for(e, settled_with(e, value), for_promise, capability, step_with(e, StreamStep.listGot, v, truth(is_done), undefined), undefined)
+        return promise_in(e, capability)
+      let capability = new_capability(e, built(e, Built.promise_maker))
+      wait_for(e, settled_with(e, one), for_promise, capability, step_with(e, StreamStep.listGot, v, undefined, undefined), undefined)
+      return promise_in(e, capability)
+    StreamStep.listGot
+      let c = kept_value(e, f, 1)
+      let value = v
+      let is_done = kept_value(e, f, 2) == true_value
+      if kept_value(e, f, 2) == undefined
+        if not need_object(e, v, "what an iterator gives")
+          return undefined
+        is_done = to_bool(e, get_named(e, v, Built.key_done))
+        if not is_done and not e.thrown
+          value = get_named(e, v, Built.key_value)
+        if e.thrown
+          return undefined
+      if is_done
+        close_controller(e, c)
+      else
+        add_piece(e, c, value)
+    else
+      let how = method_of(e, e.cells[at + 1], built(e, Built.key_return))
+      if e.thrown or how == undefined
+        return undefined
+      let out = call(e, how, e.cells[at + 1], [v])
+      if e.thrown
+        return undefined
+      let capability = new_capability(e, built(e, Built.promise_maker))
+      wait_for(e, settled_with(e, out), for_promise, capability, step_with(e, StreamStep.gone, true_value, undefined, undefined), undefined)
+      return promise_in(e, capability)
+  return undefined
+
+# Bytes that are all there, as a stream.
+fn stream_of_bytes(e: Engine, p: Page, bytes: int) -> int
+  let out = new_thing(e, p, "ReadableStream", 5)
+  let block = new_values(e, 3, whole_0)
+  e.cells[block + 1] = bytes
+  begin_readable(e, p, out, undefined, undefined, step_with(e, StreamStep.bytesPull, block + block_0, undefined, undefined), undefined, Weight(most=whole_0), true)
+  return out
+
+# Reads a whole stream, and gives back a promise for its bytes as one text of bytes.
+fn read_all_bytes(e: Engine, p: Page, stream: int) -> int
+  let reader = new_reader(e, p, stream)
+  if e.thrown
+    return as_promise(e)
+  let block = new_values(e, 4, undefined)
+  e.cells[block + 1] = reader
+  e.cells[block + 2] = new_list_with(e, 4)
+  let out = new_promise(e)
+  e.cells[block + 3] = out
+  gather_next(e, block + block_0)
+  return out
+
+fn gather_next(e: Engine, block: int)
+  read_with(e, e.cells[block - block_0 + 1], StreamStep.gatherPiece, StreamStep.gatherEnd, StreamStep.gatherMistake, block, undefined)
+
+fn gather_step(e: Engine, what: StreamStep, f: int) -> int
+  let v = arg(e, f, 0)
+  let block = kept_value(e, f, 1) - block_0
+  match what
+    StreamStep.gatherPiece
+      let bytes = -1
+      if is_object(v) and class_of(e, v) == typed_class
+        bytes = bytes_seen(e, v)
+      if bytes == -1
+        let why = type_mistake(e, "a body can only have pieces of bytes")
+        never_mind(e, cancel_readable(e, field(e, e.cells[block + 1], 0), why))
+        reject_promise(e, e.cells[block + 3], why)
+        return undefined
+      push_to_list(e, e.cells[block + 2], bytes)
+      # Goes on in a step of its own, so that many pieces don't pile up calls.
+      add_job(e, for_promise, undefined, step_with(e, StreamStep.gatherPiece, block + block_0, true_value, undefined), 1, undefined)
+    StreamStep.gatherEnd
+      release_reader(e, e.cells[block + 1])
+      resolve_promise(e, e.cells[block + 3], joined_bytes(e, items_of(e, e.cells[block + 2])))
+    else
+      reject_promise(e, e.cells[block + 3], v)
+  return undefined
+
+fn joined_bytes(e: Engine, parts: [int]) -> int
+  let all = copy(parts)
+  if length(all) == 0
+    return letters_of_nothing(e)
+  # Pairs first, so that long bodies aren't copied again for each piece.
+  while length(all) > 1
+    let next: [int] = []
+    for i in 0..(length(all) + 1) // 2
+      if i * 2 + 1 < length(all)
+        push(next, join_letters(e, all[i * 2], all[i * 2 + 1]))
+      else
+        push(next, all[i * 2])
+    all = next
+  return all[0]
+
+# Everything that waits.
+fn stream_call(e: Engine, i: int, f: int) -> int
+  let what = StreamStep(i)
+  let p = e.pages[0]
+  let a = kept_value(e, f, 1)
+  let v = arg(e, f, 0)
+  if i >= int(StreamStep.encodePiece) and i <= int(StreamStep.decodeEnd)
+    return letter_step(e, p, what, f)
+  if i >= int(StreamStep.sinkStarted) and i <= int(StreamStep.changeEndFailed)
+    return sink_step(e, p, what, f)
+  if i >= int(StreamStep.teePiece) and i <= int(StreamStep.teeBroke)
+    return tee_step(e, what, f)
+  if i >= int(StreamStep.nextPiece) and i <= int(StreamStep.nextOver)
+    return walk_step(e, what, f)
+  if i >= int(StreamStep.listNext) and i <= int(StreamStep.listStop)
+    return list_step(e, what, f)
+  match what
+    StreamStep.started
+      set_field(e, a, 4, true_value)
+      ask_for_more(e, a)
+    StreamStep.startFailed, StreamStep.pullFailed
+      break_controller(e, a, v)
+    StreamStep.pulled
+      set_field(e, a, 6, false_value)
+      if field(e, a, 7) == true_value
+        set_field(e, a, 7, false_value)
+        ask_for_more(e, a)
+    StreamStep.gone
+      if a == true_value and not is_object(v)
+        throw_type(e, "an iterator has to give an object")
+    StreamStep.gatherPiece
+      if kept_value(e, f, 2) == true_value
+        gather_next(e, a)
+        return undefined
+      return gather_step(e, what, f)
+    StreamStep.gatherEnd, StreamStep.gatherMistake
+      return gather_step(e, what, f)
+    StreamStep.bytesPull
+      # A long body comes in pieces, as it would over a line.
+      let block = a - block_0
+      let from = whole_of(e.cells[block + 2])
+      let all = letter_count(e, e.cells[block + 1])
+      let to = min(from + 65536, all)
+      if to > from
+        e.cells[block + 2] = whole_0 + to
+        add_piece(e, v, byte_list(e, slice_letters(e, e.cells[block + 1], from, to)))
+      if to >= all and not e.thrown
+        close_controller(e, v)
+    StreamStep.bodyRead
+      return body_as(e, p, a, WindowDo(whole_of(kept_value(e, f, 2))), v)
+    StreamStep.countSize
+      return whole_0 + 1
+    StreamStep.bytesSize
+      if is_nullish(v)
+        throw_type(e, "this has no `byteLength`")
+        return undefined
+      return get_any(e, v, named(e, "byteLength"))
+    else
+      return undefined
+  return undefined
+
+# What pages call. These give back promises, also when something is wrong at once.
+fn gives_promise(what: StreamDo) -> bool
+  return contains([StreamDo.rsCancel, StreamDo.rsPipeTo, StreamDo.itNext, StreamDo.itReturn, StreamDo.rdRead, StreamDo.rdCancel, StreamDo.rdClosed, StreamDo.wsAbort, StreamDo.wsClose, StreamDo.wrClosed, StreamDo.wrReady, StreamDo.wrAbort, StreamDo.wrClose, StreamDo.wrWrite], what)
+
+fn stream_do(e: Engine, p: Page, d: nonion.Document, what: StreamDo, o: int, f: int) -> int
+  let v = arg(e, f, 0)
+  if int(what) >= int(StreamDo.wsLocked)
+    return sink_do(e, p, what, o, f)
+  match what
+    StreamDo.rsLocked
+      return truth(field(e, o, 2) != undefined)
+    StreamDo.rsCancel
+      if field(e, o, 2) != undefined
+        throw_type(e, "a stream with a reader can only be stopped by that")
+        return as_promise(e)
+      return cancel_readable(e, o, v)
+    StreamDo.rsReader
+      if v != undefined and v != null_value and not need_object(e, v, "`getReader`")
+        return undefined
+      let mode = option(e, v, "mode")
+      if mode != undefined and not e.thrown
+        let word = text_from(e, to_text(e, mode))
+        if not e.thrown
+          throw_type(e, "this stream has no reader of the kind `" + word + "`")
+      if e.thrown
+        return undefined
+      return new_reader(e, p, o)
+    StreamDo.rsTee
+      return split_stream(e, p, o)
+    StreamDo.rsFrom
+      return stream_from(e, p, v)
+    StreamDo.rsValues
+      let stays = option_on(e, v, "preventCancel")
+      if e.thrown
+        return undefined
+      let reader = new_reader(e, p, o)
+      if e.thrown
+        return undefined
+      let out = new_thing(e, p, "ReadableStreamAsyncIterator", 4)
+      set_field(e, out, 0, reader)
+      set_field(e, out, 1, truth(stays))
+      return out
+    StreamDo.itNext, StreamDo.itReturn
+      let ends = what == StreamDo.itReturn
+      let last = field(e, o, 2)
+      let out = undefined
+      if last != undefined and own_cell(e, last, 0) == whole_0
+        let capability = new_capability(e, built(e, Built.promise_maker))
+        let go = step_with(e, StreamStep.askNext, o, truth(ends), v)
+        wait_for(e, last, for_promise, capability, go, go)
+        out = promise_in(e, capability)
+      else if ends
+        out = return_step(e, o, v)
+      else
+        out = next_round(e, o)
+      set_field(e, o, 2, out)
+      return out
+    StreamDo.rsPipeTo, StreamDo.rsPipeThrough
+      return pipe_do(e, p, what, o, f)
+    StreamDo.rdClosed
+      return field(e, o, 1)
+    StreamDo.rdRead
+      if field(e, o, 0) == undefined
+        throw_type(e, "this reader let go of its stream")
+        return as_promise(e)
+      let out = new_promise(e)
+      read_piece(e, o, out)
+      return out
+    StreamDo.rdCancel
+      if field(e, o, 0) == undefined
+        throw_type(e, "this reader let go of its stream")
+        return as_promise(e)
+      return cancel_readable(e, field(e, o, 0), v)
+    StreamDo.rdRelease
+      release_reader(e, o)
+      return undefined
+    StreamDo.rcSize
+      let state = field(e, field(e, o, 0), 0)
+      if state == is_broken
+        return null_value
+      if state == is_closed_now
+        return whole_0
+      return number_value(number_in(e, o, 8) - number_in(e, o, 3))
+    StreamDo.rcByob
+      return null_value
+    StreamDo.rcClose
+      close_controller(e, o)
+      return undefined
+    StreamDo.rcEnqueue
+      if field(e, o, 13) == true_value
+        let bytes = bytes_seen(e, v)
+        if bytes == -1 or class_of(e, v) == buffer_class or letter_count(e, bytes) == 0
+          throw_type(e, "a stream of bytes only takes lists of bytes that have some")
+          return undefined
+      add_piece(e, o, v)
+      return undefined
+    else
+      break_controller(e, o, v)
+      return undefined

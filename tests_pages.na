@@ -4,10 +4,15 @@
 #     tests_pages wpt <folder of web-platform-tests> <list of files> <known.txt>
 #     tests_pages own tests/scripts
 #     tests_pages one <folder of web-platform-tests> <file>
+#     tests_pages site <folder> [seconds]
 #
 # `own` runs our own pages and compares what they say with the file next to each. `show` runs a page and prints what its scripts say and what became of its tree. web-platform-tests has the public tests of all browsers.
 # `known.txt` has a line for each of the files with how many of its tests are right, so that a change is noticed. Each file runs in a program
 # of its own.
+#
+# `site` runs a saved website. The folder has `index.tsv` with a line for each thing the website sent, with tabs in between: method, address,
+# status, file, and then the names and values of its headers. `address.txt` has the address of the page. It prints what the console says and
+# ends with `ELEMENTS` and their number, `TITLE`, and `TEXT` with what a person could read.
 use nonion
 use script
 
@@ -36,6 +41,46 @@ fn filled_in(source: text, path: text) -> text
     return source
   let out = replace(replace(source, "{{host}}", "web-platform.test"), "{{ports[http][0]}}", "8000")
   return replace(replace(out, "{{domains[www]}}", "www.web-platform.test"), "{{ports[http][1]}}", "8001")
+
+# A saved website. `there` leads from an address to its line.
+record Site folder="" lines:[text] there:{text: int}
+
+fn read_site(folder: text) -> Site or mistake
+  let site = Site(folder=folder)
+  if folder == ""
+    return site
+  site.lines = split(trim(try read_file(folder + "/index.tsv")), "\n")
+  for i in 0..length(site.lines)
+    let parts = split(site.lines[i], "\t")
+    if not contains(site.there, parts[0] + " " + parts[1])
+      site.there[parts[0] + " " + parts[1]] = i
+  return site
+
+# The line for an address, after all places that the website sends us on to.
+fn saved(site: Site, method: text, address: text) -> [text]
+  let to = split(address, "#")[0]
+  for i in 0..10
+    if not contains(site.there, method + " " + to)
+      return []
+    let parts = split(site.lines[site.there[method + " " + to]], "\t")
+    let on = find(parts, "location")
+    if on < 0 or not starts_with(parts[2], "3")
+      return parts
+    to = split(nonion.resolve(to, parts[on + 1]), "#")[0]
+  return []
+
+fn answer_saved(e: script.Engine, site: Site, want: script.Want)
+  let method = want.method
+  if method == ""
+    method = "GET"
+  let parts = saved(site, method, want.address)
+  if length(parts) == 0 or parts[2] == "0"
+    print("missing: " + method + " " + want.address)
+    script.lost_load(e, want.number)
+    return
+  let body = read_file(site.folder + "/" + parts[3]) else ""
+  let status = int(parts[2]) else 0
+  script.got_load(e, want.number, status, "OK", parts[1], slice(parts, 4, length(parts)), body)
 
 fn answer_load(e: script.Engine, root: text, want: script.Want)
   let path = want.address
@@ -117,7 +162,7 @@ fn use_hand(e: script.Engine, words: [text]) or mistake
       let d = e.pages[0].documents[0]
       d.top = max(d.top + down, 0.0)
 
-fn run_whole(source: text, address: text, root: text, most: int) -> script.Engine or mistake
+fn run_whole(source: text, address: text, root: text, most: int, site: Site) -> script.Engine or mistake
   let page = nonion.begin_reading(source)
   page.address = address
   let e = script.new_engine()
@@ -149,7 +194,19 @@ fn run_whole(source: text, address: text, root: text, most: int) -> script.Engin
       let want = copy(p.wants[0])
       remove(p.wants, 0)
       more = true
-      if want.what == script.Wants.load
+      if want.what == script.Wants.load and site.folder != ""
+        answer_saved(e, site, want)
+      else if want.what == script.Wants.sheet and site.folder != ""
+        let parts = saved(site, "GET", nonion.resolve(nonion.base(p.documents[0]), want.address))
+        let sheet = "\n"
+        if length(parts) > 0
+          sheet = read_file(site.folder + "/" + parts[3]) else "\n"
+        else if starts_with(want.address, "data:")
+          sheet = nonion.data_of(want.address)
+        else
+          print("missing sheet: " + want.address)
+        script.got_sheet(e, want.address, sheet, sheet != "\n")
+      else if want.what == script.Wants.load
         answer_load(e, root, want)
       else if want.what == script.Wants.sheet
         let sheet = local_sheet(root, nonion.base(p.documents[0]), want.address)
@@ -181,7 +238,7 @@ fn run_one(root: text, path: text) or mistake
     address = server + "/" + slice(path, 0, length(path) - 3) + ".html"
   else
     source = filled_in(source, path)
-  try run_whole(source, address, root, 6000000)
+  try run_whole(source, address, root, 6000000, Site())
 
 record Going path="" number=0 began=0 file=""
 
@@ -267,13 +324,30 @@ fn run_own(folder: text) -> int or mistake
 fn main()
   let words = args()
   if length(words) == 2 and words[0] == "show"
-    let e = try run_whole(try read_file(words[1]), "https://example.test/dir/page.html", "", 5000000)
+    let e = try run_whole(try read_file(words[1]), "https://example.test/dir/page.html", "", 5000000, Site())
     print(nonion.html_of(e.pages[0].documents[0], 0, true))
   else if length(words) == 2 and words[0] == "own"
     if try run_own(words[1]) > 0
       exit(1)
   else if length(words) == 3 and words[0] == "one"
     try run_one(words[1], words[2])
+  else if length(words) >= 2 and words[0] == "site"
+    let site = try read_site(words[1])
+    let address = trim(try read_file(words[1] + "/address.txt"))
+    let page = saved(site, "GET", address)
+    if length(page) == 0
+      print("the page itself isn't saved")
+      exit(1)
+    let time = 20
+    if length(words) > 2
+      time = try int(words[2])
+    let e = try run_whole(try read_file(words[1] + "/" + page[3]), address, "", time * 1000000, site)
+    clear(e.pages[0].said)
+    script.run_script(e, "console.log('ELEMENTS ' + document.querySelectorAll('*').length + '\\nTITLE ' + document.title + '\\nTEXT\\n' + document.body.innerText)", "end")
+    for one in e.pages[0].said
+      print(one.words)
+    write_file(words[1] + "/ours.html", nonion.html_of(e.pages[0].documents[0], 0, true)) else problem
+      print(problem.message)
   else if length(words) == 4 and words[0] == "wpt"
     if try run_public(words[1], words[2], words[3]) > 0
       exit(1)

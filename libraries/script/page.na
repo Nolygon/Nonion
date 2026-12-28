@@ -17,7 +17,7 @@ const page_first = 10240
 enum Member method getter flag words whole address handler style maker constant fast
 
 # The areas. Each has an enum of what it can do.
-enum Area node element watch event window field
+enum Area node element watch event window field stream
 
 # Gives the engine a page. The program keeps the styles and places in it up to date.
 fn set_up_page(e: Engine, take page: nonion.Document, take looks: nonion.Looks)
@@ -38,6 +38,7 @@ fn set_up_page(e: Engine, take page: nonion.Document, take looks: nonion.Looks)
   set_own_cell(e, window, 1, whole_0 + q.numbers["Window"])
   q.began = time_now()
   set_up_window(e, q)
+  set_up_streams(e, q)
   e.fresh_at = 0
 
 record Line name="" parent="" tags:[text] members:[text] number=-1
@@ -53,6 +54,7 @@ fn read_interfaces(e: Engine, p: Page)
   add_area(known, Area.event, int(EventDo.end_of_events))
   add_area(known, Area.window, int(WindowDo.end_of_window))
   add_area(known, Area.field, int(FieldDo.end_of_fields))
+  add_area(known, Area.stream, int(StreamDo.end_of_streams))
   let all: [Line] = []
   for line in lines(embed("interfaces.txt"))
     if line == "" or line[0] == 35
@@ -151,6 +153,8 @@ fn area_word(area: Area, i: int) -> text
       return text(WindowDo(i))
     Area.field
       return text(FieldDo(i))
+    Area.stream
+      return text(StreamDo(i))
 
 # Adds one to the lists of members, and gives back the number of its function.
 fn add_member(e: Engine, p: Page, one: Entry, interface: int) -> int
@@ -451,6 +455,8 @@ fn page_call(e: Engine, id: int, f: int) -> int
     is_static = o == p.interfaces[interface].maker
     if not is_static
       throw_type(e, "`" + p.shown[i] + "` only works for a " + p.interfaces[interface].name)
+      if fails_later(p, i)
+        return as_promise(e)
       return undefined
   let n = -1
   let own = own_cell(e, o, 0)
@@ -459,6 +465,8 @@ fn page_call(e: Engine, id: int, f: int) -> int
   if how == Member.getter or how == Member.method
     if how == Member.method and e.stack[f + 6] < p.counts[i]
       throw_type(e, "`" + p.shown[i] + f"` needs {p.counts[i]} values, not {e.stack[f + 6]}")
+      if fails_later(p, i)
+        return as_promise(e)
       return undefined
     let what = p.does[i]
     let v = undefined
@@ -498,6 +506,11 @@ fn page_call(e: Engine, id: int, f: int) -> int
           field_set(e, p, d, FieldDo(bit_and(what, 1023)), o, n, v)
           return undefined
         return field_do(e, p, d, FieldDo(bit_and(what, 1023)), o, n, f)
+      Area.stream
+        let out = stream_do(e, p, d, StreamDo(bit_and(what, 1023)), o, f)
+        if e.thrown and not e.stopped and gives_promise(StreamDo(bit_and(what, 1023)))
+          return as_promise(e)
+        return out
   if how == Member.handler
     if sets
       set_handler(e, p, d, o, p.words[i], arg(e, f, 0))
@@ -519,6 +532,12 @@ fn page_call(e: Engine, id: int, f: int) -> int
   if how == Member.address and v != ""
     v = nonion.resolve(nonion.base(d), v)
   return text_value(e, v)
+
+# Whether a member gives a promise, which tells about mistakes too.
+fn fails_later(p: Page, i: int) -> bool
+  if p.how[i] != int(Member.getter) and p.how[i] != int(Member.method)
+    return false
+  return shift_right(p.does[i], 10) == int(Area.stream) and gives_promise(StreamDo(bit_and(p.does[i], 1023)))
 
 fn reflect_attribute(e: Engine, p: Page, d: nonion.Document, n: int, how: Member, name: text, v: int, default: int) -> int
   if how == Member.flag

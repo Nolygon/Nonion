@@ -159,7 +159,9 @@ while script.run_page(engine, 30.0)
 
 Afterwards, `engine.pages[0]` has the page in `documents[0]`, what its scripts wrote to the console in `said`, and what they want from the program in `wants`: a file from the internet, another address, a cookie, a message on the screen. The program decides what a page gets, and answers with functions such as `got_load`. It also hands over the mouse and the keys, with functions such as `press_mouse` and `press_key`, so that the page hears of them first. The comments in `script.na` name them all, and `tests_pages.na` is a small program that does it.
 
-jQuery, React, Vue and D3 work on our test pages. Of the browsers' own tests in [web-platform-tests](https://github.com/web-platform-tests/wpt) for the tree and for addresses, 55,310 of 65,290 are right so far. Many of the rest need pages inside of other pages, which don't work yet. Also missing are WebSocket, workers, IndexedDB, `canvas`, sound and video.
+jQuery, React, Vue and D3 work on our test pages. Of the browsers' own tests in [web-platform-tests](https://github.com/web-platform-tests/wpt) for the tree and for addresses, 55,310 of 65,290 are right so far. Many of the rest need pages inside of other pages, which don't work yet. `tests_pages.na` can also run a website that was saved to a folder.
+
+Streams work too, with 1,095 of 1,303 public tests right. Most of the others need readers that bring their own memory. Also missing are WebSocket, workers, IndexedDB, `canvas`, sound and video.
 
 ### How well it does
 

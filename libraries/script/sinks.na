@@ -1,0 +1,906 @@
+# Streams to write to, streams that change what goes through, and pipes between streams: https://streams.spec.whatwg.org/
+#
+#   WritableStream    0 its state, 1 the mistake that ended it, 2 its writer, 3 its controller, 4 the promises of pieces that wait, 5 the
+#                     one of the piece that is written right now, 6 the one of a close that waits, 7 of a close that happens right now,
+#                     8 of a stop, 9 why it stops, 10 whether it was breaking before that, 11 whether writers should wait
+#   its controller    0 the stream, 1 to 3 what waits to be written as for streams to read, 4 whether it has begun, 6 whether it closes after
+#                     the last piece, 8 how much may wait, 9 what to call for a piece, 10 at the end, 11 for the size of a piece, 12 `this`
+#                     for those, 13 what to call when it stops, 14 the AbortController
+#   its writer        0 the stream, 1 the promise for the end, 2 the promise for room
+#   TransformStream   0 the stream to read, 1 the stream to write, 2 its controller, 3 whether writers should wait, 4 a promise for a change
+#                     of that
+#   its controller    0 the stream, 1 what to call for a piece, 2 at the end, 3 when it stops, 4 `this` for those, 5 the promise for the end
+
+const takes_more = whole_0
+const is_breaking = whole_0 + 1
+const was_broken = whole_0 + 2
+const was_closed = whole_0 + 3
+
+fn make_writable(e: Engine, p: Page, f: int) -> int
+  let sink = arg(e, f, 0)
+  let weight = read_weight(e, arg(e, f, 1), whole_0 + 1)
+  if e.thrown
+    return undefined
+  if sink != undefined and not need_object(e, sink, "a stream")
+    return undefined
+  let abort = function_option(e, sink, "abort")
+  let close = function_option(e, sink, "close")
+  let start = function_option(e, sink, "start")
+  let type = option(e, sink, "type")
+  let write = function_option(e, sink, "write")
+  if type != undefined and not e.thrown
+    throw_range(e, "streams to write to have no types")
+  good_weight(e, weight)
+  if e.thrown
+    return undefined
+  let out = new_thing(e, p, "WritableStream", 12)
+  begin_writable(e, p, out, sink, start, write, close, abort, weight)
+  if e.thrown
+    return undefined
+  return out
+
+fn begin_writable(e: Engine, p: Page, stream: int, sink: int, start: int, write: int, close: int, abort: int, weight: Weight)
+  let c = new_thing(e, p, "WritableStreamDefaultController", 15)
+  set_field(e, stream, 0, takes_more)
+  set_field(e, stream, 3, c)
+  set_field(e, stream, 4, new_list_with(e, 2))
+  set_field(e, stream, 10, false_value)
+  set_field(e, stream, 11, false_value)
+  set_field(e, c, 0, stream)
+  empty_queue(e, c)
+  set_field(e, c, 4, false_value)
+  set_field(e, c, 6, false_value)
+  set_field(e, c, 8, weight.most)
+  set_field(e, c, 9, write)
+  set_field(e, c, 10, close)
+  set_field(e, c, 11, weight.size)
+  set_field(e, c, 12, sink)
+  set_field(e, c, 13, abort)
+  let stopper = new_thing(e, p, "AbortController", 1)
+  set_field(e, stopper, 0, new_signal(e, p))
+  set_field(e, c, 14, stopper)
+  set_waiting(e, stream, is_full(e, c))
+  let v = undefined
+  if start != undefined
+    v = call(e, start, sink, [c])
+    if e.thrown
+      return
+  after(e, settled_with(e, v), StreamStep.sinkStarted, StreamStep.sinkStartFailed, c, undefined)
+
+fn is_full(e: Engine, c: int) -> bool
+  return number_in(e, c, 8) - number_in(e, c, 3) <= 0.0
+
+fn set_waiting(e: Engine, stream: int, on: bool)
+  let writer = field(e, stream, 2)
+  if writer != undefined and (field(e, stream, 11) == true_value) != on
+    if on
+      set_field(e, writer, 2, new_promise(e))
+    else
+      resolve_promise(e, field(e, writer, 2), undefined)
+  set_field(e, stream, 11, truth(on))
+
+fn is_closing(e: Engine, stream: int) -> bool
+  return field(e, stream, 6) != undefined or field(e, stream, 7) != undefined
+
+fn forget_sink(e: Engine, c: int)
+  set_field(e, c, 9, undefined)
+  set_field(e, c, 10, undefined)
+  set_field(e, c, 11, undefined)
+  set_field(e, c, 13, undefined)
+
+# When things go wrong. First a stream breaks, which lets the piece that is written right now come to its end, and then it's broken.
+
+fn refuse_kept(e: Engine, o: int, i: int, why: int)
+  if own_cell(e, field(e, o, i), 0) != whole_0
+    set_field(e, o, i, new_promise(e))
+  never_mind(e, field(e, o, i))
+  reject_promise(e, field(e, o, i), why)
+
+fn begin_breaking(e: Engine, stream: int, why: int)
+  set_field(e, stream, 0, is_breaking)
+  set_field(e, stream, 1, why)
+  let writer = field(e, stream, 2)
+  if writer != undefined
+    refuse_kept(e, writer, 2, why)
+  if field(e, stream, 5) == undefined and field(e, stream, 7) == undefined and field(e, field(e, stream, 3), 4) == true_value
+    end_breaking(e, stream)
+
+fn end_breaking(e: Engine, stream: int)
+  let c = field(e, stream, 3)
+  set_field(e, stream, 0, was_broken)
+  empty_queue(e, c)
+  let why = field(e, stream, 1)
+  let waiting = items_of(e, field(e, stream, 4))
+  set_field(e, stream, 4, new_list_with(e, 1))
+  for one in waiting
+    keep(e, one)
+  for one in waiting
+    reject_promise(e, one, why)
+  let promise = field(e, stream, 8)
+  if promise == undefined
+    refuse_end(e, stream)
+    return
+  set_field(e, stream, 8, undefined)
+  if field(e, stream, 10) == true_value
+    reject_promise(e, promise, why)
+    refuse_end(e, stream)
+    return
+  let abort = field(e, c, 13)
+  let done = ask_for(e, abort, field(e, c, 12), [field(e, stream, 9)])
+  forget_sink(e, c)
+  after(e, done, StreamStep.abortDone, StreamStep.abortFailed, stream, promise)
+
+fn refuse_end(e: Engine, stream: int)
+  let why = field(e, stream, 1)
+  if field(e, stream, 6) != undefined
+    reject_promise(e, field(e, stream, 6), why)
+    set_field(e, stream, 6, undefined)
+  let writer = field(e, stream, 2)
+  if writer != undefined
+    never_mind(e, field(e, writer, 1))
+    reject_promise(e, field(e, writer, 1), why)
+
+fn went_wrong(e: Engine, stream: int, why: int)
+  if field(e, stream, 0) == takes_more
+    begin_breaking(e, stream, why)
+  else if field(e, stream, 0) == is_breaking
+    end_breaking(e, stream)
+
+fn break_sink(e: Engine, c: int, why: int)
+  if field(e, field(e, c, 0), 0) == takes_more
+    forget_sink(e, c)
+    begin_breaking(e, field(e, c, 0), why)
+
+fn abort_writable(e: Engine, p: Page, stream: int, why: int) -> int
+  if field(e, stream, 0) == was_closed or field(e, stream, 0) == was_broken
+    return settled_with(e, undefined)
+  let reason = why
+  if reason == undefined
+    reason = new_mistake(e, p, "AbortError", "it was stopped")
+  abort_signal(e, p, p.documents[0], field(e, field(e, field(e, stream, 3), 14), 0), reason)
+  let state = field(e, stream, 0)
+  if state == was_closed or state == was_broken
+    return settled_with(e, undefined)
+  if field(e, stream, 8) != undefined
+    return field(e, stream, 8)
+  let out = new_promise(e)
+  set_field(e, stream, 8, out)
+  set_field(e, stream, 10, truth(state == is_breaking))
+  set_field(e, stream, 9, why)
+  if state == is_breaking
+    set_field(e, stream, 9, undefined)
+  else
+    begin_breaking(e, stream, why)
+  return out
+
+fn close_writable(e: Engine, stream: int) -> int
+  let state = field(e, stream, 0)
+  if state == was_closed or state == was_broken or is_closing(e, stream)
+    return refused_promise(e, type_mistake(e, "this stream is closed"))
+  let out = new_promise(e)
+  set_field(e, stream, 6, out)
+  let writer = field(e, stream, 2)
+  if writer != undefined and field(e, stream, 11) == true_value and state == takes_more
+    resolve_promise(e, field(e, writer, 2), undefined)
+  let c = field(e, stream, 3)
+  set_field(e, c, 6, true_value)
+  write_on(e, c)
+  return out
+
+# Writes the next piece, or closes.
+fn write_on(e: Engine, c: int)
+  let stream = field(e, c, 0)
+  if field(e, c, 4) != true_value or field(e, stream, 5) != undefined
+    return
+  let state = field(e, stream, 0)
+  if state == is_breaking
+    end_breaking(e, stream)
+    return
+  if state != takes_more
+    return
+  if waiting_in(e, field(e, c, 1)) == 0
+    if field(e, c, 6) != true_value or field(e, stream, 6) == undefined
+      return
+    set_field(e, c, 6, false_value)
+    set_field(e, stream, 7, field(e, stream, 6))
+    set_field(e, stream, 6, undefined)
+    let done = ask_for(e, field(e, c, 10), field(e, c, 12), [])
+    forget_sink(e, c)
+    after(e, done, StreamStep.sinkClosed, StreamStep.sinkCloseFailed, stream, undefined)
+    return
+  set_field(e, stream, 5, take_first(e, field(e, stream, 4)))
+  let v = quick_item(e, field(e, c, 1) - object_0, 0)
+  after(e, ask_for(e, field(e, c, 9), field(e, c, 12), [v, c]), StreamStep.sinkWritten, StreamStep.sinkWriteFailed, c, undefined)
+
+# Writers.
+
+fn new_writer(e: Engine, p: Page, stream: int) -> int
+  if not is_named(e, p, stream, "WritableStream")
+    throw_type(e, "a writer needs a stream to write to")
+    return undefined
+  if field(e, stream, 2) != undefined
+    throw_type(e, "somebody else writes to this stream already")
+    return undefined
+  let out = new_thing(e, p, "WritableStreamDefaultWriter", 3)
+  set_field(e, stream, 2, out)
+  set_field(e, out, 0, stream)
+  let end = new_promise(e)
+  set_field(e, out, 1, end)
+  let room = new_promise(e)
+  set_field(e, out, 2, room)
+  let state = field(e, stream, 0)
+  if state == takes_more
+    if is_closing(e, stream) or field(e, stream, 11) != true_value
+      resolve_promise(e, room, undefined)
+  else if state == was_closed
+    resolve_promise(e, room, undefined)
+    resolve_promise(e, end, undefined)
+  else
+    refuse_kept(e, out, 2, field(e, stream, 1))
+    if state == was_broken
+      refuse_kept(e, out, 1, field(e, stream, 1))
+  return out
+
+fn write_piece(e: Engine, writer: int, v: int) -> int
+  let stream = field(e, writer, 0)
+  let c = field(e, stream, 3)
+  let size = size_of_piece(e, c, 11, v)
+  if e.thrown
+    if e.stopped
+      return undefined
+    e.thrown = false
+    break_sink(e, c, e.error)
+    size = 1.0
+  if field(e, writer, 0) != stream
+    return refused_promise(e, type_mistake(e, "this writer let go of its stream"))
+  let state = field(e, stream, 0)
+  if state == was_broken
+    return refused_promise(e, field(e, stream, 1))
+  if is_closing(e, stream) or state == was_closed
+    return refused_promise(e, type_mistake(e, "this stream is closed"))
+  if state == is_breaking
+    return refused_promise(e, field(e, stream, 1))
+  let out = new_promise(e)
+  push_to_list(e, field(e, stream, 4), out)
+  if not add_to_queue(e, c, v, size)
+    e.thrown = false
+    break_sink(e, c, e.error)
+    return out
+  if not is_closing(e, stream) and field(e, stream, 0) == takes_more
+    set_waiting(e, stream, is_full(e, c))
+  write_on(e, c)
+  return out
+
+fn release_writer(e: Engine, writer: int)
+  let stream = field(e, writer, 0)
+  if stream == undefined
+    return
+  let why = type_mistake(e, "the writer let go of its stream")
+  refuse_kept(e, writer, 2, why)
+  refuse_kept(e, writer, 1, why)
+  set_field(e, stream, 2, undefined)
+  set_field(e, writer, 0, undefined)
+
+fn room_left(e: Engine, stream: int) -> int
+  let state = field(e, stream, 0)
+  if state == was_broken or state == is_breaking
+    return null_value
+  if state == was_closed
+    return whole_0
+  let c = field(e, stream, 3)
+  return number_value(number_in(e, c, 8) - number_in(e, c, 3))
+
+# Pipes. The block has 1 the source, 2 the sink, 3 the reader, 4 the writer, 5 a number with what stays as it is (1 the sink doesn't close,
+# 2 the sink doesn't stop, 4 the source doesn't stop), 6 whether the pipe ends already, 7 the last write, 8 the promise for the end, 9 the
+# signal that can stop it, 10 what listens to that, 11 and 12 the mistake at the end and whether there is one, 13 what to do before the end.
+
+const keeps_open = 1
+const keeps_sink = 2
+const keeps_source = 4
+
+fn pipe_do(e: Engine, p: Page, what: StreamDo, o: int, f: int) -> int
+  let sink = arg(e, f, 0)
+  let out = undefined
+  if what == StreamDo.rsPipeThrough
+    if not need_object(e, sink, "`pipeThrough`")
+      return undefined
+    out = option(e, sink, "readable")
+    if not e.thrown and not is_named(e, p, out, "ReadableStream")
+      throw_type(e, "`pipeThrough` needs a stream to read from in `readable`")
+    sink = option(e, sink, "writable")
+  if e.thrown
+    return undefined
+  if not is_named(e, p, sink, "WritableStream")
+    throw_type(e, "a pipe leads to a stream that can be written")
+    return undefined
+  let how = arg(e, f, 1)
+  if not is_nullish(how) and not need_object(e, how, "how a pipe works")
+    return undefined
+  let flags = 0
+  if option_on(e, how, "preventAbort")
+    flags += keeps_sink
+  if option_on(e, how, "preventCancel")
+    flags += keeps_source
+  if option_on(e, how, "preventClose")
+    flags += keeps_open
+  let signal = option(e, how, "signal")
+  if not e.thrown and signal != undefined and not is_named(e, p, signal, "AbortSignal")
+    throw_type(e, "`signal` is what an AbortController has")
+  if not e.thrown and (field(e, o, 2) != undefined or field(e, sink, 2) != undefined)
+    throw_type(e, "somebody else reads from this stream or writes to the other one")
+  if e.thrown
+    return undefined
+  let promise = pipe(e, p, o, sink, flags, signal)
+  if what == StreamDo.rsPipeTo
+    return promise
+  never_mind(e, promise)
+  return out
+
+fn pipe(e: Engine, p: Page, source: int, sink: int, flags: int, signal: int) -> int
+  let reader = new_reader(e, p, source)
+  let writer = new_writer(e, p, sink)
+  set_field(e, source, 4, true_value)
+  let at = new_values(e, 14, undefined)
+  let pipe = at + block_0
+  let out = new_promise(e)
+  e.cells[at + 1] = source
+  e.cells[at + 2] = sink
+  e.cells[at + 3] = reader
+  e.cells[at + 4] = writer
+  e.cells[at + 5] = whole_0 + flags
+  e.cells[at + 6] = false_value
+  e.cells[at + 7] = settled_with(e, undefined)
+  e.cells[at + 8] = out
+  e.cells[at + 9] = signal
+  if signal != undefined
+    if field(e, signal, 0) == true_value
+      pipe_stopped(e, p, pipe)
+      return out
+    let listener = step_with(e, StreamStep.pipeStopped, pipe, undefined, undefined)
+    e.cells[at + 10] = listener
+    add_listener(e, p, signal, named(e, "abort"), listener, 0)
+  # What is wrong already, in this order.
+  if field(e, source, 0) == is_broken
+    pipe_source_broke(e, p, pipe)
+  else
+    after(e, field(e, reader, 1), StreamStep.pipeSourceClosed, StreamStep.pipeSourceBroke, pipe, undefined)
+  if field(e, sink, 0) == was_broken
+    pipe_sink_broke(e, pipe, field(e, sink, 1))
+  else
+    after(e, field(e, writer, 1), StreamStep.gone, StreamStep.pipeSinkBroke, pipe, undefined)
+  if field(e, source, 0) == is_closed_now
+    pipe_source_closed(e, pipe)
+  if is_closing(e, sink) or field(e, sink, 0) == was_closed
+    pipe_sink_broke(e, pipe, type_mistake(e, "the stream that the pipe leads to is closed"))
+  pipe_on(e, pipe)
+  return out
+
+fn pipe_on(e: Engine, pipe: int)
+  let at = pipe - block_0
+  if e.cells[at + 6] == true_value
+    return
+  after(e, field(e, e.cells[at + 4], 2), StreamStep.pipeReady, StreamStep.gone, pipe, undefined)
+
+const act_abort = 1
+const act_cancel = 2
+const act_close = 3
+const act_both = 4
+
+fn pipe_source_broke(e: Engine, p: Page, pipe: int)
+  let at = pipe - block_0
+  let why = field(e, e.cells[at + 1], 1)
+  let act = act_abort
+  if bit_and(whole_of(e.cells[at + 5]), keeps_sink) != 0
+    act = 0
+  end_pipe(e, pipe, act, why, true)
+
+fn pipe_sink_broke(e: Engine, pipe: int, why: int)
+  let act = act_cancel
+  if bit_and(whole_of(e.cells[pipe - block_0 + 5]), keeps_source) != 0
+    act = 0
+  end_pipe(e, pipe, act, why, true)
+
+fn pipe_source_closed(e: Engine, pipe: int)
+  let act = act_close
+  if bit_and(whole_of(e.cells[pipe - block_0 + 5]), keeps_open) != 0
+    act = 0
+  end_pipe(e, pipe, act, undefined, false)
+
+fn pipe_stopped(e: Engine, p: Page, pipe: int)
+  end_pipe(e, pipe, act_both, field(e, e.cells[pipe - block_0 + 9], 1), true)
+
+# Ends a pipe, but only after everything that was read is written.
+fn end_pipe(e: Engine, pipe: int, act: int, why: int, failed: bool)
+  let at = pipe - block_0
+  if e.cells[at + 6] == true_value
+    return
+  e.cells[at + 6] = true_value
+  e.cells[at + 11] = why
+  e.cells[at + 12] = truth(failed)
+  e.cells[at + 13] = whole_0 + act
+  let sink = e.cells[at + 2]
+  if field(e, sink, 0) == takes_more and not is_closing(e, sink)
+    wait_for_writes(e, pipe)
+  else
+    act_at_end(e, pipe)
+
+fn wait_for_writes(e: Engine, pipe: int)
+  let last = e.cells[pipe - block_0 + 7]
+  after(e, last, StreamStep.pipeSettled, StreamStep.pipeSettled, pipe, last)
+
+fn act_at_end(e: Engine, pipe: int)
+  let at = pipe - block_0
+  let act = whole_of(e.cells[at + 13])
+  let source = e.cells[at + 1]
+  let sink = e.cells[at + 2]
+  let why = e.cells[at + 11]
+  let p = e.pages[0]
+  if act == 0
+    finish_pipe(e, pipe)
+    return
+  let promise = undefined
+  if act == act_abort
+    promise = abort_writable(e, p, sink, why)
+  else if act == act_cancel
+    promise = cancel_readable(e, source, why)
+  else if act == act_close
+    if is_closing(e, sink) or field(e, sink, 0) == was_closed
+      promise = settled_with(e, undefined)
+    else if field(e, sink, 0) == was_broken
+      promise = refused_promise(e, field(e, sink, 1))
+    else
+      promise = close_writable(e, sink)
+  else
+    let flags = whole_of(e.cells[at + 5])
+    let all: [int] = []
+    if bit_and(flags, keeps_sink) == 0
+      if field(e, sink, 0) == takes_more
+        push(all, abort_writable(e, p, sink, why))
+      else
+        push(all, settled_with(e, undefined))
+    if bit_and(flags, keeps_source) == 0
+      if field(e, source, 0) == can_read
+        push(all, cancel_readable(e, source, why))
+      else
+        push(all, settled_with(e, undefined))
+    promise = new_promise(e)
+    let block = new_values(e, 3, undefined)
+    e.cells[block + 1] = whole_0 + length(all)
+    e.cells[block + 2] = promise
+    if length(all) == 0
+      resolve_promise(e, promise, undefined)
+    for one in all
+      after(e, one, StreamStep.bothFine, StreamStep.bothFailed, block + block_0, undefined)
+  after(e, promise, StreamStep.pipeActed, StreamStep.pipeActFailed, pipe, undefined)
+
+fn finish_pipe(e: Engine, pipe: int)
+  let at = pipe - block_0
+  release_writer(e, e.cells[at + 4])
+  release_reader(e, e.cells[at + 3])
+  if e.cells[at + 10] != undefined
+    remove_listener(e, e.cells[at + 9], named(e, "abort"), e.cells[at + 10], 0)
+  if e.cells[at + 12] == true_value
+    reject_promise(e, e.cells[at + 8], e.cells[at + 11])
+  else
+    resolve_promise(e, e.cells[at + 8], undefined)
+
+# Streams that change what goes through.
+
+fn make_transform(e: Engine, p: Page, f: int) -> int
+  let how = arg(e, f, 0)
+  let front = read_weight(e, arg(e, f, 1), whole_0 + 1)
+  let back = read_weight(e, arg(e, f, 2), whole_0)
+  if e.thrown
+    return undefined
+  if how != undefined and not need_object(e, how, "a stream")
+    return undefined
+  let cancel = function_option(e, how, "cancel")
+  let flush = function_option(e, how, "flush")
+  let back_type = option(e, how, "readableType")
+  let start = function_option(e, how, "start")
+  let change = function_option(e, how, "transform")
+  let front_type = option(e, how, "writableType")
+  if not e.thrown and (back_type != undefined or front_type != undefined)
+    throw_range(e, "streams that change things have no types")
+  good_weight(e, back)
+  good_weight(e, front)
+  if e.thrown
+    return undefined
+  let out = new_thing(e, p, "TransformStream", 5)
+  let begins = begin_transform(e, p, out, how, change, flush, cancel, front, back)
+  let v = undefined
+  if start != undefined
+    v = call(e, start, how, [field(e, out, 2)])
+    if e.thrown
+      return undefined
+  resolve_promise(e, begins, v)
+  return out
+
+# Gives back a promise that has to be settled before anything goes through.
+fn begin_transform(e: Engine, p: Page, stream: int, this: int, change: int, flush: int, cancel: int, front: Weight, back: Weight) -> int
+  let begins = new_promise(e)
+  let c = new_thing(e, p, "TransformStreamDefaultController", 6)
+  set_field(e, stream, 2, c)
+  set_field(e, c, 0, stream)
+  set_field(e, c, 1, change)
+  if change == undefined
+    set_field(e, c, 1, step_with(e, StreamStep.changeStart, true_value, undefined, undefined))
+  set_field(e, c, 2, flush)
+  set_field(e, c, 3, cancel)
+  set_field(e, c, 4, this)
+  let start = step_with(e, StreamStep.changeStart, begins, undefined, undefined)
+  let writable = new_thing(e, p, "WritableStream", 12)
+  set_field(e, stream, 1, writable)
+  begin_writable(e, p, writable, undefined, start, step_with(e, StreamStep.changeWrite, stream, undefined, undefined), step_with(e, StreamStep.changeClose, stream, undefined, undefined), step_with(e, StreamStep.changeAbort, stream, undefined, undefined), front)
+  let readable = new_thing(e, p, "ReadableStream", 5)
+  set_field(e, stream, 0, readable)
+  begin_readable(e, p, readable, undefined, start, step_with(e, StreamStep.changePull, stream, undefined, undefined), step_with(e, StreamStep.changeCancel, stream, undefined, undefined), back, false)
+  let_wait(e, stream, true)
+  return begins
+
+fn let_wait(e: Engine, stream: int, on: bool)
+  if field(e, stream, 4) != undefined
+    resolve_promise(e, field(e, stream, 4), undefined)
+  set_field(e, stream, 4, new_promise(e))
+  set_field(e, stream, 3, truth(on))
+
+fn forget_change(e: Engine, c: int)
+  for i in 1..4
+    set_field(e, c, i, undefined)
+
+fn break_front(e: Engine, stream: int, why: int)
+  forget_change(e, field(e, stream, 2))
+  break_sink(e, field(e, field(e, stream, 1), 3), why)
+  if field(e, stream, 3) == true_value
+    let_wait(e, stream, false)
+
+fn break_transform(e: Engine, stream: int, why: int)
+  break_controller(e, field(e, field(e, stream, 0), 3), why)
+  break_front(e, stream, why)
+
+fn give_changed(e: Engine, c: int, v: int)
+  let stream = field(e, c, 0)
+  let back = field(e, field(e, stream, 0), 3)
+  if not can_add(e, back)
+    throw_type(e, "this stream is closed")
+    return
+  add_piece(e, back, v)
+  if e.thrown
+    if e.stopped
+      return
+    let why = e.error
+    e.thrown = false
+    break_front(e, stream, why)
+    throw_value(e, field(e, field(e, stream, 0), 1))
+    return
+  let full = not wants_more(e, back)
+  if full != (field(e, stream, 3) == true_value)
+    let_wait(e, stream, true)
+
+fn change_piece(e: Engine, stream: int, v: int) -> int
+  let c = field(e, stream, 2)
+  let done = ask_for(e, field(e, c, 1), field(e, c, 4), [v, c])
+  let capability = new_capability(e, built(e, Built.promise_maker))
+  wait_for(e, done, for_promise, capability, step_with(e, StreamStep.gone, undefined, undefined, undefined), step_with(e, StreamStep.changeFailed, stream, undefined, undefined))
+  return promise_in(e, capability)
+
+# The end of such a stream, from any side: 0 it closes, 1 its writer stops it, 2 its reader stops it.
+fn end_change(e: Engine, stream: int, side: int, why: int) -> int
+  let c = field(e, stream, 2)
+  if field(e, c, 5) != undefined
+    return field(e, c, 5)
+  let out = new_promise(e)
+  set_field(e, c, 5, out)
+  let done = undefined
+  if side == 0
+    done = ask_for(e, field(e, c, 2), field(e, c, 4), [c])
+  else
+    done = ask_for(e, field(e, c, 3), field(e, c, 4), [why])
+  forget_change(e, c)
+  let block = new_values(e, 4, undefined)
+  e.cells[block + 1] = stream
+  e.cells[block + 2] = whole_0 + side
+  e.cells[block + 3] = why
+  after(e, done, StreamStep.changeEnded, StreamStep.changeEndFailed, block + block_0, undefined)
+  return out
+
+fn sink_step(e: Engine, p: Page, what: StreamStep, f: int) -> int
+  let a = kept_value(e, f, 1)
+  let v = arg(e, f, 0)
+  match what
+    StreamStep.sinkStarted
+      set_field(e, a, 4, true_value)
+      write_on(e, a)
+    StreamStep.sinkStartFailed
+      set_field(e, a, 4, true_value)
+      went_wrong(e, field(e, a, 0), v)
+    StreamStep.sinkWritten
+      let stream = field(e, a, 0)
+      resolve_promise(e, field(e, stream, 5), undefined)
+      set_field(e, stream, 5, undefined)
+      if waiting_in(e, field(e, a, 1)) > 0
+        take_from_queue(e, a)
+      if field(e, stream, 0) == takes_more and not is_closing(e, stream)
+        set_waiting(e, stream, is_full(e, a))
+      write_on(e, a)
+    StreamStep.sinkWriteFailed
+      let stream = field(e, a, 0)
+      if field(e, stream, 0) == takes_more
+        forget_sink(e, a)
+      reject_promise(e, field(e, stream, 5), v)
+      set_field(e, stream, 5, undefined)
+      went_wrong(e, stream, v)
+    StreamStep.sinkClosed
+      resolve_promise(e, field(e, a, 7), undefined)
+      set_field(e, a, 7, undefined)
+      if field(e, a, 0) == is_breaking
+        set_field(e, a, 1, undefined)
+        if field(e, a, 8) != undefined
+          resolve_promise(e, field(e, a, 8), undefined)
+          set_field(e, a, 8, undefined)
+      set_field(e, a, 0, was_closed)
+      let writer = field(e, a, 2)
+      if writer != undefined
+        resolve_promise(e, field(e, writer, 1), undefined)
+    StreamStep.sinkCloseFailed
+      reject_promise(e, field(e, a, 7), v)
+      set_field(e, a, 7, undefined)
+      if field(e, a, 8) != undefined
+        reject_promise(e, field(e, a, 8), v)
+        set_field(e, a, 8, undefined)
+      went_wrong(e, a, v)
+    StreamStep.abortDone, StreamStep.abortFailed
+      if what == StreamStep.abortDone
+        resolve_promise(e, kept_value(e, f, 2), undefined)
+      else
+        reject_promise(e, kept_value(e, f, 2), v)
+      refuse_end(e, a)
+    StreamStep.pipeReady
+      if e.cells[a - block_0 + 6] != true_value
+        read_with(e, e.cells[a - block_0 + 3], StreamStep.pipePiece, StreamStep.gone, StreamStep.gone, a, undefined)
+    StreamStep.pipePiece
+      let at = a - block_0
+      let written = write_piece(e, e.cells[at + 4], v)
+      never_mind(e, written)
+      e.cells[at + 7] = written
+      pipe_on(e, a)
+    StreamStep.pipeSourceBroke
+      pipe_source_broke(e, p, a)
+    StreamStep.pipeSourceClosed
+      pipe_source_closed(e, a)
+    StreamStep.pipeSinkBroke
+      pipe_sink_broke(e, a, v)
+    StreamStep.pipeSettled
+      if e.cells[a - block_0 + 7] != kept_value(e, f, 2)
+        wait_for_writes(e, a)
+      else
+        act_at_end(e, a)
+    StreamStep.pipeActed
+      finish_pipe(e, a)
+    StreamStep.pipeActFailed
+      e.cells[a - block_0 + 11] = v
+      e.cells[a - block_0 + 12] = true_value
+      finish_pipe(e, a)
+    StreamStep.pipeStopped
+      pipe_stopped(e, p, a)
+    StreamStep.bothFine
+      e.cells[a - block_0 + 1] -= 1
+      if e.cells[a - block_0 + 1] == whole_0
+        resolve_promise(e, e.cells[a - block_0 + 2], undefined)
+    StreamStep.bothFailed
+      if own_cell(e, e.cells[a - block_0 + 2], 0) == whole_0
+        reject_promise(e, e.cells[a - block_0 + 2], v)
+    StreamStep.changeStart
+      # Either what a stream waits for before it begins, or what changes nothing.
+      if a == true_value
+        give_changed(e, arg(e, f, 1), v)
+        return undefined
+      return a
+    StreamStep.changeWrite
+      if field(e, a, 3) != true_value
+        return change_piece(e, a, v)
+      let capability = new_capability(e, built(e, Built.promise_maker))
+      wait_for(e, field(e, a, 4), for_promise, capability, step_with(e, StreamStep.changeReady, a, v, undefined), undefined)
+      return promise_in(e, capability)
+    StreamStep.changeReady
+      let writable = field(e, a, 1)
+      if field(e, writable, 0) == is_breaking
+        throw_value(e, field(e, writable, 1))
+        return undefined
+      return change_piece(e, a, kept_value(e, f, 2))
+    StreamStep.changeFailed
+      break_transform(e, a, v)
+      throw_value(e, v)
+    StreamStep.changeClose
+      return end_change(e, a, 0, undefined)
+    StreamStep.changeAbort
+      return end_change(e, a, 1, v)
+    StreamStep.changeCancel
+      return end_change(e, a, 2, v)
+    StreamStep.changePull
+      let_wait(e, a, false)
+      return field(e, a, 4)
+    StreamStep.changeEnded, StreamStep.changeEndFailed
+      let at = a - block_0
+      let stream = e.cells[at + 1]
+      let side = whole_of(e.cells[at + 2])
+      let why = e.cells[at + 3]
+      let out = field(e, field(e, stream, 2), 5)
+      let readable = field(e, stream, 0)
+      let writable = field(e, stream, 1)
+      let failed = what == StreamStep.changeEndFailed
+      if failed
+        why = v
+      if side == 2
+        if not failed and field(e, writable, 0) == was_broken
+          reject_promise(e, out, field(e, writable, 1))
+          return undefined
+        break_sink(e, field(e, writable, 3), why)
+        if field(e, stream, 3) == true_value
+          let_wait(e, stream, false)
+      else
+        if not failed and field(e, readable, 0) == is_broken
+          reject_promise(e, out, field(e, readable, 1))
+          return undefined
+        let back = field(e, readable, 3)
+        if side == 0 and not failed
+          if can_add(e, back)
+            close_controller(e, back)
+        else
+          break_controller(e, back, why)
+      if failed
+        reject_promise(e, out, why)
+      else
+        resolve_promise(e, out, undefined)
+    else
+      return undefined
+  return undefined
+
+# What pages call.
+fn sink_do(e: Engine, p: Page, what: StreamDo, o: int, f: int) -> int
+  let v = arg(e, f, 0)
+  match what
+    StreamDo.wsLocked
+      return truth(field(e, o, 2) != undefined)
+    StreamDo.wsAbort, StreamDo.wsClose
+      if field(e, o, 2) != undefined
+        throw_type(e, "a stream with a writer can only be closed by that")
+        return as_promise(e)
+      if what == StreamDo.wsClose
+        return close_writable(e, o)
+      return abort_writable(e, p, o, v)
+    StreamDo.wsWriter
+      return new_writer(e, p, o)
+    StreamDo.wrClosed
+      return field(e, o, 1)
+    StreamDo.wrReady
+      return field(e, o, 2)
+    StreamDo.wrSize
+      if field(e, o, 0) == undefined
+        throw_type(e, "this writer let go of its stream")
+        return undefined
+      return room_left(e, field(e, o, 0))
+    StreamDo.wrAbort, StreamDo.wrClose, StreamDo.wrWrite
+      if field(e, o, 0) == undefined
+        throw_type(e, "this writer let go of its stream")
+        return as_promise(e)
+      if what == StreamDo.wrAbort
+        return abort_writable(e, p, field(e, o, 0), v)
+      if what == StreamDo.wrClose
+        return close_writable(e, field(e, o, 0))
+      return write_piece(e, o, v)
+    StreamDo.wrRelease
+      release_writer(e, o)
+      return undefined
+    StreamDo.wcError
+      break_sink(e, o, v)
+      return undefined
+    StreamDo.wcSignal
+      return field(e, field(e, o, 14), 0)
+    StreamDo.tsReadable
+      return field(e, o, 0)
+    StreamDo.tsWritable
+      return field(e, o, 1)
+    StreamDo.tcSize
+      let readable = field(e, field(e, o, 0), 0)
+      if field(e, readable, 0) == is_broken
+        return null_value
+      if field(e, readable, 0) == is_closed_now
+        return whole_0
+      let c = field(e, readable, 3)
+      return number_value(number_in(e, c, 8) - number_in(e, c, 3))
+    StreamDo.tcEnqueue
+      give_changed(e, o, v)
+      return undefined
+    StreamDo.tcError
+      break_transform(e, field(e, o, 0), v)
+      return undefined
+    StreamDo.tcEnd
+      let stream = field(e, o, 0)
+      let back = field(e, field(e, stream, 0), 3)
+      if can_add(e, back)
+        close_controller(e, back)
+      break_front(e, stream, type_mistake(e, "this stream was ended"))
+      return undefined
+    StreamDo.stMark
+      return field(e, o, 0)
+    else
+      # The functions for sizes are always the same ones.
+      let there = get(p.names, 5000 + int(what), 0)
+      if there == 0
+        let step = StreamStep.countSize
+        if what == StreamDo.stBytes
+          step = StreamStep.bytesSize
+        there = step_with(e, step, undefined, undefined, undefined)
+        p.names[5000 + int(what)] = there
+      return there
+
+fn make_strategy(e: Engine, p: Page, name: text, f: int) -> int
+  let how = arg(e, f, 0)
+  if not need_object(e, how, "a strategy")
+    return undefined
+  let most = option(e, how, "highWaterMark")
+  if e.thrown
+    return undefined
+  if most == undefined
+    throw_type(e, "a strategy needs `highWaterMark`")
+    return undefined
+  let out = new_thing(e, p, name, 1)
+  set_field(e, out, 0, number_value(to_number(e, most)))
+  if e.thrown
+    return undefined
+  return out
+
+# Letters into bytes and back, as streams. Field 5 has the decoder, or half a letter that waits for its other half.
+
+fn make_letter_stream(e: Engine, p: Page, name: text, f: int) -> int
+  let out = new_thing(e, p, name, 6)
+  let change = StreamStep.encodePiece
+  let flush = StreamStep.encodeEnd
+  set_field(e, out, 5, letters_of_nothing(e))
+  if name == "TextDecoderStream"
+    change = StreamStep.decodePiece
+    flush = StreamStep.decodeEnd
+    set_field(e, out, 5, make_decoder(e, p, f))
+    if e.thrown
+      return undefined
+  let front = Weight(most=whole_0 + 1)
+  let back = Weight(most=whole_0)
+  let begins = begin_transform(e, p, out, undefined, step_with(e, change, out, undefined, undefined), step_with(e, flush, out, undefined, undefined), undefined, front, back)
+  resolve_promise(e, begins, undefined)
+  return out
+
+fn letter_step(e: Engine, p: Page, what: StreamStep, f: int) -> int
+  let o = kept_value(e, f, 1)
+  let kept = field(e, o, 5)
+  match what
+    StreamStep.encodePiece
+      let words = to_text(e, arg(e, f, 0))
+      if e.thrown
+        return undefined
+      let all = join_letters(e, kept, words)
+      let count = letter_count(e, all)
+      set_field(e, o, 5, letters_of_nothing(e))
+      if count > 0
+        let last = unit_at(e, flat(e, all), count - 1)
+        if last >= 55296 and last < 56320
+          set_field(e, o, 5, one_letter(e, last))
+          all = slice_letters(e, all, 0, count - 1)
+      if letter_count(e, all) > 0
+        give_changed(e, arg(e, f, 1), byte_list(e, utf8_bytes(e, all)))
+    StreamStep.encodeEnd
+      if letter_count(e, kept) > 0
+        give_changed(e, arg(e, f, 0), byte_list(e, utf8_bytes(e, kept)))
+    StreamStep.decodePiece
+      let bytes = bytes_seen(e, arg(e, f, 0))
+      if bytes == -1
+        throw_type(e, "this needs a buffer")
+        return undefined
+      let words = decode_bytes(e, kept, bytes, true)
+      if not e.thrown and letter_count(e, words) > 0
+        give_changed(e, arg(e, f, 1), words)
+    else
+      let words = decode_bytes(e, kept, letters_of_nothing(e), false)
+      if not e.thrown and letter_count(e, words) > 0
+        give_changed(e, arg(e, f, 0), words)
+  return undefined

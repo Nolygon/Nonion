@@ -460,7 +460,9 @@ fn quoted_after(what: text, mark: text) -> text
 # Requests and answers: 0 the method or the status, 1 the address, 2 the headers, 3 the bytes of the body or null, 4 whether it was read, 5 the
 # type of an answer or the mode of a request, 6 the words of the status, 7 whether it went over another address, 8 a signal, 9 whether cookies go
 # along, 10 what to do when the server names another address, 11 how to use what was kept, 12 a hash, 13 the referrer.
-const request_fields = 14
+const request_fields = 15
+# The body as a stream, once somebody asked for it or gave it.
+const body_field = 14
 
 fn new_headers(e: Engine, p: Page, pairs: int) -> int
   let out = new_thing(e, p, "Headers", 2)
@@ -599,6 +601,9 @@ fn make_request(e: Engine, p: Page, d: nonion.Document, from: int, how: int) -> 
       throw_type(e, "a request with GET or HEAD can't have a body")
       return undefined
     let read = Body()
+    if is_named(e, p, body, "ReadableStream")
+      throw_type(e, "requests can't send a stream yet")
+      return undefined
     body_from(e, p, body, read)
     if e.thrown
       return undefined
@@ -640,13 +645,18 @@ fn make_response(e: Engine, p: Page, body: int, how: int) -> int
     if status == 204 or status == 205 or status == 304
       throw_type(e, "an answer with this status can't have a body")
       return undefined
-    body_from(e, p, body, read)
+    if not is_named(e, p, body, "ReadableStream")
+      body_from(e, p, body, read)
+    else if field(e, body, 2) != undefined or field(e, body, 4) == true_value
+      throw_type(e, "somebody else reads this stream already")
   if e.thrown
     return undefined
   let bytes = null_value
   if read.bytes != -1
     bytes = read.bytes
   let out = new_response(e, p, status, words, bytes)
+  if is_named(e, p, body, "ReadableStream")
+    set_field(e, out, body_field, body)
   let headers = field(e, out, 2)
   if is_object(how)
     fill_headers(e, p, headers, option(e, how, "headers"))
@@ -656,7 +666,8 @@ fn make_response(e: Engine, p: Page, body: int, how: int) -> int
   return out
 
 fn copy_thing(e: Engine, p: Page, o: int, name: text) -> int
-  if field(e, o, 4) == true_value
+  let stream = field(e, o, body_field)
+  if is_used(e, o) or stream != undefined and field(e, stream, 2) != undefined
     throw_type(e, "this was read already")
     return undefined
   let out = new_thing(e, p, name, request_fields)
@@ -665,7 +676,35 @@ fn copy_thing(e: Engine, p: Page, o: int, name: text) -> int
   let pairs = new_list_with(e, 4)
   push_all_to(e, pairs, items_of(e, field(e, field(e, o, 2), 0)))
   set_field(e, out, 2, new_headers(e, p, pairs))
+  if field(e, o, 3) == null_value and stream != undefined
+    let halves = split_stream(e, p, stream)
+    set_field(e, o, body_field, quick_item(e, halves - object_0, 0))
+    set_field(e, out, body_field, quick_item(e, halves - object_0, 1))
+  else
+    set_field(e, out, body_field, undefined)
   return out
+
+fn is_used(e: Engine, o: int) -> bool
+  let stream = field(e, o, body_field)
+  return field(e, o, 4) == true_value or stream != undefined and field(e, stream, 4) == true_value
+
+fn body_stream(e: Engine, p: Page, o: int) -> int
+  if field(e, o, body_field) != undefined
+    return field(e, o, body_field)
+  if field(e, o, 3) == null_value
+    return null_value
+  let out = stream_of_bytes(e, p, field(e, o, 3))
+  set_field(e, o, body_field, out)
+  if field(e, o, 4) == true_value
+    end_at_once(e, out)
+  return out
+
+# For a body that was read in another way.
+fn end_at_once(e: Engine, stream: int)
+  set_field(e, stream, 4, true_value)
+  if field(e, stream, 0) == can_read
+    empty_queue(e, field(e, stream, 3))
+    close_readable(e, stream)
 
 # The letters of a text with bytes, without the mark that some files begin with.
 fn letters_in_bytes(e: Engine, bytes: int) -> int
@@ -675,14 +714,23 @@ fn letters_in_bytes(e: Engine, bytes: int) -> int
   return text_value(e, what)
 
 fn read_whole_body(e: Engine, p: Page, o: int, what: WindowDo) -> int
-  if field(e, o, 4) == true_value and field(e, o, 3) != null_value
+  let stream = field(e, o, body_field)
+  let bytes = field(e, o, 3)
+  if bytes == null_value and stream == undefined
+    return fine_promise(e, body_as(e, p, o, what, letters_of_nothing(e)))
+  if is_used(e, o) or stream != undefined and field(e, stream, 2) != undefined
     throw_type(e, "this was read already")
     return as_promise(e)
-  let bytes = field(e, o, 3)
   if bytes == null_value
-    bytes = letters_of_nothing(e)
-  else
-    set_field(e, o, 4, true_value)
+    let capability = new_capability(e, built(e, Built.promise_maker))
+    wait_for(e, read_all_bytes(e, p, stream), for_promise, capability, step_with(e, StreamStep.bodyRead, o, whole_0 + int(what), undefined), undefined)
+    return promise_in(e, capability)
+  set_field(e, o, 4, true_value)
+  if stream != undefined
+    end_at_once(e, stream)
+  return fine_promise(e, body_as(e, p, o, what, bytes))
+
+fn body_as(e: Engine, p: Page, o: int, what: WindowDo, bytes: int) -> int
   let out = undefined
   match what
     WindowDo.bodyText
@@ -697,7 +745,7 @@ fn read_whole_body(e: Engine, p: Page, o: int, what: WindowDo) -> int
       out = new_blob(e, p, bytes, header_in(e, field(e, o, 2), "content-type"))
     else
       out = form_from(e, p, bytes, header_in(e, field(e, o, 2), "content-type"))
-  return fine_promise(e, out)
+  return out
 
 fn byte_list(e: Engine, bytes: int) -> int
   let buffer = buffer_of(e, bytes)
@@ -965,6 +1013,8 @@ fn load_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: in
       return fine_promise(e, letters_in_bytes(e, field(e, o, 0)))
     WindowDo.blobBuffer
       return fine_promise(e, buffer_of(e, field(e, o, 0)))
+    WindowDo.blobStream
+      return stream_of_bytes(e, p, field(e, o, 0))
     WindowDo.blobBytes
       return fine_promise(e, byte_list(e, field(e, o, 0)))
     WindowDo.requestMethod, WindowDo.responseStatus
@@ -1043,9 +1093,9 @@ fn load_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: in
           set_place(e, list, i * 2 + 1, text_value(e, "application/json"))
       return out
     WindowDo.bodyStream
-      return null_value
+      return body_stream(e, p, o)
     WindowDo.bodyUsed
-      return field(e, o, 4)
+      return truth(is_used(e, o))
     WindowDo.bodyBuffer, WindowDo.bodyBlob, WindowDo.bodyForm, WindowDo.bodyJson, WindowDo.bodyText, WindowDo.bodyBytes
       return read_whole_body(e, p, o, what)
     WindowDo.readAsArrayBuffer, WindowDo.readAsBinaryString, WindowDo.readAsText, WindowDo.readAsDataURL
@@ -1076,11 +1126,11 @@ fn load_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: in
     WindowDo.encodeInto
       return encode_into(e, f)
     WindowDo.decoderWord
-      return field(e, o, 0)
+      return field(e, decoder_of(e, p, o), 0)
     WindowDo.fatal
-      return field(e, o, 1)
+      return field(e, decoder_of(e, p, o), 1)
     WindowDo.ignoreBOM
-      return field(e, o, 2)
+      return field(e, decoder_of(e, p, o), 2)
     WindowDo.decodeText
       return decode_with(e, o, f)
     WindowDo.getRandomValues
@@ -1159,6 +1209,11 @@ fn make_decoder(e: Engine, p: Page, f: int) -> int
   set_field(e, out, 4, false_value)
   return out
 
+fn decoder_of(e: Engine, p: Page, o: int) -> int
+  if is_named(e, p, o, "TextDecoderStream")
+    return field(e, o, 5)
+  return o
+
 fn decode_with(e: Engine, o: int, f: int) -> int
   let bytes = letters_of_nothing(e)
   if arg(e, f, 0) != undefined
@@ -1169,7 +1224,11 @@ fn decode_with(e: Engine, o: int, f: int) -> int
   let stays_open = option_on(e, arg(e, f, 1), "stream")
   if e.thrown
     return undefined
-  bytes = join_letters(e, field(e, o, 3), bytes)
+  return decode_bytes(e, o, bytes, stays_open)
+
+# Turns more bytes into letters. While it stays open, half a letter at the end waits for the rest.
+fn decode_bytes(e: Engine, o: int, more: int, stays_open: bool) -> int
+  let bytes = join_letters(e, field(e, o, 3), more)
   set_field(e, o, 3, letters_of_nothing(e))
   let name = text_from(e, field(e, o, 0))
   if name == "windows-1252"
@@ -1193,7 +1252,7 @@ fn decode_with(e: Engine, o: int, f: int) -> int
         push(pairs, 65533)
     if length(pairs) > 0 and pairs[0] == 65279 and field(e, o, 2) != true_value and field(e, o, 4) != true_value
       pairs = slice(pairs, 1, length(pairs))
-    set_field(e, o, 4, truth(stays_open))
+    set_field(e, o, 4, truth(stays_open and (length(pairs) > 0 or field(e, o, 4) == true_value)))
     return letters_from(e, pairs)
   let what = bytes_out(e, bytes)
   if stays_open
