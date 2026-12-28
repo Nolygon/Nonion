@@ -1,0 +1,39 @@
+<!doctype html>
+<style>body{margin:0;font:16px/20px monospace}</style>
+<div id=ed contenteditable></div>
+<script>
+const say = (...all) => console.log(...all), ed = document.getElementById('ed');
+// "[" and "]" say what is selected.
+const set = html => {
+  ed.innerHTML = html; ed.focus();
+  const walk = document.createTreeWalker(ed, NodeFilter.SHOW_TEXT), r = [];
+  for (let n; n = walk.nextNode();) for (const c of '[]') { const i = n.data.indexOf(c); if (i >= 0) { n.deleteData(i, 1); r.push([n, i]); } }
+  getSelection().setBaseAndExtent(...r[0], ...(r[1] || r[0]));
+};
+const state = c => [document.queryCommandState(c), document.queryCommandValue(c)].join('/');
+const run = (html, ...commands) => {
+  set(html);
+  const out = [];
+  for (const c of commands) { const [name, value] = c.split('='); const before = state(name); out.push(document.execCommand(name, false, value), before, state(name)); }
+  say(commands.join(' '), '|', ed.innerHTML, '|', JSON.stringify(String(getSelection())), out.join(' '));
+};
+for (const c of ['bold', 'italic', 'underline', 'strikeThrough', 'subscript', 'superscript']) { run('a[bc]d', c); run('a[bc]d', c, c); }
+run('<b>a[bc]d</b>', 'bold'); run('a<b>[b</b>c]d', 'bold'); run('<b>ab</b>[cd]<b>e</b>', 'bold'); run('<strong>x[y]</strong>', 'bold');
+run('<p>a[b</p><p>c]d</p>', 'bold', 'italic'); run('a[b<i>c]d</i>e', 'underline', 'italic');
+run('a[bc]d', 'foreColor=#ff0000'); run('a[bc]d', 'foreColor=rgb(0, 128, 255)'); run('a[bc]d', 'backColor=yellow'); run('a[bc]d', 'fontName=Arial'); run('a[bc]d', 'fontSize=5');
+run('a[bc]d', 'styleWithCSS=true', 'bold', 'foreColor=red', 'styleWithCSS=false');
+run('a[bc]d', 'createLink=https://a.example/'); run('<a href="https://a.example/">a[bc]d</a>', 'unlink'); run('a<a href="/x">b[]c</a>d', 'unlink');
+run('<b>a[b</b><i style="color: red">c]d</i>', 'removeFormat');
+run('ab[]cd', 'insertText=X Y'); run('a[bc]d', 'insertText=X'); run('a[bc]d', 'delete'); run('a[]bc', 'forwardDelete'); run('ab[]c', 'insertLineBreak'); run('ab[]c', 'insertParagraph');
+run('ab[]c', 'insertHTML=<b>x</b>y'); run('<p>ab[]c</p>', 'insertHTML=<i>x</i>'); run('ab[]c', 'insertImage=data:,'); run('ab[]c', 'insertHorizontalRule');
+run('<p>a[]b</p>', 'formatBlock=h1'); run('<p>a[]b</p>', 'formatBlock=<blockquote>'); run('a[]b', 'formatBlock=p'); run('<h2>a[b</h2><p>c]d</p>', 'formatBlock=div');
+run('<p>a[]b</p>', 'insertUnorderedList'); run('<p>a[b</p><p>c]d</p>', 'insertOrderedList'); run('a[]b', 'insertUnorderedList'); run('<ul><li>a[]b</li></ul>', 'insertUnorderedList');
+run('<ul><li>a</li><li>b[]</li><li>c</li></ul>', 'insertUnorderedList'); run('<ul><li>a[]b</li></ul>', 'insertOrderedList');
+run('<p>a[]b</p>', 'indent'); run('<p>a[]b</p>', 'indent', 'outdent'); run('<ul><li>a</li><li>b[]</li></ul>', 'indent'); run('<ul><li>a</li><li>b[]</li></ul>', 'indent', 'outdent');
+for (const c of ['Left', 'Center', 'Right', 'Full']) run('<p>a[]b</p>', 'justify' + c);
+run('a[bc]d', 'bold', 'undo'); run('a[bc]d', 'bold', 'undo', 'redo'); run('a[b]c', 'selectAll');
+run('<b>a[]b</b>', 'nothing'); say(document.queryCommandSupported('bold'), document.queryCommandSupported('nothing'), document.queryCommandEnabled('bold'), document.queryCommandEnabled('createLink'));
+set('one t[]wo'); const s = getSelection();
+for (const m of ['extend forward character', 'extend forward word', 'move backward word', 'extend forward lineboundary', 'move forward documentboundary', 'extend backward character']) { s.modify(...m.split(' ')); say(m, s.anchorOffset, s.focusOffset); }
+say('end');
+</script>

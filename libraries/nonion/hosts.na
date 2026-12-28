@@ -1,0 +1,202 @@
+# Parts of a page that somebody can write in, with `contenteditable`, and where the line for typing stands in them. What the keys do there
+# is in `libraries/script`, because scripts take part in all of it.
+
+# 1 when the element itself says that one can write in it, 0 when it says no, and -1 when it says nothing.
+fn writing_said(d: Document, node: int) -> int
+  if d.nodes[node].kind != Kind.element or d.nodes[node].space != Space.html or not has_attribute(d, node, "contenteditable")
+    return -1
+  let said = small_letters(attribute(d, node, "contenteditable"))
+  if said == "" or said == "true" or said == "plaintext-only"
+    return 1
+  if said == "false"
+    return 0
+  return -1
+
+fn can_write_in(d: Document, node: int) -> bool
+  let at = node
+  while at > 0
+    let said = writing_said(d, at)
+    if said >= 0
+      return said == 1
+    at = d.nodes[at].parent
+  return false
+
+# The outermost element around a node that one can write in, or 0.
+fn host_around(d: Document, node: int) -> int
+  let out = 0
+  let at = node
+  while at > 0 and can_write_in(d, at)
+    if d.nodes[at].kind == Kind.element
+      out = at
+    at = d.nodes[at].parent
+  return out
+
+fn is_host(d: Document, node: int) -> bool
+  return writing_said(d, node) == 1 and (d.nodes[node].parent <= 0 or not can_write_in(d, int(d.nodes[node].parent)))
+
+fn box_of_node(g: Plan, node: int) -> int
+  for i in 1..length(g.boxes)
+    if g.boxes[i].node == node and g.boxes[i].count > 0 and g.boxes[i].shape != Shape.words
+      return i
+  return 0
+
+# The block that has the lines around a node, as a place in `boxes`.
+fn block_box(d: Document, g: Plan, node: int) -> int
+  let at = node
+  while at > 0
+    if d.nodes[at].kind == Kind.element
+      let box = box_of_node(g, at)
+      if box > 0 and g.boxes[box].shape != Shape.inline and g.boxes[box].shape != Shape.picture
+        return box
+    at = d.nodes[at].parent
+  return 0
+
+# Where the line for typing stands: in a text at a byte, or in an element before the child with the number `at`. It has no width.
+fn typing_extent(d: Document, l: Looks, g: Plan, node: int, at: int) -> Extent
+  settle_texts(d, g)
+  if d.nodes[node].kind == Kind.words
+    let there = text_extents(d, l, g, node, at, at)
+    let source = words_of(d, node)
+    let ends_line = at > 0 and at == length(source) and source[at - 1] == line_feed and keeps_lines(d, l, g, node)
+    if length(there) > 0 and not ends_line
+      return copy(there[0])
+    let index = 0
+    let one = int(d.nodes[d.nodes[node].parent].first)
+    while one > 0 and one != node
+      index += 1
+      one = d.nodes[one].next
+    if ends_line
+      return empty_line(d, l, g, int(d.nodes[node].parent), index + 1)
+    return typing_extent(d, l, g, int(d.nodes[node].parent), index)
+  let before = 0
+  let next = int(d.nodes[node].first)
+  for i in 0..at
+    if next <= 0
+      break
+    before = next
+    next = d.nodes[next].next
+  if before > 0
+    let out = edge_extent(d, l, g, before, true)
+    if out.shown
+      return out
+  if next > 0
+    let out = edge_extent(d, l, g, next, false)
+    if out.shown
+      return out
+  return empty_line(d, l, g, node, at)
+
+fn keeps_lines(d: Document, l: Looks, g: Plan, node: int) -> bool
+  let parent = int(d.nodes[node].parent)
+  if parent <= 0 or l.style_of[parent] < 0
+    return false
+  let how = word_in(l.styles[l.style_of[parent]], p_white_space)
+  return how == w_pre or how == w_pre_wrap or how == w_pre_line or how == w_break_spaces
+
+# The end or the beginning of a node, if it is a text, a picture or something with one of them there.
+fn edge_extent(d: Document, l: Looks, g: Plan, node: int, end: bool) -> Extent
+  if d.nodes[node].kind == Kind.words
+    let at = 0
+    if end
+      at = length(words_of(d, node))
+      if at > 0 and words_of(d, node)[at - 1] == line_feed and keeps_lines(d, l, g, node)
+        return Extent()
+    let there = text_extents(d, l, g, node, at, at)
+    if length(there) > 0
+      return copy(there[0])
+    return Extent()
+  if d.nodes[node].kind != Kind.element or d.nodes[node].name == n_br
+    return Extent()
+  let box = box_of_node(g, node)
+  if box == 0
+    return Extent()
+  if g.boxes[box].shape == Shape.picture or d.nodes[node].first <= 0 and g.boxes[box].shape != Shape.inline
+    let ink = copy(ink_of(l, g, g.boxes[box].style))
+    let out = Extent(shown=true, left=g.boxes[box].left, h=ink.up + ink.down)
+    if end
+      out.left += g.boxes[box].w
+    out.top = g.boxes[box].top + g.boxes[box].h - out.h
+    return out
+  if end and g.boxes[box].shape != Shape.inline
+    # What comes behind a block has a line of its own.
+    return Extent()
+  let child = int(d.nodes[node].first)
+  if end
+    child = d.nodes[node].last
+  if child <= 0
+    return Extent()
+  return edge_extent(d, l, g, child, end)
+
+# A line without anything in it, as `<br>` makes them. It is as far below the last words or the last block before it as there are breaks.
+fn empty_line(d: Document, l: Looks, g: Plan, node: int, at: int) -> Extent
+  let box = block_box(d, g, node)
+  if box == 0
+    return Extent()
+  let s = style_in(l, g, box)
+  let ink = copy(ink_of(l, g, g.boxes[box].style))
+  let high = ink.line_up + ink.line_down
+  let lead = ink.line_up - ink.up
+  let around = g.boxes[box].w
+  let left = g.boxes[box].left + edge_left(l, s, around)
+  let top = g.boxes[box].top + edge_top(l, s, around)
+  let stop = int(d.nodes[node].first)
+  for i in 0..at
+    if stop > 0
+      stop = d.nodes[stop].next
+  if stop <= 0
+    stop = following_behind(d, node, int(g.boxes[box].node))
+  let one = following(d, int(g.boxes[box].node), int(g.boxes[box].node))
+  while one > 0 and one != stop
+    let skips = false
+    if d.nodes[one].kind == Kind.words
+      let source = words_of(d, one)
+      let there = text_extents(d, l, g, one, length(source), length(source))
+      if length(there) > 0
+        top = there[0].top - lead
+      if keeps_lines(d, l, g, one)
+        let from = length(source)
+        while from > 0 and source[from - 1] == line_feed
+          from -= 1
+          top += high
+    else if d.nodes[one].kind == Kind.element
+      if d.nodes[one].name == n_br
+        top += high
+      else
+        let own = box_of_node(g, one)
+        if own > 0 and g.boxes[own].shape != Shape.inline and not is_node_in(d, node, one)
+          skips = true
+          top = g.boxes[own].top
+          if g.boxes[own].shape != Shape.picture
+            top += g.boxes[own].h
+    if skips
+      one = following_behind(d, one, int(g.boxes[box].node))
+    else
+      one = following(d, one, int(g.boxes[box].node))
+  let align = word_in(s, p_text_align)
+  let room = around - edge_left(l, s, around) - edge_right(l, s, around)
+  if align == w_center
+    left += room / 2.0
+  else if align == w_right or align == w_end and word_in(s, p_direction) != w_rtl or align != w_left and align != w_end and word_in(s, p_direction) == w_rtl
+    left += room
+  return Extent(shown=true, left=left, top=top + lead, h=ink.up + ink.down)
+
+# Before the page is drawn: the block in which the line for typing stands, so that it is drawn with the lines of that.
+fn note_typing(d: Document, l: Looks, g: Plan)
+  g.typing_box = 0
+  if d.typing_node <= 0 or not is_there(d, d.typing_node)
+    return
+  g.typing_box = block_box(d, g, d.typing_node)
+  if g.typing_box > 0
+    g.typing = typing_extent(d, l, g, d.typing_node, d.typing_at)
+
+fn paint_line_for_typing(d: Document, l: Looks, g: Plan)
+  let place = g.typing
+  if not place or not place.shown
+    return
+  let around = d.typing_node
+  if d.nodes[around].kind == Kind.words
+    around = d.nodes[around].parent
+  let color = 4278190080
+  if l.style_of[around] >= 0
+    let s = l.styles[l.style_of[around]]
+    color = word_in(s, p_color)
+  show(g, Drawing(kind=Draw.cursor, left=on_dot(l, place.left), top=on_dot(l, place.top), w=thin(l, 1.0), h=place.h, color=color))

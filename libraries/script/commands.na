@@ -1,0 +1,875 @@
+# `execCommand`, with which older editors write: https://w3c.github.io/editing/docs/execCommand/. It leaves what Chrome leaves, such as `<b>` for
+# bold words and `<div>` for a new line.
+
+const known_commands = " bold italic underline strikethrough subscript superscript forecolor backcolor hilitecolor fontname fontsize createlink unlink removeformat inserttext inserthtml insertparagraph insertlinebreak insertimage inserthorizontalrule insertorderedlist insertunorderedlist formatblock indent outdent justifyleft justifycenter justifyright justifyfull delete forwarddelete selectall undo redo stylewithcss defaultparagraphseparator copy cut "
+
+fn is_known_command(name: text) -> bool
+  return name != "" and contains(known_commands, " " + name + " ")
+
+# The word of `inputType` for a command, or "" when none fits.
+fn kind_of_command(name: text) -> text
+  for pair in split("bold:formatBold italic:formatItalic underline:formatUnderline strikethrough:formatStrikeThrough subscript:formatSubscript superscript:formatSuperscript forecolor:formatFontColor backcolor:formatBackColor hilitecolor:formatBackColor fontname:formatFontName createlink:insertLink removeformat:formatRemove inserttext:insertText insertparagraph:insertParagraph insertlinebreak:insertLineBreak inserthorizontalrule:insertHorizontalRule insertorderedlist:insertOrderedList insertunorderedlist:insertUnorderedList indent:formatIndent outdent:formatOutdent justifyleft:formatJustifyLeft justifycenter:formatJustifyCenter justifyright:formatJustifyRight justifyfull:formatJustifyFull delete:deleteContentBackward forwarddelete:deleteContentForward undo:historyUndo redo:historyRedo", " ")
+    let parts = split(pair, ":")
+    if parts[0] == name
+      return parts[1]
+  return ""
+
+fn execute(e: Engine, p: Page, d: nonion.Document, name: text, value: text) -> bool
+  if name == "stylewithcss"
+    p.styles_with_css = lower_ascii(value) != "false"
+    return true
+  if name == "defaultparagraphseparator"
+    let tag = lower_ascii(value)
+    if tag != "div" and tag != "p"
+      return false
+    p.paragraph_name = tag
+    return true
+  if d.focused > 0 and takes_selection(d, d.focused)
+    return execute_in_field(e, p, d, name, value)
+  let host = selected_host(e, p, d)
+  if name == "selectall"
+    if host > 0
+      let f = flat_editor(p, d, host)
+      select_spots(e, p, d, spot_behind(f, 0), spot_before(f, length(f.what)))
+      return true
+    let body = body_of(d, 0)
+    if body > 0
+      select_places(e, p, d, the_selection(e, p), body, 0, body, child_count(d, body))
+    return body > 0
+  if host <= 0 or not is_known_command(name)
+    return false
+  let kind = kind_of_command(name)
+  if name == "undo" or name == "redo"
+    let done = undo_step(e, p, d, host, name == "undo")
+    if done
+      tell_after_edit(e, p, d, host, kind, "", undefined)
+    return done
+  if name == "delete" or name == "forwarddelete"
+    let done = delete_in_editor(e, p, d, host, kind, name == "forwarddelete", "character", false)
+    if done
+      tell_after_edit(e, p, d, host, kind, "", undefined)
+    return done
+  note_step(e, p, d, host, kind)
+  let data = ""
+  if name == "inserttext"
+    data = value
+    if value != ""
+      write_in_editor(e, p, d, host, value, "insertText", false, undefined)
+    else
+      let s = cleared_spot(e, p, d, host)
+      select_spots(e, p, d, s, s)
+  else if name == "insertparagraph" or name == "insertlinebreak"
+    enter_in_editor(e, p, d, host, name == "insertlinebreak", false)
+  else if not run_command(e, p, d, host, name, value)
+    return false
+  tell_after_edit(e, p, d, host, kind, data, undefined)
+  return true
+
+# The editor around what is selected, also when another element has the keys.
+fn selected_host(e: Engine, p: Page, d: nonion.Document) -> int
+  let a = selected_spot(e, p, d, false, true)
+  if a.node <= 0 or not nonion.is_there(d, a.node)
+    return 0
+  let host = nonion.writing_host(d, a.node)
+  if host > 0 and selected_in(e, p, d, host)
+    return host
+  return 0
+
+fn execute_in_field(e: Engine, p: Page, d: nonion.Document, name: text, value: text) -> bool
+  if not writes_in_field(d)
+    return false
+  let n = d.focused
+  let was = value_before(p, d, n)
+  let kind = kind_of_command(name)
+  let key = ""
+  if name == "inserttext"
+    nonion.type_text(d, p.looks[0], value)
+    tell_typed(e, p, d, n, was, kind, value, false)
+    return true
+  if name == "delete"
+    key = "Backspace"
+  else if name == "forwarddelete"
+    key = "Delete"
+  else if name == "undo"
+    key = "Z"
+  else if name == "redo"
+    key = "Y"
+  else if name == "selectall"
+    key = "A"
+  else
+    return false
+  let used = nonion.press_key(d, p.looks[0], p.plans[0], key, length(key) == 1, false, false)
+  tell_typed(e, p, d, n, was, kind, "", false)
+  return used
+
+# A command that doesn't type. The step for undoing is noted already.
+fn run_command(e: Engine, p: Page, d: nonion.Document, host: int, name: text, value: text) -> bool
+  let tag = tag_of_command(name)
+  if tag != "" or contains(["forecolor", "backcolor", "hilitecolor", "fontname", "fontsize"], name)
+    if not is_selected(e, p)
+      let on = "on"
+      if tag != "" and has_style_now(e, p, d, name)
+        on = "off"
+      push(p.typing_style, name)
+      push(p.typing_style, on)
+      push(p.typing_style, value)
+      return true
+    let all = selected_texts(e, p, d, host)
+    if length(all) == 0
+      return false
+    let on = tag == "" or not all_have(p, d, all, name)
+    style_texts(e, p, d, host, all, name, value, on)
+    return true
+  if name == "createlink"
+    if value == "" or not is_selected(e, p)
+      return false
+    let all = selected_texts(e, p, d, host)
+    free_texts(e, p, d, host, all, ["a"])
+    for n in all
+      let a = new_html(p, d, "a", host)
+      change_attribute(e, p, d, a, "href", nonion.Space.plain, value)
+      wrap_node(e, p, d, n, a)
+    join_alike(e, p, d, all)
+    select_texts(e, p, d, all)
+    return true
+  if name == "unlink"
+    let all = selected_texts(e, p, d, host)
+    if length(all) == 0
+      return false
+    free_texts(e, p, d, host, all, ["a"])
+    select_texts(e, p, d, all)
+    return true
+  if name == "removeformat"
+    let all = selected_texts(e, p, d, host)
+    free_texts(e, p, d, host, all, ["b", "strong", "i", "em", "u", "s", "strike", "sub", "sup", "font", "span", "code", "small", "tt", "mark", "del", "ins", "kbd", "samp", "var", "cite", "dfn", "q", "bdo", "abbr"])
+    select_texts(e, p, d, all)
+    return true
+  if name == "inserthtml"
+    insert_html(e, p, d, host, value, false)
+    return true
+  if name == "insertimage"
+    let image = new_html(p, d, "img", host)
+    change_attribute(e, p, d, image, "src", nonion.Space.plain, value)
+    let s = cleared_spot(e, p, d, host)
+    select_spots(e, p, d, s, s)
+    insert_inline(e, p, d, host, [image])
+    return true
+  if name == "inserthorizontalrule"
+    insert_blocks(e, p, d, host, [new_html(p, d, "hr", host)])
+    return true
+  if name == "formatblock"
+    let wanted = replace(replace(lower_ascii(trim(value)), "<", ""), ">", "")
+    if not contains(["address", "article", "aside", "blockquote", "dd", "div", "dl", "dt", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "main", "nav", "p", "pre", "section"], wanted)
+      return false
+    let a = note_selected(e, p, d, host)
+    for block in selected_blocks(e, p, d, host)
+      if not is_html(d, block, wanted)
+        rename_block(e, p, d, block, wanted)
+    select_noted(e, p, d, host, a)
+    return true
+  if name == "insertorderedlist" or name == "insertunorderedlist"
+    let tag_name = "ul"
+    if name == "insertorderedlist"
+      tag_name = "ol"
+    let a = note_selected(e, p, d, host)
+    toggle_list(e, p, d, host, tag_name)
+    select_noted(e, p, d, host, a)
+    return true
+  if name == "indent" or name == "outdent"
+    let a = note_selected(e, p, d, host)
+    shift_blocks(e, p, d, host, name == "indent")
+    select_noted(e, p, d, host, a)
+    return true
+  if starts_with(name, "justify")
+    let a = note_selected(e, p, d, host)
+    let word = slice(name, 7, length(name))
+    if word == "full"
+      word = "justify"
+    for block in selected_blocks(e, p, d, host)
+      put_style(e, p, d, block, "text-align", word)
+    select_noted(e, p, d, host, a)
+    return true
+  return false
+
+# Words with a look.
+
+fn tag_of_command(name: text) -> text
+  for pair in ["bold b", "italic i", "underline u", "strikethrough strike", "subscript sub", "superscript sup"]
+    let parts = split(pair, " ")
+    if parts[0] == name
+      return parts[1]
+  return ""
+
+fn tags_like(name: text) -> [text]
+  if name == "bold"
+    return ["b", "strong"]
+  if name == "italic"
+    return ["i", "em"]
+  if name == "underline"
+    return ["u", "ins"]
+  if name == "strikethrough"
+    return ["strike", "s", "del"]
+  if name == "subscript"
+    return ["sub"]
+  if name == "superscript"
+    return ["sup"]
+  return []
+
+# Whether words in an element have the look of a command.
+fn has_look(p: Page, d: nonion.Document, element: int, name: text) -> bool
+  if element <= 0
+    return false
+  if name == "bold"
+    let weight = int(style_now(p, d, element, "font-weight")) else 400
+    return weight >= 600
+  if name == "italic"
+    let how = style_now(p, d, element, "font-style")
+    return how != "normal" and how != ""
+  let at = element
+  while at > 0 and is_element(d, at) and not is_html(d, at, "body")
+    if name == "underline" and contains(style_now(p, d, at, "text-decoration-line"), "underline") and not is_html(d, at, "a")
+      return true
+    if name == "strikethrough" and contains(style_now(p, d, at, "text-decoration-line"), "line-through")
+      return true
+    if name == "subscript" and is_html(d, at, "sub") or name == "superscript" and is_html(d, at, "sup")
+      return true
+    at = d.nodes[at].parent
+  return false
+
+fn all_have(p: Page, d: nonion.Document, all: [int], name: text) -> bool
+  for n in all
+    if not has_look(p, d, int(d.nodes[n].parent), name)
+      return false
+  return length(all) > 0
+
+# The same for the place where somebody types, with what was chosen for the next letters.
+fn has_style_now(e: Engine, p: Page, d: nonion.Document, name: text) -> bool
+  let out = false
+  let s = selected_spot(e, p, d, false, true)
+  if s.node > 0 and nonion.is_there(d, s.node)
+    let n = s.node
+    if not is_element(d, n)
+      n = d.nodes[n].parent
+    out = has_look(p, d, n, name)
+  for i in 0..length(p.typing_style) // 3
+    if p.typing_style[i * 3] == name
+      out = p.typing_style[i * 3 + 1] == "on"
+  return out
+
+# The texts that are selected, after those at the ends were split, so that each is selected as a whole.
+fn selected_texts(e: Engine, p: Page, d: nonion.Document, host: int) -> [int]
+  let out: [int] = []
+  if not is_selected(e, p) or not selected_in(e, p, d, host)
+    return out
+  let a = selected_spot(e, p, d, false, true)
+  let b = selected_spot(e, p, d, true, true)
+  if is_text(d, b.node) and b.at > 0 and b.at < text_size(d, b.node)
+    split_words(e, p, d, b.node, units_at(e, nonion.text_of(d, b.node), b.at))
+  if is_text(d, a.node) and a.at > 0 and a.at < text_size(d, a.node)
+    let right = split_words(e, p, d, a.node, units_at(e, nonion.text_of(d, a.node), a.at))
+    if b.node == a.node
+      b = TypeSpot(node=right, at=b.at - a.at)
+    a = TypeSpot(node=right, at=0)
+  let n = nonion.following(d, host, host)
+  while n > 0
+    if is_text(d, n) and nonion.is_writable(d, n) and has_content(p, d, n)
+      let starts = compare_places(p, d, n, 0, a.node, a.at) >= 0
+      let ends = compare_places(p, d, n, text_size(d, n), b.node, b.at) <= 0
+      if starts and ends
+        push(out, n)
+    n = nonion.following(d, n, host)
+  return out
+
+fn select_texts(e: Engine, p: Page, d: nonion.Document, all: [int])
+  if length(all) == 0
+    return
+  let last = all[length(all) - 1]
+  select_spots(e, p, d, TypeSpot(node=all[0], at=0), TypeSpot(node=last, at=text_size(d, last)))
+
+fn wrap_node(e: Engine, p: Page, d: nonion.Document, n: int, around: int)
+  insert_nodes(e, p, d, around, int(d.nodes[n].parent), n)
+  insert_nodes(e, p, d, n, around, 0)
+
+# Takes an element away and leaves what is in it.
+fn unwrap_node(e: Engine, p: Page, d: nonion.Document, n: int)
+  let parent = int(d.nodes[n].parent)
+  while first_child(d, n) > 0
+    insert_nodes(e, p, d, first_child(d, n), parent, n)
+  drop_node(e, p, d, n)
+
+# Takes texts out of the elements with some names. What else is in those stays in them.
+fn free_texts(e: Engine, p: Page, d: nonion.Document, host: int, all: [int], names: [text])
+  for n in all
+    let at = int(d.nodes[n].parent)
+    while at > 0 and at != host and not is_block(p, d, at)
+      let parent = int(d.nodes[at].parent)
+      if contains(names, d.names[d.nodes[at].name]) and d.nodes[at].space == nonion.Space.html
+        part_from(e, p, d, n, at)
+        unwrap_node(e, p, d, at)
+      at = parent
+
+# Splits an element so that it only has the one text.
+fn part_from(e: Engine, p: Page, d: nonion.Document, n: int, around: int)
+  let deep = n
+  while deep != around
+    # Behind it first, so that `around` stays the one that has it.
+    let up = int(d.nodes[deep].parent)
+    if d.nodes[deep].next > 0
+      split_tree(e, p, d, TypeSpot(node=up, at=child_index(d, deep) + 1), int(d.nodes[up].parent), false)
+    if d.nodes[deep].previous > 0
+      let other = clone_node(e, p, d, up, false, document_for(p, d, up))
+      insert_nodes(e, p, d, other, int(d.nodes[up].parent), up)
+      while first_child(d, up) != deep
+        insert_nodes(e, p, d, first_child(d, up), other, 0)
+    deep = up
+
+fn style_texts(e: Engine, p: Page, d: nonion.Document, host: int, all: [int], name: text, value: text, on: bool)
+  let tag = tag_of_command(name)
+  if tag != ""
+    if name == "subscript" or name == "superscript"
+      free_texts(e, p, d, host, all, ["sub", "sup"])
+    else if not on
+      free_texts(e, p, d, host, all, tags_like(name))
+  for n in all
+    let parent = int(d.nodes[n].parent)
+    if tag != ""
+      if has_look(p, d, parent, name) == on
+        continue
+      if on and not (p.styles_with_css and (name == "bold" or name == "italic" or name == "underline" or name == "strikethrough"))
+        wrap_node(e, p, d, n, new_html(p, d, tag, host))
+      else
+        style_text(e, p, d, n, css_of_command(name), css_value(name, on))
+    else if name == "forecolor" and not p.styles_with_css
+      font_text(e, p, d, n, "color", color_word(value))
+    else if name == "fontname" and not p.styles_with_css
+      font_text(e, p, d, n, "face", value)
+    else if name == "fontsize"
+      if p.styles_with_css
+        let said = int(trim(value)) else 3
+        let size = clamp(said, 1, 7)
+        style_text(e, p, d, n, "font-size", ["x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large"][size - 1])
+      else
+        font_text(e, p, d, n, "size", value)
+    else
+      style_text(e, p, d, n, css_of_command(name), value)
+  join_alike(e, p, d, all)
+  select_texts(e, p, d, all)
+
+fn css_of_command(name: text) -> text
+  for pair in ["bold font-weight", "italic font-style", "underline text-decoration-line", "strikethrough text-decoration-line", "forecolor color", "backcolor background-color", "hilitecolor background-color", "fontname font-family"]
+    let parts = split(pair, " ")
+    if parts[0] == name
+      return parts[1]
+  return ""
+
+fn css_value(name: text, on: bool) -> text
+  if name == "bold" and on
+    return "bold"
+  if name == "italic" and on
+    return "italic"
+  if name == "underline" and on
+    return "underline"
+  if name == "strikethrough" and on
+    return "line-through"
+  if name == "underline" or name == "strikethrough"
+    return "none"
+  return "normal"
+
+# "#ff0000" for "rgb(255, 0, 0)", because `<font>` knows no others.
+fn color_word(value: text) -> text
+  let what = lower_ascii(trim(value))
+  if not starts_with(what, "rgb(") or not ends_with(what, ")")
+    return value
+  let parts = split(slice(what, 4, length(what) - 1), ",")
+  if length(parts) != 3
+    return value
+  let out = "#"
+  for part in parts
+    let said = int(trim(part)) else 0
+    let n = clamp(said, 0, 255)
+    out += slice("0123456789abcdef", n // 16, n // 16 + 1) + slice("0123456789abcdef", n % 16, n % 16 + 1)
+  return out
+
+# Whether an element has nothing but this node, so that it can take the look instead of a new one.
+fn only_has(d: nonion.Document, around: int, n: int) -> bool
+  return first_child(d, around) == n and d.nodes[n].next <= 0
+
+fn style_text(e: Engine, p: Page, d: nonion.Document, n: int, property: text, value: text)
+  let parent = int(d.nodes[n].parent)
+  if is_html(d, parent, "span") and only_has(d, parent, n) and nonion.is_writable(d, int(d.nodes[parent].parent))
+    put_style(e, p, d, parent, property, value)
+    return
+  let span = new_html(p, d, "span", n)
+  put_style(e, p, d, span, property, value)
+  wrap_node(e, p, d, n, span)
+
+fn put_style(e: Engine, p: Page, d: nonion.Document, n: int, property: text, value: text)
+  let words = split_style(nonion.attribute(d, n, "style"), property)
+  change_attribute(e, p, d, n, "style", nonion.Space.plain, trim(words + " " + property + ": " + value + ";"))
+
+# A `style` without one of its properties.
+fn split_style(source: text, property: text) -> text
+  let out: [text] = []
+  for part in split(source, ";")
+    let at = find(part, ":")
+    if at < 0 or lower_ascii(trim(slice(part, 0, at))) == property
+      continue
+    push(out, trim(part) + ";")
+  return join(out, " ")
+
+fn font_text(e: Engine, p: Page, d: nonion.Document, n: int, name: text, value: text)
+  let parent = int(d.nodes[n].parent)
+  if is_html(d, parent, "font") and only_has(d, parent, n)
+    change_attribute(e, p, d, parent, name, nonion.Space.plain, value)
+    return
+  let font = new_html(p, d, "font", n)
+  change_attribute(e, p, d, font, name, nonion.Space.plain, value)
+  wrap_node(e, p, d, n, font)
+
+# Joins elements that are the same and stand side by side, as after two halves of a word became bold.
+fn join_alike(e: Engine, p: Page, d: nonion.Document, all: [int])
+  for n in all
+    let at = int(d.nodes[n].parent)
+    while at > 0 and is_formatting(d, at)
+      let next = int(d.nodes[at].next)
+      while next > 0 and is_alike(d, at, next)
+        while first_child(d, next) > 0
+          insert_nodes(e, p, d, first_child(d, next), at, 0)
+        let gone = next
+        next = d.nodes[next].next
+        drop_node(e, p, d, gone)
+      let before = int(d.nodes[at].previous)
+      while before > 0 and is_alike(d, at, before)
+        while last_child(d, before) > 0
+          insert_nodes(e, p, d, last_child(d, before), at, first_child(d, at))
+        let gone = before
+        before = d.nodes[before].previous
+        drop_node(e, p, d, gone)
+      at = d.nodes[at].parent
+
+fn is_alike(d: nonion.Document, a: int, b: int) -> bool
+  return is_element(d, b) and is_formatting(d, b) and nonion.start_of_element(d, a) == nonion.start_of_element(d, b)
+
+# Letters that were just typed get the look that was chosen for them.
+fn style_typed(e: Engine, p: Page, d: nonion.Document, host: int, s: TypeSpot, size: int) -> TypeSpot
+  let from = max(s.at - size, 0)
+  let n = s.node
+  if not is_text(d, n)
+    return copy(s)
+  if s.at < text_size(d, n)
+    split_words(e, p, d, n, units_at(e, nonion.text_of(d, n), s.at))
+  if from > 0
+    n = split_words(e, p, d, n, units_at(e, nonion.text_of(d, n), from))
+  let styles = copy(p.typing_style)
+  clear(p.typing_style)
+  for i in 0..length(styles) // 3
+    style_texts(e, p, d, host, [n], styles[i * 3], styles[i * 3 + 2], styles[i * 3 + 1] == "on")
+  return TypeSpot(node=n, at=text_size(d, n))
+
+# Blocks.
+
+# What is selected, as places in the text of the editor, which stay the same when blocks change.
+fn note_selected(e: Engine, p: Page, d: nonion.Document, host: int) -> [int]
+  let f = flat_editor(p, d, host)
+  return [gap_of(p, d, f, selected_spot(e, p, d, false, true)), gap_of(p, d, f, selected_spot(e, p, d, true, true))]
+
+fn select_noted(e: Engine, p: Page, d: nonion.Document, host: int, gaps: [int])
+  let f = flat_editor(p, d, host)
+  let last = length(f.what)
+  select_spots(e, p, d, spot_before(f, min(gaps[0], last)), spot_before(f, min(gaps[1], last)))
+
+# The innermost blocks with something selected. Lines without a block get one.
+fn selected_blocks(e: Engine, p: Page, d: nonion.Document, host: int) -> [int]
+  let out: [int] = []
+  let f = flat_editor(p, d, host)
+  let from = gap_of(p, d, f, selected_spot(e, p, d, false, true))
+  let to = gap_of(p, d, f, selected_spot(e, p, d, true, true))
+  let spots: [TypeSpot] = []
+  push(spots, spot_before(f, from))
+  for i in from..to
+    if f.what[i] == 10
+      push(spots, spot_before(f, i + 1))
+  for s in spots
+    let block = block_around(p, d, host, s.node)
+    if block == host or contains(["td", "th", "caption"], d.names[d.nodes[block].name])
+      let start = s.node
+      if start == block
+        start = child_at(d, block, s.at)
+      else
+        start = child_toward(d, block, start)
+      while start > 0 and d.nodes[start].previous > 0 and not is_block(p, d, int(d.nodes[start].previous)) and not is_html(d, int(d.nodes[start].previous), "br")
+        start = d.nodes[start].previous
+      let line = line_from(p, d, start)
+      let new = new_html(p, d, p.paragraph_name, host)
+      insert_nodes(e, p, d, new, block, start)
+      for one in line
+        insert_nodes(e, p, d, one, new, 0)
+      let last = last_child(d, new)
+      if last > 0 and is_html(d, last, "br") and first_child(d, new) != last
+        drop_node(e, p, d, last)
+      keep_open(e, p, d, new)
+      block = new
+    if not contains(out, block)
+      push(out, block)
+  return out
+
+fn rename_block(e: Engine, p: Page, d: nonion.Document, n: int, name: text)
+  if contains(["li", "td", "th", "caption", "dd", "dt"], d.names[d.nodes[n].name])
+    let inner = new_html(p, d, name, n)
+    while first_child(d, n) > 0
+      insert_nodes(e, p, d, first_child(d, n), inner, 0)
+    insert_nodes(e, p, d, inner, n, 0)
+    return
+  let new = new_html(p, d, name, n)
+  insert_nodes(e, p, d, new, int(d.nodes[n].parent), n)
+  while first_child(d, n) > 0
+    insert_nodes(e, p, d, first_child(d, n), new, 0)
+  drop_node(e, p, d, n)
+
+fn list_item_around(d: nonion.Document, host: int, n: int) -> int
+  let at = n
+  while at > 0 and at != host
+    if is_html(d, at, "li")
+      return at
+    at = d.nodes[at].parent
+  return 0
+
+fn toggle_list(e: Engine, p: Page, d: nonion.Document, host: int, name: text)
+  let blocks = selected_blocks(e, p, d, host)
+  let all_in = length(blocks) > 0
+  for block in blocks
+    let item = list_item_around(d, host, block)
+    if item == 0 or not is_html(d, int(d.nodes[item].parent), name)
+      all_in = false
+  if all_in
+    for block in blocks
+      let item = list_item_around(d, host, block)
+      if item > 0
+        unlist(e, p, d, host, item)
+    return
+  let list = 0
+  for block in blocks
+    let item = list_item_around(d, host, block)
+    if item > 0
+      # The other kind of list.
+      let old = int(d.nodes[item].parent)
+      if not is_html(d, old, name)
+        rename_block(e, p, d, old, name)
+      continue
+    let before = int(d.nodes[block].previous)
+    if list == 0 or before != list
+      if before > 0 and is_html(d, before, name)
+        list = before
+      else
+        list = new_html(p, d, name, host)
+        insert_nodes(e, p, d, list, int(d.nodes[block].parent), block)
+    let new = new_html(p, d, "li", host)
+    insert_nodes(e, p, d, new, list, 0)
+    if is_html(d, block, "div") or is_html(d, block, "p")
+      while first_child(d, block) > 0
+        insert_nodes(e, p, d, first_child(d, block), new, 0)
+      drop_node(e, p, d, block)
+    else
+      insert_nodes(e, p, d, block, new, 0)
+
+fn shift_blocks(e: Engine, p: Page, d: nonion.Document, host: int, deeper: bool)
+  for block in selected_blocks(e, p, d, host)
+    let item = list_item_around(d, host, block)
+    if item > 0
+      let list = int(d.nodes[item].parent)
+      let name = d.names[d.nodes[list].name]
+      if deeper
+        let before = int(d.nodes[item].previous)
+        while before > 0 and not is_element(d, before)
+          before = d.nodes[before].previous
+        let inner = 0
+        if before > 0 and (is_html(d, before, "ul") or is_html(d, before, "ol"))
+          inner = before
+        else
+          inner = new_html(p, d, name, host)
+          insert_nodes(e, p, d, inner, list, item)
+        insert_nodes(e, p, d, item, inner, 0)
+      else
+        let around = int(d.nodes[list].parent)
+        if is_html(d, around, "ul") or is_html(d, around, "ol") or is_html(d, around, "li") and around != host
+          let top = around
+          if is_html(d, around, "li")
+            top = d.nodes[around].parent
+          let index = split_tree(e, p, d, TypeSpot(node=list, at=child_index(d, item)), top, false)
+          let rest = int(d.nodes[item].parent)
+          insert_nodes(e, p, d, item, top, child_at(d, top, index))
+          drop_if_bare(e, p, d, rest)
+          drop_if_bare(e, p, d, list)
+        else
+          unlist(e, p, d, host, item)
+      continue
+    if deeper
+      let before = int(d.nodes[block].previous)
+      let quote = 0
+      if before > 0 and is_html(d, before, "blockquote") and contains(nonion.attribute(d, before, "style"), "margin: 0 0 0 40px")
+        quote = before
+      else
+        quote = new_html(p, d, "blockquote", host)
+        change_attribute(e, p, d, quote, "style", nonion.Space.plain, "margin: 0 0 0 40px; border: none; padding: 0px;")
+        insert_nodes(e, p, d, quote, int(d.nodes[block].parent), block)
+      insert_nodes(e, p, d, block, quote, 0)
+    else
+      let at = block
+      while at > 0 and at != host and not is_html(d, at, "blockquote")
+        at = d.nodes[at].parent
+      if at > 0 and at != host
+        let top = int(d.nodes[at].parent)
+        if at == block
+          rename_block(e, p, d, block, p.paragraph_name)
+        else
+          let index = split_tree(e, p, d, TypeSpot(node=int(d.nodes[block].parent), at=child_index(d, block)), top, false)
+          let rest = int(d.nodes[block].parent)
+          insert_nodes(e, p, d, block, top, child_at(d, top, index))
+          drop_empty(e, p, d, host, rest)
+          drop_empty(e, p, d, host, at)
+
+# Things that go in.
+
+fn insert_inline(e: Engine, p: Page, d: nonion.Document, host: int, nodes: [int])
+  let s = selected_spot(e, p, d, true, true)
+  let parent = s.node
+  let index = s.at
+  if is_text(d, s.node)
+    parent = d.nodes[s.node].parent
+    index = split_tree(e, p, d, s, parent, false)
+  let before = child_at(d, parent, index)
+  if before > 0 and is_html(d, before, "br") and ends_the_line(p, d, host, before)
+    let gone = before
+    before = d.nodes[before].next
+    drop_node(e, p, d, gone)
+  let last = 0
+  for one in nodes
+    insert_nodes(e, p, d, one, parent, before)
+    last = one
+  if last > 0
+    let out = TypeSpot(node=int(d.nodes[last].parent), at=child_index(d, last) + 1)
+    if is_text(d, last)
+      out = TypeSpot(node=last, at=text_size(d, last))
+    select_spots(e, p, d, out, out)
+
+# Puts blocks between the halves of the one where somebody types.
+fn insert_blocks(e: Engine, p: Page, d: nonion.Document, host: int, nodes: [int])
+  let s = cleared_spot(e, p, d, host)
+  let block = block_around(p, d, host, s.node)
+  let parent = host
+  let index = 0
+  let left = 0
+  if block == host or contains(["td", "th", "li", "caption"], d.names[d.nodes[block].name])
+    parent = block
+    index = split_tree(e, p, d, s, block, false)
+  else
+    parent = d.nodes[block].parent
+    index = split_tree(e, p, d, s, parent, false)
+    left = block
+  let before = child_at(d, parent, index)
+  let last = 0
+  for one in nodes
+    insert_nodes(e, p, d, one, parent, before)
+    last = one
+  if left > 0 and not has_content_but_break(p, d, left)
+    drop_node(e, p, d, left)
+  if before > 0 and nonion.is_there(d, before)
+    if is_html(d, before, "br") and ends_the_line(p, d, host, before) or is_block(p, d, before) and not has_content(p, d, before)
+      drop_node(e, p, d, before)
+  if last <= 0
+    return
+  let end = TypeSpot(node=int(d.nodes[last].parent), at=child_index(d, last) + 1)
+  if is_element(d, last) and not is_one_thing(p, d, last)
+    let inner = flat_editor(p, d, last)
+    end = spot_before(inner, length(inner.what))
+  else if is_html(d, last, "hr")
+    # Typing goes on below the line.
+    let next = int(d.nodes[last].next)
+    if next > 0 and is_block(p, d, next)
+      end = first_spot(p, d, next)
+    else if next <= 0
+      let new = new_html(p, d, p.paragraph_name, host)
+      insert_nodes(e, p, d, new, int(d.nodes[last].parent), 0)
+      keep_open(e, p, d, new)
+      end = begin_of(e, p, d, new)
+  select_spots(e, p, d, end, end)
+
+# HTML, of which the first and the last line go into the lines that are there. What is pasted loses its scripts and handlers.
+fn insert_html(e: Engine, p: Page, d: nonion.Document, host: int, source: text, pasted: bool)
+  let s = cleared_spot(e, p, d, host)
+  select_spots(e, p, d, s, s)
+  let around = s.node
+  if not is_element(d, around)
+    around = d.nodes[around].parent
+  let part = parse_for(e, p, d, around, source)
+  if part < 0
+    return
+  if pasted
+    clean_pasted(e, p, d, part)
+  let nodes: [int] = []
+  let blocks = false
+  let child = first_child(d, part)
+  while child > 0
+    push(nodes, child)
+    if is_element(d, child) and contains(["address", "article", "aside", "blockquote", "div", "dl", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "main", "nav", "ol", "p", "pre", "section", "table", "ul", "center", "details"], d.names[d.nodes[child].name])
+      blocks = true
+    child = d.nodes[child].next
+  if length(nodes) == 0
+    return
+  if not blocks
+    insert_inline(e, p, d, host, nodes)
+    return
+  if length(nodes) == 1 and pasted and (is_html(d, nodes[0], "p") or is_html(d, nodes[0], "div"))
+    # A single paragraph goes into the line.
+    let inner: [int] = []
+    child = first_child(d, nodes[0])
+    let is_flat = true
+    while child > 0
+      push(inner, child)
+      if is_element(d, child) and not is_formatting(d, child) and not is_html(d, child, "br") and not is_html(d, child, "img")
+        is_flat = false
+      child = d.nodes[child].next
+    if is_flat and length(inner) > 0
+      insert_inline(e, p, d, host, inner)
+      return
+  insert_blocks(e, p, d, host, nodes)
+
+fn clean_pasted(e: Engine, p: Page, d: nonion.Document, top: int)
+  let gone: [int] = []
+  let at = nonion.following(d, top, top)
+  while at > 0
+    if d.nodes[at].kind == nonion.Kind.comment
+      push(gone, at)
+    else if is_element(d, at)
+      if contains(["script", "style", "meta", "link", "title", "base", "iframe", "object", "embed", "template", "noscript"], lower_ascii(d.names[d.nodes[at].name]))
+        push(gone, at)
+      else
+        for name in names_of_traits(d, at)
+          let low = lower_ascii(name)
+          let value = lower_ascii(replace(replace(replace(trim(nonion.attribute(d, at, name)), "\n", ""), "\t", ""), "\r", ""))
+          if starts_with(low, "on") or low == "srcdoc" or starts_with(value, "javascript:")
+            lose_attribute(e, p, d, at, name, nonion.Space.plain)
+    at = nonion.following(d, at, top)
+  for one in gone
+    if d.nodes[one].parent >= 0
+      drop_node(e, p, d, one)
+
+# Questions.
+
+fn command_state(e: Engine, p: Page, d: nonion.Document, name: text) -> bool
+  let host = selected_host(e, p, d)
+  if host <= 0
+    return false
+  if name == "stylewithcss"
+    return p.styles_with_css
+  if tag_of_command(name) != ""
+    if not is_selected(e, p)
+      return has_style_now(e, p, d, name)
+    let any = false
+    for n in texts_touched(e, p, d, host)
+      if not has_look(p, d, int(d.nodes[n].parent), name)
+        return false
+      any = true
+    return any
+  let s = selected_spot(e, p, d, false, true)
+  if name == "insertorderedlist" or name == "insertunorderedlist"
+    let item = list_item_around(d, host, s.node)
+    if item <= 0
+      return false
+    return is_html(d, int(d.nodes[item].parent), "ol") == (name == "insertorderedlist")
+  if starts_with(name, "justify")
+    let how = style_now(p, d, block_around(p, d, host, s.node), "text-align")
+    if name == "justifyleft"
+      return how == "left" or how == "start"
+    if name == "justifyfull"
+      return how == "justify"
+    return how == slice(name, 7, length(name))
+  return false
+
+# All texts with something selected in them, as they are.
+fn texts_touched(e: Engine, p: Page, d: nonion.Document, host: int) -> [int]
+  let out: [int] = []
+  let a = selected_spot(e, p, d, false, true)
+  let b = selected_spot(e, p, d, true, true)
+  let n = nonion.following(d, host, host)
+  while n > 0
+    if is_text(d, n) and has_content(p, d, n) and compare_places(p, d, n, text_size(d, n), a.node, a.at) > 0 and compare_places(p, d, n, 0, b.node, b.at) < 0
+      push(out, n)
+    n = nonion.following(d, n, host)
+  return out
+
+fn command_value(e: Engine, p: Page, d: nonion.Document, name: text) -> text
+  if name == "defaultparagraphseparator"
+    return p.paragraph_name
+  let host = selected_host(e, p, d)
+  if host <= 0
+    return ""
+  let s = selected_spot(e, p, d, false, true)
+  let on = s.node
+  if is_selected(e, p)
+    let all = texts_touched(e, p, d, host)
+    if length(all) > 0
+      on = all[0]
+  if not is_element(d, on)
+    on = d.nodes[on].parent
+  if name == "formatblock"
+    let block = block_around(p, d, host, on)
+    while block > 0 and block != host
+      let tag = d.names[d.nodes[block].name]
+      if contains(["address", "div", "h1", "h2", "h3", "h4", "h5", "h6", "p", "pre", "blockquote"], tag)
+        return tag
+      block = block_around(p, d, host, int(d.nodes[block].parent))
+    return ""
+  if name == "forecolor"
+    return style_now(p, d, on, "color")
+  if name == "backcolor" or name == "hilitecolor"
+    let at = on
+    while at > 0 and is_element(d, at)
+      let color = style_now(p, d, at, "background-color")
+      if color != "rgba(0, 0, 0, 0)"
+        return color
+      at = d.nodes[at].parent
+    return "rgba(0, 0, 0, 0)"
+  if name == "fontname"
+    return style_now(p, d, on, "font-family")
+  if name == "fontsize"
+    let size = number(replace(style_now(p, d, on, "font-size"), "px", "")) else 16.0
+    for i, most in [11.0, 14.0, 17.0, 20.0, 27.0, 38.0]
+      if size < most
+        return text(i + 1)
+    return "7"
+  if starts_with(name, "justify")
+    let how = style_now(p, d, block_around(p, d, host, s.node), "text-align")
+    if how == "start"
+      return "left"
+    return how
+  if tag_of_command(name) == "" and name != "insertorderedlist" and name != "insertunorderedlist"
+    return ""
+  if command_state(e, p, d, name)
+    return "true"
+  return "false"
+
+fn command_enabled(e: Engine, p: Page, d: nonion.Document, name: text) -> bool
+  if not is_known_command(name)
+    return false
+  if name == "stylewithcss" or name == "defaultparagraphseparator" or name == "selectall"
+    return true
+  if name == "copy" or name == "cut"
+    return is_selected(e, p) or d.focused > 0 and takes_selection(d, d.focused) and d.cursor != d.mark
+  if d.focused > 0 and takes_selection(d, d.focused)
+    return contains(["inserttext", "delete", "forwarddelete", "undo", "redo"], name) and writes_in_field(d)
+  if name == "undo"
+    return length(p.undone) > 0
+  if name == "redo"
+    return length(p.redone) > 0
+  if name == "createlink" or name == "unlink" or name == "removeformat"
+    return selected_host(e, p, d) > 0 and is_selected(e, p)
+  return selected_host(e, p, d) > 0
+
+fn names_of_traits(d: nonion.Document, n: int) -> [text]
+  let out: [text] = []
+  let at = int(d.nodes[n].attributes)
+  while at > 0
+    push(out, nonion.attribute_name(d, at))
+    at = d.attributes[at].next
+  return out

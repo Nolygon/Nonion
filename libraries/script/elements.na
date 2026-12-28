@@ -262,16 +262,14 @@ fn element_do(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, n
       return undefined
     ElementDo.scrollIntoView
       let x = extent_of(p, d, n)
-      let top = x.top
       let how = arg(e, f, 0)
-      if how == false_value or is_object(how) and text_option(e, how, "block") == "end"
-        top = x.top + x.h - p.looks[0].height
-      else if is_object(how) and text_option(e, how, "block") == "center"
-        top = x.top + x.h / 2.0 - p.looks[0].height / 2.0
-      else if is_object(how) and text_option(e, how, "block") == "nearest"
-        if x.top >= d.top and x.top + x.h <= d.top + p.looks[0].height
-          return undefined
-      scroll_page(e, p, d, top)
+      let block = "start"
+      if how == false_value
+        block = "end"
+      else if is_object(how) and text_option(e, how, "block") != ""
+        block = text_option(e, how, "block")
+      if x.shown and not e.thrown
+        scroll_to_line(e, p, d, n, x.top, x.h, block)
       return undefined
     ElementDo.setPointerCapture
       p.captured = n
@@ -860,7 +858,10 @@ fn lines_as_nodes(p: Page, d: nonion.Document, words: text, document: int) -> in
   return out
 
 # `innerText`: the words as a person sees them.
-record Shown out="" gap=0 blank=true
+#
+# For what is selected, only from the node `begin` on, which counts from the byte `from`. It ends before `stop`, or with the text `last` at
+# its byte `to`.
+record Shown out="" gap=0 blank=true on=true done=false part=false begin=0 from=0 stop=0 last=0 to=0
 
 fn shown_text(p: Page, d: nonion.Document, n: int) -> text
   if not nonion.is_there(d, n) or not extent_of(p, d, n).shown and style_now(p, d, n, "display") == "none"
@@ -869,12 +870,74 @@ fn shown_text(p: Page, d: nonion.Document, n: int) -> text
   add_shown(p, d, n, s, true)
   return s.out
 
+# The words from one place to another as a person sees them, with a new line where a block begins or ends.
+fn selected_text(e: Engine, p: Page, d: nonion.Document, r: int) -> text
+  let s = Shown(on=false, part=true)
+  let a = edge_node(e, r, 0)
+  let b = edge_node(e, r, 1)
+  s.begin = a
+  if has_data(d, a)
+    s.from = bytes_at(e, nonion.text_of(d, a), edge_place(e, r, 0))
+    s.blank = s.from == 0
+  else
+    s.begin = child_at(d, a, edge_place(e, r, 0))
+    if s.begin == 0
+      s.begin = nonion.following_behind(d, a, 0)
+  if has_data(d, b)
+    s.last = b
+    s.to = bytes_at(e, nonion.text_of(d, b), edge_place(e, r, 1))
+  else
+    s.stop = child_at(d, b, edge_place(e, r, 1))
+    if s.stop == 0
+      s.stop = nonion.following_behind(d, b, 0)
+  let top = range_common(e, d, r)
+  if has_data(d, top)
+    top = d.nodes[top].parent
+  if top < 0
+    return ""
+  if top == s.begin
+    s.on = true
+  if is_element(d, top)
+    add_shown(p, d, top, s, true)
+    return s.out
+  let at = first_child(d, top)
+  while at > 0
+    add_shown(p, d, at, s, false)
+    at = d.nodes[at].next
+  return s.out
+
+# Goes past a part that shows nothing.
+fn pass_shown(d: nonion.Document, n: int, s: Shown)
+  if not s.part
+    return
+  if s.begin > 0 and is_inside(d, s.begin, n)
+    s.on = true
+  if s.stop > 0 and is_inside(d, s.stop, n) or s.last > 0 and is_inside(d, s.last, n)
+    s.done = true
+
 fn add_shown(p: Page, d: nonion.Document, n: int, s: Shown, first: bool)
+  if s.part
+    if n == s.begin
+      s.on = true
+    if n == s.stop
+      s.done = true
+    if s.done
+      return
   if d.nodes[n].kind == nonion.Kind.words
     let parent = int(d.nodes[n].parent)
-    if style_now(p, d, parent, "visibility") != "visible"
+    let words = ""
+    if s.on
+      words = nonion.text_of(d, n)
+    if n == s.last
+      s.done = true
+      words = slice(words, 0, min(s.to, length(words)))
+    if s.part and n == s.begin
+      words = slice(words, min(s.from, length(words)), length(words))
+    if words == "" or style_now(p, d, parent, "visibility") != "visible"
       return
-    let words = nonion.text_of(d, n)
+    if s.part and style_now(p, d, parent, "user-select") == "none"
+      s.blank = false
+      return
     let keeps = starts_with(style_now(p, d, parent, "white-space"), "pre") or style_now(p, d, parent, "white-space") == "break-spaces"
     let how = style_now(p, d, parent, "text-transform")
     let out: [int] = []
@@ -905,13 +968,16 @@ fn add_shown(p: Page, d: nonion.Document, n: int, s: Shown, first: bool)
     return
   let display = style_now(p, d, n, "display")
   if display == "none"
+    pass_shown(d, n, s)
     return
   let name = d.names[d.nodes[n].name]
   if name == "br"
-    s.out += "\n"
-    s.blank = true
+    if s.on and not (s.part and style_now(p, d, n, "user-select") == "none")
+      s.out += "\n"
+      s.blank = true
     return
   if contains(["select", "textarea", "input", "video", "audio", "canvas", "iframe", "object"], name) and name != "select"
+    pass_shown(d, n, s)
     return
   let gap = 0
   if name == "p"
@@ -925,6 +991,10 @@ fn add_shown(p: Page, d: nonion.Document, n: int, s: Shown, first: bool)
   while at > 0
     add_shown(p, d, at, s, false)
     at = d.nodes[at].next
+  if s.done or s.part and not s.on
+    if gap > 0 and not first
+      s.gap = max(s.gap, gap)
+    return
   if display == "table-cell" and d.nodes[n].next > 0
     s.out += "\t"
     s.blank = true
@@ -1080,6 +1150,42 @@ fn scroll_box(e: Engine, p: Page, d: nonion.Document, n: int, x: number, y: numb
   d.stale = max(d.stale, 2)
   d.uproots = true
   note_scroll(p, n)
+
+# Scrolls everything around a node until what is `h` high and at `y` on the page can be seen: at the top with "start", at the bottom with "end",
+# in the middle with "center", and as little as it takes with "nearest".
+fn scroll_to_line(e: Engine, p: Page, d: nonion.Document, n: int, y: number, h: number, block: text)
+  let top = y
+  let at = int(d.nodes[n].parent)
+  if block == "nearest" and nonion.is_writable(d, n)
+    at = n
+  while at > 0
+    if is_element(d, at) and not is_view_root(d, at)
+      let how = style_now(p, d, at, "overflow-y")
+      let x = extent_of(p, d, at)
+      if (how == "auto" or how == "scroll" or how == "hidden") and x.all_h > x.inner_h + 0.5
+        let was = get(d.down, at, 0.0)
+        let to = was + shift_to_see(top, h, x.top + x.line_top, x.inner_h, block)
+        scroll_box(e, p, d, at, get(d.aside, at, 0.0), to)
+        top -= get(d.down, at, 0.0) - was
+      if style_now(p, d, at, "position") == "fixed"
+        return
+    at = d.nodes[at].parent
+  let shift = shift_to_see(top, h, d.top, p.looks[0].height, block)
+  if shift != 0.0
+    scroll_page(e, p, d, d.top + shift)
+
+fn shift_to_see(top: number, h: number, view: number, high: number, block: text) -> number
+  if block == "end"
+    return top + h - view - high
+  if block == "center"
+    return top + h / 2.0 - view - high / 2.0
+  if block == "nearest"
+    if top >= view and top + h <= view + high or top <= view and top + h >= view + high
+      return 0.0
+    if (top < view) == (h <= high)
+      return top - view
+    return top + h - view - high
+  return top - view
 
 fn scroll_page(e: Engine, p: Page, d: nonion.Document, y: number)
   let top = clamp(y, 0.0, max(page_height(p, d) - p.looks[0].height, 0.0))

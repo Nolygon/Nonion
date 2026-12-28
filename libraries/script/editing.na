@@ -1,0 +1,1179 @@
+# Writing in elements with `contenteditable`: what the keys do there, `beforeinput` and `input`, and the steps that change the tree.
+# https://w3c.github.io/input-events/ and https://w3c.github.io/editing/docs/execCommand/. Where the standard leaves something open, it does
+# what Chrome does. The commands of `execCommand` are in commands.na.
+
+# A place in the page: a byte in a text, or the number of a child in an element.
+record TypeSpot node=0 at=0
+
+# What somebody sees in an editor as one text, with "\n" between lines and U+FFFC for each picture. For the place before each byte, and the
+# one behind all, `here` says where that is in the tree when one comes from the left, and `next` when one comes from the right.
+record Flat
+  what=""
+  here:[int]
+  here_at:[int]
+  next:[int]
+  next_at:[int]
+  # Whether something came already, a line has to begin before the next letter, and a space would be one too many.
+  any=false
+  breaks=false
+  blank=true
+  # Whether the last letter is a space that nobody sees when the line ends.
+  loose=false
+
+# A space that is drawn everywhere, also at the end of a line.
+const no_break_space = " "
+
+# A step that can be undone: what was in the editor and what was selected.
+record Undone host=0 source="" from=0 to=0 kind=""
+
+fn is_block(p: Page, d: nonion.Document, n: int) -> bool
+  if not is_element(d, n)
+    return false
+  let display = style_now(p, d, n, "display")
+  return display != "inline" and display != "contents" and display != "none" and not starts_with(display, "inline-")
+
+fn is_formatting(d: nonion.Document, n: int) -> bool
+  return d.nodes[n].space == nonion.Space.html and contains(["a", "abbr", "b", "bdi", "bdo", "cite", "code", "del", "dfn", "em", "font", "i", "ins", "kbd", "mark", "q", "s", "samp", "small", "span", "strike", "strong", "sub", "sup", "tt", "u", "var"], d.names[d.nodes[n].name])
+
+# Something that counts as one letter, because nobody can write in it.
+fn is_one_thing(p: Page, d: nonion.Document, n: int) -> bool
+  if not is_element(d, n)
+    return false
+  let name = d.names[d.nodes[n].name]
+  if contains(["img", "input", "textarea", "select", "button", "video", "audio", "canvas", "iframe", "object", "embed", "svg", "math", "hr", "picture", "meter", "progress"], name)
+    return true
+  return not nonion.is_writable(d, n)
+
+fn keeps_spaces(p: Page, d: nonion.Document, n: int) -> bool
+  let how = style_now(p, d, n, "white-space")
+  return starts_with(how, "pre") and how != "pre-line" or how == "break-spaces"
+
+fn is_blank_letter(c: int) -> bool
+  return c == 32 or c == 9 or c == 10 or c == 13 or c == 12
+
+# The block around a node, up to the editor itself.
+fn block_around(p: Page, d: nonion.Document, host: int, n: int) -> int
+  let at = n
+  while at > 0 and at != host
+    if is_block(p, d, at)
+      return at
+    at = d.nodes[at].parent
+  return host
+
+fn child_toward(d: nonion.Document, top: int, n: int) -> int
+  let at = n
+  while at > 0 and d.nodes[at].parent != top
+    at = d.nodes[at].parent
+  return at
+
+fn text_size(d: nonion.Document, n: int) -> int
+  return length(nonion.text_of(d, n))
+
+fn is_text(d: nonion.Document, n: int) -> bool
+  return n > 0 and d.nodes[n].kind == nonion.Kind.words
+
+# The editor that has the keys, or 0.
+fn editor_now(d: nonion.Document) -> int
+  if d.focused <= 0 or not nonion.is_there(d, d.focused) or is_element(d, d.focused) and contains(["input", "textarea", "select", "button"], d.names[d.nodes[d.focused].name])
+    return 0
+  return nonion.writing_host(d, d.focused)
+
+# The text of an editor.
+
+fn put_gap(f: Flat, n: int, at: int)
+  push(f.here, n)
+  push(f.here_at, at)
+  push(f.next, n)
+  push(f.next_at, at)
+
+fn begin_line(f: Flat, n: int, at: int)
+  if not f.any
+    put_gap(f, n, at)
+    f.any = true
+  else if f.breaks
+    f.what += "\n"
+    put_gap(f, n, at)
+  f.breaks = false
+  f.loose = false
+
+fn end_flat_line(f: Flat)
+  if f.loose
+    # A space at the end of a line isn't there.
+    f.what = slice(f.what, 0, length(f.what) - 1)
+    pop(f.here)
+    pop(f.here_at)
+    pop(f.next)
+    pop(f.next_at)
+    f.loose = false
+  f.blank = true
+
+fn end_block(f: Flat)
+  end_flat_line(f)
+  if f.any
+    f.breaks = true
+
+fn put_letters(f: Flat, what: text, n: int, from: int, m: int, to: int)
+  if f.breaks or not f.any
+    begin_line(f, n, from)
+  let last = length(f.next) - 1
+  f.next[last] = n
+  f.next_at[last] = from
+  f.what += what
+  for i in 0..length(what)
+    put_gap(f, m, to)
+
+fn flat_editor(p: Page, d: nonion.Document, host: int) -> Flat
+  let f = Flat()
+  flatten_children(p, d, host, host, f)
+  end_flat_line(f)
+  if not f.any
+    put_gap(f, host, 0)
+  return f
+
+fn flatten_children(p: Page, d: nonion.Document, host: int, n: int, f: Flat)
+  let child = first_child(d, n)
+  let index = 0
+  while child > 0
+    if is_text(d, child)
+      flatten_text(p, d, child, f)
+    else if is_html(d, child, "br")
+      if ends_the_line(p, d, host, child)
+        if f.breaks or not f.any
+          begin_line(f, n, index)
+        end_flat_line(f)
+      else
+        end_flat_line(f)
+        put_letters(f, "\n", n, index, n, index + 1)
+        f.blank = true
+    else if is_element(d, child) and style_now(p, d, child, "display") != "none"
+      let block = is_block(p, d, child)
+      if block
+        end_block(f)
+      if is_one_thing(p, d, child)
+        put_letters(f, "￼", n, index, n, index + 1)
+        f.blank = false
+        f.loose = false
+      else
+        flatten_children(p, d, host, child, f)
+      if block
+        end_block(f)
+    child = d.nodes[child].next
+    index += 1
+
+fn flatten_text(p: Page, d: nonion.Document, n: int, f: Flat)
+  let words = nonion.text_of(d, n)
+  if words == ""
+    return
+  let parent = int(d.nodes[n].parent)
+  let keeps = keeps_spaces(p, d, parent)
+  let lines = keeps or style_now(p, d, parent, "white-space") == "pre-line"
+  let at = 0
+  while at < length(words)
+    let c = words[at]
+    if c == 10 and lines
+      end_flat_line(f)
+      if at + 1 == length(words) and ends_the_line(p, d, 0, n)
+        if f.breaks or not f.any
+          begin_line(f, n, at)
+        return
+      put_letters(f, "\n", n, at, n, at + 1)
+      f.blank = true
+      at += 1
+    else if is_blank_letter(c) and not keeps
+      let from = at
+      while at < length(words) and is_blank_letter(words[at]) and not (lines and words[at] == 10)
+        at += 1
+      if not f.blank
+        put_letters(f, " ", n, from, n, at)
+        f.blank = true
+        f.loose = true
+    else
+      let size = nonion.step_in_text(words, at, true, false) - at
+      put_letters(f, slice(words, at, at + size), n, at, n, at + size)
+      f.blank = false
+      f.loose = false
+      at += size
+
+# Whether nothing more comes in the line behind a node, so that a `<br>` there only keeps the line open.
+fn ends_the_line(p: Page, d: nonion.Document, host: int, n: int) -> bool
+  let at = n
+  while true
+    let one = int(d.nodes[at].next)
+    while one > 0
+      if is_text(d, one)
+        let words = nonion.text_of(d, one)
+        if words != "" and keeps_spaces(p, d, int(d.nodes[one].parent))
+          return false
+        for i in 0..length(words)
+          if not is_blank_letter(words[i])
+            return false
+      else if is_element(d, one)
+        if is_html(d, one, "br") or is_one_thing(p, d, one) and not is_block(p, d, one)
+          return false
+        if is_block(p, d, one)
+          return true
+        if style_now(p, d, one, "display") != "none" and has_content(p, d, one)
+          return false
+      one = d.nodes[one].next
+    at = d.nodes[at].parent
+    if at <= 0 or at == host or is_block(p, d, at)
+      return true
+  return true
+
+# Whether somebody would see something in a node, or could put the line for typing there.
+fn has_content(p: Page, d: nonion.Document, n: int) -> bool
+  if is_text(d, n)
+    let words = nonion.text_of(d, n)
+    if words == ""
+      return false
+    if keeps_spaces(p, d, int(d.nodes[n].parent))
+      return true
+    for i in 0..length(words)
+      if not is_blank_letter(words[i])
+        return true
+    return false
+  if not is_element(d, n)
+    return false
+  if is_html(d, n, "br") or is_one_thing(p, d, n)
+    return true
+  let child = first_child(d, n)
+  while child > 0
+    if has_content(p, d, child)
+      return true
+    child = d.nodes[child].next
+  return false
+
+# Which place of the text a place in the tree is.
+fn gap_of(p: Page, d: nonion.Document, f: Flat, s: TypeSpot) -> int
+  let low = 0
+  let high = length(f.next) - 1
+  while low < high
+    let middle = (low + high) // 2
+    if compare_places(p, d, f.next[middle], f.next_at[middle], s.node, s.at) >= 0
+      high = middle
+    else
+      low = middle + 1
+  while low > 0 and (f.here[low] != s.node or f.here_at[low] != s.at) and low < length(f.what) and f.what[low] >= 128 and f.what[low] < 192
+    # Not in the middle of a letter.
+    low -= 1
+  return low
+
+fn spot_before(f: Flat, gap: int) -> TypeSpot
+  return TypeSpot(node=f.here[gap], at=f.here_at[gap])
+
+fn spot_behind(f: Flat, gap: int) -> TypeSpot
+  return TypeSpot(node=f.next[gap], at=f.next_at[gap])
+
+# What is selected, as places with bytes: where it begins and ends, or where it was begun and where it moves.
+fn selected_spot(e: Engine, p: Page, d: nonion.Document, focus: bool, by_order: bool) -> TypeSpot
+  if p.selection == undefined or field(e, p.selection, 0) == null_value
+    return TypeSpot()
+  let end = as_int(focus)
+  if not by_order
+    end = selected_edge(e, p.selection, focus)
+  let r = field(e, p.selection, 0)
+  return spot_of(e, d, edge_node(e, r, end), edge_place(e, r, end))
+
+fn spot_of(e: Engine, d: nonion.Document, n: int, at: int) -> TypeSpot
+  if is_text(d, n)
+    return TypeSpot(node=n, at=bytes_at(e, nonion.text_of(d, n), at))
+  return TypeSpot(node=n, at=at)
+
+fn spot_units(e: Engine, d: nonion.Document, s: TypeSpot) -> int
+  if is_text(d, s.node)
+    let words = nonion.text_of(d, s.node)
+    return units_at(e, words, min(s.at, length(words)))
+  return min(s.at, child_count(d, s.node))
+
+fn select_spots(e: Engine, p: Page, d: nonion.Document, a: TypeSpot, b: TypeSpot)
+  if a.node <= 0 or b.node <= 0 or not nonion.is_there(d, a.node) or not nonion.is_there(d, b.node)
+    return
+  select_places(e, p, d, the_selection(e, p), a.node, spot_units(e, d, a), b.node, spot_units(e, d, b))
+
+fn is_selected(e: Engine, p: Page) -> bool
+  if p.selection == undefined or field(e, p.selection, 0) == null_value
+    return false
+  let r = field(e, p.selection, 0)
+  return field(e, r, 0) != field(e, r, 2) or field(e, r, 1) != field(e, r, 3)
+
+fn selected_in(e: Engine, p: Page, d: nonion.Document, host: int) -> bool
+  let a = selected_spot(e, p, d, false, true)
+  let b = selected_spot(e, p, d, true, true)
+  return a.node > 0 and b.node > 0 and is_inside(d, a.node, host) and is_inside(d, b.node, host)
+
+# Where the first letter of an editor would go.
+fn first_spot(p: Page, d: nonion.Document, n: int) -> TypeSpot
+  let f = flat_editor(p, d, n)
+  return spot_behind(f, 0)
+
+# After the keys went somewhere: an editor needs a place for typing.
+fn enter_editor(e: Engine, p: Page, d: nonion.Document)
+  let host = editor_now(d)
+  if host > 0 and not selected_in(e, p, d, host)
+    let s = first_spot(p, d, host)
+    select_spots(e, p, d, s, s)
+
+# Tells Nonion where the line for typing stands.
+fn show_typing(e: Engine, p: Page, d: nonion.Document)
+  let node = 0
+  let at = 0
+  if d.focused > 0 or d.typing_node > 0
+    let host = editor_now(d)
+    if host > 0 and p.has_window_keys and not is_selected(e, p) and selected_in(e, p, d, host)
+      let s = selected_spot(e, p, d, true, true)
+      node = s.node
+      at = s.at
+  if d.typing_node != node or d.typing_at != at
+    d.typing_node = node
+    d.typing_at = at
+    d.stale = max(d.stale, 1)
+
+# The mouse chose a place in the words. In an editor that can also be a line without any.
+fn press_in_editor(e: Engine, p: Page, d: nonion.Document, n: int)
+  let host = editor_now(d)
+  if host <= 0 or not is_inside(d, n, host)
+    return
+  let on = n
+  if not is_element(d, on)
+    on = d.nodes[on].parent
+  let there = d.marked_node > 0 and nonion.is_there(d, d.marked_node) and is_inside(d, int(d.marked_node), host)
+  let lines = block_around(p, d, host, on)
+  if there and (is_inside(d, int(d.marked_node), lines) or on == host)
+    return
+  let s = first_spot(p, d, lines)
+  if not there or not has_words(p, d, lines)
+    d.marking = false
+    d.marked_node = 0
+    d.marks_node = 0
+    p.shown_marks = [0, 0, 0, 0]
+    select_spots(e, p, d, s, s)
+    p.shown_marks = marks_now(d)
+
+fn has_words(p: Page, d: nonion.Document, n: int) -> bool
+  let at = nonion.following(d, n, n)
+  while at > 0
+    if is_text(d, at) and has_content(p, d, at)
+      return true
+    at = nonion.following(d, at, n)
+  return false
+
+# Scrolls until the line for typing is in the window.
+fn see_typing(e: Engine, p: Page, d: nonion.Document)
+  let s = selected_spot(e, p, d, true, false)
+  if s.node <= 0
+    return
+  let x = nonion.place_for_typing(d, p.looks[0], p.plans[0], s.node, s.at)
+  if not x.shown
+    return
+  let n = s.node
+  if not is_element(d, n)
+    n = d.nodes[n].parent
+  scroll_to_line(e, p, d, n, x.top, x.h, "nearest")
+
+# Moving.
+
+fn vertical(e: Engine, p: Page, d: nonion.Document, f: Flat, gap: int, step: int, ends: bool) -> int
+  let here = place_of_gap(p, d, f, gap)
+  if not here.shown
+    return gap
+  let goal = here.left
+  if not ends
+    if p.typing_x >= 0.0
+      goal = p.typing_x
+    p.typing_x = goal
+  let best = gap
+  let line = copy(here)
+  let far = -1.0
+  let at = gap
+  while true
+    at = step_gap(f, at, step > 0)
+    let place = place_of_gap(p, d, f, at)
+    if place.shown
+      let other = abs(place.top + place.h / 2.0 - line.top - line.h / 2.0) > min(place.h, line.h) / 2.0
+      if ends
+        if other
+          return best
+        best = at
+      else if other and far >= 0.0
+        return best
+      else if other or far >= 0.0
+        line = copy(place)
+        let away = abs(place.left - goal)
+        if far < 0.0 or away < far
+          far = away
+          best = at
+    if at == 0 and step < 0 or at == length(f.what) and step > 0
+      if not ends and far < 0.0
+        # No line there: to the very beginning or end, as in Chrome.
+        return at
+      return best
+  return best
+
+fn place_of_gap(p: Page, d: nonion.Document, f: Flat, gap: int) -> nonion.Extent
+  return nonion.place_for_typing(d, p.looks[0], p.plans[0], f.here[gap], f.here_at[gap])
+
+fn step_gap(f: Flat, gap: int, forwards: bool) -> int
+  if not forwards and gap == 0 or forwards and gap >= length(f.what)
+    return gap
+  return nonion.step_in_text(f.what, gap, forwards, false)
+
+fn step_word(f: Flat, gap: int, forwards: bool) -> int
+  if not forwards and gap == 0 or forwards and gap >= length(f.what)
+    return gap
+  return nonion.step_in_text(f.what, gap, forwards, true)
+
+# Where a move ends that begins at `gap`. `unit` is one of the words of `Selection.modify`.
+fn moved_gap(e: Engine, p: Page, d: nonion.Document, f: Flat, gap: int, forwards: bool, unit: text) -> int
+  let step = -1
+  if forwards
+    step = 1
+  if unit != "line"
+    p.typing_x = -1.0
+  if unit == "character"
+    return step_gap(f, gap, forwards)
+  if unit == "word"
+    return step_word(f, gap, forwards)
+  if unit == "line"
+    return vertical(e, p, d, f, gap, step, false)
+  if unit == "lineboundary"
+    return vertical(e, p, d, f, gap, step, true)
+  if unit == "documentboundary"
+    if forwards
+      return length(f.what)
+    return 0
+  # A paragraph, or its end.
+  let at = gap
+  while at + min(step, 0) >= 0 and at + min(step, 0) < length(f.what)
+    if f.what[at + min(step, 0)] == 10
+      if unit == "paragraph" and at == gap
+        at += step
+        continue
+      break
+    at += step
+  return clamp(at, 0, length(f.what))
+
+fn move_in_editor(e: Engine, p: Page, d: nonion.Document, host: int, forwards: bool, unit: text, extends: bool)
+  let f = flat_editor(p, d, host)
+  let a = selected_spot(e, p, d, false, false)
+  let b = selected_spot(e, p, d, true, false)
+  let to = 0
+  if not extends and is_selected(e, p) and unit == "character"
+    to = gap_of(p, d, f, selected_spot(e, p, d, forwards, true))
+  else
+    to = moved_gap(e, p, d, f, gap_of(p, d, f, b), forwards, unit)
+  let s = spot_before(f, to)
+  if extends
+    if not is_selected(e, p) and is_heard(e, p, "selectstart")
+      let fine = fire(e, p, d, object_of(e, p, a.node), "selectstart", bit_bubbles + bit_cancelable)
+      if not fine or not nonion.is_there(d, a.node) or not nonion.is_there(d, s.node)
+        return
+    select_spots(e, p, d, a, s)
+  else
+    select_spots(e, p, d, s, s)
+  p.typing_kind = ""
+  clear(p.typing_style)
+
+# Changing the tree.
+
+fn add_text(e: Engine, p: Page, d: nonion.Document, n: int, at: int, gone: int, more: text)
+  let words = nonion.text_of(d, n)
+  let from = units_at(e, words, at)
+  change_data(e, p, d, n, from, units_at(e, words, at + gone) - from, text_value(e, more))
+
+fn drop_node(e: Engine, p: Page, d: nonion.Document, n: int)
+  if n > 0 and d.nodes[n].parent >= 0
+    remove_from(e, p, d, n)
+
+fn new_html(p: Page, d: nonion.Document, name: text, near: int) -> int
+  return new_element(p, d, name, nonion.Space.html, document_for(p, d, near))
+
+fn put_break(e: Engine, p: Page, d: nonion.Document, parent: int, before: int) -> int
+  let out = new_html(p, d, "br", parent)
+  insert_nodes(e, p, d, out, parent, before)
+  return out
+
+# Splits the tree at a place, up to the children of `top`, and says before which child of it the right half begins. With `copies`, bold words
+# and the like go on in the right half although nothing is there yet.
+fn split_tree(e: Engine, p: Page, d: nonion.Document, s: TypeSpot, top: int, copies: bool) -> int
+  let n = s.node
+  let at = s.at
+  while n != top and n > 0
+    let parent = int(d.nodes[n].parent)
+    let index = child_index(d, n)
+    if is_text(d, n)
+      if at <= 0
+        at = index
+      else
+        if at < text_size(d, n)
+          split_words(e, p, d, n, units_at(e, nonion.text_of(d, n), at))
+        at = index + 1
+    else if at <= 0 and not copies
+      at = index
+    else
+      if at < child_count(d, n) or copies and is_formatting(d, n)
+        let other = clone_node(e, p, d, n, false, document_for(p, d, n))
+        lose_attribute(e, p, d, other, "id", nonion.Space.plain)
+        insert_nodes(e, p, d, other, parent, int(d.nodes[n].next))
+        let child = child_at(d, n, at)
+        while child > 0
+          let next = int(d.nodes[child].next)
+          insert_nodes(e, p, d, child, other, 0)
+          child = next
+      at = index + 1
+    n = parent
+  return at
+
+# The nodes of one line among the children of `parent`, from the child `from` on.
+fn line_from(p: Page, d: nonion.Document, from: int) -> [int]
+  let out: [int] = []
+  let at = from
+  while at > 0 and not is_block(p, d, at)
+    push(out, at)
+    if is_html(d, at, "br")
+      break
+    at = d.nodes[at].next
+  return out
+
+# Takes away what is empty from a node up to the block or the editor, and gives a block without anything a `<br>`, so that it stays open. Says
+# where the line for typing goes then.
+fn tidy_line(e: Engine, p: Page, d: nonion.Document, host: int, s: TypeSpot) -> TypeSpot
+  let n = s.node
+  let at = s.at
+  let block = block_around(p, d, host, n)
+  while n != block and n > 0 and (is_text(d, n) and text_size(d, n) == 0 or is_element(d, n) and is_formatting(d, n) and not has_content(p, d, n))
+    let parent = int(d.nodes[n].parent)
+    at = child_index(d, n)
+    drop_node(e, p, d, n)
+    n = parent
+  if not has_content(p, d, block)
+    if n == block
+      let child = first_child(d, block)
+      while child > 0
+        let next = int(d.nodes[child].next)
+        if is_text(d, child)
+          drop_node(e, p, d, child)
+        child = next
+      at = 0
+    put_break(e, p, d, n, child_at(d, n, at))
+  else if is_element(d, n)
+    let before = child_at(d, n, at - 1)
+    let next = child_at(d, n, at)
+    if at > 0 and is_html(d, before, "br") and next == 0 and ends_the_line(p, d, host, before)
+      # The break before was a line of its own until now.
+      put_break(e, p, d, n, 0)
+  return TypeSpot(node=n, at=at)
+
+# Takes blocks away that lost everything, up to the editor.
+fn drop_empty(e: Engine, p: Page, d: nonion.Document, host: int, n: int)
+  let at = n
+  while at > 0 and at != host and nonion.is_there(d, at) and not has_content(p, d, at)
+    let parent = int(d.nodes[at].parent)
+    drop_node(e, p, d, at)
+    at = parent
+
+# Takes away what is between two places, and joins the lines when they are in different blocks.
+fn delete_between(e: Engine, p: Page, d: nonion.Document, host: int, a: TypeSpot, b: TypeSpot) -> TypeSpot
+  let first = block_around(p, d, host, a.node)
+  let second = block_around(p, d, host, b.node)
+  let r = new_range(e, p, a.node, spot_units(e, d, a), b.node, spot_units(e, d, b))
+  keep(e, r)
+  let behind = new_range(e, p, b.node, spot_units(e, d, b), b.node, spot_units(e, d, b))
+  keep(e, behind)
+  take_range(e, p, d, r, 0)
+  if first != second and is_inside(d, first, host) and is_inside(d, second, host)
+    let n = edge_node(e, behind, 0)
+    let from = 0
+    if n == second
+      from = child_at(d, second, edge_place(e, behind, 0))
+    else
+      from = child_toward(d, second, n)
+    let moved = line_from(p, d, from)
+    let to = 0
+    if a.node == first
+      to = child_at(d, first, a.at)
+    else
+      to = d.nodes[child_toward(d, first, a.node)].next
+    if length(moved) > 0 and is_html(d, moved[length(moved) - 1], "br") and ends_the_line(p, d, host, moved[length(moved) - 1]) and has_content(p, d, first)
+      # It only kept the second line open.
+      drop_node(e, p, d, pop(moved))
+    if to > 0 and is_html(d, to, "br") and ends_the_line(p, d, host, to) and length(moved) > 0
+      let gone = to
+      to = d.nodes[to].next
+      drop_node(e, p, d, gone)
+    for one in moved
+      if one != first and not is_inside(d, first, one)
+        insert_nodes(e, p, d, one, first, to)
+    drop_empty(e, p, d, host, second)
+  let out = tidy_line(e, p, d, host, a)
+  if not is_text(d, out.node)
+    let f = flat_editor(p, d, host)
+    out = spot_before(f, gap_of(p, d, f, out))
+  if is_text(d, out.node)
+    let before = child_at(d, int(d.nodes[out.node].parent), child_index(d, out.node) - 1)
+    if out.at == 0 and is_text(d, before)
+      out = TypeSpot(node=before, at=text_size(d, before))
+    join_text(e, p, d, out.node)
+  return mend_spaces(e, p, d, host, out)
+
+# Takes the texts right behind one into it.
+fn join_text(e: Engine, p: Page, d: nonion.Document, n: int)
+  while is_text(d, int(d.nodes[n].next))
+    let next = int(d.nodes[n].next)
+    add_text(e, p, d, n, text_size(d, n), 0, nonion.text_of(d, next))
+    drop_node(e, p, d, next)
+
+# A space at the end or the beginning of a line isn't drawn, so it becomes one that is.
+fn mend_spaces(e: Engine, p: Page, d: nonion.Document, host: int, s: TypeSpot) -> TypeSpot
+  if not is_text(d, s.node) or keeps_spaces(p, d, int(d.nodes[s.node].parent))
+    return copy(s)
+  let words = nonion.text_of(d, s.node)
+  let at = min(s.at, length(words))
+  let ends = at == length(words) and ends_the_line(p, d, host, s.node)
+  if at > 0 and words[at - 1] == 32 and (ends or at < length(words) and is_blank_letter(words[at]))
+    add_text(e, p, d, s.node, at - 1, 1, no_break_space)
+    # It takes one byte more.
+    return TypeSpot(node=s.node, at=at + 1)
+  else if at < length(words) and words[at] == 32 and at == 0
+    let f = flat_editor(p, d, host)
+    let gap = gap_of(p, d, f, s)
+    if gap == 0 or f.what[gap - 1] == 10
+      add_text(e, p, d, s.node, 0, 1, no_break_space)
+  return copy(s)
+
+# Puts letters without a line in them at a place, and says where they end.
+fn insert_letters(e: Engine, p: Page, d: nonion.Document, host: int, s: TypeSpot, words: text) -> TypeSpot
+  if words == ""
+    return copy(s)
+  let n = s.node
+  let at = s.at
+  if not is_text(d, n)
+    let before = 0
+    if at > 0
+      before = child_at(d, n, at - 1)
+    let next = child_at(d, n, at)
+    if is_text(d, before)
+      n = before
+      at = text_size(d, n)
+    else if is_text(d, next)
+      n = next
+      at = 0
+    else
+      let node = new_node(p, d, nonion.Kind.words, "", "", document_for(p, d, n))
+      if is_html(d, next, "br") and ends_the_line(p, d, host, next)
+        let gone = next
+        next = d.nodes[next].next
+        insert_nodes(e, p, d, node, n, next)
+        drop_node(e, p, d, gone)
+      else
+        insert_nodes(e, p, d, node, n, next)
+      n = node
+      at = 0
+  let more = words
+  if not keeps_spaces(p, d, int(d.nodes[n].parent))
+    let old = nonion.text_of(d, n)
+    let blank = false
+    if at >= 2 and slice(old, at - 2, at) == no_break_space and words[0] != 32 and at > 2 and not is_blank_letter(old[at - 3])
+      # The space before it was only one of the other kind because nothing came behind it.
+      add_text(e, p, d, n, at - 2, 2, " ")
+      at -= 1
+      old = nonion.text_of(d, n)
+    else if at > 0
+      blank = is_blank_letter(old[at - 1])
+    else
+      let f = flat_editor(p, d, host)
+      let gap = gap_of(p, d, f, TypeSpot(node=n, at=at))
+      blank = gap == 0 or f.what[gap - 1] == 10 or f.what[gap - 1] == 32
+    let ends = at == length(old) and ends_the_line(p, d, host, n) or at < length(old) and is_blank_letter(old[at])
+    more = ""
+    for i in 0..length(words)
+      if is_blank_letter(words[i])
+        if blank or i + 1 == length(words) and ends
+          more += no_break_space
+          blank = false
+        else
+          more += " "
+          blank = true
+      else
+        more += slice(words, i, i + 1)
+        blank = false
+  let next = int(d.nodes[n].next)
+  add_text(e, p, d, n, at, 0, more)
+  if next > 0 and at + length(more) == text_size(d, n) and is_html(d, next, "br") and ends_the_line(p, d, host, next) and not ends_with(more, "\n")
+    # It isn't needed any more to keep the line open.
+    drop_node(e, p, d, next)
+  return TypeSpot(node=n, at=at + length(more))
+
+fn insert_break(e: Engine, p: Page, d: nonion.Document, host: int, s: TypeSpot) -> TypeSpot
+  let parent = s.node
+  let index = s.at
+  if is_text(d, s.node)
+    if keeps_spaces(p, d, int(d.nodes[s.node].parent))
+      let ends = s.at == text_size(d, s.node) and ends_the_line(p, d, host, s.node) and not ends_with(nonion.text_of(d, s.node), "\n")
+      if ends
+        # The last one of a text only keeps the line open.
+        add_text(e, p, d, s.node, s.at, 0, "\n\n")
+      else
+        add_text(e, p, d, s.node, s.at, 0, "\n")
+      return TypeSpot(node=s.node, at=s.at + 1)
+    parent = d.nodes[s.node].parent
+    index = split_tree(e, p, d, s, parent, false)
+  let one = put_break(e, p, d, parent, child_at(d, parent, index))
+  if ends_the_line(p, d, host, one)
+    put_break(e, p, d, parent, int(d.nodes[one].next))
+  if parent != host and child_at(d, parent, index + 1) == 0
+    # What follows is behind the part that ends here, such as bold words.
+    let f = flat_editor(p, d, host)
+    return spot_behind(f, gap_of(p, d, f, TypeSpot(node=parent, at=index + 1)))
+  return TypeSpot(node=parent, at=index + 1)
+
+# Where the first letter in a new block goes: in the text or the bold part that is first there.
+fn begin_of(e: Engine, p: Page, d: nonion.Document, n: int) -> TypeSpot
+  let at = n
+  while true
+    let child = first_child(d, at)
+    if is_text(d, child) and text_size(d, child) > 0
+      return TypeSpot(node=child, at=0)
+    if child <= 0 or not is_element(d, child) or is_html(d, child, "br") or is_one_thing(p, d, child)
+      return TypeSpot(node=at, at=0)
+    at = child
+  return TypeSpot(node=at, at=0)
+
+# A block that has nothing gets a `<br>`, in the innermost part that is there.
+fn keep_open(e: Engine, p: Page, d: nonion.Document, n: int)
+  if not has_content(p, d, n)
+    let s = begin_of(e, p, d, n)
+    put_break(e, p, d, s.node, 0)
+
+fn insert_paragraph(e: Engine, p: Page, d: nonion.Document, host: int, s: TypeSpot) -> TypeSpot
+  let block = block_around(p, d, host, s.node)
+  if lower_ascii(nonion.attribute(d, host, "contenteditable")) == "plaintext-only" or is_html(d, block, "pre") or is_block(p, d, host) == false
+    return insert_break(e, p, d, host, s)
+  let list = 0
+  if is_html(d, block, "li")
+    list = d.nodes[block].parent
+  else if block != host and is_html(d, int(d.nodes[block].parent), "li") and not has_content_but_break(p, d, int(d.nodes[block].parent))
+    block = d.nodes[block].parent
+    list = d.nodes[block].parent
+  if list > 0 and not has_content_but_break(p, d, block) and is_inside(d, list, host) and list != host
+    return leave_list(e, p, d, host, block)
+  if block == host or contains(["td", "th", "caption"], d.names[d.nodes[block].name])
+    # Words without a block of their own.
+    let index = split_tree(e, p, d, s, block, true)
+    let next = child_at(d, block, index)
+    let before = 0
+    if index > 0
+      before = child_at(d, block, index - 1)
+    if before <= 0 or is_block(p, d, before) or is_html(d, before, "br")
+      let empty = new_html(p, d, p.paragraph_name, block)
+      insert_nodes(e, p, d, empty, block, next)
+      keep_open(e, p, d, empty)
+    let moved = line_from(p, d, next)
+    let behind = next
+    if length(moved) > 0
+      behind = d.nodes[moved[length(moved) - 1]].next
+    let new = new_html(p, d, p.paragraph_name, block)
+    insert_nodes(e, p, d, new, block, behind)
+    for one in moved
+      insert_nodes(e, p, d, one, new, 0)
+    keep_open(e, p, d, new)
+    return begin_of(e, p, d, new)
+  let index = split_tree(e, p, d, s, block, true)
+  let name = d.names[d.nodes[block].name]
+  let new = 0
+  let right = child_at(d, block, index)
+  let is_title = contains(["h1", "h2", "h3", "h4", "h5", "h6"], name)
+  let is_last = true
+  let one = right
+  while one > 0
+    if has_content(p, d, one)
+      is_last = false
+    one = d.nodes[one].next
+  if is_title and is_last
+    new = new_html(p, d, p.paragraph_name, block)
+  else
+    new = clone_node(e, p, d, block, false, document_for(p, d, block))
+    lose_attribute(e, p, d, new, "id", nonion.Space.plain)
+  insert_nodes(e, p, d, new, int(d.nodes[block].parent), int(d.nodes[block].next))
+  while right > 0
+    let next = int(d.nodes[right].next)
+    insert_nodes(e, p, d, right, new, 0)
+    right = next
+  keep_open(e, p, d, block)
+  keep_open(e, p, d, new)
+  return begin_of(e, p, d, new)
+
+fn has_content_but_break(p: Page, d: nonion.Document, n: int) -> bool
+  let at = nonion.following(d, n, n)
+  let breaks = 0
+  while at > 0
+    if is_html(d, at, "br")
+      breaks += 1
+    else if is_text(d, at) and has_content(p, d, at) or is_one_thing(p, d, at) or is_html(d, at, "li")
+      return true
+    at = nonion.following(d, at, n)
+  return breaks > 1
+
+# Enter in an empty item ends the list there.
+fn leave_list(e: Engine, p: Page, d: nonion.Document, host: int, item: int) -> TypeSpot
+  let list = int(d.nodes[item].parent)
+  let around = int(d.nodes[list].parent)
+  let outer = is_html(d, around, "li") and around != host
+  let new = 0
+  if outer or is_html(d, around, "ul") or is_html(d, around, "ol")
+    new = new_html(p, d, "li", host)
+  else
+    new = new_html(p, d, p.paragraph_name, host)
+  let index = split_tree(e, p, d, TypeSpot(node=list, at=child_index(d, item) + 1), around, false)
+  let parent = around
+  let next = child_at(d, around, index)
+  if outer
+    # What came behind the list goes along into the new item.
+    parent = d.nodes[around].parent
+    insert_nodes(e, p, d, new, parent, int(d.nodes[around].next))
+    while next > 0
+      let one = next
+      next = d.nodes[next].next
+      insert_nodes(e, p, d, one, new, 0)
+    let open = put_break(e, p, d, new, first_child(d, new))
+    drop_empty(e, p, d, host, item)
+    drop_node(e, p, d, item)
+    drop_if_bare(e, p, d, list)
+    return TypeSpot(node=new, at=child_index(d, open))
+  insert_nodes(e, p, d, new, parent, next)
+  put_break(e, p, d, new, 0)
+  drop_node(e, p, d, item)
+  drop_if_bare(e, p, d, list)
+  return TypeSpot(node=new, at=0)
+
+fn drop_if_bare(e: Engine, p: Page, d: nonion.Document, n: int)
+  let child = first_child(d, n)
+  while child > 0
+    if is_element(d, child)
+      return
+    child = d.nodes[child].next
+  drop_node(e, p, d, n)
+
+# Undoing.
+
+fn note_step(e: Engine, p: Page, d: nonion.Document, host: int, kind: text)
+  let typing = kind == "insertText" or kind == "deleteContentBackward" or kind == "deleteContentForward"
+  if typing and p.typing_kind == kind and length(p.undone) > 0 and p.undone[length(p.undone) - 1].host == host and not is_selected(e, p)
+    return
+  p.typing_kind = kind
+  push(p.undone, step_now(e, p, d, host, kind))
+  if length(p.undone) > 100
+    remove(p.undone, 0)
+  clear(p.redone)
+
+fn step_now(e: Engine, p: Page, d: nonion.Document, host: int, kind: text) -> Undone
+  let f = flat_editor(p, d, host)
+  let out = Undone(host=host, kind=kind)
+  out.source = nonion.html_of(d, host, false)
+  out.from = gap_of(p, d, f, selected_spot(e, p, d, false, true))
+  out.to = gap_of(p, d, f, selected_spot(e, p, d, true, true))
+  return out
+
+fn undo_step(e: Engine, p: Page, d: nonion.Document, host: int, back: bool) -> bool
+  let one = Undone()
+  if back
+    if length(p.undone) == 0
+      return false
+    one = pop(p.undone)
+  else
+    if length(p.redone) == 0
+      return false
+    one = pop(p.redone)
+  if one.host != host
+    return false
+  let now = step_now(e, p, d, host, one.kind)
+  if back
+    push(p.redone, now)
+  else
+    push(p.undone, now)
+  p.typing_kind = ""
+  let part = parse_for(e, p, d, host, one.source)
+  if part < 0
+    return false
+  while first_child(d, host) > 0
+    drop_node(e, p, d, first_child(d, host))
+  insert_nodes(e, p, d, part, host, 0)
+  let f = flat_editor(p, d, host)
+  select_spots(e, p, d, spot_before(f, min(one.from, length(f.what))), spot_before(f, min(one.to, length(f.what))))
+  return true
+
+# Telling scripts.
+
+# `beforeinput` with the places that would change. False when a script takes the change into its own hands.
+fn tell_before_edit(e: Engine, p: Page, d: nonion.Document, host: int, kind: text, what: text, t: int, a: TypeSpot, b: TypeSpot) -> bool
+  if not is_heard(e, p, "beforeinput")
+    return tell_letters(e, p, d, host, kind, what)
+  let bits = bit_bubbles + bit_cancelable
+  let event = input_event(e, p, "beforeinput", kind, what, bits)
+  keep(e, event)
+  if t != undefined
+    set_event_more(e, event, EventDo.dataTransfer, t)
+  if a.node > 0 and b.node > 0
+    let r = new_range(e, p, a.node, spot_units(e, d, a), b.node, spot_units(e, d, b))
+    keep(e, r)
+    let one = new_thing(e, p, "StaticRange", 4)
+    keep(e, one)
+    for i in 0..4
+      set_field(e, one, i, field(e, r, i))
+    set_event_more(e, event, EventDo.getTargetRanges, new_list_object(e, [one]))
+  let fine = send_event(e, p, d, event, object_of(e, p, host))
+  after_callback(e, p)
+  return fine and nonion.is_there(d, host) and tell_letters(e, p, d, host, kind, what)
+
+fn tell_after_edit(e: Engine, p: Page, d: nonion.Document, host: int, kind: text, what: text, t: int)
+  if not nonion.is_there(d, host)
+    return
+  see_typing(e, p, d)
+  if not is_heard(e, p, "input")
+    return
+  let event = input_event(e, p, "input", kind, what, bit_bubbles)
+  keep(e, event)
+  if t != undefined
+    set_event_more(e, event, EventDo.dataTransfer, t)
+  send_event(e, p, d, event, object_of(e, p, host))
+  after_callback(e, p)
+
+# What the keys do. Each says whether a change was made.
+
+# Takes away what is selected, or else a letter, a word or a line next to the place for typing.
+fn delete_in_editor(e: Engine, p: Page, d: nonion.Document, host: int, kind: text, forwards: bool, unit: text, tells: bool) -> bool
+  if not selected_in(e, p, d, host)
+    return false
+  let a = selected_spot(e, p, d, false, true)
+  let b = selected_spot(e, p, d, true, true)
+  let f = flat_editor(p, d, host)
+  let word = kind
+  # Two places with nothing between them, such as the end of bold words and what follows, count as one.
+  let from = gap_of(p, d, f, a)
+  let to = gap_of(p, d, f, b)
+  if from < to or is_selected(e, p) and a.node == b.node
+    if from < to
+      a = spot_behind(f, from)
+      b = spot_before(f, to)
+    if unit != "character" and starts_with(kind, "delete")
+      word = "deleteContentBackward"
+      if forwards
+        word = "deleteContentForward"
+  else
+    let here = gap_of(p, d, f, a)
+    let there = moved_gap(e, p, d, f, here, forwards, unit)
+    if unit == "word" and there != here
+      # Not over the end of a line, unless it is the first thing there.
+      let i = here
+      while i != there
+        let k = i
+        if not forwards
+          k = i - 1
+        if f.what[k] == 10
+          if i == here
+            i = step_gap(f, i, forwards)
+          there = i
+          break
+        i = step_gap(f, i, forwards)
+    if there == here
+      if tells
+        tell_before_edit(e, p, d, host, kind, "", undefined, a, a)
+      return leave_block(e, p, d, host, a, forwards)
+    if forwards
+      a = spot_behind(f, here)
+      b = spot_before(f, there)
+    else
+      a = spot_behind(f, there)
+      b = spot_before(f, here)
+  if tells and not tell_before_edit(e, p, d, host, word, "", undefined, a, b)
+    return false
+  if not nonion.is_there(d, a.node) or not nonion.is_there(d, b.node)
+    return false
+  note_step(e, p, d, host, word)
+  let s = delete_between(e, p, d, host, a, b)
+  select_spots(e, p, d, s, s)
+  if tells
+    tell_after_edit(e, p, d, host, word, "", undefined)
+  return true
+
+# Backspace at the very beginning turns an item of a list or a title into plain words.
+fn leave_block(e: Engine, p: Page, d: nonion.Document, host: int, s: TypeSpot, forwards: bool) -> bool
+  let block = block_around(p, d, host, s.node)
+  if forwards or block == host
+    return false
+  if is_html(d, block, "li") and d.nodes[block].parent != host
+    note_step(e, p, d, host, "")
+    let out = unlist(e, p, d, host, block)
+    select_spots(e, p, d, out, out)
+    return true
+  return false
+
+# Makes a plain block of an item at the beginning of its list.
+fn unlist(e: Engine, p: Page, d: nonion.Document, host: int, item: int) -> TypeSpot
+  let list = int(d.nodes[item].parent)
+  let around = int(d.nodes[list].parent)
+  let index = split_tree(e, p, d, TypeSpot(node=list, at=child_index(d, item)), around, false)
+  let next = child_at(d, around, index)
+  let new = new_html(p, d, p.paragraph_name, host)
+  insert_nodes(e, p, d, new, around, next)
+  while first_child(d, item) > 0
+    insert_nodes(e, p, d, first_child(d, item), new, 0)
+  let rest = int(d.nodes[item].parent)
+  drop_node(e, p, d, item)
+  drop_if_bare(e, p, d, rest)
+  drop_if_bare(e, p, d, list)
+  keep_open(e, p, d, new)
+  return begin_of(e, p, d, new)
+
+# The place where something new goes, after what is selected went away.
+fn cleared_spot(e: Engine, p: Page, d: nonion.Document, host: int) -> TypeSpot
+  let a = selected_spot(e, p, d, false, true)
+  if not is_selected(e, p)
+    return a
+  let b = selected_spot(e, p, d, true, true)
+  let f = flat_editor(p, d, host)
+  let from = gap_of(p, d, f, a)
+  let to = gap_of(p, d, f, b)
+  if from >= to
+    return spot_before(f, from)
+  return delete_between(e, p, d, host, spot_behind(f, from), spot_before(f, to))
+
+# Types letters, which may have several lines.
+fn write_in_editor(e: Engine, p: Page, d: nonion.Document, host: int, words: text, kind: text, tells: bool, t: int) -> bool
+  if not selected_in(e, p, d, host)
+    enter_editor(e, p, d)
+  if tells
+    let data = words
+    if t != undefined
+      data = ""
+    if not tell_before_edit(e, p, d, host, kind, data, t, selected_spot(e, p, d, false, true), selected_spot(e, p, d, true, true))
+      return false
+    if not selected_in(e, p, d, host)
+      return false
+  let html = ""
+  if t != undefined and lower_ascii(nonion.attribute(d, host, "contenteditable")) != "plaintext-only"
+    html = words_in(e, t, "text/html")
+  note_step(e, p, d, host, kind)
+  let s = cleared_spot(e, p, d, host)
+  if html != ""
+    select_spots(e, p, d, s, s)
+    insert_html(e, p, d, host, html, true)
+  else
+    let lines = split(replace(replace(words, "\r\n", "\n"), "\r", "\n"), "\n")
+    for i, line in lines
+      if i > 0
+        s = insert_paragraph(e, p, d, host, s)
+      s = insert_letters(e, p, d, host, s, line)
+      if length(p.typing_style) > 0 and line != ""
+        s = style_typed(e, p, d, host, s, length(line))
+    select_spots(e, p, d, s, s)
+  if tells
+    let data = words
+    if t != undefined
+      data = ""
+    tell_after_edit(e, p, d, host, kind, data, t)
+  return true
+
+fn enter_in_editor(e: Engine, p: Page, d: nonion.Document, host: int, breaks: bool, tells: bool) -> bool
+  if not selected_in(e, p, d, host)
+    return false
+  let kind = "insertParagraph"
+  if breaks
+    kind = "insertLineBreak"
+  if tells and not tell_before_edit(e, p, d, host, kind, "", undefined, selected_spot(e, p, d, false, true), selected_spot(e, p, d, true, true))
+    return false
+  if not selected_in(e, p, d, host)
+    return false
+  note_step(e, p, d, host, kind)
+  let s = cleared_spot(e, p, d, host)
+  if breaks
+    s = insert_break(e, p, d, host, s)
+  else
+    s = insert_paragraph(e, p, d, host, s)
+  select_spots(e, p, d, s, s)
+  if tells
+    tell_after_edit(e, p, d, host, kind, "", undefined)
+  return true
+
+# A key in an editor. False when it does nothing there.
+fn key_in_editor(e: Engine, p: Page, d: nonion.Document, host: int, key: text, keys: Keys) -> bool
+  if keys.alt or keys.meta
+    return false
+  let ahead = key == "Right" or key == "Down" or key == "End" or key == "PageDown"
+  if key == "Left" or key == "Right"
+    let unit = "character"
+    if keys.ctrl
+      unit = "word"
+    move_in_editor(e, p, d, host, ahead, unit, keys.shift)
+  else if key == "Up" or key == "Down"
+    let unit = "line"
+    if keys.ctrl
+      unit = "paragraph"
+    move_in_editor(e, p, d, host, ahead, unit, keys.shift)
+  else if key == "Home" or key == "End"
+    let unit = "lineboundary"
+    if keys.ctrl
+      unit = "documentboundary"
+    move_in_editor(e, p, d, host, ahead, unit, keys.shift)
+  else if key == "PageUp" or key == "PageDown"
+    for i in 0..10
+      move_in_editor(e, p, d, host, ahead, "line", keys.shift)
+  else if key == "Backspace" or key == "Delete" and not keys.shift
+    let unit = "character"
+    if keys.ctrl
+      unit = "word"
+    delete_in_editor(e, p, d, host, kind_of_change(key, keys), key == "Delete", unit, true)
+    return true
+  else if key == "Return"
+    enter_in_editor(e, p, d, host, keys.shift, true)
+    return true
+  else if keys.ctrl and key == "A"
+    let f = flat_editor(p, d, host)
+    if not is_heard(e, p, "selectstart") or fire(e, p, d, object_of(e, p, host), "selectstart", bit_bubbles + bit_cancelable)
+      select_spots(e, p, d, spot_behind(f, 0), spot_before(f, length(f.what)))
+    return true
+  else if keys.ctrl and (key == "Z" or key == "Y")
+    let back = key == "Z" and not keys.shift
+    let kind = kind_of_change(key, keys)
+    if tell_before_edit(e, p, d, host, kind, "", undefined, TypeSpot(), TypeSpot()) and undo_step(e, p, d, host, back)
+      tell_after_edit(e, p, d, host, kind, "", undefined)
+    return true
+  else if keys.ctrl and not keys.shift and (key == "B" or key == "I" or key == "U")
+    let name = "bold"
+    if key == "I"
+      name = "italic"
+    else if key == "U"
+      name = "underline"
+    let kind = "format" + upper_ascii(slice(name, 0, 1)) + slice(name, 1, length(name))
+    if tell_before_edit(e, p, d, host, kind, "", undefined, selected_spot(e, p, d, false, true), selected_spot(e, p, d, true, true))
+      note_step(e, p, d, host, kind)
+      run_command(e, p, d, host, name, "")
+      tell_after_edit(e, p, d, host, kind, "", undefined)
+    return true
+  else if keys.ctrl and key == "X" or keys.shift and key == "Delete"
+    if is_selected(e, p)
+      copy_selected(e, p, d)
+      delete_in_editor(e, p, d, host, "deleteByCut", true, "character", true)
+    return true
+  else
+    return false
+  see_typing(e, p, d)
+  return true
+
+# `Selection.modify`, which no standard has but editors use.
+fn modify_selection(e: Engine, p: Page, d: nonion.Document, f: int)
+  let how = lower_ascii(text_arg(e, f, 0))
+  let way = lower_ascii(text_arg(e, f, 1))
+  let unit = lower_ascii(text_arg(e, f, 2))
+  let b = selected_spot(e, p, d, true, false)
+  if e.thrown or b.node <= 0 or length(p.plans) == 0 or how != "move" and how != "extend"
+    return
+  let host = nonion.writing_host(d, b.node)
+  if host <= 0
+    host = body_of(d, 0)
+  if host <= 0 or not is_inside(d, b.node, host) or not contains(["character", "word", "line", "lineboundary", "paragraph", "paragraphboundary", "documentboundary", "sentence", "sentenceboundary"], unit)
+    return
+  let ahead = way == "forward" or way == "right"
+  if unit == "sentence" or unit == "sentenceboundary"
+    unit = "paragraphboundary"
+  p.typing_x = -1.0
+  move_in_editor(e, p, d, host, ahead, unit, how == "extend")

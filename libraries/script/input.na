@@ -188,7 +188,11 @@ fn button_down(e: Engine, x: number, y: number, button: int, clicks: int, keys: 
     nonion.press_mouse(d, p.looks[0], p.plans[0], x, y + d.top, clicks, keys.shift, keys.ctrl)
     d.held_back = false
     if fine
+      press_in_editor(e, p, d, n)
       tell_marking(e, p, d, marks)
+      p.typing_kind = ""
+      p.typing_x = -1.0
+      clear(p.typing_style)
     # A click behind a modal dialog gives the keys to the dialog.
     if fine and d.focused <= 0 and n > 0 and contains(d.modal, n)
       nonion.give_keys(d, n)
@@ -303,6 +307,7 @@ fn keys_went(e: Engine, p: Page, d: nonion.Document, old: int)
   let new = d.focused
   if new == old
     return
+  enter_editor(e, p, d)
   if old > 0 and nonion.is_there(d, old)
     leave_field(e, p, d, old)
     tell_focus(e, p, d, old, new)
@@ -411,11 +416,13 @@ fn key_down(e: Engine, key: text, letter: text, keys: Keys, repeats: bool) -> bo
     used = true
   if not used
     let how = copy_key(key, keys)
-    if how != "" and (how == "copy" or writes_in_field(d)) and not tell_copy(e, p, d, how)
+    if how != "" and (how == "copy" or writes_in_field(d) or editor_now(d) > 0) and not tell_copy(e, p, d, how)
       used = true
   if not used and key == "Escape" and escape_popups(e, p, d)
     used = true
-  if not used and (key == "Space" and not writes_in_field(d) or letter == "" or keys.ctrl or key == "Return" or key == "Tab")
+  if not used and editor_now(d) > 0 and (letter == "" or keys.ctrl or key == "Return")
+    used = key_in_editor(e, p, d, editor_now(d), key, keys)
+  if not used and (key == "Space" and not writes_in_field(d) and editor_now(d) == 0 or letter == "" or keys.ctrl or key == "Return" or key == "Tab")
     let n = d.focused
     let kind = kind_of_change(key, keys)
     let is_field = n > 0 and nonion.is_there(d, n)
@@ -498,6 +505,14 @@ fn letters_go_in(e: Engine, words: text, is_pasted: bool)
     return
   begin_input(e)
   let n = d.focused
+  let host = editor_now(d)
+  if host > 0
+    if is_pasted
+      write_in_editor(e, p, d, host, words, "insertFromPaste", true, new_paste(e, p, words))
+    else
+      write_in_editor(e, p, d, host, words, "insertText", true, undefined)
+    end_input(e, p)
+    return
   let kind = "insertText"
   if is_pasted
     kind = "insertFromPaste"
@@ -513,12 +528,29 @@ fn letters_go_in(e: Engine, words: text, is_pasted: bool)
 
 # `beforeinput`: false when a script doesn't want the change.
 fn tell_before(e: Engine, p: Page, d: nonion.Document, n: int, kind: text, what: text) -> bool
-  if not is_heard(e, p, "beforeinput")
+  if is_heard(e, p, "beforeinput")
+    let event = input_event(e, p, "beforeinput", kind, what, bit_bubbles + bit_cancelable)
+    let fine = send_event(e, p, d, event, object_of(e, p, n))
+    after_callback(e, p)
+    if not fine
+      return false
+  return tell_letters(e, p, d, n, kind, what)
+
+# `textInput`, the older one that React still listens to for `onBeforeInput`.
+fn tell_letters(e: Engine, p: Page, d: nonion.Document, n: int, kind: text, what: text) -> bool
+  let words = what
+  if kind == "insertParagraph" or kind == "insertLineBreak"
+    words = "\n"
+  else if kind != "insertText"
     return true
-  let event = input_event(e, p, "beforeinput", kind, what, bit_bubbles + bit_cancelable)
+  if words == "" or not is_heard(e, p, "textInput")
+    return true
+  let event = new_event(e, p, "TextEvent", "textInput", bit_bubbles + bit_cancelable + bit_composed + bit_trusted)
+  set_event_more(e, event, EventDo.view, e.global)
+  set_event_more(e, event, EventDo.eventData, text_value(e, words))
   let fine = send_event(e, p, d, event, object_of(e, p, n))
   after_callback(e, p)
-  return fine
+  return fine and nonion.is_there(d, n)
 
 fn input_event(e: Engine, p: Page, type: text, kind: text, what: text, bits: int) -> int
   let out = new_event(e, p, "InputEvent", type, bits + bit_composed + bit_trusted)

@@ -56,6 +56,7 @@ use fades
 use motion
 use keep
 use marks
+use hosts
 use players
 
 enum Kind document element words comment instruction doctype fragment
@@ -214,6 +215,10 @@ record Document
   marks_node=0
   marks_at=0
   marking=false
+  # Where the line for typing stands in an element with `contenteditable`: a text and a byte in it, or an element and the number of a child.
+  # 0 when there is none.
+  typing_node=0
+  typing_at=0
   looks_for=""
   hits:[Hit]
   hit=0
@@ -814,6 +819,9 @@ record Plan
   text_at:[int32]
   text_to:[int32]
   lights=false
+  # The block with the line for typing, and where that stands.
+  typing_box=0
+  typing:Extent
   lit:{int: [int32]}
   found:{int: [int32]}
   spans:[Span]
@@ -1284,6 +1292,46 @@ fn places_of_text(page: Document, looks: Looks, plan: Plan, node: int, from: int
   if l and g
     return text_extents(page, l, g, node, from, to)
   return []
+
+# Elements with `contenteditable`: whether one can write in a node, the outermost one around it or 0, and where the line for typing stands at a
+# place in it, which is a byte in a text or the number of a child.
+fn is_writable(page: Document, node: int) -> bool
+  return can_write_in(page, node)
+
+fn writing_host(page: Document, node: int) -> int
+  return host_around(page, node)
+
+fn place_for_typing(page: Document, looks: Looks, plan: Plan, node: int, at: int) -> Extent
+  if node <= 0 or not is_there(page, node)
+    return Extent()
+  let around = node
+  if page.nodes[node].kind == Kind.words
+    around = page.nodes[node].parent
+  # This also brings the places up to date.
+  current_extent(page, looks, plan, around)
+  if page.stale < 2
+    return typing_extent(page, looks, plan, node, at)
+  let l = page.now_looks
+  let g = page.now_plan
+  if l and g
+    return typing_extent(page, l, g, node, at)
+  return Extent()
+
+# The next letter or word in a text from a byte on, or the one before it.
+fn step_in_text(what: text, at: int, forwards: bool, by_words: bool) -> int
+  if by_words and forwards
+    return word_behind(what, at)
+  if by_words
+    return word_before(what, at)
+  if not forwards
+    return letter_before(what, at)
+  if at >= length(what)
+    return length(what)
+  return at + letter_length(what, at)
+
+# How an element begins as HTML, with its attributes.
+fn start_of_element(page: Document, node: int) -> text
+  return html_start(page, node, true)
 
 fn mark_all(page: Document, plan: Plan)
   mark_everything(page, plan)

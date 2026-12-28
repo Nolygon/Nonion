@@ -176,7 +176,9 @@ Streams work too, with 1,095 of 1,303 public tests right. Most of the others nee
 
 `WebAssembly` works, with 38,614 of 39,268 public tests for its core right. That leaves out the tests for vectors, exceptions and garbage collection, which aren't there yet, and neither is shared memory. Nonion checks a module when it is read and turns each function into steps of its own when it is first called, so nothing becomes machine code. References, bulk memory and tail calls work.
 
-What a person marks with the mouse is what `getSelection` gives, and what a script selects is shown as marked and gets copied. `selectstart` and `selectionchange` tell of both, also in fields. Ranges know where their words are, line by line. Missing are `Selection.modify` and marking with the keys outside of fields.
+What a person marks with the mouse is what `getSelection` gives, and what a script selects is shown as marked and gets copied. `selectstart` and `selectionchange` tell of both, also in fields. Ranges know where their words are, line by line. Marking with the keys only works in fields and editors.
+
+People can write in any part of a page with `contenteditable`, as in mail and chat. The keys move, mark, delete, split and join lines there, Ctrl with B, I and U changes the letters, and Ctrl+Z takes a change back. Scripts hear `beforeinput` with the places that would change, `textInput` and `input`, and `execCommand` knows lists, blocks, links, colors and fonts. Quill, ProseMirror, Lexical, Slate and Draft.js gave the same text as in Chrome after the same 20 steps of typing. Missing are writing with an input method, such as for Chinese, and checking the spelling.
 
 Pages can put texts on the clipboard for a few seconds after a click or a key, with `navigator.clipboard`, `ClipboardItem` or `execCommand`. They never read it by themselves, and only get what somebody pastes. `copy`, `cut` and `paste` come with a `DataTransfer`, and so does dragging, for elements with `draggable` and for files that the program hands over with `script.drag_files` and `script.drop_files`. Nothing is drawn next to the mouse yet while something is dragged.
 
