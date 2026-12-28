@@ -46,6 +46,9 @@ fn begin_script(e: Engine, p: Page, d: nonion.Document, n: int)
     source = nonion.attribute(d, n, "href")
   let words = own_words_of(d, n)
   let kind = script_kind(d, n)
+  if not may_do(p, "allow-scripts")
+    p.script_state[n] = script_done
+    return
   if kind == 0 or not has_source and words == "" or not is_connected(p, d, n)
     if from_page
       # Whatever comes into it later counts as from a script.
@@ -588,6 +591,12 @@ fn next_step(e: Engine, p: Page, d: nonion.Document) -> bool
     arrive(e, p, d, one)
     after_callback(e, p)
     return true
+  if length(p.messages) > 0
+    let one = copy(p.messages[0])
+    remove(p.messages, 0)
+    hear_far(e, p, d, one)
+    after_callback(e, p)
+    return true
   if length(e.asks) > 0 and answer_modules(e, p, d)
     after_callback(e, p)
     return true
@@ -718,6 +727,10 @@ fn do_task(e: Engine, p: Page, d: nonion.Document, one: Task)
       send_event(e, p, d, one.value, one.target)
     Tasks.run
       run_plain(e, p, one.words, page_address(d))
+    Tasks.frame
+      # It can be gone by now.
+      if contains(p.inner, one.by)
+        fire(e, p, d, object_of(e, p, one.by), "load", 0)
     Tasks.address
       run_address(e, p, d, one.words)
     Tasks.history

@@ -41,8 +41,22 @@ fn page_for(source: text, path: text) -> text
 fn filled_in(source: text, path: text) -> text
   if not contains(path, ".sub.") or not contains(source, "{{")
     return source
-  let out = replace(replace(source, "{{host}}", "web-platform.test"), "{{ports[http][0]}}", "8000")
-  return replace(replace(out, "{{domains[www]}}", "www.web-platform.test"), "{{ports[http][1]}}", "8001")
+  let out = source
+  for pair in [["{{host}}", "web-platform.test"], ["{{hosts[][]}}", "web-platform.test"], ["{{hosts[alt][]}}", "not-web-platform.test"], ["{{hosts[][www]}}", "www.web-platform.test"], ["{{hosts[][www1]}}", "www1.web-platform.test"], ["{{hosts[][www2]}}", "www2.web-platform.test"], ["{{hosts[alt][www]}}", "www.not-web-platform.test"], ["{{domains[]}}", "web-platform.test"], ["{{domains[www]}}", "www.web-platform.test"], ["{{domains[www1]}}", "www1.web-platform.test"], ["{{domains[www2]}}", "www2.web-platform.test"], ["{{ports[http][0]}}", "8000"], ["{{ports[http][1]}}", "8001"], ["{{location[port]}}", "8000"], ["{{location[server]}}", server], ["{{location[scheme]}}", "http"], ["{{location[host]}}", "web-platform.test:8000"], ["{{location[hostname]}}", "web-platform.test"]]
+    out = replace(out, pair[0], pair[1])
+  return out
+
+# The path of a file on one of the servers of web-platform-tests, which all have the same files, or "".
+fn path_on_server(address: text) -> text
+  let path = script.plain_words(address)
+  for sign in ["#", "?"]
+    let at = find(path, sign)
+    if at >= 0
+      path = slice(path, 0, at)
+  let at = find(path, "web-platform.test:800")
+  if at < 0 or at > 24
+    return ""
+  return slice(path, at + 22, length(path))
 
 # A saved website. `there` leads from an address to its line.
 record Site folder="" lines:[text] there:{text: int}
@@ -85,15 +99,11 @@ fn answer_saved(e: script.Engine, site: Site, want: script.Want)
   script.got_load(e, want.number, status, "OK", parts[1], slice(parts, 4, length(parts)), body)
 
 fn answer_load(e: script.Engine, root: text, want: script.Want)
-  let path = want.address
-  for sign in ["#", "?"]
-    let at = find(path, sign)
-    if at >= 0
-      path = slice(path, 0, at)
-  if not starts_with(path, server + "/")
+  let path = path_on_server(want.address)
+  if path == ""
     script.lost_load(e, want.number)
     return
-  path = slice(path, length(server) + 1, length(path))
+  path = slice(path, 1, length(path))
   if path == "resources/testdriver-vendor.js"
     script.got_load(e, want.number, 200, "OK", want.address, ["Content-Type", "text/javascript"], embed("tests/scripts/hand.js"))
     return
@@ -107,29 +117,31 @@ fn answer_load(e: script.Engine, root: text, want: script.Want)
   let body = read_file(file) else ""
   script.got_load(e, want.number, 200, "OK", want.address, ["Content-Type", type_of(path)], filled_in(body, path))
 
-# A page for a frame. Those of other websites stay away.
+# A page for a frame.
 fn answer_frame(e: script.Engine, root: text, want: script.Want)
-  let path = script.plain_words(want.address)
-  for cut in ["#", "?"]
-    if contains(path, cut)
-      path = slice(path, 0, find(path, cut))
-  if not starts_with(path, server + "/") and not starts_with(path, "https://example.test/dir/")
-    script.frame_elsewhere(e, want.number, want.by)
-    script.frame_loaded(e, want.number, want.by)
-    return
-  let file = root + slice(path, length(server), length(path))
-  if starts_with(path, "https://example.test/dir/")
-    file = "tests/scripts" + slice(path, length("https://example.test/dir"), length(path))
-  let words = "<title>Not found</title>"
-  if exists(file) and not is_folder(file)
-    words = read_file(file) else words
-    if root != ""
-      words = filled_in(words, path)
-    if not contains(type_of(file), "html") and not contains(type_of(file), "xml")
-      words = "<pre>" + words + "</pre>"
-  let page = nonion.begin_reading(words)
+  let page = nonion.begin_reading(page_at(root, want.address))
   page.address = want.address
   script.begin_frame_page(e, want.number, want.by, page)
+
+fn page_at(root: text, address: text) -> text
+  if starts_with(address, "data:")
+    return nonion.data_of(address)
+  if address == "about:blank"
+    return ""
+  let path = path_on_server(address)
+  let file = root + path
+  let plain = split(split(address, "#")[0], "?")[0]
+  for site in ["https://example.test/dir", "https://other.test/dir"]
+    if starts_with(address, site + "/")
+      file = "tests/scripts" + slice(plain, length(site), length(plain))
+  if not exists(file) or is_folder(file)
+    return "<title>Not found</title>"
+  let words = read_file(file) else ""
+  if root != ""
+    words = filled_in(words, path)
+  if not contains(type_of(file), "html") and not contains(type_of(file), "xml")
+    words = "<pre>" + words + "</pre>"
+  return words
 
 fn local_sheet(root: text, base: text, name: text) -> text
   let to = nonion.resolve(base, name)
@@ -188,11 +200,30 @@ fn use_hand(e: script.Engine, words: [text]) or mistake
       let d = e.pages[0].documents[0]
       d.top = max(d.top + down, 0.0)
 
-fn run_whole(source: text, address: text, root: text, most: int, site: Site) -> script.Engine or mistake
-  let page = nonion.begin_reading(source)
-  page.address = address
+# A page in a frame of another website has an engine of its own. `parent` is the engine around it, `frame` the number of the frame there, and
+# `turn` the load that brought the page. `origin` is where the page is from.
+record Link parent=-1 frame=0 turn=0 origin="" depth=0 origins:[text] ended=false
+
+# All engines of a page, and the frames that want one.
+record World
+  engines:[script.Engine]
+  links:[Link]
+  root=""
+  site:[Site]
+  hands:[text]
+  wanted:[script.Want]
+  wanted_by:[int]
+  is_done=false
+
+fn origin_of(address: text) -> text
+  let parts = split(address, "/")
+  if length(parts) < 3 or not starts_with(address, "http")
+    return "null"
+  return parts[0] + "//" + parts[2]
+
+fn begin_engine(page: nonion.Document, root: text) -> script.Engine
   # Fonts for a canvas. A page of web-platform-tests asks for these with `@font-face`, which Nofu does otherwise.
-  if root != "" and contains(source, "anvas")
+  if root != "" and contains(page.source, "anvas")
     let shelf = canvas.new_shelf()
     for pair in [["CanvasTest", "CanvasTest.ttf"], ["Ahem", "Ahem.ttf"], ["sans-serif", "Lato-Medium.ttf"], ["Lato-Medium", "Lato-Medium.ttf"]]
       let file = read_file(root + "/fonts/" + pair[1]) else ""
@@ -202,62 +233,171 @@ fn run_whole(source: text, address: text, root: text, most: int, site: Site) -> 
   let e = script.new_engine()
   e.most_time = 5000.0
   e.takes_frames = true
-  script.begin_page(e, page, nonion.new_looks(800.0, 600.0))
-  dress(e.pages[0])
-  let hands: [text] = []
-  let began = clock()
-  while clock() - began < most
-    let more = script.run_page(e, 30.0)
-    let waits = false
-    # The page of the window comes first, and then those inside of it.
-    for i in 0..length(e.pages)
-      if not script.has_page(e, i)
-        continue
-      script.enter_page(e, i)
-      let p = e.pages[i]
-      for one in p.said
-        if starts_with(one.words, "HAND ")
-          push(hands, one.words)
-        else if one.kind == "log"
-          print(one.words)
-        else
-          print(one.kind + ": " + one.words)
-        if starts_with(one.words, "DONE ") and i == 0
-          return e
-      clear(p.said)
-      if i == 0
-        while length(hands) > 0
-          if p.documents[0].stale > 0
-            dress(p)
-          try use_hand(e, split(hands[0], " "))
-          remove(hands, 0)
-          more = true
-      while length(p.wants) > 0
-        let want = copy(p.wants[0])
-        remove(p.wants, 0)
-        more = true
-        answer(e, p, root, site, want)
-      if p.documents[0].stale > 0
-        dress(p)
-    script.enter_page(e, 0)
-    if script.wants_frame(e)
-      script.begin_frame(e)
-      if script.wants_frame(e)
-        go_ahead(e, 16.0)
-        for p in e.pages
-          if p.in_use and length(p.frames) > 0
-            more = true
-    if not more
-      let wait = script.next_time(e)
-      if wait < 0.0
-        for p in e.pages
-          if p.in_use and length(p.said) > 0
-            waits = true
-        if not waits
-          break
-      # Nobody has to wait for a timer here: the clock of the page goes ahead.
-      go_ahead(e, max(wait, 0.0))
   return e
+
+fn run_whole(source: text, address: text, root: text, most: int, site: Site) -> World or mistake
+  let page = nonion.begin_reading(source)
+  page.address = address
+  let world = World(root=root)
+  push(world.site, copy(site))
+  push(world.engines, begin_engine(page, root))
+  push(world.links, Link(origin=origin_of(address)))
+  script.begin_page(world.engines[0], page, nonion.new_looks(800.0, 600.0))
+  dress(world.engines[0].pages[0])
+  let began = clock()
+  while clock() - began < most and not world.is_done
+    let more = false
+    for k in 0..length(world.engines)
+      if not world.links[k].ended and (try one_turn(world, k))
+        more = true
+    for i, want in world.wanted
+      begin_elsewhere(world, world.wanted_by[i], copy(want))
+      more = true
+    clear(world.wanted)
+    clear(world.wanted_by)
+    if not more and not world.is_done
+      let wait: number64 = -1.0
+      for k in 0..length(world.engines)
+        if not world.links[k].ended
+          let left = script.next_time(world.engines[k])
+          if left >= 0.0 and (wait < 0.0 or left < wait)
+            wait = left
+      if wait < 0.0
+        break
+      # Nobody has to wait for a timer here: the clock of the page goes ahead.
+      for e in world.engines
+        go_ahead(e, wait)
+  return world
+
+fn one_turn(world: World, k: int) -> bool or mistake
+  let e = world.engines[k]
+  let more = script.run_page(e, 30.0)
+  # The page of the window comes first, and then those inside of it.
+  for i in 0..length(e.pages)
+    if not script.has_page(e, i)
+      continue
+    script.enter_page(e, i)
+    let p = e.pages[i]
+    for one in p.said
+      if starts_with(one.words, "HAND ")
+        push(world.hands, one.words)
+      else if one.kind == "log"
+        print(one.words)
+      else
+        print(one.kind + ": " + one.words)
+      if starts_with(one.words, "DONE ") and i == 0 and k == 0
+        world.is_done = true
+        return true
+    clear(p.said)
+    if i == 0 and k == 0
+      while length(world.hands) > 0
+        if p.documents[0].stale > 0
+          dress(p)
+        try use_hand(e, split(world.hands[0], " "))
+        remove(world.hands, 0)
+        more = true
+    while length(p.wants) > 0
+      let want = copy(p.wants[0])
+      remove(p.wants, 0)
+      more = true
+      if want.what == script.Wants.frame_gone or want.what == script.Wants.frame and want.number < 0
+        # Nothing to do here.
+        more = true
+      else if want.what == script.Wants.frame and want.number > 0 and (want.is_alone or origin_of(want.address) != world.links[k].origin and want.address != "about:srcdoc")
+        push(world.wanted, want)
+        push(world.wanted_by, k)
+      else if want.what == script.Wants.frame and want.number == 0
+        # The frame goes on to another page by itself.
+        push(world.wanted, script.Want(what=script.Wants.frame, number=world.links[k].frame, by=world.links[k].turn, address=want.address, window=p.window_name, headers=["Referer", p.documents[0].address]))
+        push(world.wanted_by, world.links[k].parent)
+      else if want.what == script.Wants.message
+        carry(world, k, i, want)
+      else if want.what == script.Wants.done and k > 0
+        script.frame_loaded(world.engines[world.links[k].parent], world.links[k].frame, world.links[k].turn)
+      else
+        answer(e, p, world.root, world.site[0], want)
+    if p.documents[0].stale > 0
+      dress(p)
+  script.enter_page(e, 0)
+  if script.wants_frame(e)
+    script.begin_frame(e)
+    if script.wants_frame(e)
+      go_ahead(e, 16.0)
+      for p in e.pages
+        if p.in_use and length(p.frames) > 0
+          more = true
+  for p in e.pages
+    if p.in_use and length(p.said) > 0
+      more = true
+  return more
+
+# Takes a message to the engine that it's for. Only this side knows where a page is really from.
+fn carry(world: World, k: int, page: int, want: script.Want)
+  let from = world.links[k].origin
+  let to = -1
+  let who = -1
+  if want.number > 0
+    for i, one in world.links
+      if one.parent == k and one.frame == want.number and not one.ended
+        to = i
+    if to < 0
+      return
+    if page == 0 and k > 0 and world.links[to].depth > 1 and world.links[k].depth == 0
+      who = -2
+  else
+    who = world.links[k].frame
+    to = world.links[k].parent
+    if want.number == -2
+      while world.links[to].parent >= 0
+        who = world.links[to].frame
+        to = world.links[to].parent
+  if to < 0 or want.address != "*" and want.address != world.links[to].origin
+    return
+  let e = world.engines[to]
+  if want.number < 0
+    # To the page that has the frame.
+    for i in 0..length(e.pages)
+      if e.pages[i].in_use and e.pages[i].frame == who and e.pages[i].parent >= 0
+        script.enter_page(e, e.pages[i].parent)
+  else
+    script.enter_page(e, 0)
+  script.got_message(e, who, from, want.body)
+  script.enter_page(e, 0)
+
+# A frame gets a page of another website.
+fn begin_elsewhere(world: World, k: int, want: script.Want)
+  for one in world.links
+    if one.parent == k and one.frame == want.number
+      one.ended = true
+  let e = world.engines[k]
+  script.frame_elsewhere(e, want.number, want.by)
+  let words = want.body
+  if want.address != "about:srcdoc"
+    words = page_at(world.root, want.address)
+  let page = nonion.begin_reading(words)
+  page.address = want.address
+  page.base_from = want.base
+  let link = Link(parent=k, frame=want.number, turn=want.by, origin=origin_of(want.address), depth=world.links[k].depth + 1)
+  if want.is_alone
+    link.origin = "null"
+  push(link.origins, world.links[k].origin)
+  for one in world.links[k].origins
+    push(link.origins, one)
+  let referrer = world.links[k].origin + "/"
+  if length(want.headers) == 2 and want.headers[0] == "Referer"
+    referrer = want.headers[1]
+  let w: number = 300.0
+  let h: number = 150.0
+  for p in e.pages
+    if p.in_use and p.frame == want.number
+      w = p.looks[0].width
+      h = p.looks[0].height
+  let around = script.PagesAround(depth=link.depth, is_sandboxed=want.is_alone or want.words != "", sandbox=want.words, origins=copy(link.origins), name=want.window, referrer=referrer)
+  let new = begin_engine(page, world.root)
+  script.begin_page_in_frame(new, page, nonion.new_looks(w, h), around)
+  dress(new.pages[0])
+  push(world.engines, new)
+  push(world.links, link)
 
 fn go_ahead(e: script.Engine, by: number64)
   for p in e.pages
@@ -511,7 +651,8 @@ fn run_own(folder: text) -> int or mistake
 fn main()
   let words = args()
   if length(words) == 2 and words[0] == "show"
-    let e = try run_whole(try read_file(words[1]), "https://example.test/dir/page.html", "", 5000000, Site())
+    let world = try run_whole(try read_file(words[1]), "https://example.test/dir/page.html", "", 5000000, Site())
+    let e = world.engines[0]
     print(nonion.html_of(e.pages[0].documents[0], 0, true))
   else if length(words) == 2 and words[0] == "own"
     if try run_own(words[1]) > 0
@@ -528,7 +669,8 @@ fn main()
     let time = 20
     if length(words) > 2
       time = try int(words[2])
-    let e = try run_whole(try read_file(words[1] + "/" + page[3]), address, "", time * 1000000, site)
+    let world = try run_whole(try read_file(words[1] + "/" + page[3]), address, "", time * 1000000, site)
+    let e = world.engines[0]
     clear(e.pages[0].said)
     script.run_script(e, "console.log('ELEMENTS ' + document.querySelectorAll('*').length + '\\nTITLE ' + document.title + '\\nTEXT\\n' + document.body.innerText)", "end")
     for one in e.pages[0].said

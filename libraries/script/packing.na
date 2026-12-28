@@ -1,0 +1,367 @@
+# Values as bytes, for messages to pages in other processes: https://html.spec.whatwg.org/#structuredserialize
+#
+# Each value is a letter and what belongs to it. Numbers inside are decimal and end with `;`. A list, an object and the like can come up
+# again, as `@` with the place in the order in which they came first. What arrives can be from a page that took over its process, so
+# reading checks every length and builds nothing without the usual functions.
+
+record Packer
+  parts:[text]
+  seen:{int: int}
+  # Who gets it, as in `Wants.message`.
+  to=0
+  origin=""
+
+record Unpacker
+  what=""
+  at=0
+  seen:[int]
+  ports:[int]
+  depth=0
+  from=0
+  origin=""
+  # Whether anything was wrong with it.
+  broke=false
+
+fn pack_text(out: Packer, what: text)
+  push(out.parts, f"{length(what)};")
+  push(out.parts, what)
+
+# `v` was copied by `clone_value` before, so only what can be sent is in it.
+fn pack_part(e: Engine, p: Page, v: int, out: Packer)
+  if v == undefined
+    push(out.parts, "u")
+  else if v == null_value
+    push(out.parts, "n")
+  else if v == true_value
+    push(out.parts, "t")
+  else if v == false_value
+    push(out.parts, "f")
+  else if is_string(v)
+    push(out.parts, "s")
+    pack_text(out, text_from(e, v))
+  else if is_big(v)
+    push(out.parts, "b")
+    pack_text(out, text_from(e, text_of_big(e, v, 10)))
+  else if is_whole(v)
+    push(out.parts, f"i{whole_of(v)};")
+  else if not is_object(v)
+    push(out.parts, f"d{number64_bits(to_number(e, v))};")
+  else if contains(out.seen, v)
+    push(out.parts, f"@{out.seen[v]};")
+  else
+    out.seen[v] = length(out.seen)
+    pack_object(e, p, v, out)
+
+fn pack_object(e: Engine, p: Page, v: int, out: Packer)
+  let class = class_of(e, v)
+  if class == bool_class or class == number_class or class == text_class or class == big_class
+    push(out.parts, "o")
+    pack_part(e, p, own_cell(e, v, 0), out)
+  else if class == date_class
+    push(out.parts, f"D{number64_bits(to_number(e, own_cell(e, v, 0)))};")
+  else if class == pattern_class
+    push(out.parts, "R")
+    pack_text(out, text_from(e, to_text(e, get_named(e, v, Built.key_source))))
+    pack_text(out, text_from(e, to_text(e, get_named(e, v, Built.key_flags))))
+  else if class == buffer_class
+    push(out.parts, "B")
+    pack_text(out, text_from(e, bytes_seen(e, v)))
+  else if class == typed_class
+    push(out.parts, f"T{kind_of_items(e, v)};{whole_of(own_cell(e, v, 1))};{typed_length(e, v)};")
+    pack_part(e, p, own_cell(e, v, 0), out)
+  else if class == view_class
+    let count = -1
+    if is_whole(own_cell(e, v, 2))
+      count = whole_of(own_cell(e, v, 2))
+    push(out.parts, f"V{whole_of(own_cell(e, v, 1))};{count};")
+    pack_part(e, p, own_cell(e, v, 0), out)
+  else if class == map_class or class == set_class
+    let all = new_list_with(e, 4)
+    spread_into(e, all, v)
+    keep(e, all)
+    let items = items_of(e, all)
+    if class == set_class
+      push(out.parts, f"S{length(items)};")
+    else
+      push(out.parts, f"M{length(items)};")
+    for one in items
+      if class == set_class
+        pack_part(e, p, one, out)
+      else
+        for part in items_of(e, one)
+          pack_part(e, p, part, out)
+  else if class == error_class
+    push(out.parts, "E")
+    pack_text(out, error_kind(e, v))
+    for name in ["message", "stack"]
+      let found = Found()
+      if find_own(e, v, named(e, name), found) and is_string(found.value)
+        push(out.parts, "s")
+        pack_text(out, text_from(e, found.value))
+      else
+        push(out.parts, "u")
+  else if class == page_class
+    let name = p.interfaces[max(interface_of(e, v), 0)].name
+    if name == "MessagePort"
+      push(out.parts, "P")
+      pack_text(out, send_port(e, p, v, out))
+    else if name == "Blob" or name == "File"
+      push(out.parts, "F")
+      pack_text(out, name)
+      for i in 0..4
+        pack_part(e, p, field(e, v, i), out)
+    else if name == "DOMException"
+      push(out.parts, "X")
+      pack_text(out, text_from(e, to_text(e, field(e, v, 0))))
+      pack_text(out, text_from(e, to_text(e, field(e, v, 1))))
+    else
+      throw_dom(e, p, "DataCloneError", "a " + name + " can't go to another website")
+  else if class == list_class
+    let keys = own_keys(e, v)
+    push(out.parts, f"L{length_of(e, v)};")
+    pack_members(e, p, v, keys, out)
+  else
+    push(out.parts, "O")
+    pack_members(e, p, v, own_keys(e, v), out)
+
+fn pack_members(e: Engine, p: Page, v: int, keys: [int], out: Packer)
+  for key in keys
+    let found = Found()
+    if is_symbol(key) or not find_own(e, v, key, found) or bit_and(found.flags, can_see) == 0
+      continue
+    pack_part(e, p, key_value(e, key), out)
+    pack_part(e, p, found.value, out)
+  push(out.parts, ".")
+
+fn error_kind(e: Engine, v: int) -> text
+  let name = text_from(e, to_text(e, get_named(e, v, Built.key_name)))
+  if contains(["EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError"], name)
+    return name
+  return "Error"
+
+fn unpack_letter(r: Unpacker) -> int
+  if r.at >= length(r.what)
+    r.broke = true
+    return 0
+  r.at += 1
+  return r.what[r.at - 1]
+
+fn unpack_int(r: Unpacker) -> int
+  let from = r.at
+  while r.at < length(r.what) and r.what[r.at] != 59 and r.at - from < 24
+    r.at += 1
+  let out = int(slice(r.what, from, r.at)) else -1
+  if r.at >= length(r.what) or r.what[r.at] != 59
+    r.broke = true
+    return 0
+  r.at += 1
+  return out
+
+# All that isn't a number looks like one that is none, so those must not come in this way.
+fn unpack_number(r: Unpacker) -> int
+  let n = number64_of_bits(unpack_int(r))
+  if n != n
+    return not_a_number_value()
+  return number_value(n)
+
+fn unpack_text(r: Unpacker) -> text
+  let count = unpack_int(r)
+  if r.broke or count < 0 or count > length(r.what) - r.at
+    r.broke = true
+    return ""
+  r.at += count
+  return slice(r.what, r.at - count, r.at)
+
+fn seen_at(e: Engine, r: Unpacker, v: int) -> int
+  keep(e, v)
+  push(r.seen, v)
+  return v
+
+fn maker_of(e: Engine, proto: Built) -> int
+  return get_key(e, built(e, proto), built(e, Built.key_constructor))
+
+fn unpack_part(e: Engine, p: Page, r: Unpacker) -> int
+  if r.broke or e.thrown
+    return undefined
+  r.depth += 1
+  if r.depth > 2000
+    r.broke = true
+  let out = undefined
+  if not r.broke
+    out = unpack_one(e, p, r)
+    keep(e, out)
+  r.depth -= 1
+  if e.thrown
+    r.broke = true
+  return out
+
+fn unpack_one(e: Engine, p: Page, r: Unpacker) -> int
+  let kind = unpack_letter(r)
+  # u n t f
+  if kind == 117
+    return undefined
+  if kind == 110
+    return null_value
+  if kind == 116
+    return true_value
+  if kind == 102
+    return false_value
+  # s b i d
+  if kind == 115
+    return text_value(e, unpack_text(r))
+  if kind == 98
+    let digits = unpack_text(r)
+    # Reading them takes longer and longer the more there are.
+    if length(digits) > 100000
+      r.broke = true
+      return undefined
+    return big_from_text(e, text_value(e, digits))
+  if kind == 105
+    return number_value(number64(unpack_int(r)))
+  if kind == 100
+    return unpack_number(r)
+  # @
+  if kind == 64
+    let which = unpack_int(r)
+    if which < 0 or which >= length(r.seen)
+      r.broke = true
+      return undefined
+    return r.seen[which]
+  # What can come up again takes its place before what is in it.
+  let place = length(r.seen)
+  push(r.seen, undefined)
+  let out = undefined
+  # o D R B
+  if kind == 111
+    let inner = unpack_part(e, p, r)
+    if is_nullish(inner)
+      r.broke = true
+    else
+      out = to_object(e, inner)
+  else if kind == 68
+    out = construct(e, maker_of(e, Built.date_proto), [unpack_number(r)], maker_of(e, Built.date_proto))
+  else if kind == 82
+    let source = text_value(e, unpack_text(r))
+    keep(e, source)
+    let flags = text_value(e, unpack_text(r))
+    out = construct(e, maker_of(e, Built.pattern_proto), [source, flags], maker_of(e, Built.pattern_proto))
+  else if kind == 66
+    let bytes = text_value(e, unpack_text(r))
+    keep(e, bytes)
+    if not holds_bytes(e, bytes)
+      r.broke = true
+      return undefined
+    out = buffer_of(e, bytes)
+  else if kind == 84 or kind == 86
+    # T V
+    let item = 0
+    if kind == 84
+      item = unpack_int(r)
+    let from = unpack_int(r)
+    let count = unpack_int(r)
+    let buffer = unpack_part(e, p, r)
+    if r.broke or item < 0 or item > int(Item.big_uint64) or not is_object(buffer) or not is_class(e, buffer, buffer_class)
+      r.broke = true
+      return undefined
+    let proto = Built.view_proto
+    if kind == 84
+      proto = Built(int(Built.int8_proto) + item)
+    let args = [buffer, number_value(number64(from))]
+    if count >= 0
+      push(args, number_value(number64(count)))
+    out = construct(e, maker_of(e, proto), args, maker_of(e, proto))
+  else if kind == 77 or kind == 83
+    # M S
+    let count = unpack_int(r)
+    if kind == 77
+      out = new_map(e, 0, Built.map_proto, map_class)
+    else
+      out = new_map(e, 0, Built.set_proto, set_class)
+    keep(e, out)
+    r.seen[place] = out
+    let i = 0
+    while i < count and not r.broke
+      let key = unpack_part(e, p, r)
+      let v = undefined
+      if kind == 77
+        v = unpack_part(e, p, r)
+      put_in_map(e, out, key, v)
+      i += 1
+  else if kind == 69
+    # E
+    let name = unpack_text(r)
+    if not contains(["Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError"], name)
+      r.broke = true
+      return undefined
+    let maker = get_named_text(e, e.global, name)
+    let words = unpack_part(e, p, r)
+    let stack = unpack_part(e, p, r)
+    if r.broke or not is_function(e, maker)
+      return undefined
+    out = construct(e, maker, [words], maker)
+    if not e.thrown and is_object(out)
+      put_named(e, out, "stack", stack, hidden_flags)
+  else if kind == 80
+    # P
+    out = arrived_port(e, p, r, unpack_text(r))
+  else if kind == 70
+    # F
+    let name = unpack_text(r)
+    if name != "Blob" and name != "File"
+      r.broke = true
+      return undefined
+    out = new_thing(e, p, name, 4)
+    keep(e, out)
+    for i in 0..4
+      let v = unpack_part(e, p, r)
+      # The bytes, the type, the name and when it was changed. The last two are only there for files.
+      let fine = is_string(v)
+      if i == 0 and fine
+        fine = holds_bytes(e, v)
+      else if i == 3
+        fine = not is_object(v) and not is_string(v) and not is_big(v)
+      if i >= 2 and name == "Blob"
+        fine = v == undefined
+      if not fine
+        r.broke = true
+        return undefined
+      set_field(e, out, i, v)
+  else if kind == 88
+    # X
+    let name = unpack_text(r)
+    out = new_mistake(e, p, name, unpack_text(r))
+  else if kind == 76 or kind == 79
+    # L O
+    if kind == 76
+      let count = unpack_int(r)
+      if count < 0 or count > 4294967295
+        r.broke = true
+        return undefined
+      out = new_list_of_length(e, count)
+    else
+      out = plain_object(e)
+    keep(e, out)
+    r.seen[place] = out
+    while not r.broke
+      if r.at < length(r.what) and r.what[r.at] == 46
+        r.at += 1
+        break
+      let key = unpack_part(e, p, r)
+      if not is_string(key) and not is_whole(key)
+        r.broke = true
+        break
+      let v = unpack_part(e, p, r)
+      if not r.broke
+        create(e, out, to_key(e, key), v)
+  else
+    r.broke = true
+  r.seen[place] = out
+  keep(e, out)
+  return out
+
+fn holds_bytes(e: Engine, v: int) -> bool
+  let at = flat(e, v)
+  for i in 0..letter_count(e, v)
+    if unit_at(e, at, i) > 255
+      return false
+  return true

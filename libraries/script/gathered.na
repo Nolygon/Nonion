@@ -1,7 +1,7 @@
 # Objects with an answer to every name or number: lists of nodes, `classList`, `dataset`, `attributes`, `style` and stores. Each remembers
 # in its first field what it is.
 
-enum Host list traits tokens dataset style computed store rule_style named_window
+enum Host list traits tokens dataset style computed store rule_style named_window foreign
 
 # Lists: 1 what they gather, 2 the object of the node that they look in, 3 and 4 what they look for, 5 and 6 the versions of the page when they
 # looked the last time, 7 a block with what they found, 8 how many that is, 9 whether they also know names.
@@ -504,7 +504,11 @@ fn host_kind(e: Engine, o: int) -> int
   return field_int(e, o, 0)
 
 fn host_find(e: Engine, o: int, key: int, f: Found) -> bool
+  if e.has_moved
+    follow_owner(e, o)
   let kind = host_kind(e, o)
+  if kind == int(Host.foreign)
+    return cross_find(e, e.pages[page_of(e, o)], o, key, f)
   if kind < 0 or is_symbol(key)
     return false
   if page_of(e, o) != e.realm
@@ -571,6 +575,8 @@ fn host_find(e: Engine, o: int, key: int, f: Found) -> bool
       if v == undefined
         return false
       return found_value(f, v, can_write + can_change)
+    Host.foreign
+      return false
 
 # Forms and the document have what is in them under its name: `form.q` for `<input name=q>`, and `document.f` for `<form name=f>`.
 fn page_find(e: Engine, o: int, key: int, f: Found) -> bool
@@ -623,7 +629,19 @@ fn comes_from_proto(e: Engine, o: int, key: int) -> bool
 
 # 1 when it was set, 0 when it can't be, and -1 when the usual way goes on.
 fn host_set(e: Engine, o: int, key: int, v: int) -> int
+  if e.has_moved
+    follow_owner(e, o)
   let kind = host_kind(e, o)
+  if kind == int(Host.foreign)
+    let p = e.pages[page_of(e, o)]
+    let there = Found()
+    if find_own(e, p.interfaces[interface_of(e, o)].proto, key, there) and is_object(there.setter)
+      call(e, there.setter, o, [v])
+      if e.thrown
+        return 0
+      return 1
+    forbid(e, e.pages[e.realm])
+    return 0
   if kind < 0 or is_symbol(key)
     return -1
   if page_of(e, o) != e.realm
@@ -667,7 +685,12 @@ fn host_set(e: Engine, o: int, key: int, v: int) -> int
       return -1
 
 fn host_delete(e: Engine, o: int, key: int) -> int
+  if e.has_moved
+    follow_owner(e, o)
   let kind = host_kind(e, o)
+  if kind == int(Host.foreign)
+    forbid(e, e.pages[e.realm])
+    return 0
   if kind < 0 or is_symbol(key)
     return -1
   if page_of(e, o) != e.realm
@@ -695,7 +718,12 @@ fn host_delete(e: Engine, o: int, key: int) -> int
       return -1
 
 fn host_keys(e: Engine, o: int, out: [int])
+  if e.has_moved
+    follow_owner(e, o)
   let kind = host_kind(e, o)
+  if kind == int(Host.foreign)
+    cross_keys(e, e.pages[page_of(e, o)], o, out)
+    return
   if kind < 0
     return
   if page_of(e, o) != e.realm

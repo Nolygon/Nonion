@@ -40,10 +40,13 @@ enum WindowDo
   readAsArrayBuffer readAsBinaryString readAsText readAsDataURL readerResult readerError
   utfWord encodeText encodeInto decoderWord fatal ignoreBOM decodeText getRandomValues randomUUID
   port1 port2 portPost portStart portClose
+  crossSelf crossParent crossTop crossOpener crossClosed crossLength crossPlace crossHref crossReplace crossPost crossDo
   end_of_window
 
 fn window_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: int, f: int) -> int
   let i = int(what)
+  if i >= int(WindowDo.crossSelf)
+    return cross_do(e, p, d, what, o, f)
   if i >= int(WindowDo.port1)
     return port_do(e, p, d, what, o, f)
   if i >= int(WindowDo.blobSize)
@@ -85,10 +88,14 @@ fn window_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: 
     WindowDo.self
       return e.global
     WindowDo.parentWindow
+      if p.outer != 0
+        return p.outer
       if p.parent < 0
         return e.global
       return window_of(e, p.parent)
     WindowDo.topWindow
+      if e.pages[0].outer_top != 0
+        return e.pages[0].outer_top
       return window_of(e, top_page(e))
     WindowDo.ownDocument
       return object_of(e, p, 0)
@@ -234,7 +241,8 @@ fn window_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: 
       let words = ""
       if arg_count(e, f) > 0
         words = text_arg(e, f, 0)
-      push(p.wants, Want(what=Wants.alert, words=words))
+      if may_do(p, "allow-modals")
+        push(p.wants, Want(what=Wants.alert, words=words))
       if what == WindowDo.confirm
         return false_value
       if what == WindowDo.prompt
@@ -275,7 +283,8 @@ fn window_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: 
       if not address_from(words, base_of(p, d), to)
         throw_dom(e, p, "SyntaxError", "this isn't an address: " + words)
         return undefined
-      go_to_address(e, p, d, address_text(to), "", what == WindowDo.placeReplace)
+      if not refuses_move(e, p)
+        go_to_address(e, p, d, address_text(to), "", what == WindowDo.placeReplace)
       return undefined
     WindowDo.placeReload
       reload_page(e, p, d)
@@ -284,7 +293,14 @@ fn window_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: 
       return text_value(e, page_address(d))
     WindowDo.ancestorOrigins
       let out = new_host(e, p, "DOMStringList", list_fields)
-      fix_list(e, out, [])
+      let all: [int] = []
+      let at = p.parent
+      while at >= 0
+        push(all, text_value(e, origin_text(own_parts(e.pages[at], e.pages[at].documents[0]))))
+        at = e.pages[at].parent
+      for one in e.around[0].origins
+        push(all, text_value(e, one))
+      fix_list(e, out, all)
       return out
     WindowDo.historyLength
       return whole_0 + p.history_before + length(p.entries)
@@ -410,6 +426,9 @@ fn window_set(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n:
   if i >= int(WindowDo.urlHref) and i <= int(WindowDo.urlHash)
     url_put(e, p, what, o, v)
     return
+  if what == WindowDo.crossPlace or what == WindowDo.crossHref
+    cross_put(e, p, d, what, o, v)
+    return
   if i >= int(WindowDo.askState)
     ask_set(e, p, what, o, v)
     return
@@ -421,12 +440,14 @@ fn window_set(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n:
     if not address_from(words, base_of(p, d), to)
       throw_dom(e, p, "SyntaxError", "this isn't an address: " + words)
       return
-    go_to_address(e, p, d, address_text(to), "", false)
+    if not refuses_move(e, p)
+      go_to_address(e, p, d, address_text(to), "", false)
   else if i > int(WindowDo.placeHref) and i <= int(WindowDo.placeHash)
     let one = page_parts(d)
     set_piece(one, Piece(i - int(WindowDo.placeHref)), words)
     if what != WindowDo.placeHash or address_text(one) != d.address
-      go_to_address(e, p, d, address_text(one), "", false)
+      if not refuses_move(e, p)
+        go_to_address(e, p, d, address_text(one), "", false)
   else if what == WindowDo.windowName
     p.window_name = words
   else if what == WindowDo.status
@@ -434,8 +455,14 @@ fn window_set(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n:
   else if what == WindowDo.scrollRestoration and (words == "auto" or words == "manual")
     p.scroll_words = words
 
+fn has_no_website(p: Page) -> bool
+  return p.is_sandboxed and not has_word(p.sandbox, "allow-same-origin") or starts_with(p.documents[0].address, "data:")
+
 # Where a page is from, for what it may do. A frame without an address of its own has the rights of the page around it.
 fn own_address(p: Page, d: nonion.Document) -> text
+  if p.is_sandboxed and not has_word(p.sandbox, "allow-same-origin")
+    # An origin of its own, which is the same as no other.
+    return "data:,"
   if p.from_address != "" and (d.address == "" or starts_with(d.address, "about:"))
     return p.from_address
   return page_address(d)
@@ -478,6 +505,9 @@ fn the_one(e: Engine, p: Page, what: WindowDo) -> int
     WindowDo.fonts
       out = new_thing(e, p, "FontFaceSet", 1)
     WindowDo.localStorage, WindowDo.sessionStorage
+      if has_no_website(p)
+        throw_dom(e, p, "SecurityError", "a page without a website can't keep anything")
+        return undefined
       out = new_host(e, p, "Storage", 2)
       set_field(e, out, 0, whole_0 + int(Host.store))
       set_field(e, out, 1, truth(what == WindowDo.localStorage))
@@ -510,7 +540,22 @@ fn set_up_window(e: Engine, p: Page)
   if p.parent >= 0
     around = window_of(e, p.parent)
   put_named(e, window, "parent", around, all_flags)
-  put_named(e, window, "top", window_of(e, top_page(e)), can_see)
+  let top = window_of(e, top_page(e))
+  if p.number == 0 and e.around[0].depth > 0
+    around = new_cross_window(e, p, -1)
+    top = around
+    if e.around[0].depth > 1
+      top = new_cross_window(e, p, -2)
+    p.outer = around
+    p.outer_top = top
+    put_named(e, window, "parent", around, all_flags)
+    p.window_name = e.around[0].name
+    p.referrer = e.around[0].referrer
+    p.is_sandboxed = e.around[0].is_sandboxed
+    p.sandbox = e.around[0].sandbox
+  else if e.pages[0].outer_top != 0
+    top = e.pages[0].outer_top
+  put_named(e, window, "top", top, can_see)
   put_named(e, window, "history", the_one(e, p, WindowDo.history), all_flags)
   put_named(e, window, "navigator", the_one(e, p, WindowDo.navigator), all_flags)
   put_named(e, window, "screen", the_one(e, p, WindowDo.screen), all_flags)
@@ -520,7 +565,7 @@ fn set_up_window(e: Engine, p: Page)
   put_named(e, window, "visualViewport", the_one(e, p, WindowDo.visualViewport), all_flags)
   put_named(e, window, "console", new_thing(e, p, "Console", 1), hidden_flags)
   p.console = p.numbers["Console"]
-  for name in ["Console", "PairIterator"]
+  for name in ["Console", "PairIterator", "CrossWindow", "CrossPlace"]
     delete_key(e, window, named(e, name))
   give_proto(e, p.interfaces[p.numbers["PairIterator"]].proto - object_0, built(e, Built.iterator_proto))
   let walk = [["URLSearchParams", "entries"], ["FormData", "entries"], ["Headers", "entries"]]
@@ -681,6 +726,11 @@ fn mark_window(e: Engine, p: Page)
     mark_value(e, one.node)
     mark_value(e, one.promise)
   mark_value(e, p.selection)
+  if p.outer != 0
+    mark_value(e, p.outer)
+    mark_value(e, p.outer_top)
+  for name, v in p.far_ports
+    mark_value(e, v)
   mark_value(e, p.event)
   p.lists = {}
 
@@ -691,6 +741,14 @@ fn go_to_address(e: Engine, p: Page, d: nonion.Document, to: text, window: text,
     push(p.tasks, Task(what=Tasks.address, target=undefined, words=percent_bytes(slice(to, 11, length(to)))))
     return
   let place = page_named(e, p, window)
+  if place >= 0 and place != p.number and e.pages[place].parent < 0 and not may_go_up(e, p)
+    say(p, "error", "`sandbox` doesn't let this frame send the page around it somewhere")
+    return
+  if place < 0 and not may_do(p, "allow-popups")
+    return
+  if place >= 0 and e.pages[place].is_elsewhere
+    frame_goes_to(e, e.pages[place], to, Want())
+    return
   if place >= 0 and place != p.number
     # Another frame, or the page around this one.
     let was = e.realm
@@ -719,6 +777,9 @@ fn go_to_address(e: Engine, p: Page, d: nonion.Document, to: text, window: text,
     return
   if p.parent >= 0
     frame_goes_to(e, p, to, Want())
+    return
+  if p.outer != 0
+    go_far(e, p, 0, to, Want())
     return
   push(p.wants, Want(what=Wants.open, address=to, replaces=replaces or not p.is_loaded and not e.by_person))
 

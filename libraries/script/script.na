@@ -86,6 +86,8 @@ use measures
 use realms
 use frames
 use moving
+use packing
+use crossing
 
 # One function of a script, after `steps.na` turned it into steps. `from` is where those begin in `Engine.steps`.
 record Code
@@ -214,10 +216,14 @@ record Engine
   realms: [Realm]
   # Pages that got nowhere to be shown any more, which can be emptied once nothing leads to them.
   gone_pages: [int]
+  # Whether a node ever went from one page to another.
+  has_moved = false
   reached: [bool]
   newly_reached: [int]
   frames_made = 0
   frame_count = 0
+  # What is around the page of the window: one of it, with a depth of 0 when that is nothing.
+  around: [PagesAround]
   new_frames: [NewFrame]
   # The global object that the next realm gets, or 0.
   next_global = 0
@@ -342,7 +348,7 @@ record Timer
   kind=0
 
 # Something that has to happen soon: an event, a line of a link, a step in the history, a file that was read, or a picture in one.
-enum Tasks address fire send run history read toggle bitmap measured
+enum Tasks address frame fire send run history read toggle bitmap measured
 
 record Task what=Tasks.fire target=-1 value=-1 words="" by=0
 
@@ -360,8 +366,10 @@ record Task what=Tasks.fire target=-1 value=-1 words="" by=0
 #   cookie    to keep the cookie in `words`, written as in the header
 #   store     to keep `words` under the name `address`, or to drop it without `has_words`. `by` is 1 for `localStorage`, 0 for the other
 #   done      nothing: the page is all there
-# `frame` is the page of an `iframe`: `number` says which frame, and `by` which of its loads. See `begin_frame_page`.
-enum Wants load stop sheet picture open address history reload close print alert cookie store done frame
+# `frame` is the page of an `iframe`: `number` says which frame, and `by` which of its loads. See `begin_frame_page`. In a page that began with
+# `begin_page_in_frame`, `number` is 0 when that page itself wants to go somewhere, -1 for the page around it, and -2 for the one of the window.
+# `frame_gone` says that the frame `number`, which had a page of another website, went away or has a page of this website now.
+enum Wants load stop sheet picture open address history reload close print alert cookie store done frame frame_gone message
 
 record Want
   what=Wants.load
@@ -376,12 +384,35 @@ record Want
   has_words=false
   sends_cookies=false
   redirects="follow"
+  # For a frame: its `sandbox` lets it have no website of its own, so it needs a process of its own whatever its address is. `words` are those
+  # of `sandbox` then, and for `srcdoc` the page is in `body`.
+  is_alone=false
+  # For a page out of `srcdoc`, the address that its own ones count from. The program puts it into `base_from` of the document.
+  base=""
+  # Whether a person did what led to it, such as a click on a link.
+  by_person=false
+  # The name of the window for it.
+  window=""
   # For a style sheet: the link has `crossorigin`, so the website is asked whether scripts may read it.
   asks_leave=false
 
 # A page in the history that has the same document, and what the console says.
-# A page that takes the place of the one in a frame, as words or read by the program already.
-record NewFrame frame=0 turn=0 address="" words="" document:[nonion.Document]
+# A page that takes the place of the one in a frame, as words or read by the program already. `kind` is 1 for a page that is somewhere else, and
+# 2 when that one has loaded.
+record NewFrame frame=0 turn=0 kind=0 address="" words="" document:[nonion.Document]
+
+# What a page needs to know that is in a frame of another website, and runs in an engine of its own. `depth` says how many pages are around it,
+# and `origins` where they are from, beginning with the next one. `sandbox` are the words of that attribute when the `iframe` has it.
+record PagesAround
+  name=""
+  depth=1
+  origins:[text]
+  referrer=""
+  is_sandboxed=false
+  sandbox=""
+
+# A message that another process sent.
+record FarMessage from=0 origin="" body=""
 
 record Entered address="" state=-1
 record Said kind="log" words=""
@@ -461,8 +492,20 @@ record Page
   is_first = false
   is_lazy = false
   is_elsewhere = false
+<<<<<<< Updated upstream
   # How much of its width the program takes for a bar.
   bar = 0.0
+=======
+  is_alone = false
+  messages: [FarMessage]
+  # Ports whose other end is in another process, by their name.
+  far_ports: {text: int}
+  # The windows of other websites around it, or 0, and what the `iframe` doesn't allow.
+  outer = 0
+  outer_top = 0
+  is_sandboxed = false
+  sandbox = ""
+>>>>>>> Stashed changes
   # The page that sent it to where it goes.
   sent_by = ""
   # The frames in it: the page of each, by the node of its `iframe`, and those that didn't get a page yet.
@@ -827,6 +870,8 @@ fn look_at_end(e: Engine, promise: int)
 # places are in `engine.pages[e.realm]`, as `documents[0]`, `looks[0]` and `plans[0]`.
 
 fn begin_page(e: Engine, take page: nonion.Document, take looks: nonion.Looks)
+  if length(e.around) == 0
+    push(e.around, PagesAround(depth=0))
   set_up_page(e, page, looks)
 
 # Does what there is to do, for at most so many milliseconds. True when there is more to do right away.
@@ -857,7 +902,7 @@ fn run_page(e: Engine, most: number64) -> bool
 # other calls are for, such as `got_load` or `press_mouse`, until `run_page` or the next `enter_page`. The page of the window is 0.
 
 fn has_page(e: Engine, i: int) -> bool
-  return i >= 0 and i < length(e.pages) and e.pages[i].in_use
+  return i >= 0 and i < length(e.pages) and e.pages[i].in_use and not e.pages[i].is_elsewhere
 
 fn enter_page(e: Engine, i: int)
   enter_realm(e, i)
@@ -872,9 +917,7 @@ fn begin_frame_page(e: Engine, frame: int, turn: int, take page: nonion.Document
 # The same for a page that this engine must not have, because it's from another website. The program shows it by itself, or nothing.
 # Another call says when it has loaded, or when nothing came, because the page around it waits for that with its own `load`.
 fn frame_elsewhere(e: Engine, frame: int, turn: int)
-  let i = page_of_frame(e, frame)
-  if i >= 0 and e.pages[i].turn == turn
-    e.pages[i].is_elsewhere = true
+  push(e.new_frames, NewFrame(frame=frame, turn=turn, kind=1))
 
 # Gives a page the size of the box that shows it, after the page around it got its places. The page of the window stays as it is.
 fn fit_to_frame(e: Engine, i: int)
@@ -882,10 +925,17 @@ fn fit_to_frame(e: Engine, i: int)
     fit_page(e, e.pages[i])
 
 fn frame_loaded(e: Engine, frame: int, turn: int)
-  let i = page_of_frame(e, frame)
-  if i >= 0 and e.pages[i].turn == turn
-    e.pages[i].is_coming = false
-    frame_is_loaded(e, e.pages[i])
+  push(e.new_frames, NewFrame(frame=frame, turn=turn, kind=2))
+
+# Begins a page that is in a frame of another website. The window has the pages around it in another process.
+fn begin_page_in_frame(e: Engine, take page: nonion.Document, take looks: nonion.Looks, around: PagesAround)
+  e.around = [copy(around)]
+  begin_page(e, page, looks)
+
+# A message from a page in another process came to the page that `enter_page` chose. `from` is the number of a frame in this page, -1 for the
+# page around it, or -2 for the one of the window. The program found `origin` by itself, and `body` is as in `Wants.message`.
+fn got_message(e: Engine, from: int, origin: text, body: text)
+  push(e.pages[e.realm].messages, FarMessage(from=from, origin=origin, body=body))
 
 # Milliseconds until the next timer, or -1 when there is none.
 fn next_time(e: Engine) -> number64

@@ -1,6 +1,6 @@
 # What a form sends: https://html.spec.whatwg.org/multipage/form-control-infrastructure.html
 
-record Pair name="" value="" file=false
+record Pair name="" value="" file=false filename="" type=""
 
 # The names and values that a form sends when `button` was pressed. `x` and `y` say where, for a picture.
 fn entries_of(d: Document, form: int, button: int, x: number, y: number) -> [Pair]
@@ -12,12 +12,12 @@ fn entries_of(d: Document, form: int, button: int, x: number, y: number) -> [Pai
     let kind = d.nodes[node].name
     if contains(d.own_fields, node)
       let words = copy(d.own_fields[node])
-      for i in 0..length(words) // 2
-        let word = words[i * 2]
+      for i in 0..length(words) // 4
+        let word = words[i * 4]
         if word == ""
           word = name
         if word != ""
-          push(out, Pair(name=word, value=words[i * 2 + 1]))
+          push(out, Pair(name=word, value=words[i * 4 + 1], filename=words[i * 4 + 2], type=words[i * 4 + 3], file=words[i * 4 + 3] != ""))
       continue
     let type = type_in(d, node)
     if type == "image"
@@ -42,7 +42,7 @@ fn entries_of(d: Document, form: int, button: int, x: number, y: number) -> [Pai
           value = attribute(d, node, "value")
         push(out, Pair(name=name, value=value))
     else if type == "file"
-      push(out, Pair(name=name, file=true))
+      push(out, Pair(name=name, type="application/octet-stream", file=true))
     else if type == "hidden" and small_letters(name) == "_charset_"
       push(out, Pair(name=name, value="UTF-8"))
     else
@@ -75,6 +75,12 @@ fn is_in_list(d: Document, node: int) -> bool
     at = d.nodes[at].parent
   return false
 
+# Of a file only its name, where files themselves can't be sent.
+fn plain_value(one: Pair) -> text
+  if one.file
+    return one.filename
+  return one.value
+
 # New lines as they are sent, with two signs.
 fn sent_lines(what: text) -> text
   return replace(replace(replace(what, "\r\n", "\n"), "\r", "\n"), "\n", "\r\n")
@@ -98,19 +104,23 @@ fn sent_letters(what: text) -> text
 fn sent_pairs(pairs: [Pair]) -> text
   let out: [text] = []
   for one in pairs
-    push(out, sent_letters(sent_lines(one.name)) + "=" + sent_letters(sent_lines(one.value)))
+    push(out, sent_letters(sent_lines(one.name)) + "=" + sent_letters(sent_lines(plain_value(one))))
   return join(out, "&")
 
 # Parts with a line between them that isn't in any of them.
 fn sent_parts(pairs: [Pair], line: text) -> text
-  let out = ""
+  let out: [text] = []
   for one in pairs
-    let name = replace(replace(replace(sent_lines(one.name), "\r", "%0D"), "\n", "%0A"), "\"", "%22")
-    out += "--" + line + "\r\nContent-Disposition: form-data; name=\"" + name + "\""
+    push(out, "--" + line + "\r\nContent-Disposition: form-data; name=\"" + sent_name(sent_lines(one.name)) + "\"")
     if one.file
-      out += "; filename=\"\"\r\nContent-Type: application/octet-stream"
-    out += "\r\n\r\n" + sent_lines(one.value) + "\r\n"
-  return out + "--" + line + "--\r\n"
+      push(out, "; filename=\"" + sent_name(one.filename) + "\"\r\nContent-Type: " + one.type + "\r\n\r\n", one.value, "\r\n")
+    else
+      push(out, "\r\n\r\n" + sent_lines(one.value) + "\r\n")
+  push(out, "--" + line + "--\r\n")
+  return join(out, "")
+
+fn sent_name(what: text) -> text
+  return replace(replace(replace(what, "\r", "%0D"), "\n", "%0A"), "\"", "%22")
 
 fn part_line(pairs: [Pair]) -> text
   let count = 0
@@ -178,7 +188,7 @@ fn send_now(d: Document, form: int, button: int, x: number, y: number)
   else if type == "text/plain"
     wish.type = "text/plain"
     for one in pairs
-      wish.body += sent_lines(one.name) + "=" + sent_lines(one.value) + "\r\n"
+      wish.body += sent_lines(one.name) + "=" + sent_lines(plain_value(one)) + "\r\n"
   else
     wish.type = "application/x-www-form-urlencoded"
     wish.body = sent_pairs(pairs)

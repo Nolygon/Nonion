@@ -1,0 +1,252 @@
+# Windows of other websites: https://html.spec.whatwg.org/multipage/nav-history-apis.html#crossorigingetownpropertyhelper-(-o,-p-)
+#
+# Such a page is in another process, and all that this one has is a window that can take messages and be sent somewhere. Its fields: 0 its
+# kind as a host, 1 who it is, as in `Wants.message`: the number of a frame, -1 for the page around this one, or -2 for the one of the window,
+# 2 its `location`. A location has the first two.
+
+fn new_cross_window(e: Engine, p: Page, who: int) -> int
+  # As large as any other window, because the two change places.
+  let at = new_place(e, first_shape(e, null_value), host_class, 4)
+  let out = at + object_0
+  e.cells[at + 4] = new_values(e, 4, undefined) + block_0
+  e.cells[at + 5] = whole_0 + p.numbers["CrossWindow"] + p.number * pages_from
+  set_field(e, out, 0, whole_0 + int(Host.foreign))
+  set_field(e, out, 1, whole_0 + who)
+  let place = new_host(e, p, "CrossPlace", 2)
+  set_field(e, place, 0, whole_0 + int(Host.foreign))
+  set_field(e, place, 1, whole_0 + who)
+  set_field(e, out, 2, place)
+  for one in [out, place]
+    give_proto(e, one - object_0, null_value)
+    add_flag(e, one, is_strange)
+  return out
+
+fn who_is(e: Engine, o: int) -> int
+  return field_int(e, o, 1)
+
+# What anybody may ask of a window of another website. All else is a mistake.
+fn cross_find(e: Engine, p: Page, o: int, key: int, f: Found) -> bool
+  if find_own(e, p.interfaces[interface_of(e, o)].proto, key, f) and key != built(e, Built.key_constructor) and not is_symbol(key)
+    return true
+  forget(f)
+  # Promises and some functions ask everything for these.
+  if key == named(e, "then") or key == built(e, Built.sym_to_string_tag) or key == built(e, Built.sym_has_instance) or key == built(e, Built.sym_is_concat_spreadable)
+    return found_value(f, undefined, can_change)
+  forbid(e, p)
+  return false
+
+fn forbid(e: Engine, p: Page)
+  if not e.thrown
+    throw_dom(e, p, "SecurityError", "a page can't look into one of another website")
+
+fn cross_keys(e: Engine, p: Page, o: int, out: [int])
+  for key in own_keys(e, p.interfaces[interface_of(e, o)].proto)
+    if not is_symbol(key) and key != built(e, Built.key_constructor)
+      push(out, key)
+
+fn cross_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, f: int) -> int
+  let who = who_is(e, o)
+  match what
+    WindowDo.crossSelf
+      return o
+    WindowDo.crossParent
+      if who > 0
+        return e.global
+      return p.outer_top
+    WindowDo.crossTop
+      if p.outer_top != 0
+        return p.outer_top
+      if e.pages[0].outer_top != 0
+        return e.pages[0].outer_top
+      return window_of(e, top_page(e))
+    WindowDo.crossOpener
+      return null_value
+    WindowDo.crossClosed
+      return truth(who > 0 and page_of_frame(e, who) < 0)
+    WindowDo.crossLength
+      return whole_0
+    WindowDo.crossPlace
+      return field(e, o, 2)
+    WindowDo.crossPost
+      if arg_count(e, f) == 0
+        throw_type(e, "`postMessage` needs a message")
+        return undefined
+      let letter = read_letter(e, p, d, f)
+      if e.thrown
+        return undefined
+      let data = clone_value(e, p, arg(e, f, 0), letter.moved)
+      # Nobody is from the same place as a page without one.
+      if e.thrown or letter.origin == "null"
+        return undefined
+      send_far(e, p, who, letter.origin, "", data, ports_in(e, p, letter.moved))
+      return undefined
+    WindowDo.crossHref
+      forbid(e, p)
+      return undefined
+    WindowDo.crossReplace
+      send_cross(e, p, d, who, text_arg(e, f, 0))
+      return undefined
+    else
+      return undefined
+
+fn cross_put(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, v: int)
+  let words = text_from(e, to_text(e, v))
+  if not e.thrown and (what == WindowDo.crossPlace or what == WindowDo.crossHref)
+    send_cross(e, p, d, who_is(e, o), words)
+
+# Sends the page of such a window to an address.
+fn send_cross(e: Engine, p: Page, d: nonion.Document, who: int, words: text)
+  if e.thrown
+    return
+  let to = Address()
+  if not address_from(words, base_of(p, d), to)
+    throw_dom(e, p, "SyntaxError", "this isn't an address: " + words)
+    return
+  if to.scheme == "javascript"
+    return
+  if who > 0
+    let i = page_of_frame(e, who)
+    if i >= 0
+      frame_goes_to(e, e.pages[i], address_text(to), Want())
+    return
+  if who < 0 and not may_go_up(e, p)
+    throw_dom(e, p, "SecurityError", "`sandbox` doesn't let this frame send the page around it somewhere")
+    return
+  go_far(e, p, who, address_text(to), Want())
+
+# A page in a frame of another website asks the program for another page, for itself or for one around it. The program checks if it may.
+fn go_far(e: Engine, p: Page, who: int, to: text, how: Want)
+  push(p.wants, Want(what=Wants.frame, number=who, address=to, method=how.method, headers=copy(how.headers), body=how.body, by_person=e.by_person))
+
+# Sends a message to another process: to a window, or to the port with this name.
+fn send_far(e: Engine, p: Page, who: int, origin: text, port: text, data: int, ports: int)
+  keep(e, data)
+  keep(e, ports)
+  let out = Packer(to=who, origin=origin)
+  if port != ""
+    push(out.parts, "Q")
+    pack_text(out, port)
+  else
+    push(out.parts, "W")
+  pack_part(e, p, data, out)
+  # The ports that go along, whether they are in the message or not.
+  push(out.parts, f"{length_of(e, ports)};")
+  for one in items_of(e, ports)
+    pack_part(e, p, one, out)
+  if not e.thrown
+    push(p.wants, Want(what=Wants.message, number=who, address=origin, body=join(out.parts, "")))
+
+const most_ports = 10000
+
+# The page in a frame, or around this one, is another one now, and nobody has the other ends of its ports.
+fn drop_ports(e: Engine, p: Page, who: int)
+  let gone: [int] = []
+  for name, o in p.far_ports
+    if field_int(e, o, 5) == who
+      push(gone, o)
+  for o in gone
+    close_port(e, p, o)
+
+# A port goes to another process. The end that stays gets a name, which the other one gets too.
+fn send_port(e: Engine, p: Page, port: int, out: Packer) -> text
+  let stays = field(e, port, 0)
+  if field(e, port, 4) != undefined or not is_object(stays)
+    throw_dom(e, p, "DataCloneError", "this port can't be handed over once more")
+    return ""
+  let name = random_id(e)
+  set_field(e, stays, 4, text_value(e, name))
+  set_field(e, stays, 5, whole_0 + out.to)
+  set_field(e, stays, 6, text_value(e, out.origin))
+  set_field(e, stays, 0, undefined)
+  set_field(e, port, 0, undefined)
+  set_field(e, port, 3, true_value)
+  p.far_ports[name] = stays
+  return name
+
+fn arrived_port(e: Engine, p: Page, r: Unpacker, name: text) -> int
+  if r.broke or contains(p.far_ports, name) or length(p.far_ports) >= most_ports
+    r.broke = true
+    return undefined
+  let out = new_thing(e, p, "MessagePort", 7)
+  keep(e, out)
+  set_field(e, out, 1, false_value)
+  set_field(e, out, 2, new_list_with(e, 1))
+  set_field(e, out, 3, false_value)
+  set_field(e, out, 4, text_value(e, name))
+  set_field(e, out, 5, whole_0 + r.from)
+  set_field(e, out, 6, text_value(e, r.origin))
+  p.far_ports[name] = out
+  return out
+
+# A page without a website can't be named, so its ports only end with the page.
+fn port_origin(origin: text) -> text
+  if origin == "null"
+    return "*"
+  return origin
+
+# A message of another process arrives.
+fn hear_far(e: Engine, p: Page, d: nonion.Document, one: FarMessage)
+  let r = Unpacker(what=one.body, from=one.from, origin=port_origin(one.origin))
+  let kind = unpack_letter(r)
+  let name = ""
+  if kind == 81
+    name = unpack_text(r)
+  else if kind != 87
+    return
+  let source = null_value
+  if one.from == -1
+    source = p.outer
+  else if one.from == -2
+    source = p.outer_top
+  else
+    let i = page_of_frame(e, one.from)
+    if i < 0
+      return
+    source = window_of(e, i)
+  if source == 0
+    return
+  let target = e.global
+  if kind == 81
+    target = get(p.far_ports, name, 0)
+    # Only whoever has the other end may use it.
+    if target == 0 or field_int(e, target, 5) != one.from or field(e, target, 3) == true_value
+      return
+    let known = text_from(e, field(e, target, 6))
+    if known == "*"
+      set_field(e, target, 6, text_value(e, port_origin(one.origin)))
+    else if known != one.origin
+      return
+  let data = unpack_part(e, p, r)
+  let count = unpack_int(r)
+  if count > most_ports
+    r.broke = true
+  while count > 0 and not r.broke
+    let port = unpack_part(e, p, r)
+    if is_named(e, p, port, "MessagePort")
+      push(r.ports, port)
+    count -= 1
+  let type = "message"
+  if e.thrown or r.broke
+    e.thrown = false
+    data = null_value
+    type = "messageerror"
+  let event = new_event(e, p, "MessageEvent", type, bit_trusted)
+  set_event_more(e, event, EventDo.eventData, data)
+  set_event_more(e, event, EventDo.ports, new_list_object(e, copy(r.ports)))
+  if kind == 81
+    if field(e, target, 1) == true_value
+      send_event(e, p, d, event, target)
+    else
+      push_to_list(e, field(e, target, 2), event)
+    return
+  set_event_more(e, event, EventDo.eventOrigin, text_value(e, one.origin))
+  set_event_more(e, event, EventDo.eventSource, source)
+  send_event(e, p, d, event, target)
+
+# Throws if the script that asks is in a frame that may not send the page around it somewhere else.
+fn refuses_move(e: Engine, p: Page) -> bool
+  let who = caller_realm(e)
+  if who < 0 or who == p.number or p.parent >= 0 or may_go_up(e, e.pages[who])
+    return false
+  throw_dom(e, p, "SecurityError", "`sandbox` doesn't let this frame send the page around it somewhere")
+  return true

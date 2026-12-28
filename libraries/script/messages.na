@@ -142,28 +142,40 @@ fn clone_part(e: Engine, p: Page, v: int, seen: {int: int}, depth: int) -> int
     create(e, out, key, part)
   return out
 
-# `window.postMessage`. There is only one window here, so the message always goes to the page itself.
-fn post_message(e: Engine, p: Page, d: nonion.Document, target: int, source: int, f: int) -> int
-  let origin = "/"
-  let moved = arg(e, f, 2)
+# What `postMessage` of a window was given besides the message: for whom it is, and what goes along.
+record Letter origin="/" moved=-1
+
+fn read_letter(e: Engine, p: Page, d: nonion.Document, f: int) -> Letter
+  let out = Letter(moved=arg(e, f, 2))
   if is_object(arg(e, f, 1))
     let v = option(e, arg(e, f, 1), "targetOrigin")
     if v != undefined
-      origin = text_from(e, to_text(e, v))
-    moved = option(e, arg(e, f, 1), "transfer")
+      out.origin = text_from(e, to_text(e, v))
+    out.moved = option(e, arg(e, f, 1), "transfer")
   else if arg(e, f, 1) != undefined
-    origin = text_arg(e, f, 1)
+    out.origin = text_arg(e, f, 1)
+  if e.thrown or out.origin == "*"
+    return out
+  if out.origin == "/"
+    out.origin = origin_text(own_parts(p, d))
+    return out
+  let one = Address()
+  if not read_address(out.origin, [], one)
+    throw_dom(e, p, "SyntaxError", "this isn't an address: " + out.origin)
+    return out
+  out.origin = origin_text(one)
+  return out
+
+# `window.postMessage` for a window of this engine.
+fn post_message(e: Engine, p: Page, d: nonion.Document, target: int, source: int, f: int) -> int
+  let letter = read_letter(e, p, d, f)
   if e.thrown
     return undefined
+  let origin = letter.origin
+  let moved = letter.moved
   let here = origin_text(own_parts(p, d))
-  if origin != "*" and origin != "/"
-    let one = Address()
-    if not read_address(origin, [], one)
-      throw_dom(e, p, "SyntaxError", "this isn't an address: " + origin)
-      return undefined
-    origin = origin_text(one)
   let data = clone_value(e, p, arg(e, f, 0), moved)
-  if e.thrown or origin != "*" and origin != "/" and origin != here
+  if e.thrown or origin != "*" and (origin != here or origin == "null")
     return undefined
   let event = new_event(e, p, "MessageEvent", "message", bit_trusted)
   let from = e.pages[caller_realm(e)]
@@ -184,12 +196,13 @@ fn ports_in(e: Engine, p: Page, moved: int) -> int
         push(out, one)
   return new_list_object(e, out)
 
-# Ports: 0 the other end, 1 whether it listens, 2 messages that wait until it does, and 3 whether it's closed. A channel has its two in 0 and 1.
+# Ports: 0 the other end, 1 whether it listens, 2 messages that wait until it does, and 3 whether it's closed. When the other end
+# is in another process, 4 is their name, 5 who has it, as in `Wants.message`, and 6 where that page is from. A channel has its two in 0 and 1.
 fn new_channel(e: Engine, p: Page) -> int
   let out = new_thing(e, p, "MessageChannel", 2)
   let ports: [int] = []
   for i in 0..2
-    let one = new_thing(e, p, "MessagePort", 4)
+    let one = new_thing(e, p, "MessagePort", 7)
     set_field(e, one, 1, false_value)
     set_field(e, one, 2, new_list_with(e, 1))
     set_field(e, one, 3, false_value)
@@ -213,6 +226,12 @@ fn port_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, f: in
       if e.thrown
         return undefined
       let other = field(e, o, 0)
+      if field(e, o, 4) != undefined
+        if field(e, o, 3) != true_value
+          send_far(e, p, field_int(e, o, 5), text_from(e, field(e, o, 6)), text_from(e, field(e, o, 4)), data, ports_in(e, p, moved))
+        return undefined
+      if not is_object(other)
+        return undefined
       if field(e, o, 3) == true_value or field(e, other, 3) == true_value
         return undefined
       let event = new_event(e, p, "MessageEvent", "message", bit_trusted)
@@ -227,8 +246,15 @@ fn port_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, f: in
       start_port(e, p, o)
       return undefined
     else
-      set_field(e, o, 3, true_value)
+      close_port(e, p, o)
       return undefined
+
+fn close_port(e: Engine, p: Page, o: int)
+  set_field(e, o, 3, true_value)
+  if is_string(field(e, o, 4))
+    let name = text_from(e, field(e, o, 4))
+    if get(p.far_ports, name, 0) == o
+      remove(p.far_ports, name)
 
 fn start_port(e: Engine, p: Page, o: int)
   if field(e, o, 1) == true_value

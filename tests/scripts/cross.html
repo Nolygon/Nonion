@@ -1,0 +1,46 @@
+<!doctype html><meta charset=utf-8>
+<body>
+<script>
+const say = (...x) => console.log(...x.map(v => typeof v === 'string' ? v.replace(location.origin, 'here:') : v))
+addEventListener('message', e => {
+  if (e.origin === "https://other.test" && Array.isArray(e.data)) return say('from one:', e.origin, ...e.data)
+  if (e.data === 'ready') return ready(e)
+  say('page hears', e.origin, e.source === two.contentWindow, JSON.stringify(e.data))
+})
+let first, second
+onload = () => { first = one; second = two; say('page is loaded'); check() }
+</script>
+<iframe id=one name=first src="https://other.test/dir/inner/other.html?a" width=200 height=100 style="border:0" onload="say('one loaded')"></iframe>
+<iframe id=two sandbox="allow-scripts" srcdoc="<script>parent.postMessage({origin, url: document.URL, same: parent === top, title: document.title}, '*')</script>"></iframe>
+<iframe id=three sandbox="allow-same-origin" srcdoc="<b id=b onclick='parent.say(1)'>x</b><script>parent.say('must not run')</script>"></iframe>
+<script>
+const no = (what, f) => { try { say(what, f()) } catch (e) { say(what, e.name, e instanceof DOMException) } }
+function check() {
+  const w = one.contentWindow
+  say(one.contentDocument, w === window[0], w === frames.first, w.window === w, w.self === w, w.parent === window, w.top === window, w.closed, w.opener)
+  no('document', () => w.document)
+  no('set', () => { w.x = 1 })
+  no('href', () => w.location.href)
+  no('delete', () => delete w.x)
+  no('then', () => w.then)
+  no('proto', () => Object.getPrototypeOf(w))
+  no('in', () => 'x' in w)
+  no('has', () => 'postMessage' in w)
+  no('tag', () => Object.prototype.toString.call(w))
+  no('clone', () => w.postMessage(() => 1, '*'))
+  no('wrong origin', () => w.postMessage(1, 'nothing'))
+  Promise.resolve(w).then(v => say('a promise of it', v === w))
+  say(three.contentDocument.querySelector('b').textContent)
+  three.contentDocument.querySelector('b').click()
+  w.postMessage('not for you', location.origin)
+  const c = new MessageChannel()
+  c.port1.onmessage = e => { say('port says', e.data); if (e.data === 'pong 2') { w.postMessage('go', '*') } else c.port1.postMessage('ping 2') }
+  const same = {a: 1}
+  w.postMessage({text: 'grüße \u{1f600}', n: [1, -2.5, NaN, , 1e300, 10n], d: new Date(5), r: /a+/gi, m: new Map([[1, {x: undefined}]]), s: new Set(['q']), u: new Uint16Array([1, 65535]), v: new DataView(new ArrayBuffer(8), 2, 3), e: new RangeError('far'), same, again: same, o: Object(true), nul: null, port: c.port2}, 'https://other.test', [c.port2])
+}
+function ready(e) {
+  say('ready', e.origin)
+  first.remove()
+  say(first.contentWindow, e.source.closed)
+}
+</script>

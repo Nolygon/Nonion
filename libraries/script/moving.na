@@ -41,6 +41,15 @@ fn adopt_foreign(e: Engine, p: Page, d: nonion.Document, v: int)
   for word, yes in q.heard
     p.heard[word] = true
   let out = bring_node(e, q, other, p, d, n, true, true)
+  e.has_moved = true
+  let left: [int] = []
+  for one in q.ranges
+    if is_object(field(e, one, 0)) and page_of(e, field(e, one, 0)) == p.number
+      change_page(e, one, q, p)
+      push(p.ranges, one)
+    else
+      push(left, one)
+  q.ranges = left
   note_loose(p, d, out)
   wake_handlers(e, p, d, out)
   push(q.dead, n)
@@ -140,3 +149,24 @@ fn bring_shadow(e: Engine, q: Page, from: nonion.Document, p: Page, d: nonion.Do
   give_shadow(p, d, host, out, q.shadow_hosts[shadow], contains(q.delegates, shadow), contains(q.by_hand, shadow), get(q.shadow_traits, shadow, 0))
   if contains(q.adopted_in, shadow)
     p.adopted_in[out] = copy(q.adopted_in[shadow])
+
+# Lists, attributes and walkers that a script got from a node go along with it as soon as somebody asks them something.
+fn follow_owner(e: Engine, o: int)
+  let block = own_cell(e, o, 0)
+  if is_whole(block) or block == undefined
+    return
+  let i = 0
+  if class_of(e, o) == host_class
+    let kind = host_kind(e, o)
+    if kind == int(Host.list)
+      i = 2
+    else if kind == int(Host.foreign)
+      return
+    else
+      i = 1
+  let page = page_of(e, o)
+  if i + 1 >= size_at(e, block - block_0) or not contains(["Attr", "TreeWalker", "NodeIterator"], e.pages[page].interfaces[interface_of(e, o)].name) and i == 0
+    return
+  let owner = field(e, o, i)
+  if is_object(owner) and class_of(e, owner) == page_class and is_whole(own_cell(e, owner, 0)) and page_of(e, owner) != page
+    change_page(e, o, e.pages[page], e.pages[page_of(e, owner)])

@@ -1,0 +1,27 @@
+<!doctype html><meta charset=utf-8>
+<body>
+<script>
+const say = (...x) => console.log(...x.map(v => typeof v === 'string' ? v.replace(location.origin, 'here:') : v))
+var bad = what => say('MUST NOT RUN', what)
+addEventListener('message', e => say(...e.data))
+</script>
+<iframe sandbox="allow-same-origin" srcdoc="<iframe srcdoc='<script>top.bad(1)</script>'></iframe><img src=x onerror='parent.bad(2)'><a id=a target=_top href='javascript:bad(3)'>x</a><a id=b href='javascript:parent.bad(4)'>x</a><form id=f action='javascript:parent.bad(5)'><button id=c>x</button></form><a id=d target=_top href='inner/c.html'>x</a>"></iframe>
+<iframe sandbox src="javascript:parent.bad(6)"></iframe>
+<iframe sandbox="allow-scripts" src="javascript:parent.bad(7)"></iframe>
+<iframe sandbox="allow-scripts" srcdoc="<script>
+const no = f => { try { return String(f()) } catch (e) { return e.name } }
+parent.postMessage([origin, no(() => document.cookie), no(() => localStorage.length), no(() => parent.document), no(() => { top.location = 'inner/c.html'; return 'asked' }), no(() => { parent.location.href = 'inner/c.html'; return 'asked' }), no(() => { parent.location.replace('inner/c.html'); return 'asked' }), no(() => { parent.name = 'x' })], '*')
+onmessage = e => { e.ports[0].postMessage(['ports', e.ports.length, e.data]); e.ports[0].onmessage = f => parent.postMessage(['port', f.data], '*') }
+</script>"></iframe>
+<script>
+onload = () => {
+  const d = frames[0].document
+  for (const id of ['a', 'b', 'c', 'd']) d.getElementById(id).click()
+  say(d.querySelector('iframe').contentDocument.querySelector('script').textContent)
+  const c = new MessageChannel()
+  c.port1.onmessage = e => { say(...e.data); c.port1.postMessage('back') }
+  frames[3].postMessage('init', '*', [c.port2])
+  try { Object.defineProperty(frames[3], 'x', {value: 1}); say('defined') } catch (e) { say(e.name) }
+  setTimeout(() => say('end'), 300)
+}
+</script>
