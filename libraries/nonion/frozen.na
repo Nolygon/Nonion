@@ -3,16 +3,17 @@
 
 const no_ends = " area base br col embed hr img input link meta source track wbr "
 
-fn frozen_page(d: Document, l: Looks) -> text
+# With places, each element says in `data-box` where it is: left, top, width and height.
+fn frozen_page(d: Document, l: Looks, places: [Place]) -> text
   let parts = ["<!DOCTYPE html>\n"]
   if d.quirks == Quirks.full
     parts = []
-  freeze_in(d, l, 0, parts)
+  freeze_in(d, l, places, 0, parts)
   if contains(d.sheets, 0)
     push(parts, "<style>" + harmless(d.sheets[0]) + "</style>\n")
   return join(parts, "")
 
-fn freeze_in(d: Document, l: Looks, top: int, parts: [text])
+fn freeze_in(d: Document, l: Looks, places: [Place], top: int, parts: [text])
   let node = int(d.nodes[top].first)
   while node > 0
     let next = int(d.nodes[node].next)
@@ -23,10 +24,10 @@ fn freeze_in(d: Document, l: Looks, top: int, parts: [text])
       else
         push(parts, tag_letters(words_of(d, node)))
     else if d.nodes[node].kind == Kind.element
-      freeze_element(d, l, node, parts)
+      freeze_element(d, l, places, node, parts)
     node = next
 
-fn freeze_element(d: Document, l: Looks, node: int, parts: [text])
+fn freeze_element(d: Document, l: Looks, places: [Place], node: int, parts: [text])
   let name = d.names[d.nodes[node].name]
   let is_html = d.nodes[node].space == Space.html
   if name == "script" or is_html and (name == "noscript" or name == "base" or name == "template")
@@ -44,9 +45,12 @@ fn freeze_element(d: Document, l: Looks, node: int, parts: [text])
   let at = d.nodes[node].attributes
   while at > 0
     let what = shown_name(d, at)
-    if not starts_with(small_letters(what), "on") and small_letters(what) != "nonce"
+    if what != "data-box" and not starts_with(small_letters(what), "on") and small_letters(what) != "nonce"
       push(parts, " " + what + "=\"" + tag_letters(value_of(d, at)) + "\"")
     at = d.attributes[at].next
+  if node < length(places)
+    let place = places[node]
+    push(parts, f" data-box=\"{int(place.left)} {int(place.top)} {int(place.w)} {int(place.h)}\"")
   push(parts, ">")
   if is_html and contains(no_ends, " " + name + " ")
     return
@@ -55,14 +59,14 @@ fn freeze_element(d: Document, l: Looks, node: int, parts: [text])
   if contains(d.shadows, node)
     let shadow = d.shadows[node]
     push(parts, "<template shadowrootmode=\"open\">")
-    freeze_in(d, l, shadow, parts)
+    freeze_in(d, l, places, shadow, parts)
     if contains(d.sheets, shadow)
       push(parts, "<style>" + harmless(d.sheets[shadow]) + "</style>")
     push(parts, "</template>")
   if is_html and name == "style"
     push(parts, harmless(sheet_words(d, node)))
   else
-    freeze_in(d, l, node, parts)
+    freeze_in(d, l, places, node, parts)
   push(parts, "</" + name + ">")
 
 fn tag_letters(what: text) -> text
