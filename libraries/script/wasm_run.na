@@ -237,7 +237,7 @@ fn wasm_loop(e: Engine, target: int, base: int)
             is_last = true
             break
         Wasm.call_table, Wasm.last_table
-          wanted = wasm_table_call(e, n, shift_right(w, 46), stack[b + bit_and(shift_right(w, 28), 262143)], bit_and(steps[pc], low_32))
+          wanted = wasm_table_call(e, n, unsigned_shift_right(w, 46), stack[b + bit_and(shift_right(w, 28), 262143)], bit_and(steps[pc], low_32))
           if e.thrown
             return
           to = a
@@ -412,9 +412,10 @@ fn wasm_loop(e: Engine, target: int, base: int)
           else
             write_bits(e, mem - 1, i, 8, stack[a])
         Wasm.is_nothing
-          stack[a] = 0
+          let v = 0
           if stack[b + bit_and(shift_right(w, 28), 262143)] == null_value
-            stack[a] = 1
+            v = 1
+          stack[a] = v
         Wasm.function_at
           stack[a] = n.functions[shift_right(w, 28)]
         Wasm.memory_size
@@ -429,18 +430,18 @@ fn wasm_loop(e: Engine, target: int, base: int)
           if e.thrown
             return
         Wasm.table_get
-          let v = table_item(e, n.tables[shift_right(w, 46)], stack[b + bit_and(shift_right(w, 28), 262143)])
+          let v = table_item(e, n.tables[unsigned_shift_right(w, 46)], stack[b + bit_and(shift_right(w, 28), 262143)])
           if e.thrown
             return
           if v < 0
             e.wasm_kept[v] = true
           stack[a] = v
         Wasm.table_set
-          set_table_item(e, n.tables[shift_right(w, 46)], stack[a], stack[b + bit_and(shift_right(w, 28), 262143)])
+          set_table_item(e, n.tables[unsigned_shift_right(w, 46)], stack[a], stack[b + bit_and(shift_right(w, 28), 262143)])
           if e.thrown
             return
         Wasm.table_size
-          stack[a] = table_count(e, n.tables[shift_right(w, 46)])
+          stack[a] = table_count(e, n.tables[unsigned_shift_right(w, 46)])
         Wasm.table_grow
           stack[a] = bit_and(grow_table(e, n.tables[steps[pc]], stack[b + shift_right(w, 46)], stack[b + bit_and(shift_right(w, 28), 262143)]), low_32)
           pc += 1
@@ -1184,8 +1185,10 @@ fn set_table_item(e: Engine, table: int, i: int, v: int)
   if v > 0
     hold_in_table(e, block, v)
 
-# Whoever has a function has to hold its instance.
+# Whoever has a function has to hold its instance. Other references hold themselves, and a fraction looks like a function.
 fn hold_in_table(e: Engine, block: int, v: int)
+  if e.cells[block + 1] != func_type
+    return
   let anchor = e.wasm_instances[shift_right(v, 32) - 1].anchor
   let list = e.cells[block + 4]
   let size = 1
