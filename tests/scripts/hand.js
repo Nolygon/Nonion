@@ -54,6 +54,8 @@
       }
     },
     async bless(intent, action) { hand('key', 'Shift', '-', '-'); hand('lift', 'Shift', '-', '-'); await frame(); return action ? action() : undefined; },
+    picture() { hand('picture', '-'); return frame(); },
+    files(x, y) { hand('files', x, y, '-'); return frame(); },
     leave() { hand('leave', '-'); return frame(); },
   };
   if (window.test_driver_internal) Object.assign(window.test_driver_internal, own, {in_automation: true});

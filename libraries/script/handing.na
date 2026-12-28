@@ -522,7 +522,11 @@ fn go_on_dragging(e: Engine, p: Page, d: nonion.Document, x: number, y: number, 
       set_field(e, p.drag, 2, undefined)
   set_field(e, t, dt_effect, text_value(e, usual_effect(e, t, keys)))
   let takes = not drag_event(e, p, d, "dragover", n, 0, keys, bit_bubbles + bit_cancelable)
-  set_field(e, p.drag, 3, truth(takes and allowed_effect(e, t) != "none"))
+  set_field(e, p.drag, 3, truth(takes and allowed_effect(e, t) != "none" or takes_files(e, p, d, n)))
+
+# Files that come from outside can go into a field for them although no script asks for that.
+fn takes_files(e: Engine, p: Page, d: nonion.Document, n: int) -> bool
+  return p.drag != undefined and field(e, p.drag, 1) == undefined and n > 0 and nonion.is_there(d, n) and is_file_field(d, n) and not nonion.is_off(d, n)
 
 fn finish_drag(e: Engine, p: Page, d: nonion.Document, keys: Keys, drops: bool) -> bool
   let t = field(e, p.drag, 0)
@@ -536,6 +540,14 @@ fn finish_drag(e: Engine, p: Page, d: nonion.Document, keys: Keys, drops: bool) 
     set_field(e, t, dt_types, undefined)
     set_field(e, t, dt_files, undefined)
     taken = not drag_event(e, p, d, "drop", n, 0, keys, bit_bubbles + bit_cancelable)
+    if not taken and takes_files(e, p, d, n)
+      let files: [int] = []
+      for one in things_in(e, t)
+        if is_thing(e, one, "file", "")
+          push(files, field(e, one, di_value))
+      if length(files) > 0
+        files_chosen(e, p, d, n, files)
+        taken = true
   else
     drag_event(e, p, d, "dragleave", n, 0, keys, bit_bubbles)
   set_field(e, t, dt_mode, whole_0 + types_only)
