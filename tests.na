@@ -495,6 +495,49 @@ fn test_soft_hyphens()
     print(got)
   expect(got == "1000 30 abc- def abc def a b ab- cde")
 
+# In the middle of a script, new words get the sum of their letters, and what was measured keeps its width.
+fn test_places_in_a_script()
+  let page = nonion.parse("<!doctype html><style>input:checked{width:70px}</style><body style='margin:0;font:10px a'><span>ab cd</span><input id=i type=checkbox style='margin:0'><select id=s><option>x<option>new&#233;</select>", false)
+  page.scripted = true
+  let looks = nonion.new_looks(1000.0, 800.0)
+  nonion.dress(page, looks)
+  let plan = nonion.make_plan(page, looks)
+  let letters = 0
+  for face in plan.faces
+    face.up = 0.8
+    face.down = 0.2
+    face.low = 0.8
+    face.average = 0.9
+    face.widest = 1.0
+  for word in plan.words
+    word.w = number(word.letters)
+    if word.what == "ab"
+      word.w = 1.5
+    if length(word.what) == 1
+      letters += 1
+  expect(letters >= 94)
+  nonion.lay_out(page, looks, plan)
+  nonion.paint(page, looks, plan)
+  page.stale = 0
+  let span = 0
+  let box = 0
+  for i in 0..length(page.nodes)
+    if nonion.name_of(page, i) == "span"
+      span = i
+    if nonion.attribute(page, i, "id") == "i"
+      box = i
+  let before = nonion.current_extent(page, looks, plan, box)
+  expect(before.shown and before.w < 20.0)
+  expect(nonion.current_extent(page, looks, plan, span).w == 45.0)
+  # A click ticks the box, and that makes it wider.
+  nonion.press_mouse(page, looks, plan, before.left + 2.0, before.top + 2.0, 1, false, false)
+  nonion.release_mouse(page, looks, plan, before.left + 2.0, before.top + 2.0, false)
+  expect(page.stale == 3)
+  expect(nonion.current_extent(page, looks, plan, box).w == 70.0)
+  expect(nonion.current_extent(page, looks, plan, span).w == 45.0)
+  expect(nonion.current_value(page, looks, box, "width") == "70px")
+  expect(page.stale == 3)
+
 # Formulas: a line of a fraction, limits, brackets as high as what is between them, and names that lean.
 fn test_formulas()
   let page = nonion.parse("<!doctype html><body style='margin:0;font:10px a'><math style='font-size:10px'><semantics><mrow><mo>(</mo><mfrac><mi>a</mi><mn>2</mn></mfrac><mo>)</mo><msup><mi>x</mi><mrow><mo>-</mo><mn>1</mn></mrow></msup><mo>=</mo><msqrt><mi>b</mi></msqrt></mrow><annotation>no</annotation></semantics></math>", false)

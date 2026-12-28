@@ -1,0 +1,198 @@
+# Styles and places in the middle of a script. A script can change the page and ask for the size of something right after that, and only
+# the program can measure letters. So each `lay_out` with what the program measured is remembered in `known` of the document, and here new
+# words get the sum of their letters. The places for the screen still come from the program, with real widths.
+
+# What was measured for one kind of letters.
+record Scale
+  up=0.0
+  down=0.0
+  gap=0.0
+  low=0.0
+  average=0.0
+  widest=0.0
+  widths:{text: number}
+
+record Measured
+  # The first scale is for kinds of letters that the page didn't have before: they are about as large as those of any other.
+  scales:[Scale]
+  scale_at:{text: int}
+  # Pictures by their address, with -2 for those that won't come.
+  wide:{text: number}
+  high:{text: number}
+
+fn scale_name(face: Face) -> text
+  return f"{face.weight} {face.slanted} {face.families}"
+
+# Asks for the letters that new words can be made of: those that people type, and all that the page has.
+fn ask_letters(g: Plan)
+  let many = length(g.words)
+  for face in 0..length(g.faces)
+    for code in 33..127
+      word_id(g, from_bytes([code]), face)
+  let seen: {text: bool} = {}
+  for i in 0..many
+    let what = copy(g.words[i].what)
+    let face = int(g.words[i].face)
+    let at = 0
+    while at < length(what)
+      let end = at + letter_length(what, at)
+      if what[at] >= 128
+        let one = slice(what, at, end)
+        let name = f"{face} {one}"
+        if not contains(seen, name)
+          seen[name] = true
+          word_id(g, one, face)
+      at = end
+
+fn new_measured() -> Measured
+  let out = Measured()
+  push(out.scales, Scale(up=0.905, down=0.212, gap=0.033, low=0.905, average=0.5, widest=2.0))
+  return out
+
+fn remember_sizes(d: Document, g: Plan)
+  if not d.known
+    d.known = new_measured()
+  let known = d.known
+  if not known
+    return
+  let at: [int] = []
+  for face in g.faces
+    let name = scale_name(face)
+    let which = get(known.scale_at, name, 0)
+    if which == 0
+      which = length(known.scales)
+      known.scale_at[name] = which
+      push(known.scales, Scale())
+    let one = known.scales[which]
+    if one.up != face.up or one.down != face.down or one.gap != face.gap or one.low != face.low or one.average != face.average or one.widest != face.widest
+      # The font came only now, or another one did.
+      known.scales[which] = Scale(up=face.up, down=face.down, gap=face.gap, low=face.low, average=face.average, widest=face.widest)
+    push(at, which)
+  for word in g.words
+    if word.w >= 0.0 and word.what != ""
+      known.scales[at[word.face]].widths[word.what] = word.w
+  for picture in g.pictures
+    known.wide[picture.address] = picture.w
+    known.high[picture.address] = picture.h
+
+# Gives a plan the sizes that are known, and the words that nobody measured the sum of their letters.
+fn guess_sizes(known: Measured, g: Plan)
+  let at: [int] = []
+  for face in g.faces
+    let which = get(known.scale_at, scale_name(face), 0)
+    if which == 0 and length(known.scales) > 1
+      which = 1
+    let one = known.scales[which]
+    face.up = one.up
+    face.down = one.down
+    face.gap = one.gap
+    face.low = one.low
+    face.average = one.average
+    face.widest = one.widest
+    push(at, which)
+  for word in g.words
+    if word.what == ""
+      continue
+    let one = known.scales[at[word.face]]
+    let wide = get(one.widths, word.what, -1.0)
+    if wide < 0.0
+      wide = 0.0
+      let from = 0
+      while from < length(word.what)
+        let end = from + letter_length(word.what, from)
+        wide += get(one.widths, slice(word.what, from, end), one.average)
+        from = end
+    word.w = wide
+  for picture in g.pictures
+    if picture.w == -1.0
+      picture.w = get(known.wide, picture.address, -1.0)
+      picture.h = get(known.high, picture.address, -1.0)
+
+# The styles of the page as it is now, in `now_looks`. `looks` are the ones of the program, for its window and the sheets that it got.
+fn renew_styles(d: Document, looks: Looks)
+  if d.now_edits == d.edits and d.now_looks
+    return
+  let out = new_looks(looks.width, looks.height)
+  out.dots = looks.dots
+  out.dark = looks.dark
+  out.files = copy(looks.files)
+  dress(d, out)
+  d.now_looks = out
+  d.now_plan = none
+  d.now_boxes = []
+  d.now_edits = d.edits
+
+fn forget_now(d: Document)
+  d.now_looks = none
+  d.now_plan = none
+  d.now_boxes = []
+  d.now_places = []
+  d.now_edits = -1
+
+fn told_now(d: Document, looks: Looks, node: int, property: text) -> text
+  if d.stale < 3
+    return told_value(looks, looks.style_of[node], property)
+  renew_styles(d, looks)
+  let l = d.now_looks
+  if l
+    return told_value(l, l.style_of[node], property)
+  return ""
+
+fn extent_now(d: Document, looks: Looks, plan: Plan, node: int) -> Extent
+  if d.stale < 2
+    if length(d.now_boxes) != length(d.nodes)
+      find_boxes(d, looks, plan)
+    return extent_of(d, looks, plan, node)
+  renew_styles(d, looks)
+  let l = d.now_looks
+  if not l
+    return Extent()
+  if not d.now_plan
+    let out = grow_plan(d, l)
+    if not d.known
+      d.known = new_measured()
+    let known = d.known
+    if known
+      guess_sizes(known, out)
+    lay_page(d, l, out)
+    shift_scrolled(d, l, out)
+    find_boxes(d, l, out)
+    d.now_plan = out
+  let g = d.now_plan
+  if not g
+    return Extent()
+  return extent_of(d, l, g, node)
+
+fn find_boxes(d: Document, l: Looks, g: Plan)
+  d.now_places = element_places(d, l, g)
+  let at = filled(length(d.nodes), 0)
+  for i in 1..length(g.boxes)
+    let node = int(g.boxes[i].node)
+    if node > 0 and g.boxes[i].count > 0 and g.boxes[i].shape != Shape.words and at[node] == 0
+      at[node] = i
+  d.now_boxes = at
+
+fn extent_of(d: Document, l: Looks, g: Plan, node: int) -> Extent
+  if node < 0 or node >= length(d.now_boxes) or d.now_boxes[node] == 0
+    return Extent()
+  let box = d.now_boxes[node]
+  let place = copy(d.now_places[node])
+  let out = Extent(shown=true, left=place.left, top=place.top, w=place.w, h=place.h)
+  if g.boxes[box].shape == Shape.inline
+    return out
+  let s = style_in(l, g, box)
+  out.line_left = line_wide(s, 3)
+  out.line_top = line_wide(s, 0)
+  out.inner_w = max(place.w - out.line_left - line_wide(s, 1), 0.0)
+  out.inner_h = max(place.h - out.line_top - line_wide(s, 2), 0.0)
+  out.all_w = out.inner_w
+  out.all_h = out.inner_h
+  if g.boxes[box].shape != Shape.picture
+    let beyond = reach_of(l, g, box)
+    # What is in it stands further up when it is scrolled.
+    if scrolls(d, l, g, box)
+      beyond.w += get(d.aside, node, 0.0)
+      beyond.h += get(d.down, node, 0.0)
+    out.all_w += beyond.w
+    out.all_h += beyond.h
+  return out

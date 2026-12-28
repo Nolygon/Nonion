@@ -42,6 +42,7 @@ Copy the folder `libraries/nonion` into the folder `libraries` of your program.
 | `places(page, looks, plan)` | Where every element is, in px |
 | `paint(page, looks, plan)` | A list of boxes, words and pictures to draw, from the back to the front |
 | `move_mouse(page, looks, plan, x, y)`, `leave_mouse(...)` | Tells the page where the mouse is |
+| `current_value(page, looks, node, property)`, `current_extent(page, looks, plan, node)` | A style, and where an element is, right after a script changed the page. Set `page.scripted` before the first `make_plan` |
 | `press_mouse(...)`, `release_mouse(...)`, `turn_wheel(...)` | The button goes down and comes up, and the wheel |
 | `type_text(page, looks, what)`, `press_key(...)` | Typed or pasted letters, and all other keys |
 | `pointer_at(page, looks, plan, x, y)`, `element_at(...)` | How the mouse should look at a place, and which element is there |
