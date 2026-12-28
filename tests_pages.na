@@ -644,6 +644,9 @@ record World
   keepers:[fetch.Keeper]
   # Milliseconds that went by only because something moved.
   moved=0
+  # How far the page's clock went ahead, and how far it may, both in milliseconds.
+  ahead: number64 = 0.0
+  most_ahead: number64 = 1000000000.0
 
 fn origin_of(address: text) -> text
   let parts = split(address, "/")
@@ -671,11 +674,11 @@ fn begin_engine(page: nonion.Document, root: text) -> script.Engine
   e.was_used = root != "tests/scripts"
   return e
 
-fn run_whole(source: text, address: text, root: text, most: int, site: Site) -> World or mistake
+fn run_whole(source: text, address: text, root: text, most: int, site: Site, ahead: number64) -> World or mistake
   let page = nonion.begin_reading(source)
   page.address = address
   give_policies(page, root, address)
-  let world = World(root=root)
+  let world = World(root=root, most_ahead=ahead)
   push(world.site, copy(site))
   push(world.engines, begin_engine(page, root))
   push(world.links, Link(origin=origin_of(address)))
@@ -706,8 +709,9 @@ fn run_whole(source: text, address: text, root: text, most: int, site: Site) -> 
           let left = script.next_time(world.engines[k])
           if left >= 0.0 and (wait < 0.0 or left < wait)
             wait = left
-      if wait < 0.0
+      if wait < 0.0 or world.ahead > world.most_ahead
         break
+      world.ahead += wait
       # Nobody has to wait for a timer here: the clock of the page goes ahead.
       for e in world.engines
         go_ahead(e, wait)
@@ -1157,7 +1161,7 @@ fn png_dots(file: text, w: int, h: int) -> bytes
 
 fn run_one(root: text, path: text) or mistake
   if ends_with(path, ".worker.js")
-    try run_whole(page_with_worker(path), server_for(path) + "/" + slice(path, 0, length(path) - 3) + ".html", root, 6000000, Site())
+    try run_whole(page_with_worker(path), server_for(path) + "/" + slice(path, 0, length(path) - 3) + ".html", root, 6000000, Site(), 1000000000.0)
     return
   let source = try read_file(root + "/" + path)
   let address = server_for(path) + "/" + path
@@ -1166,7 +1170,7 @@ fn run_one(root: text, path: text) or mistake
     address = server_for(path) + "/" + slice(path, 0, length(path) - 3) + ".html"
   else
     source = filled_in(source, path)
-  try run_whole(source, address, root, 6000000, Site())
+  try run_whole(source, address, root, 6000000, Site(), 1000000000.0)
 
 record Going path="" number=0 began=0 file=""
 
@@ -1275,7 +1279,7 @@ fn run_own(folder: text) -> int or mistake
 fn main()
   let words = args()
   if length(words) == 2 and words[0] == "show"
-    let world = try run_whole(try read_file(words[1]), "https://example.test/dir/page.html", "", 5000000, Site())
+    let world = try run_whole(try read_file(words[1]), "https://example.test/dir/page.html", "", 5000000, Site(), 1000000000.0)
     let e = world.engines[0]
     print(nonion.html_of(e.pages[0].documents[0], 0, true))
   else if length(words) == 2 and words[0] == "own"
@@ -1293,7 +1297,11 @@ fn main()
     let time = 20
     if length(words) > 2
       time = try int(words[2])
-    let world = try run_whole(try read_file(words[1] + "/" + page[3]), address, "", time * 1000000, site)
+    # The clock of the page goes ahead when nothing else is to do. This many seconds are enough to measure how long a page takes to load.
+    let ahead = 1000000000.0
+    if length(words) > 3
+      ahead = number64(try int(words[3])) * 1000.0
+    let world = try run_whole(try read_file(words[1] + "/" + page[3]), address, "", time * 1000000, site, ahead)
     let e = world.engines[0]
     clear(e.pages[0].said)
     script.run_script(e, "console.log('ELEMENTS ' + document.querySelectorAll('*').length + '\\nTITLE ' + document.title + '\\nTEXT\\n' + document.body.innerText)", "end")
