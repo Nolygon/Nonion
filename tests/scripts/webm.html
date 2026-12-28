@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<video id="v" muted></video>
+<script>
+const say = (...all) => console.log(all.join(' '));
+const once = (o, type) => new Promise(done => o.addEventListener(type, done, { once: true }));
+const ranges = r => [...Array(r.length).keys()].map(i => r.start(i).toFixed(1) + '-' + r.end(i).toFixed(1)).join(' ') || 'nothing';
+const v = document.getElementById('v');
+for (const type of ['video/webm', 'video/webm; codecs="vp9, opus"', 'video/webm; codecs="vp8"', 'video/webm; codecs="vp09.00.41.08"', 'video/webm; codecs="vp09.02.41.10"', 'video/webm; codecs="vp09.00.51.08"', 'audio/webm; codecs=opus', 'audio/webm; codecs=vp9', 'video/webm; codecs="avc1.4d401f"', 'video/mp4; codecs="vp9"', 'video/webm; codecs="theora"'])
+  say(type, '[' + v.canPlayType(type) + ']', MediaSource.isTypeSupported(type));
+(async () => {
+  for (const name of ['both.webm', 'live.webm']) {
+    v.src = '/media/' + name;
+    await once(v, 'loadedmetadata');
+    await once(v, 'canplaythrough');
+    say(name, v.videoWidth, v.videoHeight, v.duration.toFixed(1), ranges(v.buffered), v.error);
+    v.currentTime = 1.5;
+    await once(v, 'seeked');
+    await v.play();
+    await once(v, 'ended');
+    say('ended', v.currentTime.toFixed(1));
+  }
+  const source = new MediaSource();
+  v.src = URL.createObjectURL(source);
+  await once(source, 'sourceopen');
+  const buffer = source.addSourceBuffer('video/webm; codecs="vp9, opus"');
+  const all = await (await fetch('/media/both.webm')).arrayBuffer();
+  for (let at = 0; at < all.byteLength; at += 5000) {
+    buffer.appendBuffer(all.slice(at, at + 5000));
+    await once(buffer, 'updateend');
+  }
+  say('pieces', source.duration.toFixed(1), ranges(buffer.buffered), v.videoWidth);
+  source.endOfStream();
+  await v.play();
+  await once(v, 'ended');
+  say('ended', v.currentTime.toFixed(1));
+  console.log('DONE ');
+})();
+</script>

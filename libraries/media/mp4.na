@@ -3,6 +3,7 @@
 #
 # All of this comes from strangers, so every number is checked before it is used.
 use media
+use webm
 
 # A piece of the lists can have this many bytes, and one sample that many.
 const most_box = 16777216
@@ -10,6 +11,7 @@ const most_sample = 33554432
 const most_samples = 200000
 const most_time = 4503599627370496
 
+const box_ftyp = 1718909296
 const box_moov = 1836019574
 const box_moof = 1836019558
 const box_mdat = 1835295092
@@ -77,6 +79,9 @@ fn do_restart(r: Reader)
   r.next = 0
   r.skips = 0
   r.body_end = 0
+  r.waiting = []
+  r.cluster_time = -1
+  r.cluster_end = -1
   r.problem = ""
 
 fn do_feed(r: Reader, data: bytes, from: int, end: int)
@@ -114,6 +119,14 @@ fn one_step(r: Reader) -> bool
     return r.skips == 0
   if r.place < r.body_end
     return read_body(r, there)
+  if there >= 8
+    if is_webm(r.held, r.from)
+      r.webm = true
+    else if r.webm and big32(r.held, r.from + 4) == box_ftyp
+      # A page can go over to another kind of file.
+      r.webm = false
+  if r.webm
+    return webm_step(r)
   if there < 8
     return false
   let size = big32(r.held, r.from)

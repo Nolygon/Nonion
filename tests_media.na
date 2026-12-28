@@ -291,7 +291,7 @@ fn test_mp3()
 # Damaged files say what is wrong or show less, and never end the program.
 fn test_damaged_whole_files()
   let seed = 7
-  for name in ["front.mp4", "back.mp4", "pieces.mp4", "vbr.mp3", "cbr.mp3"]
+  for name in ["front.mp4", "back.mp4", "pieces.mp4", "vbr.mp3", "cbr.mp3", "both.webm", "live.webm"]
     let right = try read_bytes("tests/media/" + name)
     for turn in 0..60
       let data = copy(right)
@@ -310,3 +310,38 @@ fn test_damaged_whole_files()
       media.whole_ranges(w)
       media.forget_far(w, 0, 10000)
       load_from(w, data, 0, 3000)
+
+# Both were made by ffmpeg, and the numbers come from ffprobe. In live.webm, no cluster says where it ends, which we changed in it afterwards.
+fn test_webm()
+  for name in ["both.webm", "live.webm"]
+    let data = try read_bytes("tests/media/" + name)
+    for step in [1, 777, length(data)]
+      let r = media.Reader()
+      let at = 0
+      while at < length(data)
+        media.feed(r, data, at, min(at + step, length(data)))
+        at += step
+      expect(r.problem == "" and r.begins == 1 and length(r.tracks) == 2)
+      expect(r.tracks[0].codec == "vp9" and r.tracks[0].w == 160 and r.tracks[0].h == 90)
+      expect(r.tracks[1].codec == "opus" and r.tracks[1].channels == 1 and r.tracks[1].hertz == 48000 and length(r.tracks[1].setup) == 19)
+      let count = 0
+      let sounds = 0
+      let last = -1
+      for one in r.samples
+        if one.track == r.tracks[1].id
+          sounds += 1
+          expect(one.long == 200000)
+        else
+          expect(one.at > last and one.key == (count % 30 == 0) and abs(one.long - 333333) <= 10000)
+          last = one.at
+          count += 1
+      # In the one without ends, the last sound still waits.
+      if name == "both.webm"
+        expect(count == 60 and sounds == 101 and abs(last - 19670000) < 10000)
+        expect(abs(r.long - 2 * media.second) < media.second // 10)
+      else
+        expect(count == 60 and sounds == 100)
+    let w = media.Whole()
+    load_from(w, data, 0, 1000)
+    let ranges = media.whole_ranges(w)
+    expect(w.ready and w.all_there and length(ranges) == 2 and abs(ranges[1] - 2 * media.second) < media.second // 10 and length(w.rows[0].samples) == 60)

@@ -152,7 +152,10 @@ fn knows_type(e: Engine, type: text) -> int
     return 0
   let parts = split(lower_ascii(type), ";")
   let kind = trim(parts[0])
-  if kind != "video/mp4" and kind != "audio/mp4" and kind != "audio/x-m4a" and kind != "video/x-m4v"
+  let webm = kind == "video/webm" or kind == "audio/webm"
+  if webm and length(e.film_kinds) == 0
+    return 0
+  if not webm and kind != "video/mp4" and kind != "audio/mp4" and kind != "audio/x-m4a" and kind != "video/x-m4v"
     return 0
   let at = find(lower_ascii(type), "codecs")
   if at < 0
@@ -170,7 +173,7 @@ fn knows_type(e: Engine, type: text) -> int
   else
     rest = trim(split(rest, ";")[0])
   for one in split(rest, ",")
-    if not knows_codec(trim(one)) or starts_with(kind, "audio") and not starts_with(lower_ascii(trim(one)), "mp4a")
+    if webm != (new_pack(trim(one)) != Pack.usual) or not knows_codec(e, trim(one)) or starts_with(kind, "audio") and not is_sound_codec(trim(one))
       return 0
   return 2
 
@@ -181,8 +184,44 @@ fn plays_type(e: Engine, type: text) -> int
     return 2
   return knows_type(e, type)
 
-fn knows_codec(what: text) -> bool
+# Which of the kinds of WebM this is, or `usual` for none of them.
+fn new_pack(what: text) -> Pack
   let name = lower_ascii(what)
+  if name == "opus"
+    return Pack.opus
+  if name == "vp8" or name == "vp8.0"
+    return Pack.vp8
+  if name == "vp9" or name == "vp9.0" or starts_with(name, "vp09.")
+    return Pack.vp9
+  return Pack.usual
+
+# How the samples of a track are packed.
+fn pack_of(track: media.Track) -> Pack
+  if track.codec == "mp3"
+    return Pack.mp3
+  return new_pack(track.codec)
+
+fn is_sound_codec(what: text) -> bool
+  let name = lower_ascii(what)
+  return name == "opus" or starts_with(name, "mp4a")
+
+fn knows_codec(e: Engine, what: text) -> bool
+  let name = lower_ascii(what)
+  let pack = new_pack(name)
+  if pack == Pack.opus
+    return contains(e.film_kinds, "opus")
+  if pack == Pack.vp8
+    return contains(e.film_kinds, "vp8")
+  if pack == Pack.vp9
+    # With 8 bits for each color, and up to 1080p with 60 pictures a second.
+    let parts = split(name, ".")
+    if starts_with(name, "vp09.")
+      if length(parts) < 4 or parts[1] != "00" or parts[3] != "08"
+        return false
+      let level = int(parts[2]) else 99
+      if level > 41
+        return false
+    return contains(e.film_kinds, "vp9")
   if name == "mp4a.40.2" or name == "mp4a.40.02" or name == "mp4a.40.5" or name == "mp4a.40.05" or name == "mp4a.40.29"
     return true
   if not starts_with(name, "avc1.") and not starts_with(name, "avc3.") or length(name) != 11
@@ -779,7 +818,7 @@ fn feed_film(e: Engine, p: Page, f: Film, now: int) -> bool
       if one.setup != fed.setup
         fed.setup = one.setup
         let track = stock.setups[one.setup]
-        order_film(p, f, FilmOrder(what=FilmWish.setup, is_sound=i == 1, w=track.w, h=track.h, channels=track.channels, hertz=track.hertz, data=copy(track.setup)))
+        order_film(p, f, FilmOrder(what=FilmWish.setup, is_sound=i == 1, pack=pack_of(track), w=track.w, h=track.h, channels=track.channels, hertz=track.hertz, data=copy(track.setup)))
         if i == 0 and (track.w != f.w or track.h != f.h)
           f.w = track.w
           f.h = track.h

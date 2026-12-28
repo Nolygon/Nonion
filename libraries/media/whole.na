@@ -4,6 +4,7 @@
 # All of this comes from strangers, so every number is checked before it is used.
 use media
 use mp4
+use webm
 
 const most_list = 67108864
 const most_parts = 1500000
@@ -15,7 +16,6 @@ const box_stsz = 1937011578
 const box_stco = 1937007471
 const box_co64 = 1668232756
 const box_stss = 1937011571
-const box_ftyp = 1718909296
 
 # Some frames of MP3 have to go to the decoder before the one that is wanted, because each needs what the ones before it left behind.
 const frames_before = 10
@@ -49,6 +49,8 @@ fn look_at_start(w: Whole, data: bytes)
   let size = length(data)
   if size >= 12 and (big32(data, 4) == box_ftyp or big32(data, 4) == box_moov or big32(data, 4) == box_mdat)
     w.kind = Form.mp4
+  else if size >= 4 and is_webm(data, 0)
+    w.kind = Form.pieces
   else if size >= 10 and get_byte(data, 0) == 73 and get_byte(data, 1) == 68 and get_byte(data, 2) == 51
     w.kind = Form.mp3
     w.next = 10 + (get_byte(data, 6) % 128) * 2097152 + (get_byte(data, 7) % 128) * 16384 + (get_byte(data, 8) % 128) * 128 + get_byte(data, 9) % 128
@@ -337,6 +339,8 @@ fn take_in_order(w: Whole, data: bytes, from: int)
   let r = w.readers[0]
   do_feed(r, data, w.next - from, length(data))
   w.next = from + length(data)
+  if r.webm and w.size >= 0 and w.next >= w.size
+    let_go_waiting(r)
   if r.problem != "" and not w.ready
     w.problem = r.problem
     return

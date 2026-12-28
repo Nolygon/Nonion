@@ -1,0 +1,367 @@
+# WebM: https://www.webmproject.org/docs/container/ and https://www.rfc-editor.org/rfc/rfc8794. A file is made of elements, each with a name
+# and a size of 1 to 8 bytes. `Tracks` says what the tracks are, and each `Cluster` has a time and the pictures and sounds that follow it.
+#
+# Nothing in it says how long one picture shows. So the last one of each track waits in `waiting` until the next one comes, or until its
+# cluster ends.
+#
+# All of this comes from strangers, so every number is checked before it is used.
+use media
+use mp4
+
+const el_start = 440786851
+const el_segment = 408125543
+const el_info = 357149030
+const el_tracks = 374648427
+const el_cluster = 524531317
+const el_time = 231
+const el_simple = 163
+const el_group = 160
+
+const el_scale = 2807729
+const el_long = 17545
+const el_track = 174
+const el_number = 215
+const el_type = 131
+const el_codec = 134
+const el_setup = 25506
+const el_usual = 2352003
+const el_delay = 22186
+const el_packed = 28032
+const el_picture = 224
+const el_wide = 176
+const el_high = 186
+const el_sound = 225
+const el_hertz = 181
+const el_channels = 159
+const el_block = 161
+const el_block_long = 155
+const el_needs = 251
+
+# For a picture without anything that says how long it shows: a thirtieth of a second.
+const usual_picture = 333333
+
+# One element: its name, and where what is in it begins and ends. `end` is -1 for one that goes on until something else begins.
+record Part name=0 from=0 end=0
+
+# The element at `at`, or one with the name 0 when its head isn't there yet, and -1 when it can't be one.
+fn part_at(b: bytes, at: int, end: int) -> Part
+  if at >= end
+    return Part()
+  let size = number_size(get_byte(b, at))
+  if size > 4
+    return Part(name=-1)
+  if at + size >= end
+    return Part()
+  let name = 0
+  for i in 0..size
+    name = name * 256 + get_byte(b, at + i)
+  let from = at + size
+  size = number_size(get_byte(b, from))
+  if size > 8
+    return Part(name=-1)
+  if from + size > end
+    return Part()
+  let long = get_byte(b, from) - shift_left(1, 8 - size)
+  let open = long == shift_left(1, 8 - size) - 1
+  for i in 1..size
+    let next = get_byte(b, from + i)
+    open = open and next == 255
+    long = long * 256 + next
+  if open
+    return Part(name=name, from=from + size, end=-1)
+  if long > most_time
+    return Part(name=-1)
+  return Part(name=name, from=from + size, end=from + size + long)
+
+# How many bytes a number has that begins with this one, or 9.
+fn number_size(first: int) -> int
+  let out = 1
+  let bit = 128
+  while bit > 0 and bit_and(first, bit) == 0
+    out += 1
+    bit = bit // 2
+  return out
+
+# The next element inside of another one, which has to fit. Its name is 0 at the end.
+fn inner_part(b: bytes, at: int, end: int) -> Part
+  let out = part_at(b, at, end)
+  if out.name <= 0 or out.end < 0 or out.end > end
+    return Part()
+  return out
+
+# Numbers have up to 8 bytes. One that is too large counts as `most_time`.
+fn whole_at(b: bytes, one: Part) -> int
+  let out = 0
+  for i in one.from..one.end
+    out = out * 256 + get_byte(b, i)
+    if out > most_time
+      return most_time
+  return out
+
+fn float_at(b: bytes, one: Part) -> number64
+  if one.end - one.from != 4 and one.end - one.from != 8
+    return 0.0
+  let wide = one.end - one.from == 8
+  let high = big32(b, one.from)
+  let power = bit_and(shift_right(high, pick_size(wide, 20, 23)), pick_size(wide, 2047, 255))
+  let rest: number64 = 0.0
+  if wide
+    rest = (number64(bit_and(high, 1048575)) + number64(big32(b, one.from + 4)) / 4294967296.0) / 1048576.0
+  else
+    rest = number64(bit_and(high, 8388607)) / 8388608.0
+  power -= pick_size(wide, 1023, 127)
+  # Negative ones, very small ones and very large ones make no sense here.
+  if high >= 2147483648 or power < -30 or power > 60
+    return 0.0
+  let out: number64 = 1.0 + rest
+  while power > 0
+    out *= 2.0
+    power -= 1
+  while power < 0
+    out /= 2.0
+    power += 1
+  return out
+
+fn pick_size(first: bool, one: int, other: int) -> int
+  if first
+    return one
+  return other
+
+# Whether a file of this kind begins at `at`.
+fn is_webm(b: bytes, at: int) -> bool
+  return big32(b, at) == el_start
+
+# Reads the next element. False when more bytes have to come first.
+fn webm_step(r: Reader) -> bool
+  if r.cluster_end >= 0 and r.place >= r.cluster_end
+    r.cluster_end = -1
+    let_go_waiting(r)
+  let one = part_at(r.held, r.from, r.end)
+  if one.name == 0
+    return false
+  if one.name < 0
+    r.problem = "an element has a wrong name or size"
+    return false
+  if one.name == el_segment or one.name == el_cluster
+    let_go_waiting(r)
+    r.cluster_end = -1
+    if one.name == el_cluster
+      r.cluster_time = -1
+      if one.end >= 0
+        r.cluster_end = r.place + one.end - r.from
+    use_up(r, one.from - r.from)
+    return true
+  if one.end < 0
+    r.problem = "an element without a size stands in a wrong place"
+    return false
+  let size = one.end - r.from
+  if not contains([el_info, el_tracks, el_time, el_simple, el_group], one.name)
+    r.skips = size
+    return true
+  if size > most_sample
+    r.problem = "an element is too long"
+    return false
+  if r.end - r.from < size
+    return false
+  if one.name == el_info
+    read_info(r, one)
+  else if one.name == el_tracks
+    read_tracks(r, one)
+  else if one.name == el_time
+    r.cluster_time = whole_at(r.held, one)
+  else if one.name == el_simple
+    read_block(r, one, -1, false, true)
+  else
+    read_group(r, one)
+  use_up(r, size)
+  return true
+
+fn read_info(r: Reader, all: Part)
+  let b = r.held
+  let long: number64 = 0.0
+  r.scale = 1000000
+  r.long = -1
+  let one = inner_part(b, all.from, all.end)
+  while one.name > 0
+    if one.name == el_scale
+      r.scale = clamp(whole_at(b, one), 1, 1000000000)
+    else if one.name == el_long
+      long = float_at(b, one)
+    one = inner_part(b, one.end, all.end)
+  let steps = long * number64(r.scale) / 100.0
+  if steps >= 1.0 and steps < number64(most_time)
+    r.long = int(steps)
+
+fn read_tracks(r: Reader, all: Part)
+  let b = r.held
+  r.tracks = []
+  r.waiting = []
+  let one = inner_part(b, all.from, all.end)
+  while one.name > 0 and length(r.tracks) < 16
+    if one.name == el_track
+      push(r.tracks, read_track(b, one))
+    one = inner_part(b, one.end, all.end)
+  if length(r.tracks) == 0
+    r.problem = "the file has no tracks"
+    return
+  r.begins += 1
+
+fn read_track(b: bytes, all: Part) -> Track
+  let out = Track(channels=1, hertz=8000)
+  let codec = ""
+  let changed = false
+  let one = inner_part(b, all.from, all.end)
+  while one.name > 0
+    if one.name == el_number
+      out.id = whole_at(b, one)
+    else if one.name == el_type
+      let type = whole_at(b, one)
+      if type == 1
+        out.kind = Kind.picture
+      else if type == 2
+        out.kind = Kind.sound
+    else if one.name == el_codec and one.end - one.from < 40
+      for i in one.from..one.end
+        let sign = get_byte(b, i)
+        if sign > 32 and sign < 127
+          codec += from_bytes([sign])
+    else if one.name == el_setup and one.end - one.from <= 65536
+      out.setup = part_of(b, one.from, one.end)
+    else if one.name == el_usual
+      out.usual_long = min(whole_at(b, one), 10000000000) // 100
+    else if one.name == el_delay
+      out.shift = min(whole_at(b, one), 10000000000) // 100
+    else if one.name == el_packed
+      # What is encrypted or packed twice can't be read.
+      changed = true
+    else if one.name == el_picture or one.name == el_sound
+      let deep = inner_part(b, one.from, one.end)
+      while deep.name > 0
+        if deep.name == el_wide
+          out.w = min(whole_at(b, deep), 65536)
+        else if deep.name == el_high
+          out.h = min(whole_at(b, deep), 65536)
+        else if deep.name == el_channels
+          out.channels = min(whole_at(b, deep), 255)
+        else if deep.name == el_hertz
+          out.hertz = int(min(float_at(b, deep), 1000000.0))
+        deep = inner_part(b, deep.end, one.end)
+    one = inner_part(b, one.end, all.end)
+  if changed
+    return out
+  if out.kind == Kind.picture and out.w > 0 and out.h > 0
+    if codec == "V_VP9"
+      out.codec = "vp9"
+    else if codec == "V_VP8"
+      out.codec = "vp8"
+    else if codec == "V_AV1"
+      out.codec = "av01"
+  else if out.kind == Kind.sound and codec == "A_OPUS"
+    out.codec = "opus"
+    # It always comes out like this, whatever it was made from.
+    out.hertz = 48000
+  return out
+
+fn read_group(r: Reader, all: Part)
+  let b = r.held
+  let long = -1
+  let needs = false
+  let block = Part()
+  let one = inner_part(b, all.from, all.end)
+  while one.name > 0
+    if one.name == el_block
+      block = copy(one)
+    else if one.name == el_block_long
+      long = in_time(r, whole_at(b, one))
+    else if one.name == el_needs
+      needs = true
+    one = inner_part(b, one.end, all.end)
+  if block.name > 0
+    read_block(r, block, long, not needs, false)
+
+# A time in steps of the file as one in steps of 100 nanoseconds.
+fn in_time(r: Reader, t: int) -> int
+  return min(t, most_time // r.scale) * r.scale // 100
+
+# The number of the track, 2 bytes for the time after that of the cluster, one for more about it, and then the sample.
+fn read_block(r: Reader, one: Part, long: int, key: bool, is_simple: bool)
+  let b = r.held
+  if one.from >= one.end
+    return
+  let size = number_size(get_byte(b, one.from))
+  if size > 4 or one.from + size + 3 > one.end or r.cluster_time < 0
+    r.problem = "a block has no time or no track"
+    return
+  let number = get_byte(b, one.from) - shift_left(1, 8 - size)
+  for i in 1..size
+    number = number * 256 + get_byte(b, one.from + i)
+  let track = track_with(r, number)
+  if not track or track.codec == ""
+    return
+  let from = one.from + size
+  let more = big16(b, from)
+  if more >= 32768
+    more -= 65536
+  let how = get_byte(b, from + 2)
+  if bit_and(how, 6) != 0
+    # TODO: several sounds in one block, which hardly any file with Opus has.
+    r.problem = "a block has more than one sample"
+    return
+  let at = max(r.cluster_time + more, 0)
+  let sample = Sample(track=number, at=in_time(r, at) - track.shift, key=key or is_simple and how >= 128 or track.kind == Kind.sound)
+  sample.order = sample.at
+  sample.data = part_of(b, from + 3, one.end)
+  if length(sample.data) == 0
+    return
+  if track.kind == Kind.sound
+    sample.long = opus_long(sample.data)
+  else if long > 0
+    sample.long = long
+  else
+    sample.long = track.usual_long
+  for i in 0..length(r.waiting)
+    if r.waiting[i].track == number
+      let before = remove(r.waiting, i)
+      let apart = sample.order - before.order
+      # What comes much later stands behind a hole.
+      if track.kind == Kind.picture and apart > 0 and (apart < second or before.long == 0)
+        before.long = min(apart, second * 10)
+        track.clock = before.long
+      give_waiting(r, before)
+      break
+  push(r.waiting, sample)
+
+# Hands on what waits, because its cluster is over.
+fn let_go_waiting(r: Reader)
+  let all = take r.waiting
+  r.waiting = []
+  for one in all
+    give_waiting(r, copy(one))
+
+fn give_waiting(r: Reader, take one: Sample)
+  if one.long <= 0
+    one.long = usual_picture
+    let track = track_with(r, one.track)
+    if track
+      # As long as the one before it.
+      if track.clock > 0
+        one.long = track.clock
+  push(r.samples, one)
+
+# How long a packet of Opus sounds, from its first byte: https://www.rfc-editor.org/rfc/rfc6716#section-3.1
+fn opus_long(data: bytes) -> int
+  let first = get_byte(data, 0)
+  let kind = first // 8
+  let long = 0
+  if kind < 12
+    long = [100000, 200000, 400000, 600000][kind % 4]
+  else if kind < 16
+    long = [100000, 200000][kind % 2]
+  else
+    long = [25000, 50000, 100000, 200000][kind % 4]
+  let count = 1
+  if first % 4 == 1 or first % 4 == 2
+    count = 2
+  else if first % 4 == 3 and length(data) > 1
+    count = get_byte(data, 1) % 64
+  return clamp(long * count, 25000, 1200000)
