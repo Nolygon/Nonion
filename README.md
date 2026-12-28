@@ -60,7 +60,7 @@ All nodes are in the list `page.nodes`. Each one has `kind`, `parent`, `first`, 
 
 After the mouse or a key did something, `page.stale` says what to do again: 0 for nothing, 1 for `paint`, 2 for everything from `make_plan` on, and 3 for everything from `dress` on. Set it back to 0 afterwards. `page.wishes` has what the page wants of the program: to open an address, to send a form, to scroll somewhere, or to show a warning at a field. `page.copied` is what goes onto the clipboard.
 
-It doesn't draw or read fonts either. After `make_plan`, the program says how large the letters of each font in `plan.faces` are and how wide they are on average, how wide each word in `plan.words` is and how large each picture in `plan.pictures` is. Then come `lay_out` and `paint`. A picture that can't be loaded gets the width -2, so that its text shows instead. SVG icons in the page come as pictures whose address begins with `data:`. When a picture has `shape`, all of its dots have to be white, because `Draw.tinted` draws it in a color of the page. `view.na` does all of it, except for the fonts that a page brings along. [Nofu](https://github.com/kynthesis/Nofu) loads those too. `font_choices` says which files a page needs, and `font_from` unpacks them (WOFF2, with Brotli) and takes one weight out of a file that has them all.
+It doesn't draw or read fonts either. After `make_plan`, the program says how large the letters of each font in `plan.faces` are and how wide they are on average, how wide each word in `plan.words` is and how large each picture in `plan.pictures` is. Then come `lay_out` and `paint`. A picture that can't be loaded gets the width -2, so that its text shows instead. SVG drawings in the page come as pictures whose address begins with `data:`. Text in them is a `<letters>` there, and `letters_drawn` of `libraries/canvas` turns those into lines with the fonts of the program. When a picture has `shape`, all of its dots have to be white, because `Draw.tinted` draws it in a color of the page. `view.na` does all of it, except for the fonts that a page brings along. [Nofu](https://github.com/kynthesis/Nofu) loads those too. `font_choices` says which files a page needs, and `font_from` unpacks them (WOFF2 with Brotli, and WOFF) and takes one weight out of a file that has them all.
 
 ## Opening websites
 
@@ -345,11 +345,12 @@ On Windows, put `-c core.autocrlf=false` behind the `git` words that clone, beca
 - `subgrid`, and boxes with a place of their own that are placed by the lines of a grid
 - Movement. Words stay level in a box that is turned with `transform`, and nothing leans or has a depth
 - Slow changes of color work as lines and circles (`linear-gradient`, `radial-gradient` and their repeating forms). `conic-gradient` shows one color from the middle of all of them
-- Masks only cut a shape out of a background, which is what websites use for icons. `clip-path` knows `inset` without round corners, and cuts circles and shapes with corners (`polygon`) only out of the background of a box. `filter` knows no `drop-shadow`, and `blur` works for pictures and for boxes with nothing in them, but not for text
-- Corners that are wider than high. A box with `opacity` fades each thing in it on its own, so what lies behind them shows through
-- Fonts in the older WOFF form, and `font-stretch`, `size-adjust` and `ascent-override`. Fonts in WOFF2, .ttf and .otf files work
+- Masks only cut a shape out of a background, which is what websites use for icons. `clip-path` knows `inset` without round corners, and cuts circles and shapes with corners (`polygon`) only out of the background of a box. `filter: blur()` works for pictures and for boxes with nothing in them, but not for text
+- Corners that are wider than high
+- `font-stretch`, `size-adjust` and `ascent-override`. Fonts in WOFF2, WOFF, .ttf and .otf files work
 - Fields for dates, times, colors and files show what the page puts in, but you can't change them yet. Their words are always in English
 - Formulas (MathML) don't look at the font for how high each letter is, so their parts can stand a little off. Long arrows and braces over a formula stay short, and `font-variant: small-caps` shows usual letters
+- In SVG drawings, `clip-path`, `baseline-shift`, and text from fonts with cubic curves (.otf)
 - Selecting text on the page. It only works in fields
 - Forms that send with POST have nowhere to go in `view.na`. The program gets what to send
 - Text that goes from right to left, `::first-letter`, `::first-line`, shadows of letters and columns

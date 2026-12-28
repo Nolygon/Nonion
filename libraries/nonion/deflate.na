@@ -1,0 +1,114 @@
+# Unpacks what is packed with zlib (RFC 1950 and 1951), as the tables in older fonts for websites are.
+use brotli
+
+# What is packed in `what`, when it unpacks to no more than `most` bytes.
+fn without_zlib(what: text, most: int) -> text or mistake
+  if length(what) < 6 or what[0] % 16 != 8 or (what[0] * 256 + what[1]) % 31 != 0 or bit_and(what[1], 32) != 0
+    fail "it isn't packed with zlib"
+  let b = Brotli(what=what, at=2, out=bytes(max(most, 1024)))
+  let last = false
+  while not last and not b.wrong
+    last = next_bits(b, 1) == 1
+    let kind = next_bits(b, 2)
+    if kind == 0
+      to_whole_byte(b)
+      if b.at + 4 > length(what)
+        fail "it's damaged"
+      let size = what[b.at] + what[b.at + 1] * 256
+      b.at += 4
+      if b.at + size > length(what) or b.size + size > most
+        fail "it's damaged"
+      for i in 0..size
+        put_byte(b.out, b.size + i, what[b.at + i])
+      b.at += size
+      b.size += size
+    else if kind == 1
+      let sizes: [int] = []
+      for i in 0..288
+        push(sizes, zlib_letter_size(i))
+      read_zlib_part(b, coded(sizes, -1), coded(filled(30, 5), -1), most)
+    else if kind == 2
+      let letters = next_bits(b, 5) + 257
+      let ways = next_bits(b, 5) + 1
+      let count = next_bits(b, 4) + 4
+      let small = filled(19, 0)
+      for i, place in [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+        if i < count
+          small[place] = next_bits(b, 3)
+      let codes = coded(small, -1)
+      let sizes: [int] = []
+      while length(sizes) < letters + ways and not b.wrong
+        let one = next_code(b, codes)
+        let times = 1
+        let size = one
+        if one == 16
+          times = next_bits(b, 2) + 3
+          size = 0
+          if length(sizes) > 0
+            size = sizes[length(sizes) - 1]
+        else if one == 17
+          times = next_bits(b, 3) + 3
+          size = 0
+        else if one == 18
+          times = next_bits(b, 7) + 11
+          size = 0
+        for i in 0..times
+          push(sizes, size)
+      if b.wrong or length(sizes) != letters + ways
+        fail "it's damaged"
+      let first: [int] = []
+      let second: [int] = []
+      for i, size in sizes
+        if i < letters
+          push(first, size)
+        else
+          push(second, size)
+      read_zlib_part(b, coded(first, -1), coded(second, -1), most)
+    else
+      b.wrong = true
+  if b.wrong or b.at - b.count // 8 > length(what)
+    fail "it's damaged"
+  let all: [int] = []
+  for i in 0..b.size
+    push(all, get_byte(b.out, i))
+  return from_bytes(all)
+
+fn zlib_letter_size(i: int) -> int
+  if i < 144
+    return 8
+  if i < 256
+    return 9
+  if i < 280
+    return 7
+  return 8
+
+fn read_zlib_part(b: Brotli, letters: Coded, ways: Coded, most: int)
+  while not b.wrong
+    let one = next_code(b, letters)
+    if one < 256
+      if b.size >= most
+        b.wrong = true
+        return
+      put_byte(b.out, b.size, one)
+      b.size += 1
+      continue
+    if one == 256
+      return
+    # A copy of what came before: how long it is, and how far back.
+    let size = one - 254
+    if one >= 285
+      size = 258
+    else if one >= 265
+      let more_of = (one - 261) // 4
+      size = 3 + shift_left(4 + (one - 261) % 4, more_of) + next_bits(b, more_of)
+    let way = next_code(b, ways)
+    let far = way + 1
+    if way >= 4
+      let more_of = way // 2 - 1
+      far = 1 + shift_left(2 + way % 2, more_of) + next_bits(b, more_of)
+    if far > b.size or b.size + size > most or one > 285 or way > 29
+      b.wrong = true
+      return
+    for i in 0..size
+      put_byte(b.out, b.size + i, get_byte(b.out, b.size + i - far))
+    b.size += size

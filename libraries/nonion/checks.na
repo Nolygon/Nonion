@@ -1,6 +1,7 @@
 # Tests for parts that a program can't reach: `noira test libraries/nonion/checks.na`.
 use nonion
 use brotli
+use deflate
 use fontfiles
 
 # The two examples are from Google's own packer, at its hardest. The second one has words from the list that is part of Brotli.
@@ -10,6 +11,19 @@ fn test_brotli()
   expect(unpacked_text([59], 100) == "")
   for bad in [[17], [27, 50, 0, 248, 37], [11, 2, 128, 97]]
     expect(unpacked_text(bad, 100) == "it's damaged")
+
+fn test_zlib()
+  let packed = "789cf3cbcfcbcccf53f043a18a33f2cb8b150a12d3538bf5d0a4c853c1c0c8c4ccc2cac6cec1c9c5cdc3cbc72f2028242c222a262e2129252d232b27afa0a8a4aca2aaa6aea1a9a5ada3aba76f6068646c626a666e6169650d00d0722c1a"
+  let all: [int] = []
+  for i in 0..length(packed) // 2
+    push(all, hex_digit(packed[i * 2]) * 16 + hex_digit(packed[i * 2 + 1]))
+  let what = try without_zlib(from_bytes(all), 1000)
+  expect(length(what) == 162 and starts_with(what, "Nonion Nonion Nonion shows pages. Nonion") and what[161] == 59)
+  for bad in [slice(from_bytes(all), 0, 30), "x", ""]
+    let out = without_zlib(bad, 1000) else "damaged"
+    expect(out == "damaged")
+  let small = without_zlib(from_bytes(all), 100) else "damaged"
+  expect(small == "damaged")
 
 fn unpacked_text(what: [int], most: int) -> text
   let out = without_brotli(from_bytes(what), most) else problem

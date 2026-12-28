@@ -1,6 +1,7 @@
 # Font files from websites. A WOFF2 file (https://www.w3.org/TR/WOFF2/) becomes a plain .ttf or .otf file, and one that holds a font from
 # thin to bold becomes the font at one place in between. Whatever draws letters only has to read plain files then.
 use brotli
+use deflate
 
 # A part of a font, such as `glyf`.
 record FontPart name="" data=""
@@ -21,12 +22,12 @@ fn plain_font(data: text, weight: number, wide: number, italic: bool) -> text or
   if starts_with(data, "wOF2")
     parts = try woff2_parts(data)
   else if starts_with(data, "wOFF")
-    fail "fonts in the older WOFF form aren't read"
+    parts = try woff_parts(data)
   else
     parts = try font_parts(data)
   if find_part(parts, "fvar") >= 0 and find_part(parts, "gvar") >= 0 and find_part(parts, "glyf") >= 0
     try font_at(parts, weight, wide, italic)
-  else if not starts_with(data, "wOF2")
+  else if not starts_with(data, "wOF2") and not starts_with(data, "wOFF")
     return copy(data)
   return joined_font(parts)
 
@@ -240,6 +241,30 @@ fn with_sign(flag: int, size: int) -> int
   if flag % 2 == 1
     return size
   return -size
+
+# The older form, where each part is packed on its own: https://www.w3.org/TR/WOFF/
+fn woff_parts(data: text) -> [FontPart] or mistake
+  if get4(data, 4) == 1953784678
+    fail "this file has several fonts"
+  let out: [FontPart] = []
+  let whole = 0
+  for i in 0..min(get2(data, 12), 100)
+    let at = 44 + i * 20
+    if at + 20 > length(data)
+      fail "this font is damaged"
+    let from = get4(data, at + 4)
+    let packed = get4(data, at + 8)
+    let size = get4(data, at + 12)
+    whole += size
+    if from + packed > length(data) or packed > size or whole > most_font
+      fail "this font is damaged"
+    let part = FontPart(name=part_between(data, at, at + 4), data=part_between(data, from, from + packed))
+    if packed < size
+      part.data = try without_zlib(part.data, size)
+      if length(part.data) != size
+        fail "this font is damaged"
+    push(out, part)
+  return out
 
 # WOFF2 sorts what is in the outlines by its kind, which packs better.
 fn undo_letters(parts: [FontPart]) or mistake

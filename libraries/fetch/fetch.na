@@ -86,11 +86,14 @@ record Load
   raw:Pipe
   since=0
 
-# A connection. Before it stands, `tries` has all sockets that are on their way, and `homes` whether each goes to a place that isn't on
-# the internet.
-record Wire key="" socket=-1 tries:[int] homes:[bool] near=false next=0 began=0 used=false secure=false tls:Tls out:Pipe into:Pipe gone=false since=0
+# A connection. Before it stands, `tries` has all sockets that are on their way, `homes` whether each goes to a place that isn't on
+# the internet, and `places` where that is. `place` is where the connection goes.
+record Wire key="" socket=-1 tries:[int] homes:[bool] places:[text] place="" near=false next=0 began=0 used=false secure=false tls:Tls out:Pipe into:Pipe gone=false since=0
 
-record House names:Names jar:Jar roots:Roots idle:[Wire] open:{text: int} room:bytes language="en"
+record House names:Names jar:Jar roots:Roots idle:[Wire] open:{text: int} room:bytes language="en" silent:{text: bool}
+
+# How long a server can say nothing at the beginning of a safe connection before another one of the same website is tried.
+const most_quiet = 4000000
 
 # All that is going on. One for each person or window that has its own cookies.
 record Web loads:[Load] house:House count=0
@@ -553,6 +556,7 @@ fn close_wire(w: Wire)
     close_socket(s)
   clear(w.tries)
   clear(w.homes)
+  clear(w.places)
 
 # This place counts as free again. A wire without a key isn't in use.
 fn give_back(w: Wire, h: House)
@@ -600,6 +604,16 @@ fn is_public(address: text) -> bool
   let place = number_address(address)
   return place != "" and not is_home_place(place)
 
+# The address at `next`, after those that said nothing before have changed places with others.
+fn place_to_try(asked: Lookup, next: int, h: House) -> text
+  for i in next..length(asked.places)
+    let place = copy(asked.places[i])
+    if not contains(h.silent, place)
+      asked.places[i] = copy(asked.places[next])
+      asked.places[next] = place
+      return copy(place)
+  return copy(asked.places[next])
+
 # Tries one address after the other, each a moment after the last one, and takes the first that answers.
 fn connect_wire(l: Load, w: Wire, h: House) -> bool
   let i = 0
@@ -610,8 +624,10 @@ fn connect_wire(l: Load, w: Wire, h: House) -> bool
       continue
     let s = w.tries[i]
     let near = w.homes[i]
+    let place = w.places[i]
     remove(w.tries, i)
     remove(w.homes, i)
+    remove(w.places, i)
     if there < 0
       close_socket(s)
       w.began = 0
@@ -620,7 +636,9 @@ fn connect_wire(l: Load, w: Wire, h: House) -> bool
       close_socket(other)
     clear(w.tries)
     clear(w.homes)
+    clear(w.places)
     w.socket = s
+    w.place = place
     w.near = near
     l.near = near
     return begin_talk(l, w, h)
@@ -628,7 +646,7 @@ fn connect_wire(l: Load, w: Wire, h: House) -> bool
   if l.asked
     more = w.next < length(l.asked.places)
     if more and (length(w.tries) == 0 or clock() - w.began > 300000)
-      let place = l.asked.places[w.next]
+      let place = place_to_try(l.asked, w.next, h)
       let near = is_home_place(place)
       let s = open_socket(place, l.port, 1)
       w.next += 1
@@ -636,6 +654,7 @@ fn connect_wire(l: Load, w: Wire, h: House) -> bool
       if s >= 0
         push(w.tries, s)
         push(w.homes, near)
+        push(w.places, place)
       return s < 0
   if not more and length(w.tries) == 0
     hang_up(l, h)
@@ -740,6 +759,18 @@ fn talk(l: Load, w: Wire, h: House, end: int) -> bool
     hang_up(l, h)
     fail_load(l, l.host + " ended the connection too early")
     return false
+  if l.stage == Stage.securing and clock() - l.since > most_quiet and l.asked and w.next < length(l.asked.places)
+    # Some servers take connections and then say nothing. Websites often have others.
+    h.silent[w.place] = true
+    close_socket(w.socket)
+    w.socket = -1
+    w.tls = none
+    w.out = new_pipe()
+    w.into = new_pipe()
+    w.began = 0
+    l.since = clock()
+    l.stage = Stage.connecting
+    return true
   if clock() - l.since > 60000000
     hang_up(l, h)
     fail_load(l, l.host + " stopped answering")

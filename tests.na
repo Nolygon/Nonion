@@ -819,10 +819,10 @@ fn change_page(page: nonion.Document, seed: [int], tags: [text], classes: [text]
 # Which fonts a page needs, for the letters that it has.
 fn test_web_fonts()
   let sheet = "@font-face{font-family:'My Font';src:url(a.woff) format('woff'),url(\"a.woff2\") format('woff2');unicode-range:U+0-7F}@font-face{font-family:My Font;src:url(b.woff2);unicode-range:U+1??,U+4000-4fff;font-display:block}@font-face{font-family:My Font;font-weight:500 900;src:url(bold.ttf)}@font-face{font-family:Other;src:local('Arial')}@media print{@font-face{font-family:My Font;src:url(no.woff2)}}"
-  expect(fonts_of(sheet, "font:16px my font,Other,serif", "abc") == "a.woff2 400, arial, serif")
-  expect(fonts_of(sheet, "font:16px 'My Font'", "abć") == "b.woff2 400 hides, a.woff2 400")
+  expect(fonts_of(sheet, "font:16px my font,Other,serif", "abc") == "a.woff 400, arial, serif")
+  expect(fonts_of(sheet, "font:16px 'My Font'", "abć") == "b.woff2 400 hides, a.woff 400")
   expect(fonts_of(sheet, "font:bold 16px My Font", "abc") == "bold.ttf 700")
-  expect(fonts_of(sheet, "font:300 16px My Font", "abc") == "a.woff2 400")
+  expect(fonts_of(sheet, "font:300 16px My Font", "abc") == "a.woff 400")
   expect(fonts_of("@font-face{font-family:x;src:url(x.ttf)}", "font:bold italic 16px x", "abc") == "x.ttf 400 bolder")
   # An address counts from the sheet that it is in.
   expect(fonts_of("@import 'https://a.com/css/b.css';", "font:16px y,z", "abc") == "https://a.com/f/y.woff2 400, z")
@@ -1165,6 +1165,43 @@ fn words_shown(page: nonion.Document, looks: nonion.Looks) -> text
     if trim(word.what) != ""
       push(out, word.what)
   return join(out, " ")
+
+fn colored(page: nonion.Document, looks: nonion.Looks, plan: nonion.Plan) -> [text]
+  let out: [text] = []
+  for one in nonion.paint(page, looks, plan)
+    if one.kind == nonion.Draw.box and one.color >= 4278190080 and one.w < 900.0
+      push(out, f"{one.color % 16777216} {one.left} {one.top} {one.w} {one.h}")
+  return out
+
+fn test_items_without_box_around()
+  let page = nonion.parse("<!doctype html><body style='margin:0'><div style='display:grid;grid-template-columns:200px 100px'><p style='display:contents'><a style='display:contents'><b style='background:#000001;height:10px'></b><b style='background:#000002;height:10px'></b></a></p></div>", false)
+  let looks = nonion.new_looks(1000.0, 800.0)
+  nonion.dress(page, looks)
+  expect(colored(page, looks, planned(page, looks)) == ["1 0 0 200 10", "2 200 0 100 10"])
+
+fn test_table_beside_float()
+  let page = nonion.parse("<!doctype html><body style='margin:0;width:500px'><div style='float:left;width:300px;height:80px;background:#000001'></div><div style='display:table;background:#000002;font:10px a;line-height:10px'>aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa</div>", false)
+  let looks = nonion.new_looks(1000.0, 800.0)
+  nonion.dress(page, looks)
+  let found = colored(page, looks, planned(page, looks))
+  expect(length(found) == 2 and starts_with(found[0], "2 300 0 200 ") or length(found) == 2 and starts_with(found[1], "2 300 0 200 "))
+
+fn test_dark_parts()
+  let page = nonion.parse("<!doctype html><style>:root{--a:light-dark(#000001,#000002)}div{height:10px;width:10px;background:var(--a)}i{display:block;width:10px;height:10px;background:light-dark(#000003,#000004)}</style><body style='margin:0'><div></div><i></i><section style='color-scheme:dark'><div></div><i></i></section>", false)
+  let looks = nonion.new_looks(1000.0, 800.0)
+  nonion.dress(page, looks)
+  expect(colored(page, looks, planned(page, looks)) == ["1 0 0 10 10", "3 0 10 10 10", "2 0 20 10 10", "4 0 30 10 10"])
+
+fn test_text_in_drawings()
+  let page = nonion.parse("<!doctype html><style>text{font-weight:700}</style><svg viewBox='0 0 200 100'><path id=c d='M0 0H9'/><text x='50%' y=7 text-anchor=middle font-size=20> a <tspan dy='1em'>&lt;b</tspan></text><text><textPath href='#c' startOffset='25%'>c</textPath></text></svg>", false)
+  let looks = nonion.new_looks(1000.0, 800.0)
+  nonion.dress(page, looks)
+  let plan = planned(page, looks)
+  let what = plan.pictures[0].address
+  expect(contains(what, "<letters how=\"700|false|20|0|0|middle|auto|true|100|7||||0\""))
+  expect(contains(what, ">a </letters>") and contains(what, "|auto|false||||20||0\"") and contains(what, ">&lt;b</letters>"))
+  expect(contains(what, "way=\"M0 0H9\""))
+  expect(contains(nonion.drawing_with_letters("<?xml version='1.0'?><svg width='9'><text>x</text></svg>"), ">x</letters>"))
 
 fn main()
   let folders = args()

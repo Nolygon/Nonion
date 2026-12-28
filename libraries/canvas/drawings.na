@@ -1,0 +1,286 @@
+# Makes lines out of the letters of a drawing. Nonion writes each piece of text as a `<letters>` that says all about it, because only
+# this library has the fonts: https://www.w3.org/TR/SVG2/text.html#TextLayoutAlgorithm
+use canvas
+use letters
+use paths
+
+# A piece of text with letters of one kind.
+record Piece
+  size=0.0
+  slanted=false
+  letters:[Laid]
+  wide=0.0
+  anchor="start"
+  begins=false
+  xs:[number]
+  ys:[number]
+  dxs:[number]
+  dys:[number]
+  long=-1.0
+  # Whether the letters themselves get wider to be as long as that.
+  stretches=false
+  way=""
+  way_from=0.0
+  foot=0.0
+
+# A letter in its place, `x` along the line that it follows if there is one.
+record Set_letter piece=0 font=0 which=0 x=0.0 y=0.0 wide=0.0 large=1.0
+
+# How many letters one drawing can have.
+const most_set = 20000
+
+fn with_lines(shelf: Shelf, source: text) -> text
+  let out: [text] = []
+  let pieces: [Piece] = []
+  # Where the lines of each piece go in `out`.
+  let homes: [int] = []
+  let at = 0
+  while true
+    let from = find(slice(source, at, length(source)), "<letters ")
+    if from < 0
+      break
+    from += at
+    let rest = slice(source, from, length(source))
+    let end = find(rest, "</letters>")
+    let body = find(rest, ">")
+    if end < 0 or body < 0 or body > end
+      break
+    push(out, slice(source, at, from))
+    push(homes, length(out))
+    push(out, "")
+    push(pieces, read_piece(shelf, slice(rest, 0, body), plain_words(slice(rest, body + 1, end))))
+    at = from + end + 10
+  push(out, slice(source, at, length(source)))
+  let all: [Set_letter] = []
+  # What stands together, from `first` on, moves together.
+  let first = 0
+  let x = 0.0
+  let y = 0.0
+  let anchor = "start"
+  let long = -1.0
+  let stretches = false
+  for i, p in pieces
+    let count = length(p.letters)
+    if p.begins
+      settle_row(all, first, x, anchor, long, stretches)
+      first = length(all)
+      long = -1.0
+      x = 0.0
+      y = 0.0
+      anchor = p.anchor
+    if p.long >= 0.0
+      long = p.long
+      stretches = p.stretches
+    let size = p.size
+    for k, one in p.letters
+      if length(all) >= most_set
+        break
+      if k < length(p.xs) or k < length(p.ys)
+        settle_row(all, first, x, anchor, long, stretches)
+        if k > 0
+          long = -1.0
+        first = length(all)
+        anchor = p.anchor
+        if k < length(p.xs)
+          x = p.xs[k]
+        if k < length(p.ys)
+          y = p.ys[k]
+      if k < length(p.dxs)
+        x += p.dxs[k]
+      if k < length(p.dys)
+        y += p.dys[k]
+      let next = p.wide
+      if k + 1 < count
+        next = p.letters[k + 1].at
+      let wide = (next - one.at) * size
+      push(all, Set_letter(piece=i, font=one.font, which=one.which, x=x, y=y, wide=wide))
+      x += wide
+  settle_row(all, first, x, anchor, long, stretches)
+  let shapes: [Path] = []
+  for p in pieces
+    push(shapes, Path())
+  let ways: {text: Lines} = {}
+  for one in all
+    let p = pieces[one.piece]
+    let f = shelf.fonts[one.font]
+    let size = p.size
+    let lean = 0.0
+    if p.slanted and not f.slanted
+      lean = -0.2 * size
+    let m = [size * one.large, 0.0, lean, size, one.x, one.y + p.foot]
+    if p.way != ""
+      if not contains(ways, p.way)
+        let path = Path()
+        path_from(path, p.way)
+        ways[p.way] = flat_lines(path, same_place())
+      let lines = ways[p.way]
+      let from = p.way_from
+      if from < 0.0
+        from = (-1.0 - from) / 100.0 * way_length(lines)
+      let half = one.wide / 2.0
+      let place = place_along(lines, from + one.x + half)
+      if length(place) == 0
+        continue
+      m = joined_matrix([place[2], place[3], -place[3], place[2], place[0], place[1]], [size * one.large, 0.0, lean, size, -half, one.y + p.foot])
+    path_add(shapes[one.piece], m, letter_path(f, one.which))
+  for i, home in homes
+    out[home] = "<path d=\"" + path_words(shapes[i]) + "\"/>"
+  return join(out, "")
+
+# Puts letters where `text-anchor` says, after making them as long as they should be.
+fn settle_row(all: [Set_letter], first: int, end: number, anchor: text, long: number, stretches: bool)
+  let count = length(all) - first
+  if count < 1
+    return
+  let start = all[first].x
+  let wide = end - start
+  if long >= 0.0 and wide > 0.0
+    if stretches
+      let by = long / wide
+      for i in first..length(all)
+        all[i].x = start + (all[i].x - start) * by
+        all[i].large = by
+        all[i].wide *= by
+    else if count > 1
+      let more_room = (long - wide) / number(count - 1)
+      for i in first..length(all)
+        all[i].x += more_room * number(i - first)
+    wide = long
+  let shift = 0.0
+  if anchor == "middle"
+    shift = -wide / 2.0
+  else if anchor == "end"
+    shift = -wide
+  if shift != 0.0
+    for i in first..length(all)
+      all[i].x += shift
+
+fn read_piece(shelf: Shelf, head: text, words: text) -> Piece
+  let s = State(matrix=same_place())
+  let p = Piece()
+  let how = split(value_in(head, "how"), "|")
+  if length(how) != 14
+    return p
+  let weight = number(how[0]) else 400.0
+  s.weight = int(weight)
+  s.slanted = how[1] == "true"
+  let size = number(how[2]) else 16.0
+  s.size = clamp(size, 0.0, 10000.0)
+  s.spacing = number(how[3]) else 0.0
+  s.word_spacing = number(how[4]) else 0.0
+  for family in split(value_in(head, "families"), ",")
+    push(s.families, trim(family))
+  p.anchor = how[5]
+  p.begins = how[7] == "true"
+  p.xs = places_in(how[8])
+  p.ys = places_in(how[9])
+  p.dxs = places_in(how[10])
+  p.dys = places_in(how[11])
+  let long = split(how[12], " ")
+  if length(long) > 0 and long[0] != ""
+    p.long = number(long[0]) else -1.0
+    p.stretches = length(long) > 1
+  p.way = value_in(head, "way")
+  p.way_from = number(how[13]) else 0.0
+  want_font(shelf, s)
+  let line = lay_text(shelf, s, words)
+  p.letters = copy(line.letters)
+  p.wide = line.wide
+  p.foot = foot_in_drawing(shelf, s, how[6])
+  p.size = s.size
+  p.slanted = s.slanted
+  return p
+
+# How far below its place a line of letters stands: https://www.w3.org/TR/css-inline-3/#dominant-baseline-property
+fn foot_in_drawing(shelf: Shelf, s: State, word: text) -> number
+  let font = first_font(shelf, s)
+  if font < 0
+    return 0.0
+  let f = shelf.fonts[font]
+  if word == "middle"
+    let small = 0.5
+    let marks = table(f.data, "OS/2")
+    if marks > 0 and two(f.data, marks) >= 2 and two_signed(f.data, marks + 86) > 0
+      small = number(two_signed(f.data, marks + 86)) / f.units
+    return small / 2.0 * s.size
+  if word == "central"
+    return (f.up - f.down) / 2.0 * s.size
+  if word == "hanging"
+    return f.up * 0.8 * s.size
+  if word == "mathematical"
+    return f.up / 2.0 * s.size
+  if word == "text-before-edge" or word == "text-top"
+    return f.up * s.size
+  if word == "text-after-edge" or word == "text-bottom" or word == "ideographic"
+    return -f.down * s.size
+  return 0.0
+
+fn value_in(head: text, name: text) -> text
+  let at = find(head, " " + name + "=\"")
+  if at < 0
+    return ""
+  let rest = slice(head, at + length(name) + 3, length(head))
+  let end = find(rest, "\"")
+  if end < 0
+    return ""
+  return plain_words(slice(rest, 0, end))
+
+fn plain_words(what: text) -> text
+  return replace(replace(replace(what, "&lt;", "<"), "&quot;", "\""), "&amp;", "&")
+
+fn places_in(what: text) -> [number]
+  let out: [number] = []
+  for one in split(what)
+    let value = number(one) else 0.0
+    push(out, value)
+  return out
+
+fn way_length(lines: Lines) -> number
+  let out = 0.0
+  for part in 0..length(lines.starts)
+    let i = lines.starts[part] + 2
+    while i + 1 < end_of(lines, part)
+      out += hypot(lines.places[i] - lines.places[i - 2], lines.places[i + 1] - lines.places[i - 1])
+      i += 2
+  return out
+
+# The place that is so far along some lines, and the direction there, or nothing beyond their ends.
+fn place_along(lines: Lines, far: number) -> [number]
+  let left = far
+  if left < 0.0
+    return []
+  for part in 0..length(lines.starts)
+    let i = lines.starts[part] + 2
+    while i + 1 < end_of(lines, part)
+      let dx = lines.places[i] - lines.places[i - 2]
+      let dy = lines.places[i + 1] - lines.places[i - 1]
+      let long = hypot(dx, dy)
+      if long > 0.0 and left <= long
+        return [lines.places[i - 2] + dx * left / long, lines.places[i - 1] + dy * left / long, dx / long, dy / long]
+      left -= long
+      i += 2
+  return []
+
+# A path as an SVG file has it.
+fn path_words(p: Path) -> text
+  let out: [text] = []
+  let at = 0
+  for kind in p.kinds
+    if kind == 0
+      push(out, "M" + place_words(p, at, 2))
+      at += 2
+    else if kind == 1
+      push(out, "L" + place_words(p, at, 2))
+      at += 2
+    else if kind == 2
+      push(out, "C" + place_words(p, at, 6))
+      at += 6
+    else
+      push(out, "Z")
+  return join(out, "")
+
+fn place_words(p: Path, at: int, count: int) -> text
+  let out: [text] = []
+  for i in at..at + count
+    push(out, f"{round(p.places[i] * 1000.0) / 1000.0}")
+  return join(out, " ")

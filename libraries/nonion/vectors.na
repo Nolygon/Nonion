@@ -5,6 +5,19 @@ record Drawn
   out:[text]
   ids:[text]
   inside:{text: bool}
+  # The room that percentages mean, and what is known of the next letters: their places, a line that they follow, and how long they
+  # should be.
+  wide=0.0
+  high=0.0
+  begins=false
+  spaced=false
+  xs=""
+  ys=""
+  dxs=""
+  dys=""
+  way=""
+  way_from=0.0
+  long=""
 
 # The room of a drawing by its `viewBox`, or 0 when it has none.
 fn drawing_box(d: Document, node: int) -> Size
@@ -55,6 +68,8 @@ fn drawing_address(d: Document, l: Looks, node: int) -> text
   let by = ceiling(max(l.dots, 1.0))
   # The program doesn't take more than 8192 dots on a side and 4 million in all.
   by = min(by, min(8192.0 / max(w, h), sqrt(4000000.0 / (w * h))))
+  drawn.wide = pick(box.w > 0.0, box.w, w)
+  drawn.high = pick(box.w > 0.0, box.h, h)
   push(drawn.out, f"<svg width=\"{w * by}\" height=\"{h * by}\" color=\"{sheet_color(word_in(s, p_color))}\"")
   if box.w == 0.0
     push(drawn.out, f" viewBox=\"0 0 {w} {h}\"")
@@ -78,13 +93,155 @@ fn drawing_address(d: Document, l: Looks, node: int) -> text
 fn sheet_color(color: int) -> text
   return f"rgba({color // 65536 % 256},{color // 256 % 256},{color % 256},{number(color // 16777216) / 255.0})"
 
+# The file of a drawing whose letters have to become lines, with all that its own sheets say. "" when there is no drawing in it.
+fn redrawn(source: text) -> text
+  let at = find(source, "<svg")
+  if at < 0
+    return ""
+  let d = parse("<!DOCTYPE html><body>" + slice(source, at, length(source)), false)
+  let l = new_looks(300.0, 150.0)
+  dress(d, l)
+  let node = next_node(d, 0, 0)
+  while node > 0 and d.nodes[node].name != n_svg
+    node = next_node(d, node, 0)
+  if node == 0 or d.nodes[node].kind != Kind.element
+    return ""
+  let drawn = Drawn()
+  let box = drawing_box(d, node)
+  let wide = number(replace(attribute(d, node, "width"), "px", "")) else 300.0
+  let high = number(replace(attribute(d, node, "height"), "px", "")) else 150.0
+  drawn.wide = pick(box.w > 0.0, box.w, wide)
+  drawn.high = pick(box.w > 0.0, box.h, high)
+  push(drawn.out, "<svg")
+  write_part(d, l, drawn, node, 1)
+  push(drawn.out, "</svg>")
+  return join(drawn.out, "")
+
+# Letters of a drawing: https://www.w3.org/TR/SVG2/text.html
+#
+# Whoever reads the drawing knows no fonts, so each piece of text becomes a `<letters>` with all that is needed to put it in its place.
+# `letters_drawn` of `canvas` makes lines out of these.
+fn write_letters(d: Document, l: Looks, drawn: Drawn, node: int, words: text)
+  let out = ""
+  for i in 0..length(words)
+    let letter = words[i]
+    if letter <= 32
+      if not drawn.spaced
+        out += " "
+      drawn.spaced = true
+    else
+      out += slice(words, i, i + 1)
+      drawn.spaced = false
+  if out == "" or out == " " and drawn.begins
+    return
+  let s = l.styles[l.style_of[node]]
+  let how = f"{int(s.values[p_font_weight].size)}|{word_in(s, p_font_style) != w_normal}|{s.values[p_font_size].size}|{s.values[p_letter_spacing].size}|{s.values[p_word_spacing].size}"
+  how += "|" + known_words()[word_in(s, p_text_anchor)] + "|" + known_words()[word_in(s, p_dominant_baseline)]
+  how += f"|{drawn.begins}|{drawn.xs}|{drawn.ys}|{drawn.dxs}|{drawn.dys}|{drawn.long}|{drawn.way_from}"
+  push(drawn.out, "<letters how=\"" + how + "\" families=\"" + drawn_value(l.families[s.values[p_font_family].word]) + "\" way=\"" + drawn_value(drawn.way) + "\">" + drawn_value(out) + "</letters>")
+  drawn.begins = false
+  drawn.xs = ""
+  drawn.ys = ""
+  drawn.dxs = ""
+  drawn.dys = ""
+  drawn.long = ""
+
+fn drawn_value(value: text) -> text
+  return replace(replace(replace(value, "&", "&amp;"), "\"", "&quot;"), "<", "&lt;")
+
+# Places such as `10 5% 2em` in the numbers of the drawing.
+fn drawn_places(what: text, all: number, em: number) -> text
+  let out: [text] = []
+  for one in split(replace(what, ",", " "))
+    let end = length(one)
+    while end > 0 and not (is_digit(one[end - 1]) or one[end - 1] == dot)
+      end -= 1
+    let value = number(slice(one, 0, end)) else 0.0
+    let unit = small_letters(slice(one, end, length(one)))
+    if unit == "%"
+      value *= all / 100.0
+    else if unit == "em"
+      value *= em
+    else if unit == "ex"
+      value *= em / 2.0
+    else if unit == "rem"
+      value *= 16.0
+    else if unit == "pt"
+      value *= 4.0 / 3.0
+    push(out, f"{value}")
+    if length(out) >= 2000
+      break
+  return join(out, " ")
+
+# An element with letters in it.
+fn write_text(d: Document, l: Looks, drawn: Drawn, node: int, depth: int)
+  let name = d.names[d.nodes[node].name]
+  let em = l.styles[l.style_of[node]].values[p_font_size].size
+  let way = drawn.way
+  let way_from = drawn.way_from
+  if name == "text"
+    drawn.begins = true
+    drawn.spaced = true
+    drawn.xs = ""
+    drawn.ys = ""
+    drawn.dxs = ""
+    drawn.dys = ""
+    drawn.long = ""
+  if name == "textPath"
+    drawn.way = ""
+    let address = attribute(d, node, "href")
+    if starts_with(address, "#")
+      let other = find_id(d, slice(address, 1, length(address)))
+      if other > 0 and d.nodes[other].space == Space.svg
+        drawn.way = attribute(d, other, "d")
+    if drawn.way == ""
+      return
+    drawn.begins = true
+    let start = attribute(d, node, "startOffset")
+    # A part of the line is told below 0.
+    let from = number(trim(replace(start, "%", ""))) else 0.0
+    if contains(start, "%")
+      drawn.way_from = -1.0 - from
+    else
+      drawn.way_from = max(from, 0.0)
+  else
+    if has_attribute(d, node, "x")
+      drawn.xs = drawn_places(attribute(d, node, "x"), drawn.wide, em)
+    if has_attribute(d, node, "y")
+      drawn.ys = drawn_places(attribute(d, node, "y"), drawn.high, em)
+    if has_attribute(d, node, "dx")
+      drawn.dxs = drawn_places(attribute(d, node, "dx"), drawn.wide, em)
+    if has_attribute(d, node, "dy")
+      drawn.dys = drawn_places(attribute(d, node, "dy"), drawn.high, em)
+  if has_attribute(d, node, "textLength")
+    drawn.long = drawn_places(attribute(d, node, "textLength"), drawn.wide, em)
+    if attribute(d, node, "lengthAdjust") == "spacingAndGlyphs"
+      drawn.long += " wide"
+  push(drawn.out, "<g")
+  write_head(d, l, drawn, node, depth)
+  let child = d.nodes[node].first
+  while child > 0 and depth < 60
+    if d.nodes[child].kind == Kind.words
+      write_letters(d, l, drawn, node, words_of(d, child))
+    else if d.nodes[child].kind == Kind.element and d.nodes[child].space == Space.svg
+      let inner = d.names[d.nodes[child].name]
+      if (inner == "tspan" or inner == "textPath" or inner == "a") and word_in(l.styles[l.style_of[child]], p_display) != w_none
+        write_text(d, l, drawn, child, depth + 1)
+    child = d.nodes[child].next
+  push(drawn.out, "</g>")
+  drawn.way = way
+  drawn.way_from = way_from
+
 fn write_element(d: Document, l: Looks, drawn: Drawn, node: int, depth: int)
+  if d.names[d.nodes[node].name] == "text"
+    write_text(d, l, drawn, node, depth)
+    return
   push(drawn.out, "<" + d.names[d.nodes[node].name])
   write_part(d, l, drawn, node, depth)
   push(drawn.out, "</" + d.names[d.nodes[node].name] + ">")
 
-# The attributes of an element, from behind its name on, and what is in it.
-fn write_part(d: Document, l: Looks, drawn: Drawn, node: int, depth: int)
+# The attributes of an element, from behind its name on.
+fn write_head(d: Document, l: Looks, drawn: Drawn, node: int, depth: int)
   let at = d.nodes[node].attributes
   while at > 0
     let name = d.names[d.attributes[at].name]
@@ -146,6 +303,10 @@ fn write_part(d: Document, l: Looks, drawn: Drawn, node: int, depth: int)
   if rules != ""
     push(drawn.out, " style=\"" + rules + "\"")
   push(drawn.out, ">")
+
+# The same, and what is in it.
+fn write_part(d: Document, l: Looks, drawn: Drawn, node: int, depth: int)
+  write_head(d, l, drawn, node, depth)
   if depth > 60
     return
   let child = d.nodes[node].first

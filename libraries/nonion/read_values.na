@@ -1,8 +1,9 @@
 # Reads what stands behind the colon of a declaration. Declarations for several properties, such as `margin: 1em 0`, become one for
 # each of them. properties.txt says for every property whether it's inherited, what it is at first and what it can be.
 
-# What kind of value a declaration has. `pending` waits for the custom properties of the element, and `current` is its color.
-enum Worth nothing plain current length percent digits sum tracks pending custom inherit initial unset revert
+# What kind of value a declaration has. `pending` waits for the custom properties of the element, `current` is its color, and
+# `shade` a color that is another one where the page is dark.
+enum Worth nothing plain current length percent digits sum tracks shade pending custom inherit initial unset revert
 
 # `word` is the value itself for `plain`, the unit for `length`, and the name for `custom`. `from` and `to` are tokens.
 record Declared
@@ -260,7 +261,28 @@ fn say(l: Looks, property: int, worth: Worth, word: int, value: number) -> bool
   push(l.declared, Declared(property=property, worth=worth, word=word, value=value))
   return true
 
+# `color-scheme`: a page that can be both is what the window is.
+fn read_scheme(l: Looks, from: int, to: int) -> bool
+  let light = false
+  let dark = false
+  let at = from
+  while at < to
+    if l.cuts[at].sign != Sign.ident
+      return false
+    let word = plain_word(l, at)
+    light = light or word == "light"
+    dark = dark or word == "dark"
+    at = after_space(l, after(l, at), to)
+  let out = w_normal
+  if dark and (l.dark or not light)
+    out = w_dark
+  else if light
+    out = w_light
+  return say(l, p_color_scheme, Worth.plain, out, 0.0)
+
 fn read_one(l: Looks, property: int, from: int, to: int) -> bool
+  if property == p_color_scheme
+    return read_scheme(l, from, to)
   if property >= p_transform and property <= p_counter_set or property == p_clip_path or property == p_clip or property >= p_transform_origin and property <= p_scale or property == p_container_name or property == p_text_shadow
     return read_loosely(l, property, from, to)
   else if property == p_aspect_ratio
@@ -399,9 +421,13 @@ fn read_single(l: Looks, property: int, at: int) -> bool
         return false
   if not kind.color
     return false
+  l.met_night = false
   let color = read_color(l, at)
   if color == no_color
     return false
+  if l.met_night
+    push(l.declared, Declared(property=property, worth=Worth.shade, from=at, to=after(l, at)))
+    return true
   return say(l, property, Worth.plain, color, 0.0)
 
 # Words from here on are places in `texts`, and those of `content` places in `contents`.
@@ -747,4 +773,4 @@ fn read_font_line(l: Looks, parts: [int], to: int) -> bool
   return true
 
 fn color_function(name: text) -> bool
-  return contains(" rgb rgba hsl hsla hwb lab lch oklab oklch color color-mix ", " " + name + " ")
+  return contains(" rgb rgba hsl hsla hwb lab lch oklab oklch color color-mix light-dark ", " " + name + " ")

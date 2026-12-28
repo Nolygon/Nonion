@@ -71,6 +71,9 @@ fn read_sheets(l: Looks, d: Document)
     read_sheet(l, d, embed("quirks.css"), level_browser)
   if d.scripted
     read_sheet(l, d, "noscript { display: none !important }", level_browser)
+  let scheme = scheme_asked(d)
+  if scheme != ""
+    read_sheet(l, d, ":root { color-scheme: " + scheme + " }", level_browser)
   l.tree = 0
   push(l.rooms, Asking())
   read_tree(l, d, 0)
@@ -80,11 +83,28 @@ fn read_sheets(l: Looks, d: Document)
   l.tree = 0
   l.asks_room = find(l.source, "cqw") >= 0 or find(l.source, "cqi") >= 0 or find(l.source, "cqm") >= 0 or find(l.source, "cqh") >= 0 or find(l.source, "cqb") >= 0
 
+# What `<meta name="color-scheme">` says, or "".
+fn scheme_asked(d: Document) -> text
+  let at = next_node(d, 0, 0)
+  while at > 0
+    if d.nodes[at].kind == Kind.element and d.nodes[at].space == Space.html
+      let name = d.names[d.nodes[at].name]
+      if name == "body"
+        break
+      if name == "meta" and small_letters(trim(attribute(d, at, "name"))) == "color-scheme"
+        let words = attribute(d, at, "content")
+        for i in 0..length(words)
+          if not in_name(words[i]) and words[i] > 32
+            return ""
+        return words
+    at = next_node(d, at, 0)
+  return ""
+
 # The sheets of the page's own tree, or of a shadow.
 fn read_tree(l: Looks, d: Document, top: int)
   let at = next_node(d, top, top)
   while at > 0
-    if d.nodes[at].kind == Kind.element and d.nodes[at].space == Space.html
+    if d.nodes[at].kind == Kind.element and (d.nodes[at].space == Space.html or d.nodes[at].space == Space.svg and d.nodes[at].name == n_style)
       let name = d.nodes[at].name
       if name == n_style
         let type = small_letters(attribute(d, at, "type"))
@@ -114,6 +134,7 @@ fn media_text_fits(l: Looks, media: text) -> bool
 # rules.
 fn sheets_sign(l: Looks, d: Document) -> text
   let out = f"{l.width} {l.height} {l.dots} {l.dark} {d.quirks == Quirks.full} {length(d.letter_sizes)}"
+  out += " " + scheme_asked(d)
   for address, sheet in l.files
     out += f"\n{address} {length(sheet)}"
   return out + tree_sign(d, 0)
@@ -122,7 +143,7 @@ fn tree_sign(d: Document, top: int) -> text
   let out = ""
   let at = next_node(d, top, top)
   while at > 0
-    if d.nodes[at].kind == Kind.element and d.nodes[at].space == Space.html
+    if d.nodes[at].kind == Kind.element and (d.nodes[at].space == Space.html or d.nodes[at].space == Space.svg and d.nodes[at].name == n_style)
       let name = d.nodes[at].name
       if name == n_style
         out += f"\nstyle {small_letters(attribute(d, at, "type"))} {attribute(d, at, "media")}\n{sheet_words(d, at)}"
@@ -451,6 +472,10 @@ fn style_node(l: Looks, d: Document, node: int, lists: Ranks)
       let old = old_attributes(d, node)
       if old != ""
         add_own(l, d, old, level_old, lists.ranks)
+    if d.nodes[node].space == Space.svg
+      let drawn = drawn_attributes(d, node)
+      if drawn != ""
+        add_own(l, d, drawn, level_old, lists.ranks)
     let own = attribute(d, node, "style")
     if own != ""
       add_own(l, d, own, level_inline, lists.ranks)
@@ -740,6 +765,8 @@ fn make_style(l: Looks, d: Document, above: int, ranks: [int]) -> Style
     else
       push(s.values, first_value(l, i))
   # Letters come first, because lengths can be told by them.
+  if chosen[p_color_scheme] >= 0
+    set_value(l, d, s, parent, p_color_scheme, chosen[p_color_scheme], found)
   s.even = parent.even
   if chosen[p_font_family] >= 0
     set_value(l, d, s, parent, p_font_family, chosen[p_font_family], found)
@@ -754,6 +781,8 @@ fn make_style(l: Looks, d: Document, above: int, ranks: [int]) -> Style
     set_value(l, d, s, parent, p_line_height, chosen[p_line_height], found)
   if chosen[p_color] >= 0
     set_value(l, d, s, parent, p_color, chosen[p_color], found)
+  else if above == 0 and is_dark(s)
+    s.values[p_color] = Value(word=4294967295)
   for i in 0..property_count
     if i == p_font_family or i == p_font_size or i == p_line_height or i == p_color
       continue
@@ -775,6 +804,9 @@ fn make_style(l: Looks, d: Document, above: int, ranks: [int]) -> Style
   return s
 
 # Letters that are all equally wide are smaller, unless the page says their size in px.
+fn is_dark(s: Style) -> bool
+  return s.values[p_color_scheme].word == w_dark
+
 fn fit_even(l: Looks, s: Style, parent: Style)
   if s.size_word > 0
     s.values[p_font_size].size = word_size(s.size_word, s.even)
@@ -878,6 +910,9 @@ fn set_value(l: Looks, d: Document, s: Style, parent: Style, property: int, decl
           out.word = w_right
       if (property == p_letter_spacing or property == p_word_spacing) and out.word == w_normal
         out = Value()
+    Worth.shade
+      l.night = is_dark(s)
+      out.word = read_color(l, l.declared[which].from)
     Worth.current
       out.word = current_color
       if property == p_color
@@ -1010,7 +1045,10 @@ fn settle(l: Looks, s: Style, parent: Style)
   s.was_block = shown == block_like(shown) and shown != w_table
   if s.values[p_float].word != w_none or position == w_absolute or position == w_fixed or s.above == 0
     s.values[p_display].word = block_like(s.values[p_display].word)
-  let above = parent.values[p_display].word
+  let around = s.above
+  while around > 0 and l.styles[around].values[p_display].word == w_contents
+    around = l.styles[around].above
+  let above = l.styles[around].values[p_display].word
   if s.above > 0 and (above == w_flex or above == w_inline_flex or above == w_grid or above == w_inline_grid)
     s.values[p_display].word = block_like(s.values[p_display].word)
   # What scrolls one way can't stick out the other way.
