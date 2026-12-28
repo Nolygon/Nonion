@@ -507,8 +507,7 @@ fn report(e: Engine, p: Page, mistake: int)
     if quiet
       return
   if is_foreign
-    # The page doesn't hear more, but the person who looks at the console does.
-    say(p, "error", "Uncaught " + mistake_line(e, mistake) + shown_stack(e, mistake))
+    say(p, "error", message + closed_line(e, mistake))
   else if p.is_worker
     let place = Spotted()
     find_mistake(e, mistake, place)
@@ -542,6 +541,17 @@ fn mistake_line(e: Engine, v: int) -> text
       out = text_from(e, v)
   e.thrown = was
   return out
+
+# What the console says of a mistake that the page may not know. Only what is in the object itself is read, because anything else, such as
+# `toString` or a getter, can be a function of the page, which would hear of the mistake that way.
+fn closed_line(e: Engine, v: int) -> text
+  if not is_object(v) or bit_and(e.cells[v - object_0], is_strange) != 0
+    return ""
+  let f = Found()
+  for key in [Built.key_stack, Built.key_message]
+    if find_own(e, v, built(e, key), f) and bit_and(f.flags, 8) == 0 and is_string(f.value)
+      return " " + text_from(e, f.value)
+  return ""
 
 fn shown_stack(e: Engine, v: int) -> text
   if not is_object(v)
