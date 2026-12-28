@@ -26,6 +26,9 @@ const joined_kind = 4
 # Values that only count while what stands before them is used by somebody else.
 const weak_kind = 5
 
+# After how many new cells the first look for free ones comes.
+const least_used = 500000
+
 const mark_bit = 4611686018427387904
 
 fn header(kind: int, size: int) -> int
@@ -258,8 +261,15 @@ fn clean_up(e: Engine)
     remove(e.roots, proto)
   sweep(e)
   e.used = 0
-  # As much again as is used now, so that cleaning takes about the same part of the time in small and in large scripts.
-  e.used_most = max(2000000, length(e.cells) - free_cells(e))
+  # Half as much again as is used now, so that cleaning takes about the same part of the time in small and in large scripts.
+  e.used_most = max(least_used, (length(e.cells) - free_cells(e)) // 2)
+  # What won't be needed until the next time goes back to the system.
+  let room = 0
+  let i = 0
+  while i < length(e.runs) and room < e.used_most
+    room += e.runs[i + 1] - e.runs[i]
+    i += 2
+  give_back(e, i, 16384)
 
 # Looks for free cells while nothing runs, and gives back what is free. The first cell of a free place says how long it is and stays, and
 # nobody reads the others before they are written.
@@ -275,14 +285,20 @@ fn tidy_cells(e: Engine)
       e.cells = slice(e.cells, 0, from)
       pop(e.runs)
       pop(e.runs)
+  give_back(e, e.run_at, 4096)
+
+# Gives the memory of free places back, from one of `runs` on, when that is at least `least` bytes.
+fn give_back(e: Engine, first: int, least: int)
+  if first >= length(e.runs)
+    return
   let start = address_of_cells(e.cells, 0, 0)
   if start == 0
     return
-  for i in e.run_at // 2..length(e.runs) // 2
+  for i in first // 2..length(e.runs) // 2
     # Whole pages of the system between the two ends.
-    let from = (start + e.runs[i * 2] * 8 + 8 + 65535) // 65536 * 65536
-    let end = (start + e.runs[i * 2 + 1] * 8) // 65536 * 65536
-    if end > from
+    let from = (start + e.runs[i * 2] * 8 + 8 + 4095) // 4096 * 4096
+    let end = (start + e.runs[i * 2 + 1] * 8) // 4096 * 4096
+    if end - from >= least
       if platform() == "windows"
         w_forget(from, end - from)
       else
