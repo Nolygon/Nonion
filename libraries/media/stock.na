@@ -1,0 +1,189 @@
+# The samples of one track, put together from pieces that come in any order, also over each other when the quality changes:
+# https://www.w3.org/TR/media-source-2/#sourcebuffer-coded-frame-processing
+#
+# The list is in the order in which a decoder needs the samples. Two that follow each other belong together when there is no hole in this
+# order, and a hole ends a stretch.
+use media
+
+# How long a hole may be that doesn't count. Files round their times, and leave out a picture now and then.
+const small_hole = 1000000
+
+fn do_add_setup(s: Stock, track: Track)
+  push(s.setups, copy(track))
+  s.needs_key = true
+
+fn do_end_group(s: Stock)
+  s.last_order = -1
+  s.last_long = 0
+  s.highest = -1
+  s.needs_key = true
+
+fn do_add_sample(s: Stock, take sample: Sample, shift: int, first: int, last: int)
+  sample.at += shift
+  sample.order += shift
+  if s.last_order >= 0 and (sample.order < s.last_order or sample.order - s.last_order > max(s.last_long, sample.long) * 2 + small_hole)
+    do_end_group(s)
+  if sample.at < first or sample.at + sample.long > last or sample.at < 0
+    # Sound may begin a little before 0, and there is nothing to hear from it.
+    s.needs_key = true
+    return
+  if s.needs_key
+    if not sample.key
+      return
+    s.needs_key = false
+  let from = sample.at
+  let to = sample.at + sample.long
+  let place = 0
+  if s.highest >= 0
+    drop_between(s, s.highest, to)
+    place = place_for(s, s.last_order)
+    # What was packed in another way can have its order a little earlier. The website gets it again, because a hole shows in `ranges_of`.
+    while place < length(s.samples) and s.samples[place].order <= sample.order
+      cut_out(s, place, next_key(s, place + 1))
+  else
+    drop_between(s, from, to)
+    place = place_for(s, sample.order - 1)
+    while place < length(s.samples) and s.samples[place].at < from
+      cut_out(s, place, place + 1)
+  s.last_order = sample.order
+  s.last_long = sample.long
+  s.highest = max(s.highest, to)
+  s.last_number += 1
+  sample.number = s.last_number
+  sample.setup = length(s.setups) - 1
+  s.size += length(sample.data)
+  s.changes += 1
+  insert(s.samples, place, sample)
+
+# Before the first one with a later order.
+fn place_for(s: Stock, order: int) -> int
+  let low = 0
+  let high = length(s.samples)
+  if high > 0 and s.samples[high - 1].order <= order
+    return high
+  while low < high
+    let middle = (low + high) // 2
+    if s.samples[middle].order <= order
+      low = middle + 1
+    else
+      high = middle
+  return low
+
+fn next_key(s: Stock, from: int) -> int
+  let i = from
+  while i < length(s.samples) and not s.samples[i].key
+    i += 1
+  return i
+
+fn do_drop_between(s: Stock, from: int, to: int)
+  if to <= from
+    return
+  # Pictures come up to a few seconds before or after their turn, never more.
+  let i = place_for(s, from - 20 * second)
+  while i < length(s.samples)
+    let one = s.samples[i]
+    if one.order > to + 20 * second
+      return
+    if one.at >= from and one.at < to
+      # Those behind it can need it, up to the next key.
+      cut_out(s, i, next_key(s, i + 1))
+    else
+      i += 1
+
+fn cut_out(s: Stock, from: int, end: int)
+  if end <= from
+    return
+  for i in from..end
+    s.size -= length(s.samples[i].data)
+  if from == 0 and end == length(s.samples)
+    clear(s.samples)
+  else
+    let kept: [Sample] = []
+    let i = 0
+    for take one in s.samples
+      if i < from or i >= end
+        push(kept, one)
+      i += 1
+    s.samples = kept
+  s.changes += 1
+
+fn do_make_room(s: Stock, now: int, wanted: int, most: int) -> bool
+  if s.size + wanted <= most
+    return true
+  # Up to the last key that is 10 seconds back.
+  let end = do_start_for(s, now - 10 * second)
+  if end < 0
+    end = place_for(s, now - 10 * second)
+    while end > 0 and end < length(s.samples) and not s.samples[end].key
+      end -= 1
+  cut_out(s, 0, end)
+  return s.size + wanted <= most
+
+fn follows(a: Sample, b: Sample) -> bool
+  return b.order - a.order <= max(a.long, b.long) * 2 + small_hole
+
+fn do_ranges_of(s: Stock) -> [int]
+  if s.ranges_for == s.changes
+    return s.ranges
+  let out: [int] = []
+  let from = 0
+  let to = 0
+  for i in 0..length(s.samples)
+    let one = s.samples[i]
+    if i == 0 or not follows(s.samples[i - 1], one)
+      if i > 0
+        push(out, from, to)
+      from = one.at
+      to = one.at + one.long
+    else
+      from = min(from, one.at)
+      to = max(to, one.at + one.long)
+  if length(s.samples) > 0
+    push(out, from, to)
+  s.ranges = out
+  s.ranges_for = s.changes
+  return s.ranges
+
+fn do_in_both(a: [int], b: [int]) -> [int]
+  let out: [int] = []
+  let i = 0
+  let k = 0
+  while i < length(a) and k < length(b)
+    let from = max(a[i], b[k])
+    let to = min(a[i + 1], b[k + 1])
+    if from < to
+      push(out, from, to)
+    if a[i + 1] < b[k + 1]
+      i += 2
+    else
+      k += 2
+  return out
+
+fn do_start_for(s: Stock, at: int) -> int
+  let ranges = do_ranges_of(s)
+  for i in 0..length(ranges) // 2
+    if at >= ranges[i * 2] - small_hole and at < ranges[i * 2 + 1]
+      let from = max(at, ranges[i * 2])
+      # Keys show in the order in which they come, so the last one that isn't later is right.
+      let k = place_for(s, from + 20 * second) - 1
+      while k > 0 and not (s.samples[k].key and s.samples[k].at <= from)
+        k -= 1
+      if k >= 0
+        return k
+  return -1
+
+fn do_next_after(s: Stock, number: int, order: int) -> int
+  let i = place_for(s, order)
+  # The one that was unpacked last is right in front, unless something else took its place.
+  if i > 0 and s.samples[i - 1].number == number
+    if i < length(s.samples) and follows(s.samples[i - 1], s.samples[i])
+      return i
+    return -1
+  while i < length(s.samples)
+    let one = s.samples[i]
+    if one.order > order + 10 * second
+      return -1
+    if one.key
+      return i
+    i += 1
+  return -1

@@ -126,6 +126,8 @@ What it doesn't do yet:
 
 `libraries/canvas` draws what a page puts into a `<canvas>`, into plain dots and without a graphics card. It has paths, lines with corners and dashes, gradients, patterns, pictures, shadows, all 26 ways to mix colors, clipping, text from TrueType fonts and `.png` files. `tests_canvas.na` draws a picture with most of that, and `tests/canvas/sample.html` draws the same in other browsers. Letters stand without the font's rules for pairs, and 3D isn't there.
 
+`libraries/media` takes MP4 films in pieces apart, the way websites with video send them, and keeps the packed pictures and sounds in order, also when the quality changes in the middle. It doesn't unpack them, because that needs the system, and pages can't play anything with it yet. `tests_media.na` tests it, with two small files that ffmpeg made.
+
 `libraries/script` runs JavaScript. It is written in Noira too, and doesn't use another engine:
 
 ```

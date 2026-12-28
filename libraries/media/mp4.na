@@ -1,0 +1,626 @@
+# MP4 files in pieces: https://www.w3.org/TR/mse-byte-stream-format-isobmff/ and ISO/IEC 14496-12. A file is made of boxes with a size and a
+# name of four letters. `moov` says what the tracks are, and after it come pairs of `moof`, a list of samples, and `mdat`, their bytes.
+#
+# All of this comes from strangers, so every number is checked before it is used.
+use media
+
+# A piece of the lists can have this many bytes, and one sample that many.
+const most_box = 16777216
+const most_sample = 33554432
+const most_samples = 200000
+const most_time = 4503599627370496
+
+const box_moov = 1836019574
+const box_moof = 1836019558
+const box_mdat = 1835295092
+const box_trak = 1953653099
+const box_mdia = 1835297121
+const box_minf = 1835626086
+const box_stbl = 1937007212
+const box_mvex = 1836475768
+const box_traf = 1953653094
+const box_edts = 1701082227
+const box_tkhd = 1953196132
+const box_mdhd = 1835296868
+const box_hdlr = 1751411826
+const box_stsd = 1937011556
+const box_trex = 1953654136
+const box_tfhd = 1952868452
+const box_tfdt = 1952867444
+const box_trun = 1953658222
+const box_elst = 1701606260
+const box_mehd = 1835362404
+const box_mvhd = 1836476516
+const box_avc1 = 1635148593
+const box_avc3 = 1635148595
+const box_avcc = 1635148611
+const box_mp4a = 1836069985
+const box_esds = 1702061171
+
+const kind_vide = 1986618469
+const kind_soun = 1936684398
+
+fn big16(b: bytes, at: int) -> int
+  return get_byte(b, at) * 256 + get_byte(b, at + 1)
+
+fn big32(b: bytes, at: int) -> int
+  return big16(b, at) * 65536 + big16(b, at + 2)
+
+fn signed32(b: bytes, at: int) -> int
+  let n = big32(b, at)
+  if n >= 2147483648
+    return n - 4294967296
+  return n
+
+# Times that would never be real come out as -1.
+fn big64(b: bytes, at: int) -> int
+  let high = big32(b, at)
+  if high >= 1048576
+    return -1
+  return high * 4294967296 + big32(b, at + 4)
+
+# A time of a track in steps of 100 nanoseconds. It has to stay below `most_time`.
+fn in_steps(t: int, rate: int) -> int
+  return t // rate * second + t % rate * second // rate
+
+fn part_of(b: bytes, from: int, end: int) -> bytes
+  let out = bytes(end - from)
+  for i in 0..end - from
+    put_byte(out, i, get_byte(b, from + i))
+  return out
+
+fn do_restart(r: Reader)
+  r.place += r.end - r.from
+  r.from = 0
+  r.end = 0
+  r.promised = []
+  r.next = 0
+  r.skips = 0
+  r.body_end = 0
+  r.problem = ""
+
+fn do_feed(r: Reader, data: bytes, from: int, end: int)
+  if r.problem != "" or end <= from
+    return
+  let size = r.end - r.from
+  if r.end + end - from > length(r.held)
+    # The used part goes away, and there is room for twice as much, so that small pieces don't move everything each time.
+    let bigger = bytes(max((size + end - from) * 2, 65536))
+    copy_part(bigger, 0, r.held, r.from, size)
+    r.held = bigger
+    r.from = 0
+    r.end = size
+  copy_part(r.held, r.end, data, from, end - from)
+  r.end += end - from
+  let goes = true
+  while goes and r.problem == ""
+    goes = one_step(r)
+
+fn copy_part(to: bytes, at: int, from: bytes, first: int, size: int)
+  for i in 0..size
+    put_byte(to, at + i, get_byte(from, first + i))
+
+fn use_up(r: Reader, size: int)
+  r.from += size
+  r.place += size
+
+# Reads the next box, or the next sample out of `mdat`. False when more bytes have to come first.
+fn one_step(r: Reader) -> bool
+  let there = r.end - r.from
+  if r.skips > 0
+    let size = min(r.skips, there)
+    use_up(r, size)
+    r.skips -= size
+    return r.skips == 0
+  if r.place < r.body_end
+    return read_body(r, there)
+  if there < 8
+    return false
+  let size = big32(r.held, r.from)
+  let name = big32(r.held, r.from + 4)
+  let head = 8
+  if size == 1
+    if there < 16
+      return false
+    size = big64(r.held, r.from + 8)
+    head = 16
+  if size < head
+    # A size of 0 means up to the end of the file, which pieces don't have.
+    r.problem = "a box has a wrong size"
+    return false
+  if name == box_mdat
+    use_up(r, head)
+    r.body_end = r.place + size - head
+    return true
+  if name != box_moov and name != box_moof
+    r.skips = size
+    return true
+  if size > most_box
+    r.problem = "a list of samples is too long"
+    return false
+  if there < size
+    return false
+  if name == box_moov
+    read_moov(r, r.from + head, r.from + size)
+  else
+    r.promised = []
+    r.next = 0
+    read_moof(r, r.from + head, r.from + size)
+  use_up(r, size)
+  return true
+
+# Inside of `mdat`.
+fn read_body(r: Reader, there: int) -> bool
+  if r.next == length(r.promised) or r.promised[r.next].place >= r.body_end
+    r.skips = r.body_end - r.place
+    return true
+  let one = r.promised[r.next]
+  if one.place > r.place
+    r.skips = one.place - r.place
+    return true
+  if one.place < r.place or one.place + one.size > r.body_end
+    r.problem = "a sample isn't inside of its piece"
+    return false
+  if there < one.size
+    return false
+  give_sample(r, one)
+  use_up(r, one.size)
+  r.next += 1
+  return true
+
+fn give_sample(r: Reader, one: Promise)
+  let track = track_with(r, one.track)
+  if not track or track.codec == ""
+    return
+  let data = bytes(0)
+  if track.kind == Kind.picture
+    let made = picture_data(track, r.held, r.from, r.from + one.size, one.key)
+    if length(made) == 0 and one.size > 0
+      r.problem = "a picture has a part with a wrong length"
+      return
+    data = made
+  else
+    data = part_of(r.held, r.from, r.from + one.size)
+  push(r.samples, Sample(track=one.track, at=one.at, order=one.order, long=one.long, key=one.key, data=data))
+
+# A picture is made of parts with their length in front. Decoders want 0 0 0 1 there, and before a key picture what all pictures need.
+fn picture_data(track: Track, b: bytes, from: int, end: int, key: bool) -> bytes
+  let size = 0
+  let at = from
+  while at < end
+    if at + track.sizes > end
+      return bytes(0)
+    let long = 0
+    for i in 0..track.sizes
+      long = long * 256 + get_byte(b, at + i)
+    at += track.sizes
+    if long > end - at
+      return bytes(0)
+    size += 4 + long
+    at += long
+  let first = 0
+  if key
+    first = length(track.setup)
+  let out = bytes(first + size)
+  if key
+    put_bytes(out, 0, track.setup)
+  let to = first
+  at = from
+  while at < end
+    let long = 0
+    for i in 0..track.sizes
+      long = long * 256 + get_byte(b, at + i)
+    at += track.sizes
+    put_byte(out, to + 3, 1)
+    copy_part(out, to + 4, b, at, long)
+    to += 4 + long
+    at += long
+  return out
+
+fn track_with(r: Reader, id: int) -> Track?
+  for track in r.tracks
+    if track.id == id
+      return track
+  return none
+
+# The end of the box at `at`, or -1 when it doesn't fit into the one around it. Its name is at `at + 4`, and what is in it at `at + 8`.
+fn box_end(b: bytes, at: int, end: int) -> int
+  if at + 8 > end
+    return -1
+  let size = big32(b, at)
+  if size < 8 or size > end - at
+    return -1
+  return at + size
+
+# The first box with this name, or -1.
+fn find_box(b: bytes, from: int, end: int, name: int) -> int
+  let at = from
+  while true
+    let next = box_end(b, at, end)
+    if next < 0
+      return -1
+    if big32(b, at + 4) == name
+      return at
+    at = next
+
+fn read_moov(r: Reader, from: int, end: int)
+  let b = r.held
+  r.tracks = []
+  r.long = -1
+  let at = from
+  while true
+    let next = box_end(b, at, end)
+    if next < 0
+      break
+    if big32(b, at + 4) == box_trak and length(r.tracks) < 16
+      read_trak(r, at + 8, next)
+    at = next
+  let head = find_box(b, from, end, box_mvhd)
+  let more = find_box(b, from, end, box_mvex)
+  let rate = 0
+  if head >= 0 and box_end(b, head, end) >= head + 40
+    let whole = -1
+    if get_byte(b, head + 8) == 1
+      rate = big32(b, head + 28)
+      whole = big64(b, head + 32)
+    else
+      rate = big32(b, head + 20)
+      whole = big32(b, head + 24)
+      if whole == 4294967295
+        whole = -1
+    if rate > 0 and whole > 0
+      r.long = in_steps(whole, rate)
+  if more >= 0
+    let last = box_end(b, more, end)
+    at = more + 8
+    while true
+      let next = box_end(b, at, last)
+      if next < 0
+        break
+      if big32(b, at + 4) == box_trex and next - at >= 32
+        let track = track_with(r, big32(b, at + 12))
+        if track
+          track.usual_long = big32(b, at + 20)
+          track.usual_size = big32(b, at + 24)
+          track.usual_flags = big32(b, at + 28)
+      else if big32(b, at + 4) == box_mehd and rate > 0 and next - at >= 16
+        let whole = big32(b, at + 12)
+        if get_byte(b, at + 8) == 1 and next - at >= 20
+          whole = big64(b, at + 12)
+        if whole > 0
+          r.long = in_steps(whole, rate)
+      at = next
+  if length(r.tracks) == 0
+    r.problem = "the file has no tracks"
+    return
+  r.begins += 1
+
+fn read_trak(r: Reader, from: int, end: int)
+  let b = r.held
+  let track = Track()
+  let head = find_box(b, from, end, box_tkhd)
+  let media = find_box(b, from, end, box_mdia)
+  if head < 0 or media < 0
+    return
+  let head_end = box_end(b, head, end)
+  let media_end = box_end(b, media, end)
+  if head_end - head < 40
+    return
+  if get_byte(b, head + 8) == 1
+    track.id = big32(b, head + 28)
+  else
+    track.id = big32(b, head + 20)
+  let clock = find_box(b, media + 8, media_end, box_mdhd)
+  let kind = find_box(b, media + 8, media_end, box_hdlr)
+  let inner = find_box(b, media + 8, media_end, box_minf)
+  if clock < 0 or kind < 0 or inner < 0 or box_end(b, clock, media_end) - clock < 32 or box_end(b, kind, media_end) - kind < 20
+    return
+  if get_byte(b, clock + 8) == 1
+    track.rate = big32(b, clock + 28)
+  else
+    track.rate = big32(b, clock + 20)
+  if track.rate == 0 or track_with(r, track.id)
+    return
+  let what = big32(b, kind + 16)
+  if what == kind_vide
+    track.kind = Kind.picture
+  else if what == kind_soun
+    track.kind = Kind.sound
+  let inner_end = box_end(b, inner, media_end)
+  let list = find_box(b, inner + 8, inner_end, box_stbl)
+  if list >= 0
+    let list_end = box_end(b, list, inner_end)
+    let about = find_box(b, list + 8, list_end, box_stsd)
+    if about >= 0
+      # shortcut: only the first way of packing counts. Files for the web have one.
+      let about_end = box_end(b, about, list_end)
+      let first = about + 16
+      let first_end = box_end(b, first, about_end)
+      if first_end > 0
+        read_codec(track, b, first, first_end)
+  # An edit list says where in the track the film begins, which leaves out what a decoder of sound needs to get going.
+  let edits = find_box(b, from, end, box_edts)
+  if edits >= 0
+    let edits_end = box_end(b, edits, end)
+    let one = find_box(b, edits + 8, edits_end, box_elst)
+    if one >= 0
+      read_edits(track, b, one, box_end(b, one, edits_end))
+  push(r.tracks, track)
+
+fn read_edits(track: Track, b: bytes, at: int, end: int)
+  if end - at < 16
+    return
+  let wide = get_byte(b, at + 8) == 1
+  let each = 12
+  if wide
+    each = 20
+  for i in 0..min(big32(b, at + 12), (end - at - 16) // each)
+    let place = at + 16 + i * each
+    let start = 0
+    if wide
+      # All bits are set for a stretch with nothing in it.
+      start = big64(b, place + 8)
+    else
+      start = signed32(b, place + 4)
+    if start >= 0
+      track.shift = start
+      return
+
+fn hex2(n: int) -> text
+  return slice("0123456789ABCDEF", n // 16, n // 16 + 1) + slice("0123456789ABCDEF", n % 16, n % 16 + 1)
+
+fn read_codec(track: Track, b: bytes, at: int, end: int)
+  let name = big32(b, at + 4)
+  if name == box_avc1 or name == box_avc3
+    if end - at < 86
+      return
+    track.w = big16(b, at + 32)
+    track.h = big16(b, at + 34)
+    let setup = find_box(b, at + 86, end, box_avcc)
+    if setup >= 0
+      read_avc(track, b, setup + 8, box_end(b, setup, end))
+  else if name == box_mp4a
+    if end - at < 36
+      return
+    track.channels = big16(b, at + 24)
+    track.hertz = big16(b, at + 32)
+    let first = at + 36
+    if big16(b, at + 16) == 1
+      first += 16
+    let setup = find_box(b, first, end, box_esds)
+    if setup >= 0
+      read_aac(track, b, setup + 12, box_end(b, setup, end))
+
+# AVCDecoderConfigurationRecord of ISO/IEC 14496-15.
+fn read_avc(track: Track, b: bytes, at: int, end: int)
+  if end - at < 7
+    return
+  let sizes = get_byte(b, at + 4) % 4 + 1
+  let parts: [int] = []
+  let all = 0
+  let next = at + 5
+  for turn in 0..2
+    if next >= end
+      return
+    let count = get_byte(b, next)
+    if turn == 0
+      count = count % 32
+    next += 1
+    for i in 0..count
+      if next + 2 > end
+        return
+      let long = big16(b, next)
+      next += 2
+      if long > end - next
+        return
+      push(parts, next, long)
+      all += long + 4
+      next += long
+  let setup = bytes(all)
+  let to = 0
+  for i in 0..length(parts) // 2
+    put_byte(setup, to + 3, 1)
+    copy_part(setup, to + 4, b, parts[i * 2], parts[i * 2 + 1])
+    to += 4 + parts[i * 2 + 1]
+  track.setup = setup
+  track.sizes = sizes
+  track.codec = "avc1." + hex2(get_byte(b, at + 1)) + hex2(get_byte(b, at + 2)) + hex2(get_byte(b, at + 3))
+
+# ES_Descriptor of ISO/IEC 14496-1: parts in parts, each with a number and a length in up to four bytes.
+fn read_aac(track: Track, b: bytes, from: int, end: int)
+  let at = from
+  let last = end
+  while at < last
+    let tag = get_byte(b, at)
+    at += 1
+    let long = 0
+    for i in 0..4
+      if at >= last
+        return
+      let one = get_byte(b, at)
+      at += 1
+      long = long * 128 + one % 128
+      if one < 128
+        break
+    last = min(last, at + long)
+    if tag == 3
+      if last - at < 3
+        return
+      let has = get_byte(b, at + 2)
+      at += 3
+      if bit_and(has, 128) != 0
+        at += 2
+      if bit_and(has, 64) != 0
+        if at >= last
+          return
+        at += 1 + get_byte(b, at)
+      if bit_and(has, 32) != 0
+        at += 2
+    else if tag == 4
+      # 64 is AAC. The others are MP3 and the like.
+      if last - at < 13 or get_byte(b, at) != 64
+        return
+      at += 13
+    else if tag == 5
+      if last - at < 2 or last - at > 256
+        return
+      read_sound_setup(track, part_of(b, at, last))
+      return
+    else
+      return
+
+const rates = "96000 88200 64000 48000 44100 32000 24000 22050 16000 12000 11025 8000 7350"
+
+fn read_sound_setup(track: Track, take setup: bytes)
+  let type = get_byte(setup, 0) // 8
+  # shortcut: types above 30 and rates in 24 bits, which no website uses, aren't read.
+  let rate = bit_and(big16(setup, 0), 1920) // 128
+  let channels = get_byte(setup, 1) // 8 % 16
+  let known = split(rates)
+  if type == 0 or type == 31 or rate >= length(known)
+    return
+  track.hertz = int(known[rate]) else 0
+  if channels > 0
+    track.channels = channels
+  track.setup = setup
+  track.codec = "mp4a.40." + text(type)
+
+fn read_moof(r: Reader, from: int, end: int)
+  let b = r.held
+  # The box itself began 8 bytes earlier, or 16.
+  let start = r.place
+  if length(r.tracks) == 0
+    r.problem = "samples came before the start of the file"
+    return
+  let at = from
+  while r.problem == ""
+    let next = box_end(b, at, end)
+    if next < 0
+      break
+    if big32(b, at + 4) == box_traf
+      read_traf(r, start, at + 8, next)
+    at = next
+  # Tracks can take turns inside of `mdat`.
+  sort(r.promised, by=place)
+
+fn read_traf(r: Reader, start: int, from: int, end: int)
+  let b = r.held
+  let head = find_box(b, from, end, box_tfhd)
+  if head < 0 or box_end(b, head, end) - head < 16
+    r.problem = "a list of samples has no start"
+    return
+  let track = track_with(r, big32(b, head + 12))
+  if not track
+    return
+  let flags = big32(b, head + 8) % 16777216
+  let need = 16
+  for bit, size in {1: 8, 2: 4, 8: 4, 16: 4, 32: 4}
+    if bit_and(flags, bit) != 0
+      need += size
+  if box_end(b, head, end) - head < need
+    r.problem = "a list of samples is cut off"
+    return
+  let long = track.usual_long
+  let size = track.usual_size
+  let how = track.usual_flags
+  let base = start
+  let next = head + 16
+  if bit_and(flags, 1) != 0
+    # https://www.w3.org/TR/mse-byte-stream-format-isobmff/#iso-media-segments
+    r.problem = "a list of samples counts from the start of the file"
+    return
+  if bit_and(flags, 2) != 0
+    next += 4
+  if bit_and(flags, 8) != 0
+    long = big32(b, next)
+    next += 4
+  if bit_and(flags, 16) != 0
+    size = big32(b, next)
+    next += 4
+  if bit_and(flags, 32) != 0
+    how = big32(b, next)
+  let clock = find_box(b, from, end, box_tfdt)
+  if clock >= 0
+    let clock_end = box_end(b, clock, end)
+    if clock_end - clock >= 20 and get_byte(b, clock + 8) == 1
+      track.clock = big64(b, clock + 12)
+    else if clock_end - clock >= 16
+      track.clock = big32(b, clock + 12)
+    if track.clock < 0 or track.clock > most_time
+      r.problem = "a time is too large"
+      return
+  let place = base
+  let at = from
+  while r.problem == ""
+    let after = box_end(b, at, end)
+    if after < 0
+      return
+    if big32(b, at + 4) == box_trun
+      place = read_trun(r, track, at, after, base, place, long, size, how)
+    at = after
+
+# Gives back where the bytes end, because the next list goes on there when it doesn't say.
+fn read_trun(r: Reader, track: Track, at: int, end: int, base: int, from: int, long: int, size: int, how: int) -> int
+  let b = r.held
+  if end - at < 16
+    r.problem = "a list of samples is cut off"
+    return from
+  let flags = big32(b, at + 8) % 16777216
+  let count = big32(b, at + 12)
+  let next = at + 16
+  let place = from
+  let first = -1
+  let each = 0
+  for bit in [256, 512, 1024, 2048]
+    if bit_and(flags, bit) != 0
+      each += 4
+  let extra = 0
+  if bit_and(flags, 1) != 0
+    extra += 4
+  if bit_and(flags, 4) != 0
+    extra += 4
+  if count > most_samples - length(r.promised) or end - next < extra + count * each
+    r.problem = "a list of samples is cut off"
+    return from
+  if bit_and(flags, 1) != 0
+    place = base + signed32(b, next)
+    next += 4
+  if bit_and(flags, 4) != 0
+    first = big32(b, next)
+    next += 4
+  for i in 0..count
+    let one = Promise(track=track.id, place=place, size=size)
+    let steps = long
+    let what = how
+    if i == 0 and first >= 0
+      what = first
+    let later = 0
+    if bit_and(flags, 256) != 0
+      steps = big32(b, next)
+      next += 4
+    if bit_and(flags, 512) != 0
+      one.size = big32(b, next)
+      next += 4
+    if bit_and(flags, 1024) != 0
+      what = big32(b, next)
+      next += 4
+    if bit_and(flags, 2048) != 0
+      # Version 0 has no sign, but some programs write one there anyway.
+      later = signed32(b, next)
+      next += 4
+    if one.size > most_sample
+      r.problem = "a sample is too large"
+      return place
+    # Up to the next one, so that rounding leaves no holes.
+    let shift = track.shift
+    one.order = in_steps(track.clock - shift, track.rate)
+    one.at = in_steps(track.clock + later - shift, track.rate)
+    one.long = in_steps(track.clock + later + steps - shift, track.rate) - one.at
+    one.key = track.kind == Kind.sound or bit_and(what, 65536) == 0
+    push(r.promised, one)
+    place += one.size
+    track.clock += steps
+    if track.clock > most_time
+      r.problem = "a time is too large"
+      return place
+  return place

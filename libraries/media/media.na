@@ -1,0 +1,140 @@
+# Films and sounds as websites send them: MP4 in pieces is taken apart into single pictures and sounds, which are still packed, and these are
+# kept in order with their times. Nothing here unpacks a picture. It works on bytes alone, without a window, a script or the system.
+#
+# All times are whole numbers of 100 nanoseconds, which is what Windows counts in.
+use mp4
+use stock
+
+const second = 10000000
+
+enum Kind picture sound other
+
+# What a track is, from the start of the file.
+#   codec      as websites write it, such as "avc1.4D401F" or "mp4a.40.2", or "" for one that nobody here can read
+#   setup      what a decoder needs first: the parameters of H.264, each behind 0 0 0 1, or the AudioSpecificConfig of AAC
+#   rate       how many steps its own clock has in a second
+record Track
+  id=0
+  kind=Kind.other
+  codec=""
+  w=0
+  h=0
+  channels=0
+  hertz=0
+  setup:bytes
+  rate=1
+  # The rest is for mp4.na: how many bytes the length before each part of a picture has, what the edit list takes off all times, and what
+  # counts for a sample when its piece says nothing.
+  sizes=4
+  shift=0
+  usual_long=0
+  usual_size=0
+  usual_flags=0
+  clock=0
+
+# One picture or a short stretch of sound, still packed. `at` is when it shows, and `order` when it has to be unpacked, because some pictures
+# need a later one. `key` is true for those that need no other.
+record Sample
+  track=0
+  at=0
+  order=0
+  long=0
+  key=false
+  data:bytes
+  # Set by stock.na: every sample that is ever kept has another number.
+  number=0
+  setup=0
+
+# Takes a file apart, however it is cut into pieces.
+#   tracks      known once `begun` is true
+#   samples     what is finished. The program takes them out
+#   problem     why the rest can't be read, or ""
+#   begins      how often a start of a file came. After a new one, `tracks` can be others
+record Reader
+  tracks:[Track]
+  samples:[Sample]
+  problem=""
+  begins=0
+  long=-1
+  # What came and wasn't used up yet: `held` from `from` to `end`. `place` is where `from` is, counted from the first byte of all.
+  held:bytes
+  from=0
+  end=0
+  place=0
+  # How many bytes nobody needs, and where the samples end that come now.
+  skips=0
+  body_end=0
+  # The samples that the last piece promised, and which of them is next.
+  promised:[Promise]
+  next=0
+
+# Where a sample will be, counted like `place`.
+record Promise track=0 place=0 size=0 at=0 order=0 long=0 key=false
+
+fn feed(r: Reader, data: bytes, from: int, end: int)
+  do_feed(r, data, from, end)
+
+# Forgets a piece that was cut off. The tracks stay.
+fn restart(r: Reader)
+  do_restart(r)
+
+# The samples of one track that a page has got so far, with holes where something is missing.
+#   setups      what the decoder needs first, for each quality that came. `setup` of a sample is a place in it
+#   size        how many bytes the samples have together
+#   changes     goes up whenever something comes or goes
+record Stock
+  samples:[Sample]
+  setups:[Track]
+  size=0
+  changes=0
+  last_number=0
+  # Where the group that comes in now stands. They are -1 before its first sample.
+  last_order=-1
+  last_long=0
+  highest=-1
+  needs_key=true
+  # The answer of `ranges_of`, and the `changes` that it is for.
+  ranges:[int]
+  ranges_for=-1
+
+fn add_setup(s: Stock, track: Track)
+  do_add_setup(s, track)
+
+# Takes a sample in, over what was there at this time. `shift` is added to its times, and what isn't between `first` and `last` is left out.
+fn add_sample(s: Stock, take sample: Sample, shift: int, first: int, last: int)
+  do_add_sample(s, sample, shift, first, last)
+
+# The next sample begins a new group: nothing is known about what comes before it.
+fn end_group(s: Stock)
+  do_end_group(s)
+
+# Takes out what shows from `from` on and before `to`, and the pictures that need one of these.
+fn drop_between(s: Stock, from: int, to: int)
+  do_drop_between(s, from, to)
+
+# Makes room by taking out what is long over at `now`, and gives back whether `most` bytes are enough then.
+fn make_room(s: Stock, now: int, wanted: int, most: int) -> bool
+  return do_make_room(s, now, wanted, most)
+
+# The stretches that are there: start, end, start, end.
+fn ranges_of(s: Stock) -> [int]
+  return do_ranges_of(s)
+
+# What both have.
+fn in_both(a: [int], b: [int]) -> [int]
+  return do_in_both(a, b)
+
+# The end of the stretch that `at` is in, or -1. A hole of a tenth of a second right at `at` doesn't count.
+fn end_of_range(ranges: [int], at: int) -> int
+  for i in 0..length(ranges) // 2
+    if at >= ranges[i * 2] - second // 10 and at < ranges[i * 2 + 1]
+      return ranges[i * 2 + 1]
+  return -1
+
+# The place of the sample where unpacking has to begin to show `at`, or -1 when it isn't there.
+fn start_for(s: Stock, at: int) -> int
+  return do_start_for(s, at)
+
+# The place of the sample after the one with this number and `order`, or -1 while it isn't there yet.
+fn next_after(s: Stock, number: int, order: int) -> int
+  return do_next_after(s, number, order)

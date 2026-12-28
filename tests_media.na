@@ -1,0 +1,205 @@
+# Films and sounds: taking MP4 apart, and keeping what came in order. With files of its own that no program made, so that every number is
+# known, and `tests/media/` has two that ffmpeg wrote.
+use media
+
+fn box(name: text, parts: [bytes]) -> bytes
+  let size = 8
+  for part in parts
+    size += length(part)
+  let out = bytes(size)
+  put_all(out, 0, [size])
+  for i in 0..4
+    put_byte(out, 4 + i, name[i])
+  let at = 8
+  for part in parts
+    for i in 0..length(part)
+      put_byte(out, at + i, get_byte(part, i))
+    at += length(part)
+  return out
+
+fn put_all(out: bytes, at: int, numbers: [int])
+  for i, n in numbers
+    for k in 0..4
+      put_byte(out, at + i * 4 + k, bit_and(shift_right(n, 24 - k * 8), 255))
+
+fn big(numbers: [int]) -> bytes
+  let out = bytes(length(numbers) * 4)
+  put_all(out, 0, numbers)
+  return out
+
+fn small(numbers: [int]) -> bytes
+  let out = bytes(length(numbers))
+  for i, n in numbers
+    put_byte(out, i, n)
+  return out
+
+fn picture_start(shift: int) -> bytes
+  let avc = box("avcC", [small([1, 77, 64, 31, 255, 225, 0, 2, 103, 9, 1, 0, 1, 104])])
+  let entry = bytes(78)
+  put_byte(entry, 24, 5)
+  put_byte(entry, 26, 2)
+  put_byte(entry, 27, 208)
+  let about = box("stsd", [big([0, 1]), box("avc1", [entry, avc])])
+  let media = box("mdia", [box("mdhd", [big([0, 0, 0, 1000, 0, 0])]), box("hdlr", [big([0, 0, 1986618469, 0, 0, 0])]), box("minf", [box("stbl", [about])])])
+  let edits = box("edts", [box("elst", [big([0, 1, 0, shift, 65536])])])
+  let track = box("trak", [box("tkhd", [big([0, 0, 0, 7, 0, 0, 0, 0, 0, 0])]), edits, media])
+  return box("moov", [box("mvhd", [big([0, 0, 0, 1000, 5000, 0, 0, 0])]), track, box("mvex", [box("trex", [big([0, 7, 1, 40, 0, 65536])])])])
+
+# Four pictures of 6 bytes, the first one a key: they show at 0, 120, 40 and 80, and each stays for 40.
+fn piece(start: int) -> bytes
+  let list = big([2821, 4, 0, 0, 6, 80, 6, 160, 6, 40, 6, 40])
+  let made = box("moof", [box("traf", [box("tfhd", [big([131072, 7])]), box("tfdt", [big([0, start])]), box("trun", [list])])])
+  # Its bytes come right after the 8 bytes at the start of `mdat`.
+  let wanted = length(made) + 8
+  list = big([2565, 4, wanted, 0, 6, 80, 6, 160, 6, 40, 6, 40])
+  let body: [bytes] = []
+  for i in 0..4
+    push(body, small([0, 0, 0, 2, 65, i]))
+  let head = box("moof", [box("traf", [box("tfhd", [big([131072, 7])]), box("tfdt", [big([0, start])]), box("trun", [list])])])
+  return box("all!", [head, box("mdat", body)])
+
+fn give(r: media.Reader, what: bytes, from: int, step: int)
+  let at = from
+  while at < length(what)
+    media.feed(r, what, at, min(at + step, length(what)))
+    at += step
+
+fn test_pieces()
+  # However it is cut, the same comes out.
+  for step in [100000, 1, 7]
+    let r = media.Reader()
+    give(r, picture_start(80), 0, step)
+    expect(r.problem == "")
+    expect(length(r.tracks) == 1 and r.begins == 1 and r.long == 5 * media.second)
+    let track = r.tracks[0]
+    expect(track.id == 7 and track.w == 1280 and track.h == 720 and track.codec == "avc1.4D401F")
+    expect(length(track.setup) == 11 and get_byte(track.setup, 3) == 1 and get_byte(track.setup, 4) == 103 and get_byte(track.setup, 10) == 104)
+    give(r, piece(0), 8, step)
+    give(r, piece(160), 8, step)
+    expect(r.problem == "")
+    expect(length(r.samples) == 8)
+    let places: [int] = []
+    for one in r.samples
+      push(places, one.at // 10000)
+      expect(one.long == 400000)
+    expect(places == [0, 120, 40, 80, 160, 280, 200, 240])
+    expect(r.samples[0].key and not r.samples[1].key and r.samples[4].key)
+    # The key has what all pictures need in front of it.
+    expect(length(r.samples[0].data) == 17 and length(r.samples[1].data) == 6)
+    expect(get_byte(r.samples[1].data, 3) == 1 and get_byte(r.samples[1].data, 5) == 1)
+
+fn test_broken()
+  # Any byte can be wrong, and any piece can be missing. It ends with a problem or without samples, and never stops the program.
+  let good = [picture_start(0), piece(0)]
+  let wrong = 0
+  for which in 0..2
+    for at in 0..length(good[which])
+      for value in [0, 1, 127, 255]
+        let r = media.Reader()
+        let changed = copy(good[which])
+        put_byte(changed, at, value)
+        if which == 0
+          give(r, changed, 0, 100000)
+          give(r, good[1], 8, 100000)
+        else
+          give(r, good[0], 0, 100000)
+          give(r, changed, 8, 50)
+        if r.problem != ""
+          wrong += 1
+  expect(wrong > 100)
+  let r = media.Reader()
+  give(r, piece(0), 8, 100000)
+  expect(r.problem != "")
+  media.restart(r)
+  expect(r.problem == "")
+  give(r, picture_start(0), 0, 100000)
+  let cut = piece(0)
+  media.feed(r, cut, 8, length(cut) - 9)
+  expect(length(r.samples) == 2)
+  media.restart(r)
+  give(r, piece(160), 8, 100000)
+  expect(r.problem == "" and length(r.samples) == 6)
+
+fn sample(at: int, order: int, key: bool) -> media.Sample
+  return media.Sample(at=at * media.second // 10, order=order * media.second // 10, long=media.second // 10, key=key, data=bytes(10))
+
+# Groups of 10 pictures of a tenth of a second each, from second `from` up to `to`.
+fn put_in(s: media.Stock, from: int, to: int)
+  media.end_group(s)
+  for i in from * 10..to * 10
+    media.add_sample(s, sample(i, i, i % 10 == 0), 0, 0, 1000 * media.second)
+
+fn seconds(ranges: [int]) -> [int]
+  let out: [int] = []
+  for one in ranges
+    push(out, one * 10 // media.second)
+  return out
+
+fn test_stock()
+  let s = media.Stock()
+  put_in(s, 0, 3)
+  put_in(s, 5, 8)
+  expect(seconds(media.ranges_of(s)) == [0, 30, 50, 80])
+  # The hole closes, whichever comes first.
+  put_in(s, 3, 5)
+  expect(seconds(media.ranges_of(s)) == [0, 80] and length(s.samples) == 80 and s.size == 800)
+  expect(media.start_for(s, 25 * media.second // 10) == 20)
+  expect(media.start_for(s, 9 * media.second) == -1)
+  # The same again takes the place of what was there.
+  let before = s.samples[34].number
+  let next = s.samples[35].number
+  put_in(s, 3, 5)
+  expect(length(s.samples) == 80 and s.samples[34].number != before)
+  # Somebody who had the old picture 34 goes on with the next key.
+  expect(media.next_after(s, before, 34 * media.second // 10) == 40)
+  expect(media.next_after(s, s.samples[34].number, 34 * media.second // 10) == 35)
+  expect(next != s.samples[35].number)
+  # Taking out a part takes what needs it, too.
+  media.drop_between(s, 25 * media.second // 10, 28 * media.second // 10)
+  expect(seconds(media.ranges_of(s)) == [0, 25, 30, 80])
+  expect(media.next_after(s, s.samples[24].number, s.samples[24].order) == -1)
+  expect(seconds(media.in_both(media.ranges_of(s), [media.second, 4 * media.second])) == [10, 25, 30, 40])
+  expect(media.end_of_range(media.ranges_of(s), 4 * media.second) == 8 * media.second)
+  # Pictures before the first key, and those outside of the window, are left out.
+  let other = media.Stock()
+  media.add_sample(other, sample(1, 1, false), 0, 0, 1000 * media.second)
+  media.add_sample(other, sample(2, 2, true), 0, 0, 1000 * media.second)
+  media.add_sample(other, sample(3, 3, false), 10 * media.second, 0, 5 * media.second)
+  expect(length(other.samples) == 1)
+  # A picture that shows late and is needed early.
+  let turned = media.Stock()
+  for i, at in [0, 3, 1, 2, 4, 7, 5, 6]
+    media.add_sample(turned, sample(at, i - 1, i % 4 == 0), 0, 0, 1000 * media.second)
+  expect(length(turned.samples) == 8 and seconds(media.ranges_of(turned)) == [0, 8])
+  # Room is made from the front, and never close to where it plays.
+  let long = media.Stock()
+  put_in(long, 0, 60)
+  expect(media.make_room(long, 40 * media.second, 100, 4000))
+  expect(seconds(media.ranges_of(long)) == [300, 600])
+  expect(not media.make_room(long, 40 * media.second, 100, 1000))
+
+fn read_all(file: text) -> media.Reader
+  let r = media.Reader()
+  let all = read_file(file) else ""
+  let data = bytes(length(all))
+  for i in 0..length(all)
+    put_byte(data, i, all[i])
+  give(r, data, 0, 1000)
+  return r
+
+fn test_files()
+  let film = read_all("tests/media/picture.mp4")
+  expect(film.problem == "" and length(film.tracks) == 1)
+  expect(film.tracks[0].codec == "avc1.4D400C" or starts_with(film.tracks[0].codec, "avc1."))
+  expect(film.tracks[0].w == 320 and film.tracks[0].h == 180)
+  let s = media.Stock()
+  media.add_setup(s, film.tracks[0])
+  for one in film.samples
+    media.add_sample(s, copy(one), 0, 0, 1000 * media.second)
+  expect(length(s.samples) == 90)
+  let range = media.ranges_of(s)
+  expect(length(range) == 2 and range[0] < media.second // 5 and abs(range[1] - range[0] - 3 * media.second) < 10)
+  let sound = read_all("tests/media/sound.mp4")
+  expect(sound.problem == "" and length(sound.tracks) == 1)
+  expect(sound.tracks[0].codec == "mp4a.40.2" and sound.tracks[0].hertz == 44100 and sound.tracks[0].channels == 2)
+  expect(length(sound.tracks[0].setup) >= 2 and length(sound.samples) > 125)
