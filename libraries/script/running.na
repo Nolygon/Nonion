@@ -402,8 +402,11 @@ fn run_steps(e: Engine, entry: int, start: int)
                 break
           e.base = b
           e.pc = pc
-          let out = call_at(e, a, count)
-          stack[a] = out
+          if is_function(e, stack[a])
+            let out = call_at(e, a, count)
+            stack[a] = out
+          else
+            throw_uncalled(e, stack[a], "isn't a function")
           break
         Op.leave
           let v = stack[a]
@@ -1112,12 +1115,21 @@ fn slow_step(e: Engine, w: int, b: int, pc: int) -> int
           e.enter_count = by
       else
         stack[a + 3] = stack[a]
+        if not is_maker(e, stack[a])
+          throw_uncalled(e, stack[a], "can't be used with `new`")
+          return 0
         let v = construct_at(e, a, by)
         stack[a] = v
     Op.make_spread
+      if not is_maker(e, stack[a])
+        throw_uncalled(e, stack[a], "can't be used with `new`")
+        return 0
       let v = construct(e, stack[a], items_of(e, stack[a + 8]), stack[a])
       stack[a] = v
     Op.call_spread
+      if not is_function(e, stack[a])
+        throw_uncalled(e, stack[a], "isn't a function")
+        return 0
       let v = call(e, stack[a], stack[a + 1], items_of(e, stack[a + 8]))
       stack[a] = v
     Op.super_function

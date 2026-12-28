@@ -188,7 +188,7 @@ Scripts can ask for the sizes, places and paths of SVG drawings, and a click fin
 
 Popovers and dialogs work with their buttons, events, the Escape key and clicks outside. Of the browsers' own 3,942 checks for them, 3,530 pass. Most of the others need pages inside of pages or full screen.
 
-Web components work: `attachShadow`, slots, `slotchange`, templates with `shadowrootmode`, own elements with all their callbacks, also those that extend a built-in one, and own elements as fields of a form. `slot.assign` answers scripts, but the page doesn't show it yet. A test page with most of that says the same as in Chromium.
+Web components work: `attachShadow`, slots, `slotchange`, templates with `shadowrootmode`, own elements with all their callbacks, also those that extend a built-in one, and own elements as fields of a form. A test page with most of that says the same as in Chromium.
 
 Scripts draw on a canvas with `getContext("2d")`, `OffscreenCanvas`, `Path2D`, `ImageData`, `createImageBitmap`, `toDataURL` and `toBlob`. What a picture from another website was drawn on can't be read any more. Of the 1,524 public tests for a canvas in the page, 1,051 are right. Most of the others ask for layers, colors with 16 bits and `CanvasFilter`, which few websites use. `toDataURL` always gives a .png file, `filter` and the space between words don't change the drawing yet, and there is no WebGL. Fonts from `FontFace` load like those of a style sheet, but `load()` says yes before the font is there.
 

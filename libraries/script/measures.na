@@ -1,0 +1,158 @@
+# How long things take, for scripts that measure a page: https://w3c.github.io/performance-timeline/
+
+# An entry has 0 its name, 1 its kind, 2 when it began, 3 how long it took and 4 what the page added. An observer has 0 what to call, 1 the
+# entries that wait for it, and 2 the kinds that it looks for, with blanks around each. A list of entries has them in 0.
+
+const entry_kinds = " first-input largest-contentful-paint layout-shift longtask mark measure navigation paint resource "
+
+fn new_measure(e: Engine, p: Page, interface: text, name: text, kind: text, from: number64, took: number64) -> int
+  let out = new_thing(e, p, interface, 5)
+  keep(e, out)
+  set_field(e, out, 0, text_value(e, name))
+  set_field(e, out, 1, text_value(e, kind))
+  set_field(e, out, 2, number_value(from))
+  set_field(e, out, 3, number_value(took))
+  set_field(e, out, 4, null_value)
+  return out
+
+# Notes an entry, and tells the observers that look for its kind a bit later.
+fn add_measure(e: Engine, p: Page, out: int, name: text, kind: text, from: number64)
+  push(p.held, out)
+  push(p.marks, Marked(name=name, kind=kind, at=from, object=out))
+  for o in p.measuring
+    if contains(text_from(e, field(e, o, 2)), " " + kind + " ")
+      give_measure(e, p, o, out)
+
+fn give_measure(e: Engine, p: Page, o: int, entry: int)
+  push_to_list(e, field(e, o, 1), entry)
+  if length_of(e, field(e, o, 1)) == 1
+    push(p.tasks, Task(what=Tasks.measured, target=o, value=undefined))
+
+fn call_measurer(e: Engine, p: Page, o: int)
+  let entries = field(e, o, 1)
+  if length_of(e, entries) == 0
+    return
+  set_field(e, o, 1, new_list_with(e, 1))
+  let list = new_thing(e, p, "PerformanceObserverEntryList", 1)
+  keep(e, list)
+  set_field(e, list, 0, entries)
+  let how = plain_object(e)
+  put_named(e, how, "droppedEntriesCount", whole_0, all_flags)
+  call_back_with(e, p, field(e, o, 0), o, [list, o, how])
+
+fn call_back_with(e: Engine, p: Page, what: int, self: int, args: [int])
+  call(e, what, self, args)
+  if e.thrown and not e.stopped
+    e.thrown = false
+    report(e, p, e.error)
+
+# The page itself, with when it arrived and when it was ready. All that the network did counts as done before the page began.
+fn note_loaded(e: Engine, p: Page, d: nonion.Document)
+  let address = page_address(d)
+  let out = new_measure(e, p, "PerformanceNavigationTiming", address, "navigation", 0.0, p.loaded_at)
+  put_named(e, out, "initiatorType", text_value(e, "navigation"), all_flags)
+  put_named(e, out, "nextHopProtocol", text_value(e, "http/1.1"), all_flags)
+  put_named(e, out, "type", text_value(e, "navigate"), all_flags)
+  for name in ["workerStart", "redirectStart", "redirectEnd", "redirectCount", "fetchStart", "domainLookupStart", "domainLookupEnd", "connectStart", "connectEnd", "secureConnectionStart", "requestStart", "responseStart", "responseEnd", "unloadEventStart", "unloadEventEnd", "activationStart"]
+    put_named(e, out, name, whole_0, all_flags)
+  for name in ["transferSize", "encodedBodySize", "decodedBodySize"]
+    put_named(e, out, name, whole_0 + length(d.source), all_flags)
+  put_named(e, out, "responseStatus", whole_0 + 200, all_flags)
+  for name in ["domInteractive", "domContentLoadedEventStart", "domContentLoadedEventEnd"]
+    put_named(e, out, name, number_value(p.ready_at), all_flags)
+  for name in ["domComplete", "loadEventStart", "loadEventEnd"]
+    put_named(e, out, name, number_value(p.loaded_at), all_flags)
+  put_named(e, out, "serverTiming", new_list_object(e, []), all_flags)
+  add_measure(e, p, out, address, "navigation", 0.0)
+
+# The first frame that has the page in it.
+fn note_painted(e: Engine, p: Page)
+  p.is_painted = true
+  let now = page_time(p)
+  for name in ["first-paint", "first-contentful-paint"]
+    add_measure(e, p, new_measure(e, p, "PerformancePaintTiming", name, "paint", now, 0.0), name, "paint", now)
+
+fn measure_json(e: Engine, o: int) -> int
+  let out = plain_object(e)
+  for i, name in ["name", "entryType", "startTime", "duration", "detail"]
+    if i < 4 or field(e, o, 4) != null_value
+      put_named(e, out, name, field(e, o, i), all_flags)
+  # What only some kinds have is on the entry itself.
+  let assign = get_named_text(e, get_named_text(e, e.global, "Object"), "assign")
+  return call(e, assign, undefined, [out, o])
+
+fn measure_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, f: int) -> int
+  match what
+    WindowDo.observeEntries
+      let how = arg(e, f, 0)
+      let one = option(e, how, "type")
+      let more = option(e, how, "entryTypes")
+      if e.thrown
+        return undefined
+      if one == undefined and more == undefined or one != undefined and more != undefined
+        throw_type(e, "`observe` needs either `type` or `entryTypes`")
+        return undefined
+      let kinds = " "
+      if one != undefined
+        kinds = text_from(e, field(e, o, 2))
+        let kind = text_from(e, to_text(e, one))
+        if not contains(entry_kinds, " " + kind + " ")
+          return undefined
+        if not contains(kinds, " " + kind + " ")
+          kinds += kind + " "
+        if option_on(e, how, "buffered")
+          let before: [int] = []
+          for mark in p.marks
+            if mark.kind == kind
+              push(before, mark.object)
+          for out in before
+            give_measure(e, p, o, out)
+      else
+        let all = new_list_with(e, 4)
+        spread_into(e, all, more)
+        for v in items_of(e, all)
+          let kind = text_from(e, to_text(e, v))
+          if contains(entry_kinds, " " + kind + " ")
+            kinds += kind + " "
+        if kinds == " " or e.thrown
+          return undefined
+      set_field(e, o, 2, text_value(e, kinds))
+      if not contains(p.measuring, o)
+        push(p.measuring, o)
+      return undefined
+    WindowDo.endEntries
+      let at = find(p.measuring, o)
+      if at >= 0
+        remove(p.measuring, at)
+      set_field(e, o, 1, new_list_with(e, 1))
+      set_field(e, o, 2, text_value(e, " "))
+      return undefined
+    WindowDo.takeEntries
+      let out = field(e, o, 1)
+      set_field(e, o, 1, new_list_with(e, 1))
+      return out
+    WindowDo.entryKinds
+      let out: [int] = []
+      for kind in ["mark", "measure", "navigation", "paint"]
+        push(out, text_value(e, kind))
+      return new_list_object(e, out)
+    WindowDo.measureJson
+      return measure_json(e, o)
+    WindowDo.listedEntries, WindowDo.listedByName, WindowDo.listedByType
+      let word = ""
+      let kind = ""
+      if what != WindowDo.listedEntries
+        word = text_arg(e, f, 0)
+      if what == WindowDo.listedByName and arg(e, f, 1) != undefined
+        kind = text_arg(e, f, 1)
+      if e.thrown
+        return undefined
+      let out: [int] = []
+      for one in items_of(e, field(e, o, 0))
+        let name = text_from(e, field(e, one, 0))
+        let type = text_from(e, field(e, one, 1))
+        if what == WindowDo.listedEntries or what == WindowDo.listedByName and name == word and (kind == "" or kind == type) or what == WindowDo.listedByType and type == word
+          push(out, one)
+      return new_list_object(e, out)
+    else
+      return field(e, o, int(what) - int(WindowDo.fieldAt0))

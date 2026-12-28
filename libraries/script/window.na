@@ -14,8 +14,10 @@ enum WindowDo
   hardwareConcurrency maxTouchPoints webdriver noList doNotTrack pdfViewerEnabled javaEnabled sendBeacon vibrate createImageBitmap
   screenWidth screenHeight colorDepth orientation scale
   storeCount storeKey storeGet storePut storeDrop storeClear
-  now timeOrigin performanceJson mark measure clearMarks clearMeasures getEntries getEntriesByName getEntriesByType performanceTiming
+  now timeOrigin performanceJson newMark mark measure clearMarks clearMeasures getEntries getEntriesByName getEntriesByType performanceTiming
   performanceNavigation
+  fieldAt0 fieldAt1 fieldAt2 fieldAt3 fieldAt4 fieldAt5 fieldAt6 fieldAt7
+  measureJson observeEntries endEntries takeEntries entryKinds listedEntries listedByName listedByType
   mediaText mediaMatches addListener removeListener
   mistakeName mistakeText mistakeCode
   consoleLog consoleInfo consoleWarn consoleError consoleTime consoleTimeEnd consoleCount consoleAssert
@@ -77,6 +79,8 @@ fn window_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: 
     return text_value(e, piece_of(page_parts(d), Piece(i - int(WindowDo.placeHref))))
   if i >= int(WindowDo.now) and i <= int(WindowDo.performanceNavigation)
     return time_do(e, p, what, f)
+  if i >= int(WindowDo.fieldAt0) and i <= int(WindowDo.listedByType)
+    return measure_do(e, p, d, what, o, f)
   match what
     WindowDo.self
       return e.global
@@ -617,6 +621,10 @@ fn mark_window(e: Engine, p: Page)
     mark_value(e, v)
   for v in p.watching
     mark_value(e, v)
+  for n, v in p.state_sets
+    mark_value(e, v)
+  for v in p.measuring
+    mark_value(e, v)
   for v in p.adopted
     mark_value(e, v)
   for n in p.signals
@@ -812,7 +820,6 @@ fn store_do(e: Engine, p: Page, what: WindowDo, o: int, f: int) -> int
         store_drop(e, p, o, name)
   return undefined
 
-# How long things take. A mark has 0 its name, 1 its kind, 2 when it began, 3 how long it took and 4 what the page added.
 fn time_do(e: Engine, p: Page, what: WindowDo, f: int) -> int
   match what
     WindowDo.now
@@ -820,22 +827,35 @@ fn time_do(e: Engine, p: Page, what: WindowDo, f: int) -> int
     WindowDo.timeOrigin
       return number_value(p.began)
     WindowDo.performanceTiming, WindowDo.performanceNavigation, WindowDo.performanceJson
-      let out = plain_object(e)
+      let there = get(p.names, int(what), 0)
+      if there != 0
+        return there
+      let out = 0
       if what == WindowDo.performanceNavigation
+        out = new_thing(e, p, "PerformanceNavigation", 1)
+        p.names[int(what)] = out
         put_named(e, out, "type", whole_0, all_flags)
         put_named(e, out, "redirectCount", whole_0, all_flags)
         return out
       if what == WindowDo.performanceJson
+        out = plain_object(e)
         put_named(e, out, "timeOrigin", number_value(p.began), all_flags)
         return out
+      out = new_thing(e, p, "PerformanceTiming", 1)
+      keep(e, out)
+      # What isn't over yet is 0.
+      if p.is_loaded
+        p.names[int(what)] = out
+      for name in ["unloadEventStart", "unloadEventEnd", "redirectStart", "redirectEnd", "secureConnectionStart"]
+        put_named(e, out, name, whole_0, all_flags)
       for name in ["navigationStart", "fetchStart", "domainLookupStart", "domainLookupEnd", "connectStart", "connectEnd", "requestStart", "responseStart", "responseEnd", "domLoading"]
         put_named(e, out, name, number_value(floor_of(p.began)), all_flags)
       for name in ["domInteractive", "domContentLoadedEventStart", "domContentLoadedEventEnd"]
-        put_named(e, out, name, number_value(floor_of(p.began + p.ready_at)), all_flags)
+        put_named(e, out, name, after_beginning(p, p.ready_at), all_flags)
       for name in ["domComplete", "loadEventStart", "loadEventEnd"]
-        put_named(e, out, name, number_value(floor_of(p.began + p.loaded_at)), all_flags)
+        put_named(e, out, name, after_beginning(p, p.loaded_at), all_flags)
       return out
-    WindowDo.mark, WindowDo.measure
+    WindowDo.newMark, WindowDo.mark, WindowDo.measure
       let name = text_arg(e, f, 0)
       if e.thrown
         return undefined
@@ -877,14 +897,13 @@ fn time_do(e: Engine, p: Page, what: WindowDo, f: int) -> int
         return undefined
       if detail == undefined
         detail = null_value
-      let out = plain_object(e)
-      put_named(e, out, "name", text_value(e, name), all_flags)
-      put_named(e, out, "entryType", text_value(e, kind), all_flags)
-      put_named(e, out, "startTime", number_value(from), all_flags)
-      put_named(e, out, "duration", number_value(took), all_flags)
-      put_named(e, out, "detail", detail, all_flags)
-      push(p.held, out)
-      push(p.marks, Marked(name=name, kind=kind, at=from, object=out))
+      let interface = "PerformanceMark"
+      if kind == "measure"
+        interface = "PerformanceMeasure"
+      let out = new_measure(e, p, interface, name, kind, from, took)
+      set_field(e, out, 4, detail)
+      if what != WindowDo.newMark
+        add_measure(e, p, out, name, kind, from)
       return out
     WindowDo.clearMarks, WindowDo.clearMeasures
       let kind = "mark"
@@ -910,6 +929,11 @@ fn time_do(e: Engine, p: Page, what: WindowDo, f: int) -> int
         if what == WindowDo.getEntries or what == WindowDo.getEntriesByName and one.name == word or what == WindowDo.getEntriesByType and one.kind == word
           push(out, one.object)
       return new_list_object(e, out)
+
+fn after_beginning(p: Page, at: number64) -> int
+  if at == 0.0
+    return whole_0
+  return number_value(floor_of(p.began + at))
 
 fn time_of(e: Engine, p: Page, v: int) -> number64
   if not is_string(v)

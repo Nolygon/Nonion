@@ -85,6 +85,19 @@ fn mark_line(m: Maker, at: int)
     push(m.lines, length(m.steps))
     push(m.lines, at)
 
+# A call comes from where the last name of what it calls begins, so that `a.b().c()` tells which of the two it was.
+fn mark_callee(r: Reader, m: Maker, callee: int)
+  let end = r.nodes[callee].end
+  let at = end
+  while at > r.nodes[callee].at and in_name(r.source[at - 1])
+    at -= 1
+  if at == end
+    at -= 1
+  mark_line(m, max(at, 0))
+
+fn in_name(c: int) -> bool
+  return c >= 97 and c <= 122 or c >= 65 and c <= 90 or c >= 48 and c <= 57 or c == 95 or c == 36 or c > 127
+
 # Puts the end of the steps so far into a jump.
 fn land_here(m: Maker, i: int)
   set_jump(m, i, length(m.steps))
@@ -1156,13 +1169,13 @@ fn call_to(e: Engine, r: Reader, m: Maker, k: int, to: int, last: bool)
   if has_spread(r, b)
     let list = take_places(r, m, 1)
     list_to(e, r, m, b, list)
-    mark_line(m, r.nodes[k].at)
+    mark_callee(r, m, a)
     emit(m, Op.call_spread, base, 0, 0)
     if is_eval and bit_and(r.nodes[a].flags, paren_flag) == 0
       m.steps[length(m.steps) - 1] = step_of(Op.call_eval, base, 4095, is_strict_maker(m))
   else
     let count = args_to(e, r, m, b)
-    mark_line(m, r.nodes[k].at)
+    mark_callee(r, m, a)
     if is_eval and bit_and(r.nodes[a].flags, paren_flag) == 0
       emit(m, Op.call_eval, base, count, is_strict_maker(m))
     else
@@ -1177,11 +1190,11 @@ fn make_to(e: Engine, r: Reader, m: Maker, k: int, to: int)
   if has_spread(r, b)
     let list = take_places(r, m, 1)
     list_to(e, r, m, b, list)
-    mark_line(m, r.nodes[k].at)
+    mark_callee(r, m, r.nodes[k].a)
     emit(m, Op.make_spread, base, 0, 0)
   else
     let count = args_to(e, r, m, b)
-    mark_line(m, r.nodes[k].at)
+    mark_callee(r, m, r.nodes[k].a)
     emit(m, Op.make, base, count, 0)
   emit(m, Op.move, to, base, 0)
 

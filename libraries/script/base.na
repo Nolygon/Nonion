@@ -136,13 +136,55 @@ fn add_stack(e: Engine, o: int, has_message: bool)
     count += 1
   put(e, o, built(e, Built.key_stack), text_value(e, out), hidden_flags)
 
-# The line and column of a step.
-fn shown_place(e: Engine, c: Code, pc: int) -> text
+# Says which part of the script isn't what a call needs, as in "`page.start` isn't a function, it is undefined".
+fn throw_uncalled(e: Engine, v: int, words: text)
+  let c = e.codes[e.stack[e.base + 7]]
+  let name = callee_at(e.sources[c.source].letters, place_of_step(c, e.pc - 1))
+  if name == ""
+    throw_type(e, shown_simple(e, v) + " " + words)
+  else
+    throw_type(e, "`" + name + "` " + words + ", it is " + shown_simple(e, v))
+
+# What is called, from where its last name begins, with the names and brackets before that.
+fn callee_at(letters: text, place: int) -> text
+  let end = place
+  let count = length(letters)
+  if end < 0 or end >= count
+    return ""
+  while end < count and in_name(letters[end])
+    end += 1
+  if end == place
+    end += 1
+  let from = place
+  let deep = 0
+  if letters[place] == 41 or letters[place] == 93
+    deep = 1
+  while from > 0 and end - from < 80
+    let c = letters[from - 1]
+    if c == 41 or c == 93
+      deep += 1
+    else if c == 40 or c == 91
+      if deep == 0
+        break
+      deep -= 1
+    else if deep == 0 and not in_name(c) and c != 46 and not (c == 63 and letters[from] == 46)
+      break
+    from -= 1
+  if deep > 0
+    from = place
+  return slice(letters, from, end)
+
+fn place_of_step(c: Code, pc: int) -> int
   let at = c.text_from
   let i = 0
   while i + 1 < length(c.lines) and c.lines[i] + c.from <= pc
     at = c.lines[i + 1]
     i += 2
+  return at
+
+# The line and column of a step.
+fn shown_place(e: Engine, c: Code, pc: int) -> text
+  let at = place_of_step(c, pc)
   let letters = e.sources[c.source].letters
   let line = 1
   let column = 1

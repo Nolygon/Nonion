@@ -113,7 +113,8 @@ fn new_rule(e: Engine, p: Page, d: nonion.Document, sheet: int, words: text) -> 
   else if starts_with(small, "@")
     kind = 0
     name = "CSSRule"
-  let out = new_thing(e, p, name, 7)
+  # The last field remembers the text of a rule that has no others in it.
+  let out = new_thing(e, p, name, 8)
   set_field(e, out, 0, sheet)
   set_field(e, out, 1, text_value(e, front))
   set_field(e, out, 5, whole_0 + kind)
@@ -136,10 +137,14 @@ fn rule_text(e: Engine, d: nonion.Document, rule: int) -> text
     return text_from(e, field(e, rule, 4))
   let front = text_from(e, field(e, rule, 1))
   if field(e, rule, 2) != undefined
+    if field(e, rule, 7) != undefined
+      return text_from(e, field(e, rule, 7))
     let inner = style_source(style_words(e, d, field(e, rule, 2)))
+    let known = front + " { " + inner + " }"
     if inner == ""
-      return front + " { }"
-    return front + " { " + inner + " }"
+      known = front + " { }"
+    set_field(e, rule, 7, text_value(e, known))
+    return known
   let out = front + " {\n"
   for one in items_of(e, field(e, rule, 3))
     out += "  " + rule_text(e, d, one) + "\n"
@@ -147,6 +152,7 @@ fn rule_text(e: Engine, d: nonion.Document, rule: int) -> text
 
 # Gives the page the rules of a sheet again after a script changed one of them.
 fn rule_changed(e: Engine, p: Page, d: nonion.Document, rule: int)
+  set_field(e, rule, 7, undefined)
   write_sheet(e, p, d, field(e, rule, 0))
 
 fn write_sheet(e: Engine, p: Page, d: nonion.Document, sheet: int)
@@ -172,7 +178,9 @@ fn styles_changed(d: nonion.Document)
   d.stale = 3
   d.edits += 1
 
+# After a sheet of a script changed, or the fonts did.
 fn write_adopted(e: Engine, p: Page, d: nonion.Document)
+  p.sheet_words = {}
   write_sheets(e, p, d, 0, p.adopted)
   for shadow, sheets in p.adopted_in
     write_sheets(e, p, d, shadow, sheets)
@@ -180,8 +188,15 @@ fn write_adopted(e: Engine, p: Page, d: nonion.Document)
 fn write_sheets(e: Engine, p: Page, d: nonion.Document, to: int, sheets: [int])
   let out: [text] = []
   for sheet in sheets
-    for one in items_of(e, field(e, sheet, 1))
-      push(out, rule_text(e, d, one))
+    # Many shadows share a sheet, so its text is only made once.
+    let known = get(p.sheet_words, sheet, "")
+    if known == ""
+      let rules: [text] = []
+      for one in items_of(e, field(e, sheet, 1))
+        push(rules, rule_text(e, d, one))
+      known = join(rules, "\n")
+      p.sheet_words[sheet] = known
+    push(out, known)
   let words = join(out, "\n")
   if to == 0
     words = face_rules(e, p) + words
@@ -295,6 +310,13 @@ fn sheet_do(e: Engine, p: Page, d: nonion.Document, what: FieldDo, o: int, f: in
         out = whole_0 + i
       else
         push_all_to(e, list, slice(all, i + 1, length(all)))
+      # Libraries add thousands of rules at the end, one after another.
+      let n = node_in(e, field(e, sheet, 0))
+      if what == FieldDo.insertRule and is_sheet and i == length(all) and i > 0 and n > 0 and contains(d.sheets, n)
+        d.sheets[n] = d.sheets[n] + "\n" + rule_text(e, d, items_of(e, list)[i])
+        set_field(e, sheet, 2, text_value(e, d.sheets[n]))
+        styles_changed(d)
+        return out
       write_sheet(e, p, d, sheet)
       return out
     FieldDo.replaceSync, FieldDo.replaceSheet
