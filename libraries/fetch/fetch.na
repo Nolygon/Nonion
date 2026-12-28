@@ -28,8 +28,9 @@ use x25519
 # The rest is for what scripts ask for. `headers` has names and values in turn. They are sent as they are, so whoever calls this has to
 # leave out those that a page may not set, such as `Host`. `cookies` is "all", "first" for only the origin that `address` has, or "none",
 # and also says whose cookies are kept. `redirects` is "follow", "error", "manual" for getting the answer that would lead on, or "same" for
-# only following within the same origin. `names_origin` says in every request to another origin who asks.
-record Request address="" from="" opens=true method="GET" type="" body="" accepts="*/*" public=false headers:[text] cookies="all" redirects="follow" names_origin=false
+# only following within the same origin. `names_origin` says in every request to another origin who asks. `most` is how many bytes may come, or
+# 0 for any number, and with `only_https` nothing leads on to a website without encryption.
+record Request address="" from="" opens=true method="GET" type="" body="" accepts="*/*" public=false headers:[text] cookies="all" redirects="follow" names_origin=false most=0 only_https=false
 
 enum Stage waiting naming connecting securing answering finished
 
@@ -137,6 +138,28 @@ fn stop(w: Web, id: int)
         hang_up(w.loads[i], w.house)
       remove(w.loads, i)
       return
+
+# Ends something with this problem. It counts as done then.
+fn end_with(w: Web, id: int, problem: text)
+  let l = look(w, id)
+  if l and w.house
+    if not l.done
+      hang_up(l, w.house)
+    fail_load(l, problem)
+    l.raw = none
+    l.body = bytes(0)
+    l.asks = Request()
+
+# How much memory something takes that is on its way or there.
+fn size_of_load(l: Load) -> int
+  let out = l.got + length(l.body)
+  if l.asks
+    out += length(l.asks.body)
+  return out
+
+# The website that somebody owns, such as "one.example" for "www.one.example".
+fn owner_of(address: text) -> text
+  return site_of(host_in(address))
 
 # Goes on with everything, for about `time` milliseconds at most. True when something changed.
 fn work(w: Web, time: int) -> bool
@@ -854,7 +877,11 @@ fn read_answer(l: Load, w: Wire, p: Pipe, h: House)
     return
   if l.raw
     let state = read_body(l, p, l.raw, w.gone)
-    if state < 0
+    if is_too_much(l)
+      hang_up(l, h)
+      fail_load(l, l.host + " sends more than fits in here")
+      l.raw = none
+    else if state < 0
       hang_up(l, h)
       fail_load(l, l.host + " sent something that is damaged")
     else if state > 0
@@ -1018,6 +1045,11 @@ fn percent_back(what: text) -> text
       i += 1
   return from_bytes(out)
 
+fn is_too_much(l: Load) -> bool
+  if l.asks
+    return l.asks.most > 0 and l.got > l.asks.most
+  return false
+
 # Moves what came into `raw`. 1 when all is there, 0 when more has to come, and -1 when it's wrong.
 fn read_body(l: Load, p: Pipe, raw: Pipe, gone: bool) -> int
   if l.way == 0
@@ -1107,6 +1139,9 @@ fn finish(l: Load)
       return
     let own = ""
     let asks = l.asks
+    if asks and asks.only_https and not starts_with(there, "https:")
+      fail_load(l, l.host + " sends us to a place without encryption")
+      return
     if asks
       own = origin_of(asks.from)
       if l.status == 303 and asks.method != "HEAD" or l.status < 303 and asks.method == "POST"
