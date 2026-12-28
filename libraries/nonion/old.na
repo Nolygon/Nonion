@@ -342,7 +342,84 @@ fn color_text(color: int) -> text
     part = round(number(solid) / 0.255) / 1000.0
   return "rgba(" + parts + ", " + number_text(part) + ")"
 
-fn told_value(l: Looks, style: int, property: text) -> text
+# Those that are kept as they stand in the sheet.
+fn told_row(l: Looks, s: Style, which: int, w: number, h: number) -> text
+  if which == p_transform
+    let c = transformed(l, s, w, h, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+    let sizes: [text] = []
+    for one in c
+      push(sizes, f"{round(number64(one) * 100000.0) / 100000.0}")
+    return "matrix(" + join(sizes, ", ") + ")"
+  if which == p_translate or which == p_scale or which == p_rotate or which == p_filter or which == p_clip or which == p_clip_path
+    return cuts_text(l, l.rows[s.values[which].word - own_text].from[0], last_to(l.rows[s.values[which].word - own_text]))
+  if which == p_transform_origin
+    let m = measures_of(l, s)
+    let tokens = tokens_for(l, s, which, 0)
+    while length(tokens) > 2
+      pop(tokens)
+    return number_text(place_said(l, tokens, false, false, m, w)) + "px " + number_text(place_said(l, tokens, true, false, m, h)) + "px"
+  let parts = which == p_background_image or which == p_mask_image or which == p_box_shadow
+  parts = parts or which == p_background_size or which == p_mask_size or which == p_background_repeat or which == p_mask_repeat or which == p_background_origin or which == p_background_clip
+  if not parts and which != p_background_position_x and which != p_background_position_y and which != p_mask_position
+    return ""
+  let out: [text] = []
+  let row = copy(l.rows[s.values[which].word - own_text])
+  for i in 0..length(row.from)
+    if which == p_background_image or which == p_mask_image
+      let address = picture_named(l, row.from[i])
+      if address != ""
+        push(out, "url(\"" + address + "\")")
+      else
+        push(out, cuts_text(l, row.from[i], row.to[i]))
+    else if which == p_box_shadow
+      push(out, told_shadow(l, s, i))
+    else
+      let words: [text] = []
+      for at in tokens_for(l, s, which, i)
+        push(words, told_token(l, s, at))
+      push(out, join(words, " "))
+  return join(out, ", ")
+
+fn last_to(row: Layers) -> int
+  return row.to[length(row.to) - 1]
+
+fn told_token(l: Looks, s: Style, at: int) -> text
+  let word = plain_word(l, at)
+  if word == "left" or word == "top"
+    return "0%"
+  if word == "center"
+    return "50%"
+  if word == "right" or word == "bottom"
+    return "100%"
+  if word != ""
+    return word
+  let sum = add_up(l, at, after(l, at), measures_of(l, s))
+  if sum.part == 0.0
+    return number_text(sum.size) + "px"
+  if sum.size == 0.0
+    return number_text(sum.part) + "%"
+  return "calc(" + number_text(sum.part) + "% + " + number_text(sum.size) + "px)"
+
+# The color comes first, and then four sizes.
+fn told_shadow(l: Looks, s: Style, which: int) -> text
+  let color = word_in(s, p_color)
+  let sizes: [text] = []
+  let end = ""
+  let m = measures_of(l, s)
+  for at in tokens_for(l, s, p_box_shadow, which)
+    let own = read_color(l, at)
+    if own != no_color
+      color = own
+    else if plain_word(l, at) == "inset"
+      end = " inset"
+    else if plain_word(l, at) == ""
+      push(sizes, number_text(length_at(l, at, m, 0.0)) + "px")
+  while length(sizes) < 4
+    push(sizes, "0px")
+  return color_text(color) + " " + join(sizes, " ") + end
+
+# `w` and `h` are the size of the box, which only `transform` and its middle ask for.
+fn told_value(l: Looks, style: int, property: text, w: number, h: number) -> text
   let which = l.properties[property]
   # A name for several properties has no value of its own.
   if which >= length(l.styles[style].values)
@@ -373,7 +450,23 @@ fn told_value(l: Looks, style: int, property: text) -> text
     # What these are made of isn't told yet.
     if which == p_content
       return "\"" + "\""
-    return ""
+    return told_row(l, l.styles[style], which, w, h)
+  if value.word == w_none
+    # Nobody said these, and `none` isn't what they begin with.
+    if which == p_transform_origin
+      return number_text(w / 2.0) + "px " + number_text(h / 2.0) + "px"
+    if which == p_background_size or which == p_mask_size
+      return "auto"
+    if which == p_background_repeat or which == p_mask_repeat
+      return "repeat"
+    if which == p_background_position_x or which == p_background_position_y
+      return "0%"
+    if which == p_mask_position
+      return "0% 0%"
+    if which == p_background_origin
+      return "padding-box"
+    if which == p_background_clip
+      return "border-box"
   if value.word > 0
     return known_words()[value.word]
   if value.word == plain_number and which == p_line_height
