@@ -1,0 +1,983 @@
+# XPath, the older way to look for nodes: https://www.w3.org/TR/1999/REC-xpath-19991116/
+
+enum XKind either both same unlike less less_same more more_same plus minus times over rest negate join path words number call
+enum XAxis child descendant parent ancestor following_sibling preceding_sibling following preceding attribute namespace self descendant_or_self ancestor_or_self
+enum XTest name any node words comment instruction
+
+# A part of an expression. `parts` are places in `all`. For a path these are what it begins with, if anything, and then its steps are in `steps`.
+record XPart kind=XKind.path words="" n:number64=0.0 parts:[int] steps:[XStep] from_top=false filters:[int]
+record XStep axis=XAxis.child test=XTest.node name="" uri="" has_prefix=false filters:[int]
+
+record XReader what="" at=0 kind=0 word="" n:number64=0.0 all:[XPart] resolver=-1 failed=false
+
+# What an expression gives: 0 nodes, 1 a number, 2 a text, 3 yes or no. An attribute is among the nodes as a number below 0.
+record XValue kind=0 nodes:[int] n:number64=0.0 words="" yes=false
+
+const x_end = 0
+const x_sign = 1
+const x_name = 2
+const x_words = 3
+const x_number = 4
+
+fn is_name_byte(c: int) -> bool
+  return c >= 97 and c <= 122 or c >= 65 and c <= 90 or c >= 48 and c <= 57 or c == 95 or c == 45 or c == 46 or c >= 128
+
+fn x_next(r: XReader)
+  let what = r.what
+  while r.at < length(what) and is_blank(what[r.at])
+    r.at += 1
+  r.word = ""
+  if r.at >= length(what)
+    r.kind = x_end
+    return
+  let c = what[r.at]
+  let from = r.at
+  if c == 34 or c == 39
+    r.at += 1
+    while r.at < length(what) and what[r.at] != c
+      r.at += 1
+    if r.at >= length(what)
+      r.failed = true
+    r.word = slice(what, from + 1, min(r.at, length(what)))
+    r.at += 1
+    r.kind = x_words
+    return
+  if c >= 48 and c <= 57 or c == 46 and r.at + 1 < length(what) and what[r.at + 1] >= 48 and what[r.at + 1] <= 57
+    while r.at < length(what) and (what[r.at] >= 48 and what[r.at] <= 57 or what[r.at] == 46)
+      r.at += 1
+    r.word = slice(what, from, r.at)
+    r.n = x_number_of(r.word)
+    r.kind = x_number
+    return
+  if is_name_byte(c) and c != 45 and c != 46
+    while r.at < length(what) and is_name_byte(what[r.at])
+      r.at += 1
+    # `svg:path`, but not `child::a`.
+    if r.at + 1 < length(what) and what[r.at] == 58 and what[r.at + 1] != 58
+      r.at += 1
+      if what[r.at] == 42
+        r.at += 1
+      else
+        while r.at < length(what) and is_name_byte(what[r.at])
+          r.at += 1
+    r.word = slice(what, from, r.at)
+    r.kind = x_name
+    return
+  r.at += 1
+  for two in ["//", "::", "..", "!=", "<=", ">="]
+    if starts_with(slice(what, from, min(from + 2, length(what))), two)
+      r.at = from + 2
+  r.word = slice(what, from, r.at)
+  r.kind = x_sign
+
+fn x_is(r: XReader, sign: text) -> bool
+  return r.kind == x_sign and r.word == sign
+
+fn x_take(r: XReader, sign: text)
+  if not x_is(r, sign)
+    r.failed = true
+  x_next(r)
+
+fn x_add(r: XReader, take one: XPart) -> int
+  push(r.all, one)
+  return length(r.all) - 1
+
+fn x_two(r: XReader, kind: XKind, a: int, b: int) -> int
+  return x_add(r, XPart(kind=kind, parts=[a, b]))
+
+# The kind of the operator that comes next, when it binds as strongly as `level`: `or` is 0, and `|` is 6.
+fn x_operator(r: XReader, level: int) -> int
+  let name = r.kind == x_name
+  let sign = r.kind == x_sign
+  let w = r.word
+  if level == 0 and name and w == "or"
+    return int(XKind.either)
+  if level == 1 and name and w == "and"
+    return int(XKind.both)
+  if level == 2 and sign and w == "="
+    return int(XKind.same)
+  if level == 2 and sign and w == "!="
+    return int(XKind.unlike)
+  if level == 3 and sign and w == "<"
+    return int(XKind.less)
+  if level == 3 and sign and w == "<="
+    return int(XKind.less_same)
+  if level == 3 and sign and w == ">"
+    return int(XKind.more)
+  if level == 3 and sign and w == ">="
+    return int(XKind.more_same)
+  if level == 4 and sign and w == "+"
+    return int(XKind.plus)
+  if level == 4 and sign and w == "-"
+    return int(XKind.minus)
+  if level == 5 and sign and w == "*"
+    return int(XKind.times)
+  if level == 5 and name and w == "div"
+    return int(XKind.over)
+  if level == 5 and name and w == "mod"
+    return int(XKind.rest)
+  if level == 6 and sign and w == "|"
+    return int(XKind.join)
+  return -1
+
+fn x_read(e: Engine, r: XReader, level: int) -> int
+  if r.failed
+    return 0
+  if level == 6 and x_is(r, "-")
+    x_next(r)
+    let one = x_read(e, r, 6)
+    return x_add(r, XPart(kind=XKind.negate, parts=[one]))
+  if level == 7
+    return x_path(e, r)
+  let a = x_read(e, r, level + 1)
+  while not r.failed
+    let which = x_operator(r, level)
+    if which < 0
+      return a
+    x_next(r)
+    let b = x_read(e, r, level + 1)
+    a = x_two(r, XKind(which), a, b)
+  return a
+
+# A path, or something else with filters and steps behind it.
+fn x_path(e: Engine, r: XReader) -> int
+  let out = XPart(kind=XKind.path)
+  let c = 0
+  let at = r.at
+  while at < length(r.what) and is_blank(r.what[at])
+    at += 1
+  if at < length(r.what)
+    c = r.what[at]
+  let is_call = r.kind == x_name and c == 40 and not contains(["node", "text", "comment", "processing-instruction"], r.word)
+  if r.kind == x_words or r.kind == x_number or is_call or x_is(r, "(") or x_is(r, "$")
+    let first = x_first(e, r)
+    if not x_is(r, "[") and not x_is(r, "/") and not x_is(r, "//")
+      return first
+    push(out.parts, first)
+    out.filters = x_filters(e, r)
+    if not x_is(r, "/") and not x_is(r, "//")
+      return x_add(r, out)
+  else if x_is(r, "/") or x_is(r, "//")
+    out.from_top = true
+    if x_is(r, "/")
+      x_next(r)
+      if not (r.kind == x_name or x_is(r, ".") or x_is(r, "..") or x_is(r, "@") or x_is(r, "*"))
+        return x_add(r, out)
+      x_step(e, r, out)
+  else
+    x_step(e, r, out)
+  while not r.failed and (x_is(r, "/") or x_is(r, "//"))
+    if x_is(r, "//")
+      push(out.steps, XStep(axis=XAxis.descendant_or_self))
+    x_next(r)
+    x_step(e, r, out)
+  # `//a` goes right to what is inside, unless a filter counts.
+  let steps: [XStep] = []
+  let i = 0
+  while i < length(out.steps)
+    let one = out.steps[i]
+    if i + 1 < length(out.steps) and one.axis == XAxis.descendant_or_self and one.test == XTest.node and length(one.filters) == 0 and out.steps[i + 1].axis == XAxis.child
+      let counts = false
+      for which in out.steps[i + 1].filters
+        if x_counts(r, which)
+          counts = true
+      if not counts
+        let next = copy(out.steps[i + 1])
+        next.axis = XAxis.descendant
+        push(steps, next)
+        i += 2
+        continue
+    push(steps, copy(one))
+    i += 1
+  out.steps = steps
+  return x_add(r, out)
+
+# Whether a filter could ask for the place among the others.
+fn x_counts(r: XReader, which: int) -> bool
+  let one = r.all[which]
+  if one.kind == XKind.number or one.kind == XKind.plus or one.kind == XKind.minus or one.kind == XKind.times or one.kind == XKind.over or one.kind == XKind.rest or one.kind == XKind.negate
+    return true
+  if one.kind == XKind.call
+    if contains(["position", "last", "number", "sum", "count", "floor", "ceiling", "round", "string-length"], one.words)
+      return true
+  if one.kind == XKind.path
+    return length(one.parts) > 0 and x_counts(r, one.parts[0])
+  for part in one.parts
+    if r.all[part].kind == XKind.call and (r.all[part].words == "position" or r.all[part].words == "last")
+      return true
+    if r.all[part].kind != XKind.number and r.all[part].kind != XKind.path and x_counts(r, part)
+      return true
+  return false
+
+fn x_first(e: Engine, r: XReader) -> int
+  if r.kind == x_words
+    let out = x_add(r, XPart(kind=XKind.words, words=r.word))
+    x_next(r)
+    return out
+  if r.kind == x_number
+    let out = x_add(r, XPart(kind=XKind.number, n=r.n))
+    x_next(r)
+    return out
+  if x_is(r, "(")
+    x_next(r)
+    let out = x_read(e, r, 0)
+    x_take(r, ")")
+    return out
+  if r.kind == x_name
+    let out = XPart(kind=XKind.call, words=r.word)
+    x_next(r)
+    x_take(r, "(")
+    while not r.failed and not x_is(r, ")")
+      push(out.parts, x_read(e, r, 0))
+      if x_is(r, ",")
+        x_next(r)
+      else if not x_is(r, ")")
+        r.failed = true
+    x_take(r, ")")
+    return x_add(r, out)
+  r.failed = true
+  return 0
+
+fn x_filters(e: Engine, r: XReader) -> [int]
+  let out: [int] = []
+  while not r.failed and x_is(r, "[")
+    x_next(r)
+    push(out, x_read(e, r, 0))
+    x_take(r, "]")
+  return out
+
+fn x_step(e: Engine, r: XReader, out: XPart)
+  let one = XStep()
+  if x_is(r, ".")
+    x_next(r)
+    one.axis = XAxis.self
+    push(out.steps, one)
+    return
+  if x_is(r, "..")
+    x_next(r)
+    one.axis = XAxis.parent
+    push(out.steps, one)
+    return
+  if x_is(r, "@")
+    x_next(r)
+    one.axis = XAxis.attribute
+  else if r.kind == x_name and starts_with(trim(slice(r.what, r.at, length(r.what))), "::")
+    let found = false
+    for i in 0..int(XAxis.ancestor_or_self) + 1
+      let axis = XAxis(i)
+      if replace(text(axis), "_", "-") == r.word
+        one.axis = axis
+        found = true
+    if not found
+      r.failed = true
+    x_next(r)
+    x_next(r)
+  if x_is(r, "*")
+    one.test = XTest.any
+    x_next(r)
+  else if r.kind == x_name
+    let word = r.word
+    x_next(r)
+    if x_is(r, "(")
+      x_next(r)
+      if word == "text"
+        one.test = XTest.words
+      else if word == "comment"
+        one.test = XTest.comment
+      else if word == "processing-instruction"
+        one.test = XTest.instruction
+        if r.kind == x_words
+          one.name = r.word
+          x_next(r)
+      else if word != "node"
+        r.failed = true
+      x_take(r, ")")
+    else
+      one.test = XTest.name
+      one.name = word
+      let sign = find(word, ":")
+      if sign >= 0
+        one.has_prefix = true
+        one.name = slice(word, sign + 1, length(word))
+        one.uri = x_resolved(e, r, slice(word, 0, sign))
+        if one.name == "*"
+          one.test = XTest.any
+  else
+    r.failed = true
+  one.filters = x_filters(e, r)
+  push(out.steps, one)
+
+# What a prefix stands for says a function or an object of the page.
+fn x_resolved(e: Engine, r: XReader, prefix: text) -> text
+  if r.resolver < 0 or not is_object(r.resolver) or e.thrown
+    if not e.thrown
+      throw_dom(e, e.pages[0], "NamespaceError", "nobody says what `" + prefix + ":` stands for")
+    r.failed = true
+    return ""
+  let how = r.resolver
+  if not is_function(e, how)
+    how = get_from(e, r.resolver, named(e, "lookupNamespaceURI"), r.resolver)
+  let v = undefined
+  if not e.thrown and is_function(e, how)
+    v = call(e, how, r.resolver, [text_value(e, prefix)])
+  if e.thrown or is_nullish(v)
+    if not e.thrown
+      throw_dom(e, e.pages[0], "NamespaceError", "nobody says what `" + prefix + ":` stands for")
+    r.failed = true
+    return ""
+  return text_from(e, to_text(e, v))
+
+fn not_a_number() -> number64
+  return infinity() - infinity()
+
+fn x_number_of(what: text) -> number64
+  let words = trim(blanks_as_one(what))
+  let from = 0
+  if starts_with(words, "-")
+    from = 1
+  let digits = 0
+  let dots = 0
+  for i in from..length(words)
+    if words[i] == 46
+      dots += 1
+    else if words[i] >= 48 and words[i] <= 57
+      digits += 1
+    else
+      return not_a_number()
+  if digits == 0 or dots > 1
+    return not_a_number()
+  let whole = words
+  if ends_with(whole, ".")
+    whole = whole + "0"
+  if slice(whole, from, from + 1) == "."
+    whole = slice(whole, 0, from) + "0" + slice(whole, from, length(whole))
+  let out = number64(whole) else not_a_number()
+  return out
+
+# Attributes among the nodes.
+
+fn x_trait(n: int, at: int) -> int
+  return -1 - at - shift_left(n, 31)
+
+fn x_owner(v: int) -> int
+  return shift_right(-1 - v, 31)
+
+fn x_place(v: int) -> int
+  return bit_and(-1 - v, 2147483647)
+
+fn x_words_of(p: Page, d: nonion.Document, v: int) -> text
+  if v < 0
+    return nonion.attribute_value(d, x_place(v))
+  if d.nodes[v].kind == nonion.Kind.element or d.nodes[v].kind == nonion.Kind.document or d.nodes[v].kind == nonion.Kind.fragment
+    return nonion.text_inside(d, v)
+  return nonion.text_of(d, v)
+
+record XRun all:[XPart] order:{int: int} top=-1
+
+# Where a node is in its tree. An attribute comes right behind its element.
+fn x_rank(d: nonion.Document, run: XRun, v: int) -> int
+  let n = v
+  let more = 0
+  if v < 0
+    n = x_owner(v)
+    more = 1 + x_place(v)
+  if not contains(run.order, n)
+    let top = n
+    while d.nodes[top].parent >= 0 and top != 0
+      top = d.nodes[top].parent
+    let count = length(run.order)
+    let at = top
+    let first = true
+    while at > 0 or first
+      first = false
+      count += 1
+      run.order[at] = count
+      at = nonion.following(d, at, top)
+  return shift_left(run.order[n], 31) + more
+
+record XRanked rank=0 v=0
+
+fn x_sorted(d: nonion.Document, run: XRun, nodes: [int]) -> [int]
+  if length(nodes) < 2
+    return copy(nodes)
+  let all: [XRanked] = []
+  let seen: {int: bool} = {}
+  for v in nodes
+    if not contains(seen, v)
+      seen[v] = true
+      push(all, XRanked(rank=x_rank(d, run, v), v=v))
+  sort(all, by=rank)
+  let out: [int] = []
+  for one in all
+    push(out, one.v)
+  return out
+
+# Values as each other.
+
+fn x_yes(v: XValue) -> bool
+  if v.kind == 0
+    return length(v.nodes) > 0
+  if v.kind == 1
+    return v.n == v.n and v.n != 0.0
+  if v.kind == 2
+    return v.words != ""
+  return v.yes
+
+fn x_text(p: Page, d: nonion.Document, v: XValue) -> text
+  if v.kind == 0
+    if length(v.nodes) == 0
+      return ""
+    return x_words_of(p, d, v.nodes[0])
+  if v.kind == 1
+    if is_infinite(v.n) or v.n != v.n
+      if v.n != v.n
+        return "NaN"
+      if v.n < 0.0
+        return "-Infinity"
+      return "Infinity"
+    if v.n == 0.0
+      return "0"
+    return shown_number(v.n)
+  if v.kind == 2
+    return v.words
+  if v.yes
+    return "true"
+  return "false"
+
+fn x_as_number(p: Page, d: nonion.Document, v: XValue) -> number64
+  if v.kind == 1
+    return v.n
+  if v.kind == 3
+    let one: number64 = 0.0
+    if v.yes
+      one = 1.0
+    return one
+  return x_number_of(x_text(p, d, v))
+
+fn x_compare(kind: XKind, a: number64, b: number64) -> bool
+  match kind
+    XKind.same
+      return a == b
+    XKind.unlike
+      return a != b
+    XKind.less
+      return a < b
+    XKind.less_same
+      return a <= b
+    XKind.more
+      return a > b
+    else
+      return a >= b
+
+fn x_related(p: Page, d: nonion.Document, kind: XKind, a: XValue, b: XValue) -> bool
+  let is_same = kind == XKind.same or kind == XKind.unlike
+  if a.kind == 0 and b.kind != 3 or b.kind == 0 and a.kind != 3
+    # One of the nodes is enough.
+    let left: [XValue] = []
+    let right: [XValue] = []
+    if a.kind == 0
+      for v in a.nodes
+        push(left, XValue(kind=2, words=x_words_of(p, d, v)))
+    else
+      push(left, copy(a))
+    if b.kind == 0
+      for v in b.nodes
+        push(right, XValue(kind=2, words=x_words_of(p, d, v)))
+    else
+      push(right, copy(b))
+    for x in left
+      for y in right
+        if x_related(p, d, kind, x, y)
+          return true
+    return false
+  if is_same
+    let same = false
+    if a.kind == 3 or b.kind == 3
+      same = x_yes(a) == x_yes(b)
+    else if a.kind == 1 or b.kind == 1
+      return x_compare(kind, x_as_number(p, d, a), x_as_number(p, d, b))
+    else
+      same = x_text(p, d, a) == x_text(p, d, b)
+    return same == (kind == XKind.same)
+  return x_compare(kind, x_as_number(p, d, a), x_as_number(p, d, b))
+
+# Running.
+
+fn x_run(e: Engine, p: Page, d: nonion.Document, run: XRun, which: int, n: int, at: int, size: int) -> XValue
+  let one = run.all[which]
+  match one.kind
+    XKind.words
+      return XValue(kind=2, words=one.words)
+    XKind.number
+      return XValue(kind=1, n=one.n)
+    XKind.either
+      if x_yes(x_run(e, p, d, run, one.parts[0], n, at, size))
+        return XValue(kind=3, yes=true)
+      return XValue(kind=3, yes=x_yes(x_run(e, p, d, run, one.parts[1], n, at, size)))
+    XKind.both
+      if not x_yes(x_run(e, p, d, run, one.parts[0], n, at, size))
+        return XValue(kind=3)
+      return XValue(kind=3, yes=x_yes(x_run(e, p, d, run, one.parts[1], n, at, size)))
+    XKind.negate
+      return XValue(kind=1, n=0.0 - x_as_number(p, d, x_run(e, p, d, run, one.parts[0], n, at, size)))
+    XKind.path
+      return x_walk(e, p, d, run, one, n, at, size)
+    XKind.call
+      return x_call(e, p, d, run, one, n, at, size)
+    else
+      let a = x_run(e, p, d, run, one.parts[0], n, at, size)
+      let b = x_run(e, p, d, run, one.parts[1], n, at, size)
+      if one.kind == XKind.join
+        if a.kind != 0 or b.kind != 0
+          x_wrong(e, p)
+          return a
+        push_all(a.nodes, b.nodes)
+        return XValue(nodes=x_sorted(d, run, a.nodes))
+      if int(one.kind) >= int(XKind.same) and int(one.kind) <= int(XKind.more_same)
+        return XValue(kind=3, yes=x_related(p, d, one.kind, a, b))
+      let x = x_as_number(p, d, a)
+      let y = x_as_number(p, d, b)
+      if one.kind == XKind.plus
+        return XValue(kind=1, n=x + y)
+      if one.kind == XKind.minus
+        return XValue(kind=1, n=x - y)
+      if one.kind == XKind.times
+        return XValue(kind=1, n=x * y)
+      if one.kind == XKind.over
+        return XValue(kind=1, n=x / y)
+      return XValue(kind=1, n=rest_of(x, y))
+
+fn x_wrong(e: Engine, p: Page)
+  if not e.thrown
+    throw_dom(e, p, "SyntaxError", "this XPath can't work")
+
+fn x_filtered(e: Engine, p: Page, d: nonion.Document, run: XRun, filters: [int], nodes: [int]) -> [int]
+  let now = copy(nodes)
+  for which in filters
+    let left: [int] = []
+    let size = length(now)
+    for i in 0..size
+      let v = x_run(e, p, d, run, which, now[i], i + 1, size)
+      if v.kind == 1 and v.n == number64(i + 1) or v.kind != 1 and x_yes(v)
+        push(left, now[i])
+      if e.thrown
+        return left
+    now = left
+  return now
+
+fn x_walk(e: Engine, p: Page, d: nonion.Document, run: XRun, path: XPart, n: int, at: int, size: int) -> XValue
+  let now: [int] = [n]
+  if path.from_top
+    let top = n
+    if n < 0
+      top = x_owner(n)
+    while top > 0 and d.nodes[top].parent >= 0
+      top = d.nodes[top].parent
+    now = [top]
+  if length(path.parts) > 0
+    let first = x_run(e, p, d, run, path.parts[0], n, at, size)
+    if first.kind != 0
+      x_wrong(e, p)
+      return first
+    now = x_filtered(e, p, d, run, path.filters, first.nodes)
+  for step in path.steps
+    let next: [int] = []
+    for from in now
+      push_all(next, x_filtered(e, p, d, run, step.filters, x_along(p, d, step, from)))
+      if e.thrown
+        return XValue()
+    let backwards = step.axis == XAxis.ancestor or step.axis == XAxis.ancestor_or_self or step.axis == XAxis.preceding or step.axis == XAxis.preceding_sibling
+    if length(now) > 1 or backwards
+      next = x_sorted(d, run, next)
+    now = next
+  return XValue(nodes=now)
+
+fn x_fits(p: Page, d: nonion.Document, step: XStep, n: int) -> bool
+  let kind = d.nodes[n].kind
+  match step.test
+    XTest.node
+      return kind != nonion.Kind.doctype
+    XTest.words
+      return kind == nonion.Kind.words
+    XTest.comment
+      return kind == nonion.Kind.comment
+    XTest.instruction
+      return kind == nonion.Kind.instruction and (step.name == "" or d.names[d.nodes[n].name] == step.name)
+    else
+      if kind != nonion.Kind.element
+        return false
+      if step.has_prefix
+        return space_uri(p, d, n) == step.uri and (step.test == XTest.any or d.names[d.nodes[n].name] == step.name)
+      if step.test == XTest.any
+        return true
+      let name = d.names[d.nodes[n].name]
+      if d.nodes[n].space == nonion.Space.html
+        return name == step.name or name == lower_ascii(step.name)
+      return name == step.name and space_uri(p, d, n) == ""
+
+fn x_along(p: Page, d: nonion.Document, step: XStep, from: int) -> [int]
+  let out: [int] = []
+  let n = from
+  if from < 0
+    # An attribute has an element around it, and nothing else.
+    let owner = x_owner(from)
+    if step.axis == XAxis.self or step.axis == XAxis.descendant_or_self or step.axis == XAxis.ancestor_or_self
+      if step.test == XTest.node
+        push(out, from)
+    if step.axis == XAxis.parent and x_fits(p, d, step, owner)
+      push(out, owner)
+    if step.axis == XAxis.ancestor or step.axis == XAxis.ancestor_or_self
+      while owner >= 0
+        if x_fits(p, d, step, owner)
+          push(out, owner)
+        if owner == 0
+          break
+        owner = d.nodes[owner].parent
+    return out
+  match step.axis
+    XAxis.child
+      let at = first_child(d, n)
+      while at > 0
+        if x_fits(p, d, step, at)
+          push(out, at)
+        at = d.nodes[at].next
+    XAxis.descendant, XAxis.descendant_or_self
+      if step.axis == XAxis.descendant_or_self and x_fits(p, d, step, n)
+        push(out, n)
+      let at = nonion.following(d, n, n)
+      while at > 0
+        if x_fits(p, d, step, at)
+          push(out, at)
+        at = nonion.following(d, at, n)
+    XAxis.self
+      if x_fits(p, d, step, n)
+        push(out, n)
+    XAxis.parent
+      if n > 0 and d.nodes[n].parent >= 0 and x_fits(p, d, step, d.nodes[n].parent)
+        push(out, int(d.nodes[n].parent))
+    XAxis.ancestor, XAxis.ancestor_or_self
+      let at = n
+      if step.axis == XAxis.ancestor
+        if n == 0
+          return out
+        at = d.nodes[n].parent
+      while at >= 0
+        if x_fits(p, d, step, at)
+          push(out, at)
+        if at == 0
+          break
+        at = d.nodes[at].parent
+    XAxis.following_sibling
+      let at = int(d.nodes[n].next)
+      while at > 0
+        if x_fits(p, d, step, at)
+          push(out, at)
+        at = d.nodes[at].next
+    XAxis.preceding_sibling
+      if n > 0 and d.nodes[n].parent >= 0
+        let at = first_child(d, d.nodes[n].parent)
+        while at > 0 and at != n
+          if x_fits(p, d, step, at)
+            push(out, at)
+          at = d.nodes[at].next
+        x_turn(out)
+    XAxis.following
+      let at = nonion.following_behind(d, n, 0)
+      while at > 0
+        if x_fits(p, d, step, at)
+          push(out, at)
+        at = nonion.following(d, at, 0)
+    XAxis.preceding
+      let at = nonion.following(d, 0, 0)
+      while at > 0 and at != n
+        if x_fits(p, d, step, at) and not is_inside(d, n, at)
+          push(out, at)
+        at = nonion.following(d, at, 0)
+      x_turn(out)
+    XAxis.attribute
+      if d.nodes[n].kind == nonion.Kind.element
+        let at = int(d.nodes[n].attributes)
+        while at > 0
+          let name = d.names[d.attributes[at].name]
+          let fits = step.test == XTest.any or step.test == XTest.node
+          if step.test == XTest.name
+            fits = name == step.name or d.nodes[n].space == nonion.Space.html and name == lower_ascii(step.name)
+          if fits and (not step.has_prefix or uri_of(d.attributes[at].space, "") == step.uri)
+            push(out, x_trait(n, at))
+          at = d.attributes[at].next
+    else
+      return out
+  return out
+
+fn x_turn(list: [int])
+  let a = 0
+  let b = length(list) - 1
+  while a < b
+    let one = list[a]
+    list[a] = list[b]
+    list[b] = one
+    a += 1
+    b -= 1
+
+fn x_call(e: Engine, p: Page, d: nonion.Document, run: XRun, one: XPart, n: int, at: int, size: int) -> XValue
+  let args: [XValue] = []
+  for part in one.parts
+    push(args, x_run(e, p, d, run, part, n, at, size))
+    if e.thrown
+      return XValue()
+  let count = length(args)
+  let name = one.words
+  # Without a value, these are about the node itself.
+  if count == 0 and contains(["string", "number", "string-length", "normalize-space", "name", "local-name", "namespace-uri"], name)
+    push(args, XValue(nodes=[n]))
+    count = 1
+  if name == "position"
+    return XValue(kind=1, n=number64(at))
+  if name == "last"
+    return XValue(kind=1, n=number64(size))
+  if name == "true" or name == "false"
+    return XValue(kind=3, yes=name == "true")
+  if count == 0
+    x_wrong(e, p)
+    return XValue()
+  if name == "count" or name == "sum" or name == "name" or name == "local-name" or name == "namespace-uri"
+    if args[0].kind != 0
+      x_wrong(e, p)
+      return XValue()
+    if name == "count"
+      return XValue(kind=1, n=number64(length(args[0].nodes)))
+    if name == "sum"
+      let all: number64 = 0.0
+      for v in args[0].nodes
+        all += x_number_of(x_words_of(p, d, v))
+      return XValue(kind=1, n=all)
+    if length(args[0].nodes) == 0
+      return XValue(kind=2)
+    let v = args[0].nodes[0]
+    if v < 0
+      if name == "namespace-uri"
+        return XValue(kind=2, words=uri_of(d.attributes[x_place(v)].space, ""))
+      return XValue(kind=2, words=d.names[d.attributes[x_place(v)].name])
+    if d.nodes[v].kind != nonion.Kind.element and d.nodes[v].kind != nonion.Kind.instruction
+      return XValue(kind=2)
+    if name == "namespace-uri"
+      return XValue(kind=2, words=space_uri(p, d, v))
+    if name == "local-name"
+      return XValue(kind=2, words=d.names[d.nodes[v].name])
+    return XValue(kind=2, words=full_name(p, d, v))
+  if name == "not"
+    return XValue(kind=3, yes=not x_yes(args[0]))
+  if name == "boolean"
+    return XValue(kind=3, yes=x_yes(args[0]))
+  if name == "number"
+    return XValue(kind=1, n=x_as_number(p, d, args[0]))
+  if name == "floor" or name == "ceiling" or name == "round"
+    let x = x_as_number(p, d, args[0])
+    if name == "ceiling"
+      return XValue(kind=1, n=0.0 - floor_of(0.0 - x))
+    if name == "round"
+      x += 0.5
+    return XValue(kind=1, n=floor_of(x))
+  let a = x_text(p, d, args[0])
+  if name == "string"
+    return XValue(kind=2, words=a)
+  if name == "string-length"
+    return XValue(kind=1, n=number64(length(code_points(a))))
+  if name == "normalize-space"
+    let parts: [text] = []
+    for part in split(blanks_as_one(a), " ")
+      if part != ""
+        push(parts, part)
+    return XValue(kind=2, words=join(parts, " "))
+  if name == "id"
+    let out: [int] = []
+    let words = a
+    if args[0].kind == 0
+      words = ""
+      for v in args[0].nodes
+        words += " " + x_words_of(p, d, v)
+    for id in split(trim(blanks_as_one(words)))
+      let found = nonion.by_id(d, id)
+      if found > 0
+        push(out, found)
+    return XValue(nodes=x_sorted(d, run, out))
+  if name == "lang"
+    let owner = n
+    if n < 0
+      owner = x_owner(n)
+    while owner > 0
+      if is_element(d, owner) and nonion.has_attribute(d, owner, "lang")
+        let lang = lower_ascii(nonion.attribute(d, owner, "lang"))
+        return XValue(kind=3, yes=lang == lower_ascii(a) or starts_with(lang, lower_ascii(a) + "-"))
+      owner = d.nodes[owner].parent
+    return XValue(kind=3)
+  if count < 2
+    x_wrong(e, p)
+    return XValue()
+  let b = x_text(p, d, args[1])
+  if name == "concat"
+    let words = ""
+    for one_value in args
+      words += x_text(p, d, one_value)
+    return XValue(kind=2, words=words)
+  if name == "contains"
+    return XValue(kind=3, yes=b == "" or contains(a, b))
+  if name == "starts-with"
+    return XValue(kind=3, yes=starts_with(a, b))
+  if name == "substring-before" or name == "substring-after"
+    let place = find(a, b)
+    if b == ""
+      place = 0
+    if place < 0
+      return XValue(kind=2)
+    if name == "substring-before"
+      return XValue(kind=2, words=slice(a, 0, place))
+    return XValue(kind=2, words=slice(a, place + length(b), length(a)))
+  if name == "substring"
+    let from = floor_of(x_as_number(p, d, args[1]) + 0.5)
+    let all = code_points(a)
+    let words = ""
+    let end = infinity()
+    if count > 2
+      end = from + floor_of(x_as_number(p, d, args[2]) + 0.5)
+    for i in 0..length(all)
+      let place = number64(i + 1)
+      if place >= from and place < end
+        words += letter_text(all[i])
+    return XValue(kind=2, words=words)
+  if name == "translate" and count > 2
+    let old = code_points(b)
+    let new = code_points(x_text(p, d, args[2]))
+    let words = ""
+    for c in code_points(a)
+      let place = find(old, c)
+      if place < 0
+        words += letter_text(c)
+      else if place < length(new)
+        words += letter_text(new[place])
+    return XValue(kind=2, words=words)
+  x_wrong(e, p)
+  return XValue()
+
+# What scripts call. An expression has its text in 0 and its resolver in 1. A result has 0 its type, 1 a list of nodes or one value, and 2 how
+# far `iterateNext` came.
+
+fn x_evaluate(e: Engine, p: Page, d: nonion.Document, what: text, resolver: int, around: int, type: int) -> int
+  let r = XReader(what=what, resolver=resolver)
+  x_next(r)
+  let top = x_read(e, r, 0)
+  if e.thrown
+    return undefined
+  if r.failed or r.kind != x_end
+    throw_dom(e, p, "SyntaxError", "`" + what + "` isn't an XPath")
+    return undefined
+  let from = node_in(e, around)
+  if is_object(around) and is_named(e, p, around, "Attr") and is_object(field(e, around, 0))
+    let owner = node_in(e, field(e, around, 0))
+    let at = nonion.attribute_at(d, owner, attr_store_name(e, around), space_named(words_or_nothing(e, field(e, around, 2))))
+    from = x_trait(owner, at)
+  else if from < 0
+    throw_type(e, "XPath needs a node to begin at")
+    return undefined
+  let run = XRun()
+  run.all = take r.all
+  let v = x_run(e, p, d, run, top, from, 1, 1)
+  if e.thrown
+    return undefined
+  let kind = type
+  if type == 0
+    kind = [4, 1, 2, 3][v.kind]
+  if kind > 3 and v.kind != 0 or kind > 9
+    throw_dom(e, p, "InvalidStateError", "this XPath gives no nodes")
+    return undefined
+  let out = new_thing(e, p, "XPathResult", 3)
+  keep(e, out)
+  set_field(e, out, 0, whole_0 + kind)
+  set_field(e, out, 2, whole_0)
+  if kind == 1
+    set_field(e, out, 1, number_value(x_as_number(p, d, v)))
+  else if kind == 2
+    set_field(e, out, 1, text_value(e, x_text(p, d, v)))
+  else if kind == 3
+    set_field(e, out, 1, truth(x_yes(v)))
+  else
+    let list = new_list_with(e, length(v.nodes))
+    set_field(e, out, 1, list)
+    for one in v.nodes
+      if one >= 0
+        push_to_list(e, list, object_of(e, p, one))
+      else
+        push_to_list(e, list, attr_at(e, p, d, traits_of(e, p, object_of(e, p, x_owner(one))), x_place(one)))
+      if kind > 7
+        break
+  return out
+
+fn xpath_do(e: Engine, p: Page, d: nonion.Document, what: WatchDo, o: int, f: int) -> int
+  match what
+    WatchDo.xEvaluate
+      let words = text_arg(e, f, 0)
+      let type = to_int(e, arg(e, f, 3))
+      if e.thrown
+        return undefined
+      return x_evaluate(e, p, d, words, arg(e, f, 2), arg(e, f, 1), type)
+    WatchDo.xCreate
+      let words = text_arg(e, f, 0)
+      if e.thrown
+        return undefined
+      let r = XReader(what=words, resolver=arg(e, f, 1))
+      x_next(r)
+      x_read(e, r, 0)
+      if e.thrown
+        return undefined
+      if r.failed or r.kind != x_end
+        throw_dom(e, p, "SyntaxError", "`" + words + "` isn't an XPath")
+        return undefined
+      let out = new_thing(e, p, "XPathExpression", 2)
+      set_field(e, out, 0, text_value(e, words))
+      set_field(e, out, 1, arg(e, f, 1))
+      return out
+    WatchDo.xResolver
+      return arg(e, f, 0)
+    WatchDo.xAgain
+      let type = to_int(e, arg(e, f, 1))
+      if e.thrown
+        return undefined
+      return x_evaluate(e, p, d, text_from(e, field(e, o, 0)), field(e, o, 1), arg(e, f, 0), type)
+    else
+      let kind = whole_of(field(e, o, 0))
+      let v = field(e, o, 1)
+      let wanted = 0
+      match what
+        WatchDo.xType
+          return whole_0 + kind
+        WatchDo.xBroken
+          return false_value
+        WatchDo.xNumber
+          wanted = 1
+        WatchDo.xWords
+          wanted = 2
+        WatchDo.xYes
+          wanted = 3
+        else
+          wanted = 0
+      if wanted > 0
+        if kind != wanted
+          throw_type(e, "this result is something else")
+          return undefined
+        return v
+      let fits = what == WatchDo.xSingle and kind >= 8 or what == WatchDo.xNext and (kind == 4 or kind == 5) or (what == WatchDo.xCount or what == WatchDo.xItem) and (kind == 6 or kind == 7)
+      if not fits
+        throw_type(e, "this result is something else")
+        return undefined
+      let all = items_of(e, v)
+      let i = 0
+      if what == WatchDo.xCount
+        return whole_0 + length(all)
+      if what == WatchDo.xItem
+        i = to_int(e, arg(e, f, 0))
+      else if what == WatchDo.xNext
+        i = field_int(e, o, 2)
+        set_field(e, o, 2, whole_0 + i + 1)
+      if i < 0 or i >= length(all)
+        return null_value
+      return all[i]

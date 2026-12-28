@@ -557,6 +557,40 @@ fn host_find(e: Engine, o: int, key: int, f: Found) -> bool
         return false
       return found_value(f, v, can_write + can_change)
 
+# Forms and the document have what is in them under its name: `form.q` for `<input name=q>`, and `document.f` for `<form name=f>`.
+fn page_find(e: Engine, o: int, key: int, f: Found) -> bool
+  let p = e.pages[0]
+  let d = p.documents[0]
+  let n = node_in(e, o)
+  if n < 0 or is_symbol(key) or not is_whole(key) and comes_from_proto(e, o, key)
+    return false
+  let out = absent
+  if n == 0
+    if not is_whole(key)
+      out = document_named(e, p, d, text_from(e, key))
+  else if is_html(d, n, "form")
+    let list = own_list(e, p, d, o, n, Extra.elements, Gather.fields, "HTMLFormControlsCollection")
+    if is_whole(key)
+      out = list_at(e, p, d, list, whole_of(key))
+    else
+      out = list_named(e, p, d, list, text_from(e, key))
+  if out == absent or out == undefined
+    return false
+  return found_value(f, out, can_change)
+
+fn document_named(e: Engine, p: Page, d: nonion.Document, name: text) -> int
+  if name == "" or not p.has_named
+    return absent
+  let at = nonion.following(d, 0, 0)
+  while at > 0
+    if d.nodes[at].kind == nonion.Kind.element and d.nodes[at].attributes > 0 and is_named_kind(d, at) and nonion.attribute(d, at, "name") == name
+      return object_of(e, p, at)
+    at = nonion.following(d, at, 0)
+  return absent
+
+fn is_named_kind(d: nonion.Document, n: int) -> bool
+  return contains(["form", "img", "embed", "object", "iframe"], d.names[d.nodes[n].name]) and d.nodes[n].space == nonion.Space.html
+
 fn comes_from_proto(e: Engine, o: int, key: int) -> bool
   let proto = plain_proto(e, o - object_0)
   while is_object(proto)

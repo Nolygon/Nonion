@@ -127,7 +127,12 @@ fn property_named(e: Engine, p: Page, d: nonion.Document, name: text) -> text
     out = from_bytes(bytes)
     if starts_with(out, "webkit-")
       out = "-" + out
-  if not nonion.knows_property(d, p.finder_looks[0], out)
+  # `webkitTransition` is just an old name for `transition`.
+  if starts_with(out, "-webkit-") and not contains(p.style_defaults, out)
+    let plain = slice(out, 8, length(out))
+    if contains(p.style_defaults, plain) or nonion.knows_property(d, p.finder_looks[0], plain)
+      out = plain
+  if not nonion.knows_property(d, p.finder_looks[0], out) and not contains(p.style_defaults, out)
     out = ""
   p.style_names[name] = out
   return out
@@ -339,7 +344,7 @@ fn set_property(e: Engine, p: Page, d: nonion.Document, o: int, name: text, give
   if contains(lower_ascii(value), "!important") or not nonion.understands(d, p.finder_looks[0], name, value)
     return
   if not starts_with(name, "--")
-    value = settled_value(value)
+    value = with_units(name, settled_value(value))
   if length(words) == 0 and length(sides_of(name)) + length(pairs_of(name)) == 0
     write_style(e, p, d, o, [name, value, important])
     return
@@ -360,6 +365,22 @@ fn settled_value(value: text) -> text
   if value[0] == 35
     return nonion.color_text_of(what)
   return what
+
+# `0px` for a plain 0 where a length belongs.
+fn with_units(name: text, value: text) -> text
+  if not contains(value, "0") or contains(value, "(")
+    return value
+  let is_length = contains(["width", "height", "top", "right", "bottom", "left", "font-size", "text-indent", "outline-width", "outline-offset", "flex-basis", "border-spacing"], name) or ends_with(name, "-width") or ends_with(name, "gap") or ends_with(name, "spacing") or ends_with(name, "radius")
+  for start in ["margin", "padding", "inset", "min-", "max-", "scroll-margin", "scroll-padding", "border-top", "border-right", "border-bottom", "border-left"]
+    if starts_with(name, start)
+      is_length = true
+  if not is_length and name != "border" and name != "outline"
+    return value
+  let parts = value_parts(value)
+  for i in 0..length(parts)
+    if parts[i] == "0"
+      parts[i] = "0px"
+  return join(parts, " ")
 
 fn drop_property(words: [text], name: text) -> bool
   let names = [name]
@@ -393,9 +414,14 @@ fn style_do(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, f: 
       return text_value(e, style_source(style_words(e, d, o)))
     ElementDo.styleLength
       if Host(field_int(e, o, 0)) == Host.computed
-        return whole_0
+        return whole_0 + length(p.style_all)
       return whole_0 + length(long_words(style_words(e, d, o))) // 3
     ElementDo.styleItem
+      if Host(field_int(e, o, 0)) == Host.computed
+        let k = to_int(e, arg(e, f, 0))
+        if k < 0 or k >= length(p.style_all)
+          return letters_of_nothing(e)
+        return text_value(e, p.style_all[k])
       let words = long_words(style_words(e, d, o))
       let i = to_int(e, arg(e, f, 0))
       if i < 0 or i * 3 >= length(words)
@@ -457,13 +483,15 @@ fn style_put(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, v:
   let all = declarations(text_from(e, words))
   for i in 0..length(all) // 3
     if starts_with(all[i * 3], "--") or nonion.understands(d, p.finder_looks[0], all[i * 3], all[i * 3 + 1])
-      add_long(out, all[i * 3], settled_value(all[i * 3 + 1]), all[i * 3 + 2])
+      add_long(out, all[i * 3], with_units(all[i * 3], settled_value(all[i * 3 + 1])), all[i * 3 + 2])
   write_style(e, p, d, o, short_words(out))
 
 fn style_find(e: Engine, p: Page, d: nonion.Document, o: int, key: int, f: Found) -> bool
   if is_whole(key)
     if Host(field_int(e, o, 0)) == Host.computed
-      return false
+      if whole_of(key) >= length(p.style_all)
+        return false
+      return found_value(f, text_value(e, p.style_all[whole_of(key)]), can_see + can_change)
     let words = long_words(style_words(e, d, o))
     if whole_of(key) * 3 >= length(words)
       return false
@@ -521,7 +549,21 @@ fn computed(e: Engine, p: Page, d: nonion.Document, n: int, name: text) -> text
     if name == "border"
       from = "border-top"
     return computed(e, p, d, n, from + "-width") + " " + computed(e, p, d, n, from + "-style") + " " + computed(e, p, d, n, from + "-color")
-  return nonion.current_value(d, p.looks[0], n, name)
+  let out = nonion.current_value(d, p.looks[0], n, name)
+  if out == ""
+    return get(p.style_defaults, name, "")
+  return out
+
+# What a style says that Nonion doesn't know yet, such as `transition-duration`. Scripts read them nevertheless.
+fn read_defaults(p: Page)
+  for line in split(trim(embed("defaults.txt")), "\n")
+    let at = find(line, ": ")
+    p.style_defaults[slice(line, 0, at)] = slice(line, at + 2, length(line))
+    if not contains(["transition", "animation", "columns", "mask", "perspective"], slice(line, 0, at))
+      push(p.style_all, slice(line, 0, at))
+  for name, which in p.looks[0].properties
+    push(p.style_all, name)
+  sort(p.style_all)
 
 fn pixels(what: text) -> number
   if not ends_with(what, "px")
