@@ -1,0 +1,421 @@
+# The colors of a shape, and how they mix with what is there: https://www.w3.org/TR/compositing-1/
+use canvas
+use fill
+use paths
+
+const known_blends = "source-over source-in source-out source-atop destination-over destination-in destination-out destination-atop lighter copy xor multiply screen overlay darken lighten color-dodge color-burn hard-light soft-light difference exclusion hue saturation color luminosity"
+const blend_copy = 9
+
+fn blend_number(name: text) -> int
+  if name == "source-over"
+    return 0
+  return max(find(split(known_blends), name), 0)
+
+# How many colors a gradient is worked out for.
+const steps_of_colors = 1024
+
+# A paint with everything that is the same for all of its dots. `back` goes from the surface to the paint.
+record Ready kind=PaintKind.color back:[number] colors:bytes plain=0 smooth=true
+
+fn ready_paint(paint: Paint, matrix: [number], smooth: bool) -> Ready
+  let out = Ready(kind=paint.kind, smooth=smooth)
+  if paint.kind == PaintKind.color
+    out.plain = weak_color(paint.color)
+    return out
+  let own = copy(matrix)
+  if length(paint.matrix) == 6
+    own = joined_matrix(matrix, paint.matrix)
+  out.back = inverse(own)
+  if paint.kind != PaintKind.dots
+    out.colors = colors_between(paint.stops)
+    if length(paint.stops) == 0
+      out.back = []
+  return out
+
+# As an int with red in the lowest byte, as the dots are.
+fn weak_color(color: int) -> int
+  let solid = shift_right(color, 24) % 256
+  let red = part_of(shift_right(color, 16) % 256, solid)
+  let green = part_of(shift_right(color, 8) % 256, solid)
+  let blue = part_of(color % 256, solid)
+  return red + green * 256 + blue * 65536 + solid * 16777216
+
+fn put_dot(row: bytes, at: int, dot: int)
+  put_int32(row, at, dot)
+
+fn colors_between(stops: [Stop]) -> bytes
+  let out = bytes(steps_of_colors * 4)
+  let all = copy(stops)
+  if length(all) == 0
+    return out
+  sort(all, by=at)
+  let next = 0
+  for i in 0..steps_of_colors
+    let at = number(i) / number(steps_of_colors - 1)
+    while next < length(all) and all[next].at <= at
+      next += 1
+    if next == 0
+      put_dot(out, i * 4, weak_color(all[0].color))
+    else if next == length(all)
+      put_dot(out, i * 4, weak_color(all[length(all) - 1].color))
+    else
+      let a = all[next - 1]
+      let b = all[next]
+      let share = (at - a.at) / max(b.at - a.at, 0.000001)
+      let color = 0
+      for k in 0..4
+        let shift = (3 - k) * 8
+        let one = number(shift_right(a.color, shift) % 256)
+        let other = number(shift_right(b.color, shift) % 256)
+        color = color * 256 + int(round(one + (other - one) * share))
+      put_dot(out, i * 4, weak_color(color))
+  return out
+
+# The colors for `count` dots from `x` on, in the row `y`.
+fn paint_row(ready: Ready, paint: Paint, x: int, y: int, count: int, row: bytes)
+  if ready.kind == PaintKind.color
+    for i in 0..count
+      put_int32(row, i * 4, ready.plain)
+    return
+  if length(ready.back) == 0
+    for i in 0..count
+      put_int32(row, i * 4, 0)
+    return
+  let m = ready.back
+  let px = at_x(m, number(x) + 0.5, number(y) + 0.5)
+  let py = at_y(m, number(x) + 0.5, number(y) + 0.5)
+  if ready.kind == PaintKind.dots
+    let dots = paint.dots
+    if dots
+      dots_row(ready, paint, dots, px, py, m[0], m[1], count, row)
+    return
+  let p = paint.places
+  if ready.kind == PaintKind.line
+    let dx = p[2] - p[0]
+    let dy = p[3] - p[1]
+    let long = dx * dx + dy * dy
+    if long == 0.0
+      for i in 0..count
+        put_int32(row, i * 4, 0)
+      return
+    let at = ((px - p[0]) * dx + (py - p[1]) * dy) / long
+    let step = (m[0] * dx + m[1] * dy) / long
+    for i in 0..count
+      put_int32(row, i * 4, color_at(ready.colors, at + step * number(i)))
+  else if ready.kind == PaintKind.cone
+    for i in 0..count
+      let ax = px + m[0] * number(i) - p[1]
+      let ay = py + m[1] * number(i) - p[2]
+      let turn = (atan2(ay, ax) - p[0]) / whole_turn
+      put_int32(row, i * 4, color_at(ready.colors, turn - floor(turn)))
+  else
+    # Two circles. The largest one through the dot counts: r0 + t * (r1 - r0) = the way from the middle at t.
+    let dx = p[3] - p[0]
+    let dy = p[4] - p[1]
+    let dr = p[5] - p[2]
+    let a = dx * dx + dy * dy - dr * dr
+    let same = dx == 0.0 and dy == 0.0 and dr == 0.0
+    for i in 0..count
+      let ax = px + m[0] * number(i) - p[0]
+      let ay = py + m[1] * number(i) - p[1]
+      let b = ax * dx + ay * dy + p[2] * dr
+      let c = ax * ax + ay * ay - p[2] * p[2]
+      let dot = 0
+      if same
+        dot = 0
+      else if abs(a) < 0.000001
+        if b != 0.0
+          let t = c / (2.0 * b)
+          if p[2] + t * dr >= 0.0
+            dot = color_at(ready.colors, t)
+      else
+        let inner = b * b - a * c
+        if inner >= 0.0
+          let root = sqrt(inner)
+          let high = max((b + root) / a, (b - root) / a)
+          let low = min((b + root) / a, (b - root) / a)
+          if p[2] + high * dr >= 0.0
+            dot = color_at(ready.colors, high)
+          else if p[2] + low * dr >= 0.0
+            dot = color_at(ready.colors, low)
+      put_int32(row, i * 4, dot)
+
+fn color_at(colors: bytes, t: number) -> int
+  return get_int32(colors, int(clamp(t, 0.0, 1.0) * number(steps_of_colors - 1) + 0.5) * 4)
+
+fn dots_row(ready: Ready, paint: Paint, dots: Dots, x: number, y: number, step_x: number, step_y: number, count: int, row: bytes)
+  let w = dots.w
+  let h = dots.h
+  if w == 0 or h == 0
+    for i in 0..count
+      put_int32(row, i * 4, 0)
+    return
+  let wide = number(w)
+  let high = number(h)
+  let blends = ready.smooth
+  if abs(step_x - 1.0) < 0.00001 and abs(step_y) < 0.00001 and abs(ready.back[3] - 1.0) < 0.00001 and abs(ready.back[2]) < 0.00001
+    # Dot on dot, unless it stands between two of them.
+    blends = blends and (abs(x - 0.5 - round(x - 0.5)) > 0.001 or abs(y - 0.5 - round(y - 0.5)) > 0.001)
+  let is_picture = not paint.across and not paint.down
+  for i in 0..count
+    let px = x + step_x * number(i)
+    let py = y + step_y * number(i)
+    if paint.across
+      px -= floor(px / wide) * wide
+    else if not is_picture and (px < 0.0 or px >= wide)
+      put_int32(row, i * 4, 0)
+      continue
+    if paint.down
+      py -= floor(py / high) * high
+    else if not is_picture and (py < 0.0 or py >= high)
+      put_int32(row, i * 4, 0)
+      continue
+    if not blends
+      let ix = int(clamp(floor(px), 0.0, wide - 1.0))
+      let iy = int(clamp(floor(py), 0.0, high - 1.0))
+      put_int32(row, i * 4, get_int32(dots.dots, (iy * w + ix) * 4))
+      continue
+    let fx = clamp(px - 0.5, -1.0, wide)
+    let fy = clamp(py - 0.5, -1.0, high)
+    let ix = int(floor(fx))
+    let iy = int(floor(fy))
+    let share_x = int((fx - number(ix)) * 256.0)
+    let share_y = int((fy - number(iy)) * 256.0)
+    let x1 = clamp(ix, 0, w - 1)
+    let x2 = clamp(ix + 1, 0, w - 1)
+    let y1 = clamp(iy, 0, h - 1)
+    let y2 = clamp(iy + 1, 0, h - 1)
+    if paint.across
+      x1 = ix % w
+      x2 = (ix + 1) % w
+    if paint.down
+      y1 = iy % h
+      y2 = (iy + 1) % h
+    let a = (y1 * w + x1) * 4
+    let b = (y1 * w + x2) * 4
+    let c = (y2 * w + x1) * 4
+    let d = (y2 * w + x2) * 4
+    for k in 0..4
+      let up = get_byte(dots.dots, a + k) * (256 - share_x) + get_byte(dots.dots, b + k) * share_x
+      let low = get_byte(dots.dots, c + k) * (256 - share_x) + get_byte(dots.dots, d + k) * share_x
+      put_byte(row, i * 4 + k, shift_right(up * (256 - share_y) + low * share_y + 32768, 16))
+
+# Mixes a covered area with the surface, inside of the box that isn't cut off.
+fn mix_cover(c: Surface, s: State, cover: Cover, paint: Paint, matrix: [number], way: int, left: int, top: int, right: int, bottom: int)
+  let clip = s.clip
+  let ready = ready_paint(paint, matrix, s.smooth)
+  let alpha = int(round(clamp(s.alpha, 0.0, 1.0) * 255.0))
+  let from_x = max(cover.left, left)
+  let to_x = min(cover.left + cover.w, right)
+  let from_y = max(cover.top, top)
+  let to_y = min(cover.top + cover.h, bottom)
+  # These also change what isn't covered.
+  let whole = way == 1 or way == 2 or way == 5 or way == 7 or way == blend_copy
+  if whole
+    from_x = left
+    to_x = right
+    from_y = top
+    to_y = bottom
+  if to_x <= from_x or to_y <= from_y
+    return
+  let count = to_x - from_x
+  let row = bytes(count * 4)
+  let much = bytes(count)
+  let keeps = bytes(count)
+  let is_plain = paint.kind == PaintKind.color
+  if is_plain
+    paint_row(ready, paint, from_x, 0, count, row)
+  for y in from_y..to_y
+    if y >= cover.top and y < cover.top + cover.h and cover.w > 0
+      let start = (y - cover.top) * cover.w - cover.left + from_x
+      let first = clamp(cover.left - from_x, 0, count)
+      let last = clamp(cover.left + cover.w - from_x, 0, count)
+      for i in 0..first
+        put_byte(much, i, 0)
+      for i in first..last
+        put_byte(much, i, part_of(get_byte(cover.strength, start + i), alpha))
+      for i in last..count
+        put_byte(much, i, 0)
+    else if whole
+      for i in 0..count
+        put_byte(much, i, 0)
+    else
+      continue
+    let clips = false
+    if clip
+      if length(clip.strength) > 0
+        clips = true
+        let start = (y - clip.top) * (clip.right - clip.left) + from_x - clip.left
+        for i in 0..count
+          put_byte(keeps, i, get_byte(clip.strength, start + i))
+    if not is_plain
+      paint_row(ready, paint, from_x, y, count, row)
+    let at = (y * c.w + from_x) * 4
+    if way == 0
+      if clips
+        for i in 0..count
+          put_byte(much, i, part_of(get_byte(much, i), get_byte(keeps, i)))
+      mix_over(c.dots, at, row, much, count)
+    else
+      if not clips
+        for i in 0..count
+          put_byte(keeps, i, 255)
+      mix_other(c.dots, at, row, much, keeps, count, way)
+
+fn mix_over(dots: bytes, at: int, row: bytes, much: bytes, count: int)
+  for i in 0..count
+    let part = get_byte(much, i)
+    if part == 0
+      continue
+    let solid = get_byte(row, i * 4 + 3)
+    let to = at + i * 4
+    if part == 255 and solid == 255
+      put_int32(dots, to, get_int32(row, i * 4))
+      continue
+    let rest = 255 - part_of(solid, part)
+    for k in 0..4
+      put_byte(dots, to + k, min(part_of(get_byte(row, i * 4 + k), part) + part_of(get_byte(dots, to + k), rest), 255))
+
+# All other ways. The colors are numbers from 0 to 1 here, already weaker by how solid they are.
+fn mix_other(dots: bytes, at: int, row: bytes, much: bytes, keeps: bytes, count: int, way: int)
+  for i in 0..count
+    let part = number(get_byte(much, i)) / 65025.0
+    let keep = number(get_byte(keeps, i)) / 255.0
+    if keep == 0.0
+      continue
+    let to = at + i * 4
+    let s = [0.0, 0.0, 0.0, 0.0]
+    let d = [0.0, 0.0, 0.0, 0.0]
+    for k in 0..4
+      s[k] = number(get_byte(row, i * 4 + k)) * part
+      d[k] = number(get_byte(dots, to + k)) / 255.0
+    let sa = s[3]
+    let da = d[3]
+    let out = [0.0, 0.0, 0.0, 0.0]
+    if way <= 10
+      # How much of each side stays.
+      let a = 1.0
+      let b = 1.0
+      if way == 1
+        a = da
+        b = 0.0
+      else if way == 2
+        a = 1.0 - da
+        b = 0.0
+      else if way == 3
+        a = da
+        b = 1.0 - sa
+      else if way == 4
+        a = 1.0 - da
+      else if way == 5
+        a = 0.0
+        b = sa
+      else if way == 6
+        a = 0.0
+        b = 1.0 - sa
+      else if way == 7
+        a = 1.0 - da
+        b = sa
+      else if way == blend_copy
+        b = 0.0
+      else if way == 10
+        a = 1.0 - da
+        b = 1.0 - sa
+      for k in 0..4
+        out[k] = min(s[k] * a + d[k] * b, 1.0)
+    else
+      if sa == 0.0
+        continue
+      let mixed = [0.0, 0.0, 0.0]
+      if da > 0.0
+        let top = [s[0] / sa, s[1] / sa, s[2] / sa]
+        let low = [min(d[0] / da, 1.0), min(d[1] / da, 1.0), min(d[2] / da, 1.0)]
+        if way >= 22
+          mixed = mixed_whole(way, low, top)
+        else
+          for k in 0..3
+            mixed[k] = mixed_part(way, low[k], top[k])
+      for k in 0..3
+        out[k] = s[k] * (1.0 - da) + d[k] * (1.0 - sa) + sa * da * mixed[k]
+      out[3] = sa + da - sa * da
+    for k in 0..4
+      put_byte(dots, to + k, int(clamp((d[k] + (out[k] - d[k]) * keep) * 255.0 + 0.5, 0.0, 255.0)))
+
+# `low` is what is there, and `top` what comes onto it.
+fn mixed_part(way: int, low: number, top: number) -> number
+  if way == 11
+    return low * top
+  if way == 12
+    return low + top - low * top
+  if way == 13
+    return hard_light(top, low)
+  if way == 14
+    return min(low, top)
+  if way == 15
+    return max(low, top)
+  if way == 16
+    if low == 0.0
+      return 0.0
+    if top >= 1.0
+      return 1.0
+    return min(low / (1.0 - top), 1.0)
+  if way == 17
+    if low >= 1.0
+      return 1.0
+    if top <= 0.0
+      return 0.0
+    return 1.0 - min((1.0 - low) / top, 1.0)
+  if way == 18
+    return hard_light(low, top)
+  if way == 19
+    if top <= 0.5
+      return low - (1.0 - 2.0 * top) * low * (1.0 - low)
+    let d = sqrt(low)
+    if low <= 0.25
+      d = ((16.0 * low - 12.0) * low + 4.0) * low
+    return low + (2.0 * top - 1.0) * (d - low)
+  if way == 20
+    return abs(low - top)
+  return low + top - 2.0 * low * top
+
+fn hard_light(low: number, top: number) -> number
+  if top <= 0.5
+    return low * top * 2.0
+  let more = top * 2.0 - 1.0
+  return low + more - low * more
+
+fn brightness(c: [number]) -> number
+  return 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+
+fn with_brightness(c: [number], wanted: number) -> [number]
+  let more = wanted - brightness(c)
+  let out = [c[0] + more, c[1] + more, c[2] + more]
+  let light = brightness(out)
+  let low = min(out[0], min(out[1], out[2]))
+  let high = max(out[0], max(out[1], out[2]))
+  for k in 0..3
+    if low < 0.0
+      out[k] = light + (out[k] - light) * light / max(light - low, 0.000001)
+  for k in 0..3
+    if high > 1.0
+      out[k] = light + (out[k] - light) * (1.0 - light) / max(high - light, 0.000001)
+  return out
+
+fn strength_of(c: [number]) -> number
+  return max(c[0], max(c[1], c[2])) - min(c[0], min(c[1], c[2]))
+
+fn with_strength(c: [number], wanted: number) -> [number]
+  let low = min(c[0], min(c[1], c[2]))
+  let range = strength_of(c)
+  if range <= 0.0
+    return [0.0, 0.0, 0.0]
+  return [(c[0] - low) * wanted / range, (c[1] - low) * wanted / range, (c[2] - low) * wanted / range]
+
+fn mixed_whole(way: int, low: [number], top: [number]) -> [number]
+  if way == 22
+    return with_brightness(with_strength(top, strength_of(low)), brightness(low))
+  if way == 23
+    return with_brightness(with_strength(low, strength_of(top)), brightness(low))
+  if way == 24
+    return with_brightness(top, brightness(low))
+  return with_brightness(low, brightness(top))

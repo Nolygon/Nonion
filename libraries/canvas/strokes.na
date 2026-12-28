@@ -1,0 +1,217 @@
+# Lines with a width. Each piece of a line, each corner and each end becomes a shape of its own that goes around the same way, so that all
+# of them together cover the line.
+use canvas
+use paths
+
+# How many dashes one path can have.
+const most_dashes = 100000
+
+fn stroke_lines(s: State, p: Path, matrix: [number]) -> Lines
+  let out = Lines()
+  let back = inverse(s.matrix)
+  if length(back) == 0 or not (s.width > 0.0) or not is_real(s.width)
+    return out
+  let grown = max(growth(s.matrix), 0.000001)
+  # The pen keeps its shape in the places that the page uses, so everything happens there.
+  let lines = lines_of(p, joined_matrix(back, matrix), grown)
+  if length(s.dash) > 0
+    lines = dashed(lines, copy(s.dash), s.dash_from)
+  for part in 0..length(lines.starts)
+    stroke_part(s, lines, part, grown, out)
+  for i in 0..length(out.places) // 2
+    let x = out.places[i * 2]
+    let y = out.places[i * 2 + 1]
+    out.places[i * 2] = held_near(at_x(s.matrix, x, y))
+    out.places[i * 2 + 1] = held_near(at_y(s.matrix, x, y))
+  return out
+
+fn stroke_part(s: State, lines: Lines, part: int, grown: number, out: Lines)
+  let half = s.width / 2.0
+  # The same point twice has no direction.
+  let points: [number] = []
+  let at = lines.starts[part]
+  while at < end_of(lines, part)
+    let x = lines.places[at]
+    let y = lines.places[at + 1]
+    let last = length(points)
+    if last == 0 or abs(points[last - 2] - x) > 0.00001 or abs(points[last - 1] - y) > 0.00001
+      push(points, x, y)
+    at += 2
+  let closed = lines.closed[part]
+  if closed and length(points) > 2 and abs(points[0] - points[length(points) - 2]) <= 0.00001 and abs(points[1] - points[length(points) - 1]) <= 0.00001
+    pop(points)
+    pop(points)
+  let count = length(points) // 2
+  if count == 0 or count == 1 and not closed and end_of(lines, part) - lines.starts[part] <= 2
+    return
+  if count == 1
+    if s.cap == "round"
+      add_fan(out, points[0], points[1], half, 0.0, whole_turn, grown)
+    else if s.cap == "square"
+      add_box(out, points[0] - half, points[1], points[0] + half, points[1], half)
+    return
+  let pieces = count - 1
+  if closed and count > 2
+    pieces = count
+  else
+    closed = false
+  for i in 0..pieces
+    let j = (i + 1) % count
+    let x1 = points[i * 2]
+    let y1 = points[i * 2 + 1]
+    let x2 = points[j * 2]
+    let y2 = points[j * 2 + 1]
+    let long = hypot(x2 - x1, y2 - y1)
+    let dx = (x2 - x1) / long
+    let dy = (y2 - y1) / long
+    if not closed and i == 0
+      add_cap(s, out, x1, y1, -dx, -dy, half, grown)
+    if not closed and i == pieces - 1
+      add_cap(s, out, x2, y2, dx, dy, half, grown)
+    add_box(out, x1, y1, x2, y2, half)
+    if i < pieces - 1 or closed
+      let k = (j + 1) % count
+      let x3 = points[k * 2]
+      let y3 = points[k * 2 + 1]
+      let next = hypot(x3 - x2, y3 - y2)
+      add_corner(s, out, x2, y2, dx, dy, (x3 - x2) / next, (y3 - y2) / next, half, grown)
+
+# A shape from points, turned around when it goes the other way.
+fn add_shape(out: Lines, take points: [number])
+  let size = 0.0
+  let count = length(points) // 2
+  # From the first point on, so that places far away don't take the small differences.
+  for i in 1..count - 1
+    size += (points[i * 2] - points[0]) * (points[i * 2 + 3] - points[1]) - (points[i * 2 + 2] - points[0]) * (points[i * 2 + 1] - points[1])
+  push(out.starts, length(out.places))
+  push(out.closed, true)
+  for i in 0..count
+    let at = i
+    if size < 0.0
+      at = count - 1 - i
+    push(out.places, points[at * 2], points[at * 2 + 1])
+
+fn add_box(out: Lines, x1: number, y1: number, x2: number, y2: number, half: number)
+  let long = hypot(x2 - x1, y2 - y1)
+  let nx = -(y2 - y1) / long * half
+  let ny = (x2 - x1) / long * half
+  add_shape(out, [x1 + nx, y1 + ny, x2 + nx, y2 + ny, x2 - nx, y2 - ny, x1 - nx, y1 - ny])
+
+fn add_fan(out: Lines, x: number, y: number, radius: number, from: number, sweep: number, grown: number)
+  let count = int(clamp(ceiling(abs(sweep) * sqrt(max(radius * grown, 0.25)) * 1.2), 2.0, 200.0))
+  let points = [x, y]
+  if abs(sweep) >= whole_turn
+    points = []
+  for i in 0..count + 1
+    let turn = from + sweep * number(i) / number(count)
+    push(points, x + cos(turn) * radius, y + sin(turn) * radius)
+  add_shape(out, points)
+
+fn add_cap(s: State, out: Lines, x: number, y: number, dx: number, dy: number, half: number, grown: number)
+  if s.cap == "square"
+    add_box(out, x, y, x + dx * half, y + dy * half, half)
+  else if s.cap == "round"
+    add_fan(out, x, y, half, atan2(dy, dx) - half_turn / 2.0, half_turn, grown)
+
+fn add_corner(s: State, out: Lines, x: number, y: number, ax: number, ay: number, bx: number, by: number, half: number, grown: number)
+  let cross = ax * by - ay * bx
+  let along = ax * bx + ay * by
+  if abs(cross) < 0.00001 and along > 0.0
+    return
+  # The outer side of the corner.
+  let side = half
+  if cross > 0.0
+    side = -half
+  let x1 = x - ay * side
+  let y1 = y + ax * side
+  let x2 = x - by * side
+  let y2 = y + bx * side
+  if s.join == "round"
+    let from = atan2(y1 - y, x1 - x)
+    let sweep = atan2(cross, along)
+    if abs(cross) < 0.00001
+      sweep = half_turn
+    add_fan(out, x, y, half, from, sweep, grown)
+    return
+  # How long the point is, against the width: 1 / sin(half of the angle between the lines).
+  let sharp = sqrt(max((1.0 + along) / 2.0, 0.0))
+  if s.join == "miter" and sharp > 0.0 and 1.0 / sharp <= s.miter
+    let mx = (x1 + x2) / 2.0 - x
+    let my = (y1 + y2) / 2.0 - y
+    let long = max(mx * mx + my * my, 0.000000000001)
+    let much = half * half / long
+    add_shape(out, [x, y, x1, y1, x + mx * much, y + my * much, x2, y2])
+    return
+  add_shape(out, [x, y, x1, y1, x2, y2])
+
+fn dashed(lines: Lines, take dash: [number], from: number) -> Lines
+  if length(dash) % 2 == 1
+    push_all(dash, copy(dash))
+  let whole = 0.0
+  for one in dash
+    if one < 0.0 or not is_real(one)
+      return copy(lines)
+    whole += one
+  if not (whole > 0.0)
+    return copy(lines)
+  let out = Lines()
+  for part in 0..length(lines.starts)
+    let begin = lines.starts[part]
+    let end = end_of(lines, part)
+    let which = 0
+    let left = 0.0
+    if is_real(from)
+      left = from - floor(from / whole) * whole
+    while left >= dash[which] and which < length(dash) - 1
+      left -= dash[which]
+      which += 1
+    left = max(dash[which] - left, 0.0)
+    let first_on = which % 2 == 0
+    let first = length(out.starts)
+    if first_on
+      push(out.starts, length(out.places))
+      push(out.closed, false)
+      push(out.places, lines.places[begin], lines.places[begin + 1])
+    let at = begin
+    while at < end
+      let next = at + 2
+      if next >= end
+        if not lines.closed[part]
+          break
+        next = begin
+      let x1 = lines.places[at]
+      let y1 = lines.places[at + 1]
+      let x2 = lines.places[next]
+      let y2 = lines.places[next + 1]
+      let long = hypot(x2 - x1, y2 - y1)
+      let gone = 0.0
+      while long - gone > left
+        gone += left
+        let x = x1 + (x2 - x1) * gone / long
+        let y = y1 + (y2 - y1) * gone / long
+        if which % 2 == 0
+          push(out.places, x, y)
+        which = (which + 1) % length(dash)
+        left = dash[which]
+        if which % 2 == 0
+          push(out.starts, length(out.places))
+          push(out.closed, false)
+          push(out.places, x, y)
+        if length(out.starts) > most_dashes
+          return out
+      left -= long - gone
+      if which % 2 == 0
+        push(out.places, x2, y2)
+      at += 2
+    let last = length(out.starts) - 1
+    if lines.closed[part] and first_on and which % 2 == 0 and last > first
+      # The last dash goes on in the first one.
+      let tail = slice(out.places, out.starts[last], length(out.places))
+      let head = slice(out.places, out.starts[first] + 2, out.starts[first + 1])
+      push_all(tail, head)
+      let start = out.starts[last]
+      while length(out.places) > start
+        pop(out.places)
+      push_all(out.places, tail)
+      # The first one is still there, under the other one.
+  return out

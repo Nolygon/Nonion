@@ -1,0 +1,503 @@
+# Paths, and how they become lines.
+use canvas
+
+const half_turn = 3.1415927
+const whole_turn = 6.2831855
+
+# How far a place can be from the surface. Everything further is drawn as if it was there.
+const far_away = 1000000.0
+
+const endless = 1000000000000000.0
+
+fn joined_matrix(a: [number], b: [number]) -> [number]
+  return [a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1], a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3], a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5]]
+
+fn inverse(m: [number]) -> [number]
+  let whole = m[0] * m[3] - m[1] * m[2]
+  if whole == 0.0 or not (is_real(whole))
+    return []
+  return [m[3] / whole, -m[1] / whole, -m[2] / whole, m[0] / whole, (m[2] * m[5] - m[3] * m[4]) / whole, (m[1] * m[4] - m[0] * m[5]) / whole]
+
+fn at_x(m: [number], x: number, y: number) -> number
+  return m[0] * x + m[2] * y + m[4]
+
+fn at_y(m: [number], x: number, y: number) -> number
+  return m[1] * x + m[3] * y + m[5]
+
+# How much larger a matrix makes things at most.
+fn growth(m: [number]) -> number
+  return max(hypot(m[0], m[1]), hypot(m[2], m[3]))
+
+fn is_same_place(m: [number]) -> bool
+  return m[0] == 1.0 and m[1] == 0.0 and m[2] == 0.0 and m[3] == 1.0 and m[4] == 0.0 and m[5] == 0.0
+
+# Endless and wrong numbers would break the rest.
+fn is_real(x: number) -> bool
+  return x > -endless and x < endless
+
+fn add_move(p: Path, x: number, y: number)
+  push(p.kinds, 0)
+  push(p.places, x, y)
+  p.x = x
+  p.y = y
+  p.from_x = x
+  p.from_y = y
+  p.begun = true
+
+fn add_line(p: Path, x: number, y: number)
+  if not p.begun
+    add_move(p, x, y)
+    return
+  go_on(p)
+  push(p.kinds, 1)
+  push(p.places, x, y)
+  p.x = x
+  p.y = y
+
+# After the way back, a new part begins at the same place.
+fn go_on(p: Path)
+  if length(p.kinds) > 0 and p.kinds[length(p.kinds) - 1] == 3
+    add_move(p, p.from_x, p.from_y)
+
+fn add_curve(p: Path, x1: number, y1: number, x2: number, y2: number, x: number, y: number)
+  if not p.begun
+    add_move(p, x1, y1)
+  go_on(p)
+  push(p.kinds, 2)
+  push(p.places, x1, y1, x2, y2, x, y)
+  p.x = x
+  p.y = y
+
+fn path_move(p: Path, m: [number], x: number, y: number)
+  if is_real(x) and is_real(y)
+    add_move(p, at_x(m, x, y), at_y(m, x, y))
+
+fn path_line(p: Path, m: [number], x: number, y: number)
+  if is_real(x) and is_real(y)
+    add_line(p, at_x(m, x, y), at_y(m, x, y))
+
+fn path_bend(p: Path, m: [number], x1: number, y1: number, x: number, y: number)
+  if not (is_real(x1) and is_real(y1) and is_real(x) and is_real(y))
+    return
+  let a = at_x(m, x1, y1)
+  let b = at_y(m, x1, y1)
+  let c = at_x(m, x, y)
+  let d = at_y(m, x, y)
+  if not p.begun
+    add_move(p, a, b)
+  add_curve(p, p.x + (a - p.x) * 2.0 / 3.0, p.y + (b - p.y) * 2.0 / 3.0, c + (a - c) * 2.0 / 3.0, d + (b - d) * 2.0 / 3.0, c, d)
+
+fn path_curve(p: Path, m: [number], x1: number, y1: number, x2: number, y2: number, x: number, y: number)
+  if is_real(x1) and is_real(y1) and is_real(x2) and is_real(y2) and is_real(x) and is_real(y)
+    add_curve(p, at_x(m, x1, y1), at_y(m, x1, y1), at_x(m, x2, y2), at_y(m, x2, y2), at_x(m, x, y), at_y(m, x, y))
+
+fn path_close(p: Path)
+  if length(p.kinds) == 0 or p.kinds[length(p.kinds) - 1] == 3
+    return
+  push(p.kinds, 3)
+  p.x = p.from_x
+  p.y = p.from_y
+
+fn path_rect(p: Path, m: [number], x: number, y: number, w: number, h: number)
+  if not (is_real(x) and is_real(y) and is_real(w) and is_real(h))
+    return
+  path_move(p, m, x, y)
+  path_line(p, m, x + w, y)
+  path_line(p, m, x + w, y + h)
+  path_line(p, m, x, y + h)
+  path_close(p)
+
+fn path_ellipse(p: Path, m: [number], x: number, y: number, across: number, down: number, turn: number, from: number, to: number, back: bool)
+  if not (is_real(x) and is_real(y) and is_real(across) and is_real(down) and is_real(turn) and is_real(from) and is_real(to)) or across < 0.0 or down < 0.0
+    return
+  let sweep = to - from
+  if back
+    sweep = -sweep
+  if sweep >= whole_turn
+    sweep = whole_turn
+  else if sweep < 0.0
+    sweep -= floor(sweep / whole_turn) * whole_turn
+  if back
+    sweep = -sweep
+  let c = cos(turn)
+  let s = sin(turn)
+  # The circle with its middle at 0 and the radius 1 goes through this first.
+  let own = joined_matrix(m, [c * across, s * across, -s * down, c * down, x, y])
+  let start_x = cos(from)
+  let start_y = sin(from)
+  add_line(p, at_x(own, start_x, start_y), at_y(own, start_x, start_y))
+  let count = int(ceiling(abs(sweep) / (half_turn / 2.0) - 0.0001))
+  if count == 0
+    return
+  let step = sweep / number(count)
+  let k = 4.0 / 3.0 * sin(step / 4.0) / cos(step / 4.0)
+  let at = from
+  for i in 0..count
+    let next = at + step
+    let ax = cos(at)
+    let ay = sin(at)
+    let bx = cos(next)
+    let by = sin(next)
+    let x1 = ax - k * ay
+    let y1 = ay + k * ax
+    let x2 = bx + k * by
+    let y2 = by - k * bx
+    add_curve(p, at_x(own, x1, y1), at_y(own, x1, y1), at_x(own, x2, y2), at_y(own, x2, y2), at_x(own, bx, by), at_y(own, bx, by))
+    at = next
+
+fn path_arc_to(p: Path, m: [number], x1: number, y1: number, x2: number, y2: number, radius: number)
+  if not (is_real(x1) and is_real(y1) and is_real(x2) and is_real(y2) and is_real(radius)) or radius < 0.0
+    return
+  if not p.begun
+    path_move(p, m, x1, y1)
+  let back = inverse(m)
+  if length(back) == 0
+    return
+  let x0 = at_x(back, p.x, p.y)
+  let y0 = at_y(back, p.x, p.y)
+  let ax = x0 - x1
+  let ay = y0 - y1
+  let bx = x2 - x1
+  let by = y2 - y1
+  let long_a = hypot(ax, ay)
+  let long_b = hypot(bx, by)
+  let cross = ax * by - ay * bx
+  if long_a < 0.00001 or long_b < 0.00001 or radius == 0.0 or abs(cross) < 0.000001 * long_a * long_b
+    path_line(p, m, x1, y1)
+    return
+  ax /= long_a
+  ay /= long_a
+  bx /= long_b
+  by /= long_b
+  # Half of the angle between the two lines.
+  let half = abs(atan2(ax * by - ay * bx, ax * bx + ay * by)) / 2.0
+  let along = radius * cos(half) / sin(half)
+  let start_x = x1 + ax * along
+  let start_y = y1 + ay * along
+  let end_x = x1 + bx * along
+  let end_y = y1 + by * along
+  let far = radius / sin(half)
+  let mid = max(hypot(ax + bx, ay + by), 0.000001)
+  let cx = x1 + (ax + bx) / mid * far
+  let cy = y1 + (ay + by) / mid * far
+  path_line(p, m, start_x, start_y)
+  path_ellipse(p, m, cx, cy, radius, radius, 0.0, atan2(start_y - cy, start_x - cx), atan2(end_y - cy, end_x - cx), cross > 0.0)
+
+fn path_round_rect(p: Path, m: [number], x: number, y: number, w: number, h: number, take radii: [number])
+  if not (is_real(x) and is_real(y) and is_real(w) and is_real(h)) or length(radii) < 8
+    return
+  # Sizes below 0 only turn the way around, so the corners keep their places on the screen.
+  let across = sign(w)
+  let down = sign(h)
+  if across == 0.0
+    across = 1.0
+  if down == 0.0
+    down = 1.0
+  let wide = abs(w)
+  let high = abs(h)
+  let less = 1.0
+  for pair in [[radii[0] + radii[2], wide], [radii[4] + radii[6], wide], [radii[3] + radii[5], high], [radii[7] + radii[1], high]]
+    if pair[0] > pair[1]
+      less = min(less, pair[1] / pair[0])
+  for i in 0..8
+    radii[i] *= less
+  let own = joined_matrix(m, [across, 0.0, 0.0, down, x, y])
+  path_move(p, own, radii[0], 0.0)
+  path_line(p, own, wide - radii[2], 0.0)
+  path_corner(p, own, wide - radii[2], radii[3], radii[2], radii[3], -half_turn / 2.0)
+  path_line(p, own, wide, high - radii[5])
+  path_corner(p, own, wide - radii[4], high - radii[5], radii[4], radii[5], 0.0)
+  path_line(p, own, radii[6], high)
+  path_corner(p, own, radii[6], high - radii[7], radii[6], radii[7], half_turn / 2.0)
+  path_line(p, own, 0.0, radii[1])
+  path_corner(p, own, radii[0], radii[1], radii[0], radii[1], half_turn)
+  path_close(p)
+  path_move(p, m, x, y)
+
+fn path_corner(p: Path, m: [number], x: number, y: number, across: number, down: number, from: number)
+  if across > 0.0 and down > 0.0
+    path_ellipse(p, m, x, y, across, down, 0.0, from, from + half_turn / 2.0, false)
+
+fn path_add(p: Path, m: [number], other: Path)
+  let from = other
+  let at = 0
+  for kind in from.kinds
+    if kind == 0
+      path_move(p, m, from.places[at], from.places[at + 1])
+      at += 2
+    else if kind == 1
+      path_line(p, m, from.places[at], from.places[at + 1])
+      at += 2
+    else if kind == 2
+      path_curve(p, m, from.places[at], from.places[at + 1], from.places[at + 2], from.places[at + 3], from.places[at + 4], from.places[at + 5])
+      at += 6
+    else
+      path_close(p)
+
+# Paths of SVG: https://www.w3.org/TR/SVG2/paths.html#PathDataBNF
+
+record Scan what="" at=0 wrong=false
+
+fn path_from(p: Path, what: text)
+  let r = Scan(what=what)
+  let m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+  let kind = 0
+  let first = true
+  # The point beside the curve before, for those that go on smoothly.
+  let beside_x = 0.0
+  let beside_y = 0.0
+  let last = 0
+  while true
+    skip_room(r)
+    if r.at >= length(what)
+      return
+    let letter = int(what[r.at])
+    if letter >= 65 and letter <= 122 and letter != 101
+      kind = letter
+      r.at += 1
+    else if kind == 0 or kind == 122 or kind == 90
+      return
+    else if kind == 77
+      kind = 76
+    else if kind == 109
+      kind = 108
+    if first and kind != 77 and kind != 109
+      return
+    first = false
+    let near = kind >= 97
+    let big = kind
+    if near
+      big -= 32
+    let ox = 0.0
+    let oy = 0.0
+    if near
+      ox = p.x
+      oy = p.y
+    if big == 90
+      path_close(p)
+    else if big == 77 or big == 76 or big == 84
+      let x = read_size(r) + ox
+      let y = read_size(r) + oy
+      if r.wrong
+        return
+      if big == 77
+        path_move(p, m, x, y)
+      else if big == 76
+        path_line(p, m, x, y)
+      else
+        let bx = p.x
+        let by = p.y
+        if last == 81 or last == 84
+          bx = p.x * 2.0 - beside_x
+          by = p.y * 2.0 - beside_y
+        path_bend(p, m, bx, by, x, y)
+        beside_x = bx
+        beside_y = by
+    else if big == 72
+      let x = read_size(r) + ox
+      if r.wrong
+        return
+      path_line(p, m, x, p.y)
+    else if big == 86
+      let y = read_size(r) + oy
+      if r.wrong
+        return
+      path_line(p, m, p.x, y)
+    else if big == 81
+      let bx = read_size(r) + ox
+      let by = read_size(r) + oy
+      let x = read_size(r) + ox
+      let y = read_size(r) + oy
+      if r.wrong
+        return
+      path_bend(p, m, bx, by, x, y)
+      beside_x = bx
+      beside_y = by
+    else if big == 67 or big == 83
+      let ax = p.x
+      let ay = p.y
+      if big == 67
+        ax = read_size(r) + ox
+        ay = read_size(r) + oy
+      else if last == 67 or last == 83
+        ax = p.x * 2.0 - beside_x
+        ay = p.y * 2.0 - beside_y
+      let bx = read_size(r) + ox
+      let by = read_size(r) + oy
+      let x = read_size(r) + ox
+      let y = read_size(r) + oy
+      if r.wrong
+        return
+      path_curve(p, m, ax, ay, bx, by, x, y)
+      beside_x = bx
+      beside_y = by
+    else if big == 65
+      let across = abs(read_size(r))
+      let down = abs(read_size(r))
+      let turn = read_size(r) * half_turn / 180.0
+      let large = read_flag(r)
+      let right = read_flag(r)
+      let x = read_size(r) + ox
+      let y = read_size(r) + oy
+      if r.wrong
+        return
+      arc_between(p, m, across, down, turn, large, right, x, y)
+    else
+      return
+    last = big
+
+fn skip_room(r: Scan)
+  while r.at < length(r.what) and (r.what[r.at] <= 32 or r.what[r.at] == 44)
+    r.at += 1
+
+fn read_flag(r: Scan) -> bool
+  skip_room(r)
+  if r.at >= length(r.what) or r.what[r.at] != 48 and r.what[r.at] != 49
+    r.wrong = true
+    return false
+  r.at += 1
+  return r.what[r.at - 1] == 49
+
+fn read_size(r: Scan) -> number
+  skip_room(r)
+  let what = r.what
+  let at = r.at
+  let from = at
+  if at < length(what) and (what[at] == 43 or what[at] == 45)
+    at += 1
+  let digits = 0
+  let point = false
+  while at < length(what) and (what[at] >= 48 and what[at] <= 57 or what[at] == 46 and not point)
+    if what[at] == 46
+      point = true
+    else
+      digits += 1
+    at += 1
+  if digits == 0
+    r.wrong = true
+    return 0.0
+  if at + 1 < length(what) and (what[at] == 101 or what[at] == 69)
+    let next = at + 1
+    if next + 1 < length(what) and (what[next] == 43 or what[next] == 45)
+      next += 1
+    if what[next] >= 48 and what[next] <= 57
+      at = next
+      while at < length(what) and what[at] >= 48 and what[at] <= 57
+        at += 1
+  r.at = at
+  let word = slice(what, from, at)
+  if starts_with(word, "+")
+    word = slice(word, 1, length(word))
+  word = replace(word, "E", "e")
+  # Noira wants a digit on both sides of the point.
+  let before = ""
+  if starts_with(word, "-")
+    before = "-"
+    word = slice(word, 1, length(word))
+  if starts_with(word, ".")
+    word = "0" + word
+  word = replace(word, ".e", ".0e")
+  if ends_with(word, ".")
+    word += "0"
+  return number(before + word) else 0.0
+
+# An arc by its two ends: https://www.w3.org/TR/SVG2/implnote.html#ArcConversionEndpointToCenter
+fn arc_between(p: Path, m: [number], across: number, down: number, turn: number, large: bool, right: bool, x: number, y: number)
+  let x0 = p.x
+  let y0 = p.y
+  if x0 == x and y0 == y
+    return
+  if across == 0.0 or down == 0.0
+    path_line(p, m, x, y)
+    return
+  let c = cos(turn)
+  let s = sin(turn)
+  let dx = (x0 - x) / 2.0
+  let dy = (y0 - y) / 2.0
+  let ax = c * dx + s * dy
+  let ay = c * dy - s * dx
+  let rx = across
+  let ry = down
+  let much = ax * ax / (rx * rx) + ay * ay / (ry * ry)
+  if much > 1.0
+    rx *= sqrt(much)
+    ry *= sqrt(much)
+  let top = rx * rx * ry * ry - rx * rx * ay * ay - ry * ry * ax * ax
+  let low = rx * rx * ay * ay + ry * ry * ax * ax
+  let k = sqrt(max(top, 0.0) / max(low, 0.000000000001))
+  if large == right
+    k = -k
+  let mx = k * rx * ay / ry
+  let my = -k * ry * ax / rx
+  let from = atan2((ay - my) / ry, (ax - mx) / rx)
+  let to = atan2((-ay - my) / ry, (-ax - mx) / rx)
+  path_ellipse(p, m, c * mx - s * my + (x0 + x) / 2.0, s * mx + c * my + (y0 + y) / 2.0, rx, ry, turn, from, to, not right)
+  p.x = x
+  p.y = y
+
+# Lines. `places` has two numbers for each point, `starts` where each part begins there, and `closed` whether it goes back.
+record Lines places:[number] starts:[int] closed:[bool]
+
+fn flat_lines(p: Path, m: [number]) -> Lines
+  return lines_of(p, m, 1.0)
+
+# `larger` says how much larger the lines are on the surface in the end, so that curves get enough of them.
+fn lines_of(p: Path, m: [number], larger: number) -> Lines
+  let out = Lines()
+  let from = p
+  let at = 0
+  let x = 0.0
+  let y = 0.0
+  for kind in from.kinds
+    if kind == 0
+      # A move without anything after it counts for nothing.
+      if length(out.starts) > 0 and length(out.places) - out.starts[length(out.starts) - 1] <= 2 and not out.closed[length(out.closed) - 1]
+        while length(out.places) > out.starts[length(out.starts) - 1]
+          pop(out.places)
+        pop(out.starts)
+        pop(out.closed)
+      push(out.starts, length(out.places))
+      push(out.closed, false)
+    if kind == 3
+      out.closed[length(out.closed) - 1] = true
+      continue
+    if kind == 2
+      let x1 = at_x(m, from.places[at], from.places[at + 1])
+      let y1 = at_y(m, from.places[at], from.places[at + 1])
+      let x2 = at_x(m, from.places[at + 2], from.places[at + 3])
+      let y2 = at_y(m, from.places[at + 2], from.places[at + 3])
+      let x3 = held_near(at_x(m, from.places[at + 4], from.places[at + 5]))
+      let y3 = held_near(at_y(m, from.places[at + 4], from.places[at + 5]))
+      at += 6
+      # How far it is from a straight line says how many it takes.
+      let bent = max(hypot(x - x1 * 2.0 + x2, y - y1 * 2.0 + y2), hypot(x1 - x2 * 2.0 + x3, y1 - y2 * 2.0 + y3)) * larger
+      let count = int(clamp(ceiling(sqrt(bent * 5.0)), 1.0, 300.0))
+      for i in 1..count
+        let t = number(i) / number(count)
+        let u = 1.0 - t
+        push(out.places, held_near(u * u * u * x + 3.0 * u * u * t * x1 + 3.0 * u * t * t * x2 + t * t * t * x3))
+        push(out.places, held_near(u * u * u * y + 3.0 * u * u * t * y1 + 3.0 * u * t * t * y2 + t * t * t * y3))
+      push(out.places, x3, y3)
+      x = x3
+      y = y3
+    else
+      x = held_near(at_x(m, from.places[at], from.places[at + 1]))
+      y = held_near(at_y(m, from.places[at], from.places[at + 1]))
+      at += 2
+      push(out.places, x, y)
+  return out
+
+fn held_near(x: number) -> number
+  if x > -far_away and x < far_away
+    return x
+  if x >= far_away
+    return far_away
+  return -far_away
+
+fn end_of(lines: Lines, part: int) -> int
+  if part + 1 < length(lines.starts)
+    return lines.starts[part + 1]
+  return length(lines.places)
+
+fn ceiling(x: number) -> number
+  return -floor(-x)

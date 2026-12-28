@@ -1,0 +1,350 @@
+# Draws what the `<canvas>` of a page says, into its own dots and without a graphics card:
+# https://html.spec.whatwg.org/multipage/canvas.html
+#
+# It knows nothing about pages. A program makes a surface with `new_surface`, sets the fields of `now`, and calls the functions here. The
+# dots are in `dots`, 4 bytes each: red, green, blue and how solid it is, with the colors already made weaker by that. `straight_dots`
+# gives them the other way.
+use blends
+use fill
+use letters
+use paths
+use png
+use strokes
+
+# How many dots one side and all of a surface can have. Larger ones have none, and nothing is drawn there.
+const most_side = 16384
+const most_dots = 67108864
+
+# How deep `save` goes.
+const most_saved = 4096
+
+# A color along a gradient, from 0 to 1. Colors are ints with 8 bits each for how solid they are, red, green and blue, from the top.
+record Stop at=0.0 color=0
+
+# What fills a shape.
+#   color     one color
+#   line      from the first two of `places` to the next two
+#   round     from a circle, with its middle and its radius, to another one
+#   cone      begins at an angle, around a place
+#   dots      a pattern, or a picture
+enum PaintKind color line round cone dots
+
+record Paint
+  kind=PaintKind.color
+  color=4278190080
+  places:[number]
+  stops:[Stop]
+  dots:Dots
+  across=true
+  down=true
+  # Where the pattern stands, as a matrix.
+  matrix:[number]
+
+# Dots as in a surface. `opaque` says that all of them are solid.
+record Dots w=0 h=0 dots:bytes
+
+# What `save` keeps. A matrix has six numbers: x and y go to x * m[0] + y * m[2] + m[4] and x * m[1] + y * m[3] + m[5].
+record State
+  matrix:[number]
+  alpha=1.0
+  blend="source-over"
+  fill:Paint
+  stroke:Paint
+  width=1.0
+  cap="butt"
+  join="miter"
+  miter=10.0
+  dash:[number]
+  dash_from=0.0
+  shadow=0
+  shadow_blur=0.0
+  shadow_x=0.0
+  shadow_y=0.0
+  smooth=true
+  align="start"
+  baseline="alphabetic"
+  # Whether text runs to the left.
+  leftward=false
+  spacing=0.0
+  slanted=false
+  weight=400
+  size=10.0
+  families:[text]
+  # What isn't cut off, a byte for each dot, or nothing when that is everything.
+  clip:Clip
+
+record Clip left=0 top=0 right=0 bottom=0 strength:bytes
+
+record Surface
+  w=0
+  h=0
+  dots:bytes
+  now:State
+  saved:[State]
+  path:Path
+  # Goes up whenever something is drawn.
+  changed=0
+
+# A path. `kinds` has 0 for a move, 1 for a line, 2 for a curve with two more points, and 3 for the way back to the beginning.
+record Path
+  kinds:[int32]
+  places:[number]
+  # Where it is, and where this part of it began. They are in the same places as `places`.
+  x=0.0
+  y=0.0
+  from_x=0.0
+  from_y=0.0
+  begun=false
+
+# The fonts that text can be drawn with, for all surfaces of a page. The program puts them in, and looks into `wanted` for what is missing.
+record Shelf
+  fonts:[Font]
+  wanted:[Wanted]
+  asked:{text: int}
+
+# What a canvas asked for: a kind of letters, and the families in the order in which they count.
+record Wanted weight=400 slanted=false families:[text]
+
+# A TrueType file. `family` is in small letters. The places of its tables are read once.
+record Font
+  family=""
+  weight=400
+  slanted=false
+  data=""
+  units=1000.0
+  up=0.8
+  down=0.2
+  letters=0
+  places=0
+  long=false
+  glyphs=0
+  widths=0
+  wide_ones=0
+  map=0
+  map_kind=0
+  count=0
+  lines:{int: Path}
+
+# How large text is, in px from where it stands. All reach outwards, so `left` is above 0 when letters begin before that place.
+record Measures
+  wide=0.0
+  left=0.0
+  right=0.0
+  up=0.0
+  down=0.0
+  font_up=0.0
+  font_down=0.0
+
+fn new_shelf() -> Shelf
+  return Shelf()
+
+fn new_surface(w: int, h: int) -> Surface
+  let out = Surface()
+  resize(out, w, h)
+  return out
+
+# A new size also takes everything away that was there.
+fn resize(c: Surface, w: int, h: int)
+  c.w = max(w, 0)
+  c.h = max(h, 0)
+  if c.w > most_side or c.h > most_side or c.w * c.h > most_dots
+    c.w = 0
+    c.h = 0
+  c.dots = bytes(c.w * c.h * 4)
+  begin_again(c)
+
+fn reset(c: Surface)
+  c.dots = bytes(c.w * c.h * 4)
+  begin_again(c)
+
+fn begin_again(c: Surface)
+  c.now = State(matrix=same_place(), fill=Paint(), stroke=Paint(), families=["sans-serif"])
+  c.saved = []
+  c.path = Path()
+  c.changed += 1
+
+fn same_place() -> [number]
+  return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+fn save(c: Surface)
+  let now = c.now
+  if now and length(c.saved) < most_saved
+    push(c.saved, copy(now))
+
+fn restore(c: Surface)
+  if length(c.saved) > 0
+    c.now = pop(c.saved)
+
+# First `second`, and then `first`.
+fn joined(first: [number], second: [number]) -> [number]
+  return joined_matrix(first, second)
+
+# The way back, or nothing when there is none.
+fn turned_back(matrix: [number]) -> [number]
+  return inverse(matrix)
+
+# Paths: the functions change the places by `matrix`, so that a context can hand over its own and a path without a context
+# `same_place()`.
+
+fn move_to(p: Path, matrix: [number], x: number, y: number)
+  path_move(p, matrix, x, y)
+
+fn line_to(p: Path, matrix: [number], x: number, y: number)
+  path_line(p, matrix, x, y)
+
+# A curve with one point beside it, and one with two.
+fn bend_to(p: Path, matrix: [number], x1: number, y1: number, x: number, y: number)
+  path_bend(p, matrix, x1, y1, x, y)
+
+fn curve_to(p: Path, matrix: [number], x1: number, y1: number, x2: number, y2: number, x: number, y: number)
+  path_curve(p, matrix, x1, y1, x2, y2, x, y)
+
+fn arc(p: Path, matrix: [number], x: number, y: number, radius: number, from: number, to: number, back: bool)
+  path_ellipse(p, matrix, x, y, radius, radius, 0.0, from, to, back)
+
+fn arc_to(p: Path, matrix: [number], x1: number, y1: number, x2: number, y2: number, radius: number)
+  path_arc_to(p, matrix, x1, y1, x2, y2, radius)
+
+fn ellipse(p: Path, matrix: [number], x: number, y: number, across: number, down: number, turn: number, from: number, to: number, back: bool)
+  path_ellipse(p, matrix, x, y, across, down, turn, from, to, back)
+
+fn rect(p: Path, matrix: [number], x: number, y: number, w: number, h: number)
+  path_rect(p, matrix, x, y, w, h)
+
+# `radii` has two numbers for each corner, from the left upper one to the right.
+fn round_rect(p: Path, matrix: [number], x: number, y: number, w: number, h: number, radii: [number])
+  path_round_rect(p, matrix, x, y, w, h, copy(radii))
+
+fn close(p: Path)
+  path_close(p)
+
+fn add_path(p: Path, matrix: [number], other: Path)
+  path_add(p, matrix, other)
+
+# Reads a path as in `d` of SVG. What comes after a mistake is left out.
+fn read_path(p: Path, what: text)
+  path_from(p, what)
+
+fn is_empty(p: Path) -> bool
+  return length(p.kinds) == 0
+
+# Drawing. `matrix` is what a path still has to go through: `same_place()` for the one of the surface, and `now.matrix` for others.
+
+fn fill_path(c: Surface, p: Path, matrix: [number], even_odd: bool)
+  let s = c.now
+  if s
+    let paint = s.fill
+    if paint
+      paint_shape(c, s, paint, flat_lines(p, matrix), even_odd)
+
+fn stroke_path(c: Surface, p: Path, matrix: [number])
+  let s = c.now
+  if s
+    let paint = s.stroke
+    if paint
+      paint_shape(c, s, paint, stroke_lines(s, p, matrix), false)
+
+fn clip_path(c: Surface, p: Path, matrix: [number], even_odd: bool)
+  let s = c.now
+  if s
+    cut_clip(c, s, flat_lines(p, matrix), even_odd)
+
+# Whether a dot of the surface is inside of a path, or on its line.
+fn has_point(p: Path, matrix: [number], x: number, y: number, even_odd: bool) -> bool
+  return is_within(flat_lines(p, matrix), x, y, even_odd)
+
+fn on_line(c: Surface, p: Path, matrix: [number], x: number, y: number) -> bool
+  let s = c.now
+  if s
+    return is_within(stroke_lines(s, p, matrix), x, y, false)
+  return false
+
+fn fill_rect(c: Surface, x: number, y: number, w: number, h: number)
+  let s = c.now
+  if s
+    let p = Path()
+    path_rect(p, s.matrix, x, y, w, h)
+    fill_path(c, p, same_place(), false)
+
+fn stroke_rect(c: Surface, x: number, y: number, w: number, h: number)
+  let s = c.now
+  if s
+    let p = Path()
+    if w == 0.0 and h == 0.0
+      return
+    if w == 0.0 or h == 0.0
+      path_move(p, s.matrix, x, y)
+      path_line(p, s.matrix, x + w, y + h)
+    else
+      path_rect(p, s.matrix, x, y, w, h)
+    stroke_path(c, p, same_place())
+
+fn clear_rect(c: Surface, x: number, y: number, w: number, h: number)
+  let s = c.now
+  if s
+    let p = Path()
+    path_rect(p, s.matrix, x, y, w, h)
+    clear_shape(c, s, flat_lines(p, same_place()))
+
+# Draws a part of a picture into a box. Sizes below 0 turn it around.
+fn draw_dots(c: Surface, from: Dots, x: number, y: number, w: number, h: number, to_x: number, to_y: number, to_w: number, to_h: number)
+  draw_part(c, from, x, y, w, h, to_x, to_y, to_w, to_h)
+
+# The surface itself as a picture. Later changes don't show in it.
+fn dots_of(c: Surface) -> Dots
+  return Dots(w=c.w, h=c.h, dots=copy(c.dots))
+
+# A picture from dots whose colors aren't made weaker.
+fn dots_from(w: int, h: int, straight: bytes) -> Dots
+  let out = Dots(w=w, h=h, dots=copy(straight))
+  weaken(out.dots, w * h)
+  return out
+
+# The dots of a part, with their full colors. What is outside is clear.
+fn read_dots(c: Surface, x: int, y: int, w: int, h: int) -> bytes
+  return dots_read(c, x, y, w, h)
+
+# Puts dots with their full colors at `x` and `y`, but only those from `from_x` and `from_y` on, `wide` and `high`. They take the place of
+# what is there, whatever `now` says.
+fn put_dots(c: Surface, dots: bytes, w: int, h: int, x: int, y: int, from_x: int, from_y: int, wide: int, high: int)
+  dots_put(c, dots, w, h, x, y, from_x, from_y, wide, high)
+
+fn straight_dots(c: Surface) -> bytes
+  return dots_read(c, 0, 0, c.w, c.h)
+
+# A .png file.
+fn png(c: Surface) -> text
+  return png_file(c.w, c.h, dots_read(c, 0, 0, c.w, c.h))
+
+# Text.
+
+# Puts a font into the shelf, as a TrueType file. False when it can't be used.
+fn add_font(shelf: Shelf, family: text, weight: int, slanted: bool, data: text) -> bool
+  return font_added(shelf, family, weight, slanted, data)
+
+# The families stand in the order in which they are tried, without quotes.
+fn set_font(c: Surface, shelf: Shelf, slanted: bool, weight: int, size: number, families: [text])
+  let s = c.now
+  if s
+    s.slanted = slanted
+    s.weight = weight
+    s.size = clamp(size, 0.0, 10000.0)
+    s.families = copy(families)
+    want_font(shelf, s)
+
+fn measure_text(c: Surface, shelf: Shelf, what: text) -> Measures
+  let s = c.now
+  if s
+    return text_measures(shelf, s, what)
+  return Measures()
+
+# `most` is how wide it can be, or below 0.
+fn fill_text(c: Surface, shelf: Shelf, what: text, x: number, y: number, most: number)
+  let s = c.now
+  if s
+    fill_path(c, text_path(shelf, s, what, x, y, most), s.matrix, false)
+
+fn stroke_text(c: Surface, shelf: Shelf, what: text, x: number, y: number, most: number)
+  let s = c.now
+  if s
+    stroke_path(c, text_path(shelf, s, what, x, y, most), s.matrix)

@@ -1,0 +1,430 @@
+# Turns lines into how much of each dot is covered, and draws that.
+use blends
+use canvas
+use paths
+
+# How many lines are looked at in each row of dots.
+const looks = 16
+
+# How much of each dot of an area is covered, from 0 to 255. The area can reach out of the surface.
+record Cover left=0 top=0 w=0 h=0 strength:bytes
+
+# A number between two others, and never a wrong one.
+fn within(x: number, low: number, high: number) -> int
+  return int(clamp(x, low, high))
+
+# The area that has these lines, but not more than from `left` and `top` to `right` and `bottom`.
+fn area_of(lines: Lines, left: int, top: int, right: int, bottom: int) -> Cover
+  let out = Cover()
+  if length(lines.places) < 2 or right <= left or bottom <= top
+    return out
+  let x1 = lines.places[0]
+  let x2 = x1
+  let y1 = lines.places[1]
+  let y2 = y1
+  for i in 0..length(lines.places) // 2
+    let x = lines.places[i * 2]
+    let y = lines.places[i * 2 + 1]
+    x1 = min(x1, x)
+    x2 = max(x2, x)
+    y1 = min(y1, y)
+    y2 = max(y2, y)
+  let l = number(left)
+  let t = number(top)
+  let r = number(right)
+  let b = number(bottom)
+  out.left = within(floor(x1), l, r)
+  out.top = within(floor(y1), t, b)
+  out.w = within(ceiling(x2), l, r) - out.left
+  out.h = within(ceiling(y2), t, b) - out.top
+  return out
+
+# Works out how much of each dot is inside of the lines.
+fn cover_lines(lines: Lines, even_odd: bool, out: Cover)
+  if out.w <= 0 or out.h <= 0
+    out.w = 0
+    out.h = 0
+    out.strength = bytes(0)
+    return
+  out.strength = bytes(out.w * out.h)
+  let rows = out.h * looks
+  # First how many lines cross each row, so that all crossings fit into one list.
+  let starts: [int32] = filled(rows + 1, 0)
+  let top = number(out.top)
+  let fine = number(looks)
+  for round in 0..1
+    count_crossings(lines, starts, top, fine, rows)
+  let sum = 0
+  for i in 0..rows + 1
+    let count = int(starts[i])
+    starts[i] = sum
+    sum += count
+  let ends: [int32] = copy(starts)
+  let places: [number] = filled(sum, 0.0)
+  let ways: [int32] = filled(sum, 0)
+  put_crossings(lines, ends, places, ways, top, fine, rows, number(out.left))
+  let wide = number(out.w)
+  let row: [number] = filled(out.w + 2, 0.0)
+  for y in 0..out.h
+    let any = false
+    for k in 0..looks
+      let from = int(starts[y * looks + k])
+      let to = int(ends[y * looks + k])
+      if to - from < 2
+        continue
+      any = true
+      # There are only a few, so this sorts them where they are.
+      for i in from + 1..to
+        let place = places[i]
+        let way = int(ways[i])
+        let j = i - 1
+        while j >= from and places[j] > place
+          places[j + 1] = places[j]
+          ways[j + 1] = ways[j]
+          j -= 1
+        places[j + 1] = place
+        ways[j + 1] = way
+      let wound = 0
+      for i in from..to - 1
+        wound += int(ways[i])
+        let inside = wound != 0
+        if even_odd
+          inside = wound % 2 != 0
+        if inside
+          add_stretch(row, clamp(places[i], 0.0, wide), clamp(places[i + 1], 0.0, wide))
+    if not any
+      continue
+    let much = 0.0
+    let at = y * out.w
+    for x in 0..out.w
+      much += row[x]
+      put_byte(out.strength, at + x, int(clamp(much * 15.9375 + 0.5, 0.0, 255.0)))
+    for x in 0..out.w + 2
+      row[x] = 0.0
+
+fn count_crossings(lines: Lines, starts: [int32], top: number, fine: number, rows: int)
+  for part in 0..length(lines.starts)
+    let from = lines.starts[part]
+    let to = end_of(lines, part)
+    let last = to - 2
+    let at = from
+    while at < to
+      let y1 = (lines.places[last + 1] - top) * fine
+      let y2 = (lines.places[at + 1] - top) * fine
+      last = at
+      at += 2
+      if y1 == y2
+        continue
+      let low = within(ceiling(min(y1, y2) - 0.5), 0.0, number(rows))
+      let high = within(ceiling(max(y1, y2) - 0.5), 0.0, number(rows))
+      for i in low..high
+        starts[i] += 1
+
+fn put_crossings(lines: Lines, ends: [int32], places: [number], ways: [int32], top: number, fine: number, rows: int, left: number)
+  for part in 0..length(lines.starts)
+    let from = lines.starts[part]
+    let to = end_of(lines, part)
+    let last = to - 2
+    let at = from
+    while at < to
+      let x1 = lines.places[last] - left
+      let x2 = lines.places[at] - left
+      let y1 = (lines.places[last + 1] - top) * fine
+      let y2 = (lines.places[at + 1] - top) * fine
+      last = at
+      at += 2
+      if y1 == y2
+        continue
+      let way = 1
+      if y2 < y1
+        way = -1
+      let low = within(ceiling(min(y1, y2) - 0.5), 0.0, number(rows))
+      let high = within(ceiling(max(y1, y2) - 0.5), 0.0, number(rows))
+      let step = (x2 - x1) / (y2 - y1)
+      for i in low..high
+        let to_put = int(ends[i])
+        places[to_put] = x1 + (number(i) + 0.5 - y1) * step
+        ways[to_put] = way
+        ends[i] = to_put + 1
+
+# Adds a stretch of one line to a row, in which each place says how much more there is than at the one before.
+fn add_stretch(row: [number], from: number, to: number)
+  if to <= from
+    return
+  let i = int(from)
+  let part = from - number(i)
+  row[i] += 1.0 - part
+  row[i + 1] += part
+  let j = int(to)
+  part = to - number(j)
+  row[j] -= 1.0 - part
+  row[j + 1] -= part
+
+fn is_within(lines: Lines, x: number, y: number, even_odd: bool) -> bool
+  if not is_real(x) or not is_real(y)
+    return false
+  let wound = 0
+  for part in 0..length(lines.starts)
+    let from = lines.starts[part]
+    let to = end_of(lines, part)
+    let last = to - 2
+    let at = from
+    while at < to
+      let x1 = lines.places[last]
+      let y1 = lines.places[last + 1]
+      let x2 = lines.places[at]
+      let y2 = lines.places[at + 1]
+      last = at
+      at += 2
+      # What lies on the line counts as inside.
+      let cross = (x2 - x1) * (y - y1) - (y2 - y1) * (x - x1)
+      if cross == 0.0 and x >= min(x1, x2) and x <= max(x1, x2) and y >= min(y1, y2) and y <= max(y1, y2)
+        return true
+      if y1 <= y and y2 > y and cross > 0.0
+        wound += 1
+      else if y2 <= y and y1 > y and cross < 0.0
+        wound -= 1
+  if even_odd
+    return wound % 2 != 0
+  return wound != 0
+
+fn cut_clip(c: Surface, s: State, lines: Lines, even_odd: bool)
+  let left = 0
+  let top = 0
+  let right = c.w
+  let bottom = c.h
+  let old = s.clip
+  if old
+    left = old.left
+    top = old.top
+    right = old.right
+    bottom = old.bottom
+  let cover = area_of(lines, left, top, right, bottom)
+  cover_lines(lines, even_odd, cover)
+  if old
+    if length(old.strength) > 0
+      let wide = old.right - old.left
+      for y in 0..cover.h
+        let from = (cover.top + y - old.top) * wide + cover.left - old.left
+        let at = y * cover.w
+        for x in 0..cover.w
+          put_byte(cover.strength, at + x, part_of(get_byte(cover.strength, at + x), get_byte(old.strength, from + x)))
+  s.clip = Clip(left=cover.left, top=cover.top, right=cover.left + cover.w, bottom=cover.top + cover.h, strength=copy(cover.strength))
+
+# `a` out of 255 parts of `b`.
+fn part_of(a: int, b: int) -> int
+  return shift_right((a * b + 128) * 257, 16)
+
+fn paint_shape(c: Surface, s: State, paint: Paint, lines: Lines, even_odd: bool)
+  paint_with(c, s, paint, s.matrix, lines, even_odd)
+
+fn paint_with(c: Surface, s: State, paint: Paint, matrix: [number], lines: Lines, even_odd: bool)
+  if c.w == 0 or c.h == 0
+    return
+  c.changed += 1
+  let left = 0
+  let top = 0
+  let right = c.w
+  let bottom = c.h
+  let clip = s.clip
+  if clip
+    left = clip.left
+    top = clip.top
+    right = clip.right
+    bottom = clip.bottom
+  let way = blend_number(s.blend)
+  if s.shadow >= 16777216 and (s.shadow_blur > 0.0 or s.shadow_x != 0.0 or s.shadow_y != 0.0) and way != blend_copy
+    let edge = int(ceiling(min(s.shadow_blur, 1000.0) * 1.5)) + 2
+    let x = int(clamp(round(s.shadow_x), -100000.0, 100000.0))
+    let y = int(clamp(round(s.shadow_y), -100000.0, 100000.0))
+    # The shape may be outside while its shadow isn't.
+    let cover = area_of(lines, left - x - edge, top - y - edge, right - x + edge, bottom - y + edge)
+    cover_lines(lines, even_odd, cover)
+    if paint.kind != PaintKind.color
+      weigh_paint(paint, matrix, s.smooth, cover)
+    else
+      weigh_cover(cover, paint.color // 16777216)
+    let soft = blurred(cover, s.shadow_blur / 2.0)
+    soft.left += x
+    soft.top += y
+    mix_cover(c, s, soft, Paint(color=s.shadow), matrix, way, left, top, right, bottom)
+  let cover = area_of(lines, left, top, right, bottom)
+  cover_lines(lines, even_odd, cover)
+  mix_cover(c, s, cover, paint, matrix, way, left, top, right, bottom)
+
+fn weigh_cover(cover: Cover, solid: int)
+  if solid < 255
+    for i in 0..length(cover.strength)
+      put_byte(cover.strength, i, part_of(get_byte(cover.strength, i), solid))
+
+# The shadow of something with dots that aren't solid is weaker there.
+fn weigh_paint(paint: Paint, matrix: [number], smooth: bool, cover: Cover)
+  let ready = ready_paint(paint, matrix, smooth)
+  let row = bytes(cover.w * 4)
+  for y in 0..cover.h
+    paint_row(ready, paint, cover.left, cover.top + y, cover.w, row)
+    let at = y * cover.w
+    for x in 0..cover.w
+      put_byte(cover.strength, at + x, part_of(get_byte(cover.strength, at + x), get_byte(row, x * 4 + 3)))
+
+# Three times the mean of the dots around, which is nearly the real thing: https://www.w3.org/TR/filter-effects-1/#feGaussianBlurElement
+fn blurred(cover: Cover, spread: number) -> Cover
+  if spread <= 0.0 or cover.w == 0 or cover.h == 0
+    return copy(cover)
+  let size = max(int(floor(min(spread, 500.0) * 1.8799712 + 0.5)), 1)
+  let edge = size * 3 // 2 + 1
+  let w = cover.w + edge * 2
+  let h = cover.h + edge * 2
+  let out = Cover(left=cover.left - edge, top=cover.top - edge, w=w, h=h, strength=bytes(w * h))
+  for y in 0..cover.h
+    for x in 0..cover.w
+      put_byte(out.strength, (y + edge) * w + edge + x, get_byte(cover.strength, y * cover.w + x))
+  let line = bytes(max(w, h))
+  for round in 0..3
+    # With an even size, the first two go half a dot to each side, and the last one is one larger.
+    let wide = size
+    let before = size // 2
+    if size % 2 == 0
+      if round == 1
+        before -= 1
+      if round == 2
+        wide += 1
+    for y in 0..h
+      blur_line(out.strength, y * w, 1, w, wide, before, line)
+    for x in 0..w
+      blur_line(out.strength, x, w, h, wide, before, line)
+  return out
+
+fn blur_line(dots: bytes, from: int, step: int, count: int, wide: int, before: int, line: bytes)
+  let sum = 0
+  let next = wide - before
+  for i in 0..min(next, count)
+    sum += get_byte(dots, from + i * step)
+  for i in 0..count
+    put_byte(line, i, (sum + wide // 2) // wide)
+    if i + next < count
+      sum += get_byte(dots, from + (i + next) * step)
+    if i - before >= 0
+      sum -= get_byte(dots, from + (i - before) * step)
+  for i in 0..count
+    put_byte(dots, from + i * step, get_byte(line, i))
+
+# Takes away what is under a shape.
+fn clear_shape(c: Surface, s: State, lines: Lines)
+  if c.w == 0 or c.h == 0
+    return
+  c.changed += 1
+  let before = s.blend
+  let alpha = s.alpha
+  let shadow = s.shadow
+  s.blend = "destination-out"
+  s.alpha = 1.0
+  s.shadow = 0
+  paint_with(c, s, Paint(), s.matrix, lines, false)
+  s.blend = before
+  s.alpha = alpha
+  s.shadow = shadow
+
+fn draw_part(c: Surface, from: Dots, x: number, y: number, w: number, h: number, to_x: number, to_y: number, to_w: number, to_h: number)
+  let s = c.now
+  if not s or from.w == 0 or from.h == 0
+    return
+  for one in [x, y, w, h, to_x, to_y, to_w, to_h]
+    if not is_real(one)
+      return
+  if w == 0.0 or h == 0.0 or to_w == 0.0 or to_h == 0.0
+    return
+  if w < 0.0
+    x += w
+    w = -w
+  if h < 0.0
+    y += h
+    h = -h
+  if to_w < 0.0
+    to_x += to_w
+    to_w = -to_w
+  if to_h < 0.0
+    to_y += to_h
+    to_h = -to_h
+  let across = to_w / w
+  let down = to_h / h
+  # Only what the picture has is drawn.
+  let left = max(x, 0.0)
+  let top = max(y, 0.0)
+  let right = min(x + w, number(from.w))
+  let bottom = min(y + h, number(from.h))
+  if right <= left or bottom <= top
+    return
+  let place = joined_matrix(s.matrix, [across, 0.0, 0.0, down, to_x - x * across, to_y - y * down])
+  let p = Path()
+  path_rect(p, place, left, top, right - left, bottom - top)
+  let dots = copy(from)
+  # A picture that gets much smaller is made half as large first, so that every dot of it counts.
+  if s.smooth
+    while max(hypot(place[0], place[1]), hypot(place[2], place[3])) < 0.51 and dots.w > 1 and dots.h > 1
+      let half = half_dots(dots)
+      place = joined_matrix(place, [number(dots.w) / number(half.w), 0.0, 0.0, number(dots.h) / number(half.h), 0.0, 0.0])
+      dots = half
+  paint_with(c, s, Paint(kind=PaintKind.dots, dots=dots, across=false, down=false), place, flat_lines(p, same_place()), false)
+
+fn half_dots(from: Dots) -> Dots
+  let w = (from.w + 1) // 2
+  let h = (from.h + 1) // 2
+  let out = Dots(w=w, h=h, dots=bytes(w * h * 4))
+  for y in 0..h
+    let first = y * 2 * from.w * 4
+    let second = min(y * 2 + 1, from.h - 1) * from.w * 4
+    for x in 0..w
+      let a = x * 8
+      let b = min(x * 2 + 1, from.w - 1) * 4
+      for k in 0..4
+        put_byte(out.dots, (y * w + x) * 4 + k, (get_byte(from.dots, first + a + k) + get_byte(from.dots, first + b + k) + get_byte(from.dots, second + a + k) + get_byte(from.dots, second + b + k) + 2) // 4)
+  return out
+
+# Makes the colors of dots weaker by how solid they are, and back.
+fn weaken(dots: bytes, count: int)
+  for i in 0..count
+    let solid = get_byte(dots, i * 4 + 3)
+    if solid < 255
+      for k in 0..3
+        put_byte(dots, i * 4 + k, part_of(get_byte(dots, i * 4 + k), solid))
+
+fn dots_read(c: Surface, x: int, y: int, w: int, h: int) -> bytes
+  let out = bytes(w * h * 4)
+  let from_x = clamp(-x, 0, w)
+  let to_x = clamp(c.w - x, 0, w)
+  for row in clamp(-y, 0, h)..clamp(c.h - y, 0, h)
+    for i in from_x..to_x
+      let at = ((y + row) * c.w + x + i) * 4
+      let to = (row * w + i) * 4
+      let solid = get_byte(c.dots, at + 3)
+      if solid == 255
+        put_int32(out, to, get_int32(c.dots, at))
+      else if solid > 0
+        for k in 0..3
+          put_byte(out, to + k, min((get_byte(c.dots, at + k) * 255 + solid // 2) // solid, 255))
+        put_byte(out, to + 3, solid)
+  return out
+
+fn dots_put(c: Surface, dots: bytes, w: int, h: int, x: int, y: int, from_x: int, from_y: int, wide: int, high: int)
+  if wide < 0
+    from_x += wide
+    wide = -wide
+  if high < 0
+    from_y += high
+    high = -high
+  let left = max(max(from_x, 0), -x)
+  let top = max(max(from_y, 0), -y)
+  let right = min(min(from_x + wide, w), c.w - x)
+  let bottom = min(min(from_y + high, h), c.h - y)
+  if right <= left or bottom <= top
+    return
+  c.changed += 1
+  for row in top..bottom
+    for i in left..right
+      let from = (row * w + i) * 4
+      let to = ((y + row) * c.w + x + i) * 4
+      let solid = get_byte(dots, from + 3)
+      for k in 0..3
+        put_byte(c.dots, to + k, part_of(get_byte(dots, from + k), solid))
+      put_byte(c.dots, to + 3, solid)

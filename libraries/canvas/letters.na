@@ -1,0 +1,456 @@
+# Text on a canvas, from TrueType fonts: https://learn.microsoft.com/typography/opentype/spec/
+use canvas
+use paths
+
+fn two(data: text, at: int) -> int
+  if at < 0 or at + 1 >= length(data)
+    return 0
+  return data[at] * 256 + data[at + 1]
+
+fn two_signed(data: text, at: int) -> int
+  let out = two(data, at)
+  if out >= 32768
+    return out - 65536
+  return out
+
+fn four(data: text, at: int) -> int
+  return two(data, at) * 65536 + two(data, at + 2)
+
+fn table(data: text, name: text) -> int
+  let first = 0
+  if starts_with(data, "ttcf")
+    first = four(data, 12)
+  for i in 0..two(data, first + 4)
+    let at = first + 12 + i * 16
+    if at + 16 <= length(data) and slice(data, at, at + 4) == name
+      return four(data, at + 8)
+  return 0
+
+fn font_added(shelf: Shelf, family: text, weight: int, slanted: bool, data: text) -> bool
+  let head = table(data, "head")
+  let lines = table(data, "hhea")
+  let f = Font(family=lower(family), weight=weight, slanted=slanted, data=data)
+  f.letters = table(data, "glyf")
+  f.places = table(data, "loca")
+  f.widths = table(data, "hmtx")
+  if head == 0 or lines == 0 or f.letters == 0 or f.places == 0 or f.widths == 0
+    return false
+  f.units = number(clamp(two(data, head + 18), 16, 16384))
+  f.long = two(data, head + 50) != 0
+  f.up = number(two_signed(data, lines + 4)) / f.units
+  f.down = -number(two_signed(data, lines + 6)) / f.units
+  f.wide_ones = max(two(data, lines + 34), 1)
+  f.count = two(data, table(data, "maxp") + 4)
+  let map = table(data, "cmap")
+  let best = 0
+  for i in 0..two(data, map + 2)
+    let kind = two(data, map + 4 + i * 8)
+    let what = two(data, map + 6 + i * 8)
+    let at = map + four(data, map + 8 + i * 8)
+    let form = two(data, at)
+    let worth = 0
+    if form == 12 and (kind == 3 and what == 10 or kind == 0)
+      worth = 3
+    else if form == 4 and (kind == 3 and what == 1 or kind == 0)
+      worth = 2
+    else if form == 4
+      worth = 1
+    if worth > best
+      best = worth
+      f.map = at
+      f.map_kind = form
+  if best == 0
+    return false
+  push(shelf.fonts, f)
+  return true
+
+# Notes what a canvas wants, once for each kind of letters.
+fn want_font(shelf: Shelf, s: State)
+  let key = f"{s.weight} {s.slanted} " + join(s.families, ",")
+  if contains(shelf.asked, key)
+    return
+  shelf.asked[key] = 1
+  push(shelf.wanted, Wanted(weight=s.weight, slanted=s.slanted, families=copy(s.families)))
+
+# How far a font is from what is wanted. The slant counts most, and then the weight: https://www.w3.org/TR/css-fonts-4/#font-style-matching
+fn distance_of(f: Font, s: State) -> int
+  let out = abs(f.weight - s.weight)
+  if s.weight >= 400 and s.weight <= 500 and f.weight > 500
+    out += 1000
+  else if s.weight < 400 and f.weight > s.weight or s.weight > 500 and f.weight < s.weight
+    out += 1000
+  if f.slanted != s.slanted
+    out += 10000
+  return out
+
+# The fonts to try, in their order.
+fn fonts_for(shelf: Shelf, s: State) -> [int]
+  let out: [int] = []
+  for family in s.families
+    let name = lower(family)
+    let best = -1
+    let least = 0
+    for i, f in shelf.fonts
+      if f.family == name and not contains(out, i)
+        let far = distance_of(f, s)
+        if best < 0 or far < least
+          best = i
+          least = far
+    if best >= 0
+      push(out, best)
+  # The rest is better than nothing.
+  let best = -1
+  let least = 0
+  for i, f in shelf.fonts
+    let far = distance_of(f, s)
+    if not contains(out, i) and (best < 0 or far < least)
+      best = i
+      least = far
+  if best >= 0
+    push(out, best)
+  for i in 0..length(shelf.fonts)
+    if not contains(out, i)
+      push(out, i)
+  return out
+
+fn letter_in(f: Font, code: int) -> int
+  let data = f.data
+  let at = f.map
+  if f.map_kind == 12
+    let low = 0
+    let high = four(data, at + 12)
+    while low < high
+      let mid = (low + high) // 2
+      let group = at + 16 + mid * 12
+      if code < four(data, group)
+        high = mid
+      else if code > four(data, group + 4)
+        low = mid + 1
+      else
+        return four(data, group + 8) + code - four(data, group)
+    return 0
+  if code > 65535
+    return 0
+  let twice = two(data, at + 6)
+  let low = 0
+  let high = twice // 2
+  while low < high
+    let mid = (low + high) // 2
+    if two(data, at + 14 + mid * 2) < code
+      low = mid + 1
+    else
+      high = mid
+  if low >= twice // 2
+    return 0
+  let start = two(data, at + 16 + twice + low * 2)
+  if code < start
+    return 0
+  let more = two(data, at + 16 + twice * 2 + low * 2)
+  let place = at + 16 + twice * 3 + low * 2
+  let away = two(data, place)
+  if away == 0
+    return (code + more) % 65536
+  let which = two(data, place + away + (code - start) * 2)
+  if which == 0
+    return 0
+  return (which + more) % 65536
+
+fn width_in(f: Font, which: int) -> number
+  return number(two(f.data, f.widths + min(which, f.wide_ones - 1) * 4)) / f.units
+
+# The lines of a letter, 1 px high and with its foot at 0.
+fn letter_path(f: Font, which: int) -> Path
+  if not contains(f.lines, which)
+    let p = Path()
+    let scale = 1.0 / f.units
+    add_letter(f, which, p, [scale, 0.0, 0.0, -scale, 0.0, 0.0], 0)
+    f.lines[which] = p
+  return f.lines[which]
+
+fn add_letter(f: Font, which: int, p: Path, m: [number], depth: int)
+  if which < 0 or which >= f.count or depth > 5
+    return
+  let data = f.data
+  let from = 0
+  let to = 0
+  if f.long
+    from = four(data, f.places + which * 4)
+    to = four(data, f.places + which * 4 + 4)
+  else
+    from = two(data, f.places + which * 2) * 2
+    to = two(data, f.places + which * 2 + 2) * 2
+  if to <= from or f.letters + to > length(data)
+    return
+  let at = f.letters + from
+  let end = f.letters + to
+  let count = two_signed(data, at)
+  at += 10
+  if count < 0
+    let parts = 0
+    while parts < 64
+      parts += 1
+      let flags = two(data, at)
+      let other = two(data, at + 2)
+      at += 4
+      let x = 0.0
+      let y = 0.0
+      if bit_and(flags, 1) != 0
+        x = number(two_signed(data, at))
+        y = number(two_signed(data, at + 2))
+        at += 4
+      else
+        x = number(small_signed(data, at))
+        y = number(small_signed(data, at + 1))
+        at += 2
+      if bit_and(flags, 2) == 0
+        # They are numbers of points, which hardly any font uses.
+        x = 0.0
+        y = 0.0
+      let own = [1.0, 0.0, 0.0, 1.0, x, y]
+      if bit_and(flags, 8) != 0
+        own[0] = share_at(data, at)
+        own[3] = own[0]
+        at += 2
+      else if bit_and(flags, 64) != 0
+        own[0] = share_at(data, at)
+        own[3] = share_at(data, at + 2)
+        at += 4
+      else if bit_and(flags, 128) != 0
+        for k in 0..4
+          own[k] = share_at(data, at + k * 2)
+        at += 8
+      add_letter(f, other, p, joined_matrix(m, own), depth + 1)
+      if bit_and(flags, 32) == 0 or at >= end
+        return
+    return
+  let ends: [int] = []
+  for i in 0..count
+    push(ends, two(data, at))
+    at += 2
+  if count == 0
+    return
+  let points = ends[count - 1] + 1
+  at += 2 + two(data, at)
+  let flags: [int] = []
+  while length(flags) < points and at < end
+    let flag = int(data[at])
+    at += 1
+    push(flags, flag)
+    if bit_and(flag, 8) != 0 and at < end
+      for i in 0..int(data[at])
+        push(flags, flag)
+      at += 1
+  if length(flags) < points
+    return
+  let xs: [number] = []
+  let ys: [number] = []
+  for axis in 0..2
+    let value = 0
+    for i in 0..points
+      let short = bit_and(flags[i], shift_left(2, axis)) != 0
+      let same = bit_and(flags[i], shift_left(16, axis)) != 0
+      if short
+        if at >= end
+          return
+        if same
+          value += int(data[at])
+        else
+          value -= int(data[at])
+        at += 1
+      else if not same
+        value += two_signed(data, at)
+        at += 2
+      if axis == 0
+        push(xs, number(value))
+      else
+        push(ys, number(value))
+  let first = 0
+  for last in ends
+    if last >= first and last < points
+      add_round(p, m, xs, ys, flags, first, last)
+    first = max(last + 1, first)
+
+fn small_signed(data: text, at: int) -> int
+  if at >= length(data)
+    return 0
+  let out = int(data[at])
+  if out >= 128
+    return out - 256
+  return out
+
+fn share_at(data: text, at: int) -> number
+  return number(two_signed(data, at)) / 16384.0
+
+# One closed line. Between two points beside it, there is one on it.
+fn add_round(p: Path, m: [number], xs: [number], ys: [number], flags: [int], first: int, last: int)
+  let count = last - first + 1
+  let start = first
+  while start <= last and flags[start] % 2 == 0
+    start += 1
+  let x = 0.0
+  let y = 0.0
+  if start > last
+    start = first
+    x = (xs[first] + xs[last]) / 2.0
+    y = (ys[first] + ys[last]) / 2.0
+  else
+    x = xs[start]
+    y = ys[start]
+    start += 1
+    count -= 1
+  path_move(p, m, x, y)
+  let first_x = x
+  let first_y = y
+  let waits = false
+  let bx = 0.0
+  let by = 0.0
+  for i in 0..count
+    let at = first + (start - first + i) % (last - first + 1)
+    if flags[at] % 2 == 1
+      if waits
+        path_bend(p, m, bx, by, xs[at], ys[at])
+      else
+        path_line(p, m, xs[at], ys[at])
+      waits = false
+    else
+      if waits
+        path_bend(p, m, bx, by, (bx + xs[at]) / 2.0, (by + ys[at]) / 2.0)
+      bx = xs[at]
+      by = ys[at]
+      waits = true
+  if waits
+    path_bend(p, m, bx, by, first_x, first_y)
+  path_close(p)
+
+# A letter in its place: its font, its number there, and how far from the beginning it stands, for a size of 1 px.
+record Laid font=0 which=0 at=0.0
+
+record Line letters:[Laid] wide=0.0
+
+fn lay_text(shelf: Shelf, s: State, what: text) -> Line
+  let out = Line()
+  let fonts = fonts_for(shelf, s)
+  if length(fonts) == 0
+    return out
+  let spacing = 0.0
+  if s.size > 0.0
+    spacing = s.spacing / s.size
+  let at = 0
+  while at < length(what)
+    let code = int(what[at])
+    let size = 1
+    if code >= 240 and at + 3 < length(what)
+      code = (code % 8) * 262144 + (what[at + 1] % 64) * 4096 + (what[at + 2] % 64) * 64 + what[at + 3] % 64
+      size = 4
+    else if code >= 224 and at + 2 < length(what)
+      code = (code % 16) * 4096 + (what[at + 1] % 64) * 64 + what[at + 2] % 64
+      size = 3
+    else if code >= 192 and at + 1 < length(what)
+      code = (code % 32) * 64 + what[at + 1] % 64
+      size = 2
+    at += size
+    if code < 32 or code == 127
+      # Tabs and new lines are spaces here.
+      code = 32
+    if code == 8203 or code == 8204 or code == 8205 or code == 8206 or code == 8207 or code == 65279 or code >= 65024 and code <= 65039
+      continue
+    let font = fonts[0]
+    let which = 0
+    for one in fonts
+      which = letter_in(shelf.fonts[one], code)
+      if which > 0
+        font = one
+        break
+    push(out.letters, Laid(font=font, which=which, at=out.wide))
+    out.wide += width_in(shelf.fonts[font], which) + spacing
+  return out
+
+fn first_font(shelf: Shelf, s: State) -> int
+  let all = fonts_for(shelf, s)
+  if length(all) == 0
+    return -1
+  return all[0]
+
+# How far below the place that a page names the feet of the letters are.
+fn foot_of(shelf: Shelf, s: State) -> number
+  let up = 0.8
+  let down = 0.2
+  let font = first_font(shelf, s)
+  if font >= 0
+    up = shelf.fonts[font].up
+    down = shelf.fonts[font].down
+  # In whole dots, as in other browsers.
+  if s.size >= 1.0
+    up = round(up * s.size) / s.size
+    down = round(down * s.size) / s.size
+  # The box that letters stand in, as large as the letters are: https://www.w3.org/TR/css-inline-3/#ascent-descent
+  let all = max(up + down, 0.0001)
+  if s.baseline == "top"
+    return up / all * s.size
+  if s.baseline == "hanging"
+    return up * 0.8 * s.size
+  if s.baseline == "middle"
+    return (up / all - 0.5) * s.size
+  if s.baseline == "bottom" or s.baseline == "ideographic"
+    return -down / all * s.size
+  return 0.0
+
+fn start_of(s: State, wide: number) -> number
+  if s.align == "center"
+    return -wide / 2.0
+  if s.align == "right" or s.align == "end" and not s.leftward or s.align == "start" and s.leftward
+    return -wide
+  return 0.0
+
+fn text_path(shelf: Shelf, s: State, what: text, x: number, y: number, most: number) -> Path
+  let out = Path()
+  if not is_real(x) or not is_real(y) or not (s.size > 0.0)
+    return out
+  let line = lay_text(shelf, s, what)
+  let wide = line.wide * s.size
+  let across = s.size
+  if most >= 0.0 and wide > most
+    if most == 0.0
+      return out
+    across *= most / wide
+    wide = most
+  let left = x + start_of(s, wide)
+  let foot = y + foot_of(shelf, s)
+  if s.matrix[1] == 0.0 and s.matrix[2] == 0.0 and s.matrix[3] != 0.0
+    # The feet of the letters stand on whole dots, as in other browsers.
+    foot = (round(foot * s.matrix[3] + s.matrix[5]) - s.matrix[5]) / s.matrix[3]
+  let lean = 0.0
+  for one in line.letters
+    let f = shelf.fonts[one.font]
+    lean = 0.0
+    if s.slanted and not f.slanted
+      # A font without slanted letters gets them this way.
+      lean = -0.2 * across
+    path_add(out, [across, 0.0, lean, s.size, left + one.at * across, foot], letter_path(f, one.which))
+  return out
+
+fn text_measures(shelf: Shelf, s: State, what: text) -> Measures
+  let line = lay_text(shelf, s, what)
+  let out = Measures(wide=line.wide * s.size)
+  let font = first_font(shelf, s)
+  let foot = foot_of(shelf, s)
+  if font >= 0
+    out.font_up = round(shelf.fonts[font].up * s.size) - foot
+    out.font_down = round(shelf.fonts[font].down * s.size) + foot
+  let lines = flat_lines(text_path(shelf, s, what, 0.0, 0.0, -1.0), same_place())
+  if length(lines.places) == 0
+    return out
+  let left = lines.places[0]
+  let right = left
+  let top = lines.places[1]
+  let bottom = top
+  for i in 0..length(lines.places) // 2
+    left = min(left, lines.places[i * 2])
+    right = max(right, lines.places[i * 2])
+    top = min(top, lines.places[i * 2 + 1])
+    bottom = max(bottom, lines.places[i * 2 + 1])
+  out.left = -left
+  out.right = right
+  out.up = -top
+  out.down = bottom
+  return out

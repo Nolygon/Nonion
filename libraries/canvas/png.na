@@ -1,0 +1,146 @@
+# Writes .png files: https://www.w3.org/TR/png/
+use canvas
+
+# What each run of dots, given by how far back and how long it is, needs: https://www.rfc-editor.org/rfc/rfc1951
+const long_from = "3 4 5 6 7 8 9 10 11 13 15 17 19 23 27 31 35 43 51 59 67 83 99 115 131 163 195 227 258"
+const long_more = "0 0 0 0 0 0 0 0 1 1 1 1 2 2 2 2 3 3 3 3 4 4 4 4 5 5 5 5 0"
+const back_from = "1 2 3 4 5 7 9 13 17 25 33 49 65 97 129 193 257 385 513 769 1025 1537 2049 3073 4097 6145 8193 12289 16385 24577"
+const back_more = "0 0 0 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10 10 11 11 12 12 13 13"
+
+record Bits out:bytes size=0 held=0 count=0
+
+fn png_file(w: int, h: int, dots: bytes) -> text
+  if w == 0 or h == 0
+    return ""
+  # Each row says how much each dot differs from the one above it, which makes most of them 0.
+  let raw = bytes((w * 4 + 1) * h)
+  let at = 0
+  for y in 0..h
+    put_byte(raw, at, 2)
+    if y == 0
+      put_byte(raw, at, 0)
+    at += 1
+    let row = y * w * 4
+    for i in 0..w * 4
+      let before = 0
+      if y > 0
+        before = get_byte(dots, row + i - w * 4)
+      put_byte(raw, at + i, (get_byte(dots, row + i) - before + 256) % 256)
+    at += w * 4
+  let head = big_four(w) + big_four(h) + from_bytes([8, 6, 0, 0, 0])
+  return from_bytes([137, 80, 78, 71, 13, 10, 26, 10]) + chunk("IHDR", head) + chunk("IDAT", zipped(raw)) + chunk("IEND", "")
+
+fn big_four(what: int) -> text
+  return from_bytes([shift_right(what, 24) % 256, shift_right(what, 16) % 256, shift_right(what, 8) % 256, what % 256])
+
+fn chunk(name: text, data: text) -> text
+  let body = name + data
+  return big_four(length(data)) + body + big_four(check_sum(body))
+
+fn check_sum(what: text) -> int
+  let sums: [int] = []
+  for i in 0..256
+    let one = i
+    for k in 0..8
+      if one % 2 == 1
+        one = bit_xor(shift_right(one, 1), 3988292384)
+      else
+        one = shift_right(one, 1)
+    push(sums, one)
+  let out = 4294967295
+  for i in 0..length(what)
+    out = bit_xor(sums[bit_and(bit_xor(out, int(what[i])), 255)], shift_right(out, 8))
+  return bit_xor(out, 4294967295)
+
+# The lowest bit first.
+fn put_bits(b: Bits, what: int, count: int)
+  b.held += shift_left(what, b.count)
+  b.count += count
+  while b.count >= 8
+    put_byte(b.out, b.size, b.held % 256)
+    b.size += 1
+    b.held = shift_right(b.held, 8)
+    b.count -= 8
+
+# The codes of the fixed table stand the other way around.
+fn put_code(b: Bits, code: int, count: int)
+  let turned = 0
+  let rest = code
+  for i in 0..count
+    turned = turned * 2 + rest % 2
+    rest = shift_right(rest, 1)
+  put_bits(b, turned, count)
+
+fn put_sign(b: Bits, sign: int)
+  if sign < 144
+    put_code(b, 48 + sign, 8)
+  else if sign < 256
+    put_code(b, 400 + sign - 144, 9)
+  else if sign < 280
+    put_code(b, sign - 256, 7)
+  else
+    put_code(b, 192 + sign - 280, 8)
+
+fn numbers_in(what: text) -> [int]
+  let out: [int] = []
+  for one in split(what)
+    let value = int(one) else 0
+    push(out, value)
+  return out
+
+fn zipped(raw: bytes) -> text
+  let size = length(raw)
+  let b = Bits(out=bytes(size + size // 8 + 64))
+  put_byte(b.out, 0, 120)
+  put_byte(b.out, 1, 1)
+  b.size = 2
+  put_bits(b, 1, 1)
+  put_bits(b, 1, 2)
+  let longs = numbers_in(long_from)
+  let longs_more = numbers_in(long_more)
+  let backs = numbers_in(back_from)
+  let backs_more = numbers_in(back_more)
+  # Where the same three bytes were last.
+  let known: [int32] = filled(32768, -1)
+  let i = 0
+  while i < size
+    let long = 0
+    let back = 0
+    if i + 3 <= size
+      let key = (get_byte(raw, i) * 1024 + get_byte(raw, i + 1) * 32 + get_byte(raw, i + 2)) % 32768
+      let before = int(known[key])
+      known[key] = i
+      if before >= 0 and i - before <= 32768
+        let most = min(size - i, 258)
+        while long < most and get_byte(raw, before + long) == get_byte(raw, i + long)
+          long += 1
+        back = i - before
+    if long < 3
+      put_sign(b, get_byte(raw, i))
+      i += 1
+      continue
+    let k = 28
+    while longs[k] > long
+      k -= 1
+    put_sign(b, 257 + k)
+    put_bits(b, long - longs[k], longs_more[k])
+    k = 29
+    while backs[k] > back
+      k -= 1
+    put_code(b, k, 5)
+    put_bits(b, back - backs[k], backs_more[k])
+    i += long
+  put_sign(b, 256)
+  put_bits(b, 0, 7)
+  let one = 1
+  let other = 0
+  for k in 0..size
+    one = (one + get_byte(raw, k)) % 65521
+    other = (other + one) % 65521
+  return text_of(b.out, b.size) + big_four(other * 65536 + one)
+
+fn text_of(what: bytes, size: int) -> text
+  let out: [int] = []
+  for i in 0..size
+    push(out, get_byte(what, i))
+  return from_bytes(out)
