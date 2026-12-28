@@ -182,7 +182,9 @@ This is how fast the engine is in Octane, an old collection of speed tests from 
 | TypeScript | 9,452 | 19,022 | 65,220 |
 | RegExp | 420 | 2,852 | 8,158 |
 
-What is missing: `Temporal`, `Intl`, tail calls, several global objects in one engine, and threads for `Atomics.wait`. Dates count in UTC, because the engine doesn't ask the system for the time zone yet. The last digit of `Math.pow` can differ from Chrome's.
+`Intl` writes numbers, dates and lists in 398 languages and regions, with the data of Unicode's CLDR 49.1. `locales.bin` and `zones.bin` hold that data and the time zones of the world. Two Python scripts packed them. The engine counts in UTC and writes in English until the program sets `engine.zone_name = script.system_time_zone()` and `engine.language = "vi"`.
+
+What is missing: `Temporal`, `Intl.DurationFormat`, tail calls, several global objects in one engine, and threads for `Atomics.wait`. The last digit of `Math.pow` can differ from Chrome's.
 
 ## Try it
 

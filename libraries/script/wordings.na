@@ -1,0 +1,971 @@
+# The smaller things in `Intl`: forms of words, lists, `3 days ago`, names of countries, the order of words, and where a word ends.
+
+fn make_words(e: Engine, what: IntlDo, f: int, v: int, how: int) -> int
+  if what == IntlDo.locale_maker
+    return make_locale(e, f, v, how)
+  let protos = [Built.collator_proto, Built.dates_proto, Built.numbers_proto, Built.plurals_proto, Built.lists_proto, Built.relative_proto, Built.names_proto, Built.segmenter_proto]
+  let i = int(what) - int(IntlDo.collator_maker)
+  let o = new_intl(e, f, protos[i], IntlKind(i))
+  if e.thrown
+    return undefined
+  let wanted = locale_list(e, v)
+  if e.thrown
+    return undefined
+  if what == IntlDo.names_maker and how == undefined
+    throw_type(e, "`Intl.DisplayNames` needs options")
+    return undefined
+  let options = options_object(e, how, what == IntlDo.collator_maker or what == IntlDo.plurals_maker or what == IntlDo.relative_maker)
+  if e.thrown
+    return undefined
+  keep(e, options)
+  let s = WordStyle()
+  if what == IntlDo.collator_maker
+    s.usage = option_word(e, options, "usage", "sort search", "sort")
+  option_word(e, options, "localeMatcher", "lookup best fit", "best fit")
+  if e.thrown
+    return undefined
+  match what
+    IntlDo.collator_maker
+      read_order(e, wanted, options, s)
+    IntlDo.plurals_maker
+      let m = match_locale(e, wanted)
+      s.locale = m.locale
+      s.data = m.data
+      s.type = option_word(e, options, "type", "cardinal ordinal", "cardinal")
+      let n = NumberStyle(locale=m.locale, data=m.data)
+      n.notation = option_word(e, options, "notation", "standard scientific engineering compact", "standard")
+      read_digit_options(e, options, n, 0, 3)
+      if n.notation == "compact"
+        n.compact = option_word(e, options, "compactDisplay", "short long", "short")
+      if e.thrown
+        return undefined
+      set_own_cell(e, o, 3, whole_0 + keep_numbers(e, n))
+    IntlDo.lists_maker
+      let m = match_locale(e, wanted)
+      s.locale = m.locale
+      s.data = m.data
+      s.type = option_word(e, options, "type", "conjunction disjunction unit", "conjunction")
+      s.width = option_word(e, options, "style", "long short narrow", "long")
+    IntlDo.relative_maker
+      let numbering = numbering_option(e, options)
+      if e.thrown
+        return undefined
+      let m = match_locale(e, wanted)
+      s.numbering = set_locale(e, m, numbering)
+      s.locale = m.locale
+      s.data = m.data
+      s.width = option_word(e, options, "style", "long short narrow", "long")
+      s.type = option_word(e, options, "numeric", "always auto", "always")
+      let n = NumberStyle(locale=m.locale, data=m.data, numbering=s.numbering)
+      set_own_cell(e, o, 3, whole_0 + keep_numbers(e, n))
+    IntlDo.names_maker
+      let m = match_locale(e, wanted)
+      s.locale = m.locale
+      s.data = m.data
+      s.width = option_word(e, options, "style", "narrow short long", "long")
+      s.type = option_word(e, options, "type", "language region script currency calendar dateTimeField", "")
+      if s.type == "" and not e.thrown
+        throw_type(e, "`type` has to say which names")
+      s.usage = option_word(e, options, "fallback", "code none", "code")
+      s.collation = option_word(e, options, "languageDisplay", "dialect standard", "dialect")
+    else
+      let m = match_locale(e, wanted)
+      s.locale = m.locale
+      s.data = m.data
+      s.type = option_word(e, options, "granularity", "grapheme word sentence", "grapheme")
+  if e.thrown
+    return undefined
+  set_own_cell(e, o, 1, whole_0 + keep_words(e, s))
+  return o
+
+fn words_call(e: Engine, what: IntlDo, this: int, f: int) -> int
+  let v = arg(e, f, 0)
+  let how = arg(e, f, 1)
+  if int(what) >= int(IntlDo.maximize)
+    return locale_call(e, what, this)
+  if what == IntlDo.containing or what == IntlDo.walk_segments or what == IntlDo.next_segment
+    return segments_call(e, what, this, v)
+  let s = word_style(e, this)
+  let o = undefined
+  match what
+    IntlDo.collator_options
+      o = plain_object(e)
+      put_word(e, o, "locale", s.locale)
+      put_word(e, o, "usage", s.usage)
+      put_word(e, o, "sensitivity", s.width)
+      put_named(e, o, "ignorePunctuation", truth(s.ignores), all_flags)
+      put_word(e, o, "collation", s.collation)
+      put_named(e, o, "numeric", truth(s.is_numeric), all_flags)
+      put_word(e, o, "caseFirst", s.case_first)
+    IntlDo.plural_select
+      let n = to_number(e, v)
+      if e.thrown
+        return undefined
+      return text_value(e, plural_of(e, s, number_style(e, this, 3), amount_of(n)))
+    IntlDo.plural_range
+      if v == undefined or how == undefined
+        throw_type(e, "a range needs two numbers")
+        return undefined
+      let a = to_number(e, v)
+      let b = to_number(e, how)
+      if e.thrown
+        return undefined
+      if a != a or b != b
+        throw_range(e, "a range needs two numbers")
+        return undefined
+      let n = number_style(e, this, 3)
+      let first = plural_of(e, s, n, amount_of(a))
+      let second = plural_of(e, s, n, amount_of(b))
+      for rule in split(shared_entry(locale_data(e), "pr", split(s.data, "-")[0]), ";")
+        if starts_with(rule, first + "." + second + ":")
+          return text_value(e, slice(rule, length(first) + length(second) + 2, length(rule)))
+      return text_value(e, second)
+    IntlDo.plural_options
+      let n = number_style(e, this, 3)
+      o = plain_object(e)
+      put_word(e, o, "locale", s.locale)
+      put_word(e, o, "type", s.type)
+      put_word(e, o, "notation", n.notation)
+      if n.notation == "compact"
+        put_word(e, o, "compactDisplay", n.compact)
+      put_digits(e, o, n)
+      let line = "pc"
+      if s.type == "ordinal"
+        line = "po"
+      let all: [int] = []
+      for form in plural_forms(e, s.data, line)
+        push(all, text_value(e, form))
+      put_named(e, o, "pluralCategories", new_list_object(e, all), all_flags)
+      put_rounding(e, o, n)
+    IntlDo.list_format, IntlDo.list_to_parts
+      let all: [text] = []
+      if v != undefined
+        let w = Walk()
+        if not begin_walk(e, v, w)
+          return undefined
+        while true
+          let one = next_of(e, w)
+          if e.thrown
+            return undefined
+          if one == absent
+            break
+          if not is_string(one)
+            throw_type(e, "a list of words can only have texts")
+            end_walk(e, w)
+            return undefined
+          push(all, text_from(e, one))
+      let line = "l.c."
+      if s.type == "disjunction"
+        line = "l.d."
+      else if s.type == "unit"
+        line = "l.u."
+      let parts = list_parts(e, s.data, line + slice(s.width, 0, 1), all)
+      if what == IntlDo.list_format
+        return text_value(e, parts_text(parts))
+      return part_list(e, parts, "")
+    IntlDo.list_options
+      o = plain_object(e)
+      put_word(e, o, "locale", s.locale)
+      put_word(e, o, "type", s.type)
+      put_word(e, o, "style", s.width)
+    IntlDo.relative_format, IntlDo.relative_to_parts
+      let n = to_number(e, v)
+      let unit = text_from(e, to_text(e, how))
+      if e.thrown
+        return undefined
+      if ends_with(unit, "s")
+        unit = slice(unit, 0, length(unit) - 1)
+      if not contains(["second", "minute", "hour", "day", "week", "month", "quarter", "year"], unit)
+        throw_range(e, "this isn't a unit of time: " + unit)
+        return undefined
+      if n != n or is_infinite(n)
+        throw_range(e, "this needs a number")
+        return undefined
+      let parts = relative_parts(e, s, number_style(e, this, 3), n, unit)
+      if what == IntlDo.relative_format
+        return text_value(e, parts_text(parts))
+      return part_list(e, parts, "")
+    IntlDo.relative_options
+      o = plain_object(e)
+      put_word(e, o, "locale", s.locale)
+      put_word(e, o, "style", s.width)
+      put_word(e, o, "numeric", s.type)
+      put_word(e, o, "numberingSystem", s.numbering)
+    IntlDo.names_of
+      let code = text_from(e, to_text(e, v))
+      if e.thrown
+        return undefined
+      let name = display_name(e, s, code)
+      if e.thrown or name == nowhere
+        return undefined
+      return text_value(e, name)
+    IntlDo.names_options
+      o = plain_object(e)
+      put_word(e, o, "locale", s.locale)
+      put_word(e, o, "style", s.width)
+      put_word(e, o, "type", s.type)
+      put_word(e, o, "fallback", s.usage)
+      if s.type == "language"
+        put_word(e, o, "languageDisplay", s.collation)
+    IntlDo.segment
+      let words = to_text(e, v)
+      if e.thrown
+        return undefined
+      o = new_object(e, built(e, Built.segments_proto), intl_class)
+      set_own_cell(e, o, 0, whole_0 + int(IntlKind.segments))
+      set_own_cell(e, o, 1, own_cell(e, this, 1))
+      set_own_cell(e, o, 2, words)
+      set_own_cell(e, o, 3, undefined)
+    else
+      o = plain_object(e)
+      put_word(e, o, "locale", s.locale)
+      put_word(e, o, "granularity", s.type)
+  return o
+
+fn plural_of(e: Engine, s: WordStyle, n: NumberStyle, a: Amount) -> text
+  let line = "pc"
+  if s.type == "ordinal"
+    line = "po"
+  return plural_form(e, s.data, line, write_amount(a, n), 0)
+
+# `in 3 days`, `yesterday`.
+fn relative_parts(e: Engine, s: WordStyle, n: NumberStyle, count: number64, unit: text) -> [WordPart]
+  let line = "r." + slice(s.width, 0, 1)
+  let is_past = number64_bits(count) < 0
+  if s.type == "auto" and count == cut_off(count) and abs(count) <= 2.0
+    let entry = unit + "." + text(int(count))
+    if count == 0.0 and is_past
+      entry = unit + ".0"
+    let word = word_of(e, s.data, line, entry)
+    if word != ""
+      return [WordPart(kind="literal", words=word)]
+  let a = amount_of(abs(count))
+  let form = plural_form(e, s.data, "pc", write_amount(a, n), 0)
+  let way = ".f"
+  if is_past
+    way = ".p"
+  let pattern = word_for(e, s.data, line, unit + way, form)
+  let out: [WordPart] = []
+  let cut = find(pattern, "{0}")
+  if cut < 0
+    push_part(out, "literal", pattern)
+    return out
+  push_part(out, "literal", slice(pattern, 0, cut))
+  for one in number_parts(e, n, a)
+    push(out, WordPart(kind=one.kind, words=one.words, unit=unit))
+  push_part(out, "literal", slice(pattern, cut + 3, length(pattern)))
+  return out
+
+# Names of languages, countries and money. `nowhere` when there is none and the page wants to know.
+fn display_name(e: Engine, s: WordStyle, code: text) -> text
+  let out = ""
+  let clean = code
+  if s.type == "language"
+    let t = read_tag(code)
+    if not t.good or length(t.more) + length(t.keys) + length(t.attributes) > 0 or t.private != ""
+      throw_range(e, "this isn't a language: " + code)
+      return ""
+    canonical_tag(locale_data(e), t)
+    clean = tag_text(t)
+    out = language_name(e, s, t)
+  else if s.type == "region"
+    if not is_region(lower_ascii(code))
+      throw_range(e, "this isn't a region: " + code)
+      return ""
+    clean = upper_ascii(code)
+    out = word_of(e, s.data, "dr", clean)
+  else if s.type == "script"
+    if not is_letters(lower_ascii(code), 4, 4)
+      throw_range(e, "this isn't a script: " + code)
+      return ""
+    clean = big_first(lower_ascii(code))
+    out = word_of(e, s.data, "dt", clean + ".a")
+    if out == ""
+      out = word_of(e, s.data, "dt", clean)
+  else if s.type == "currency"
+    if not is_letters(lower_ascii(code), 3, 3)
+      throw_range(e, "this isn't a currency: " + code)
+      return ""
+    clean = upper_ascii(code)
+    if s.width == "long"
+      out = word_of(e, s.data, "cd", clean)
+    else
+      if s.width == "narrow"
+        out = word_of(e, s.data, "cn", clean)
+      if out == ""
+        out = word_of(e, s.data, "cs", clean)
+  else if s.type == "calendar"
+    if not is_type_word(code)
+      throw_range(e, "this isn't a calendar: " + code)
+      return ""
+    clean = lower_ascii(code)
+    if clean == "gregory"
+      out = "Gregorian Calendar"
+    else if clean == "buddhist"
+      out = "Buddhist Calendar"
+  else
+    let known = {"era": "era", "year": "year", "quarter": "quarter", "month": "month", "weekOfYear": "week", "weekday": "weekday", "day": "day", "dayPeriod": "dayperiod", "hour": "hour", "minute": "minute", "second": "second", "timeZoneName": "zone"}
+    if not contains(known, code)
+      throw_range(e, "this isn't a part of a date: " + code)
+      return ""
+    out = word_of(e, s.data, "df." + slice(s.width, 0, 1), known[code])
+  if out != ""
+    return out
+  if s.usage == "none"
+    return nowhere
+  return clean
+
+fn language_name(e: Engine, s: WordStyle, t: Tag) -> text
+  let name = ""
+  let script = t.script
+  let region = t.region
+  if s.collation == "dialect"
+    if script != "" and region != ""
+      name = word_of(e, s.data, "dl", t.language + "-" + script + "-" + region)
+      if name != ""
+        script = ""
+        region = ""
+    if name == "" and region != ""
+      name = word_of(e, s.data, "dl", t.language + "-" + region)
+      if name != ""
+        region = ""
+    if name == "" and script != ""
+      name = word_of(e, s.data, "dl", t.language + "-" + script)
+      if name != ""
+        script = ""
+  if name == ""
+    name = word_of(e, s.data, "dl", t.language)
+  if name == ""
+    return ""
+  let more: [text] = []
+  if script != ""
+    let word = word_of(e, s.data, "dt", script)
+    if word == ""
+      word = script
+    push(more, word)
+  if region != ""
+    let word = word_of(e, s.data, "dr", region)
+    if word == ""
+      word = region
+    push(more, word)
+  for one in t.variants
+    push(more, upper_ascii(one))
+  if length(more) == 0
+    return name
+  let list = more[0]
+  for i in 1..length(more)
+    list = replace(replace(word_of(e, s.data, "dp", "list"), "{0}", list), "{1}", more[i])
+  return replace(replace(word_of(e, s.data, "dp", "pattern"), "{0}", name), "{1}", list)
+
+# Names of languages as objects.
+
+fn make_locale(e: Engine, f: int, v: int, how: int) -> int
+  let o = new_intl(e, f, Built.locale_proto, IntlKind.locale)
+  if e.thrown
+    return undefined
+  if not is_string(v) and not is_object(v)
+    throw_type(e, "a language needs its name")
+    return undefined
+  let words = ""
+  if is_locale_object(e, v)
+    words = word_style(e, v).locale
+  else
+    words = text_from(e, to_text(e, v))
+  let options = options_object(e, how, true)
+  if e.thrown
+    return undefined
+  let t = read_tag(words)
+  if not t.good
+    throw_range(e, "this isn't a language: " + words)
+    return undefined
+  canonical_tag(locale_data(e), t)
+  let language = lower_ascii(option_word(e, options, "language", "", nowhere))
+  if language != nowhere and (not is_letters(language, 2, 8) or length(language) == 4)
+    throw_range(e, "this isn't a language: " + language)
+  let script = lower_ascii(option_word(e, options, "script", "", nowhere))
+  if script != nowhere and not is_letters(script, 4, 4)
+    throw_range(e, "this isn't a script: " + script)
+  let region = lower_ascii(option_word(e, options, "region", "", nowhere))
+  if region != nowhere and not is_region(region)
+    throw_range(e, "this isn't a region: " + region)
+  let variants = lower_ascii(option_word(e, options, "variants", "", nowhere))
+  if variants != nowhere and not e.thrown
+    let seen: [text] = []
+    for one in split(variants, "-")
+      if not is_variant(one) or contains(seen, one)
+        throw_range(e, "these aren't variants: " + variants)
+      push(seen, one)
+    t.variants = seen
+  if e.thrown
+    return undefined
+  if language != nowhere
+    t.language = language
+  if script != nowhere
+    t.script = big_first(script)
+  if region != nowhere
+    t.region = upper_ascii(region)
+  for pair in [["ca", "calendar"], ["co", "collation"], ["fw", "firstDayOfWeek"], ["hc", "hourCycle"], ["kf", "caseFirst"], ["kn", "numeric"], ["nu", "numberingSystem"]]
+    let given = nowhere
+    if pair[0] == "kn"
+      let yes = option_yes(e, options, "numeric")
+      if yes >= 0
+        given = ["false", "true"][yes]
+    else
+      let allowed = ""
+      if pair[0] == "hc"
+        allowed = "h11 h12 h23 h24"
+      else if pair[0] == "kf"
+        allowed = "upper lower false"
+      given = option_word(e, options, pair[1], allowed, nowhere)
+      if given != nowhere and not e.thrown
+        given = lower_ascii(given)
+        if pair[0] == "fw"
+          let days = split("sun mon tue wed thu fri sat sun", " ")
+          if length(given) == 1 and given[0] >= 48 and given[0] <= 55
+            given = days[given[0] - 48]
+        if not is_type_word(given)
+          throw_range(e, "`" + pair[1] + "` can't be `" + given + "`")
+    if e.thrown
+      return undefined
+    if given != nowhere
+      let at = find(t.keys, pair[0])
+      if at < 0
+        push(t.keys, pair[0])
+        push(t.values, given)
+      else
+        t.values[at] = given
+  canonical_tag(locale_data(e), t)
+  set_own_cell(e, o, 1, whole_0 + keep_words(e, WordStyle(locale=tag_text(t))))
+  return o
+
+fn locale_call(e: Engine, what: IntlDo, this: int) -> int
+  let d = locale_data(e)
+  let t = read_tag(word_style(e, this).locale)
+  match what
+    IntlDo.maximize, IntlDo.minimize
+      if what == IntlDo.maximize
+        maximize(d, t)
+      else
+        minimize(d, t)
+      let o = new_object(e, built(e, Built.locale_proto), intl_class)
+      set_own_cell(e, o, 0, whole_0 + int(IntlKind.locale))
+      set_own_cell(e, o, 1, whole_0 + keep_words(e, WordStyle(locale=tag_text(t))))
+      return o
+    IntlDo.locale_text
+      return text_value(e, tag_text(t))
+    IntlDo.base_name
+      return text_value(e, head_text(t))
+    IntlDo.language
+      return text_value(e, t.language)
+    IntlDo.script
+      return word_or_nothing(e, t.script)
+    IntlDo.region
+      return word_or_nothing(e, t.region)
+    IntlDo.variants
+      return word_or_nothing(e, join(t.variants, "-"))
+    IntlDo.calendar
+      return key_or_nothing(e, t, "ca")
+    IntlDo.collation
+      return key_or_nothing(e, t, "co")
+    IntlDo.first_day
+      return key_or_nothing(e, t, "fw")
+    IntlDo.hour_cycle
+      return key_or_nothing(e, t, "hc")
+    IntlDo.case_first
+      return key_or_nothing(e, t, "kf")
+    IntlDo.numbering
+      return key_or_nothing(e, t, "nu")
+    IntlDo.numeric
+      let at = find(t.keys, "kn")
+      return truth(at >= 0 and (t.values[at] == "" or t.values[at] == "true"))
+    else
+      return locale_facts(e, what, t)
+
+fn locale_facts(e: Engine, what: IntlDo, t: Tag) -> int
+  let d = locale_data(e)
+  let full = copy(t)
+  maximize(d, full)
+  let data = name_in_data(d, best_available(d, head_text(t)))
+  if data == ""
+    data = "und"
+  let all: [text] = []
+  match what
+    IntlDo.get_calendars
+      push(all, "gregory")
+      if t.language == "th"
+        insert(all, 0, "buddhist")
+      return key_or_list(e, t, "ca", all)
+    IntlDo.get_collations
+      push(all, "emoji", "eor")
+      return key_or_list(e, t, "co", all)
+    IntlDo.get_hour_cycles
+      push(all, usual_hours(e, head_text(t), -1))
+      return key_or_list(e, t, "hc", all)
+    IntlDo.get_numberings
+      push(all, word_of(e, data, "nu", "default"))
+      return key_or_list(e, t, "nu", all)
+    IntlDo.get_zones
+      if t.region == ""
+        return undefined
+      let list = shared_entry(d, "rz", t.region)
+      return key_or_list(e, t, "", split(list, " "))
+    IntlDo.get_text_info
+      let o = plain_object(e)
+      let way = "ltr"
+      if word_of(e, data, "o", "way") == "r"
+        way = "rtl"
+      put_word(e, o, "direction", way)
+      return o
+    else
+      let o = plain_object(e)
+      let first = week_fact(d, "wf", full.region)
+      if first == 0
+        first = 7
+      let at = find(t.keys, "fw")
+      if at >= 0
+        first = find(["", "mon", "tue", "wed", "thu", "fri", "sat", "sun"], t.values[at])
+      put_named(e, o, "firstDay", whole_0 + first, all_flags)
+      let days: [int] = []
+      let from = week_fact(d, "ws", full.region)
+      let to = week_fact(d, "we", full.region)
+      while true
+        if from == 0
+          push(days, whole_0 + 7)
+        else
+          push(days, whole_0 + from)
+        if from == to or length(days) > 6
+          break
+        from = (from + 1) % 7
+      put_named(e, o, "weekend", new_list_object(e, days), all_flags)
+      return o
+
+fn week_fact(d: LocaleData, line: text, region: text) -> int
+  let out = shared_entry(d, line, region)
+  if out == ""
+    out = shared_entry(d, line, "001")
+  let n = int(out) else 0
+  return n
+
+fn word_or_nothing(e: Engine, word: text) -> int
+  if word == ""
+    return undefined
+  return text_value(e, word)
+
+fn key_or_nothing(e: Engine, t: Tag, key: text) -> int
+  let at = find(t.keys, key)
+  if at < 0
+    return undefined
+  return text_value(e, t.values[at])
+
+fn key_or_list(e: Engine, t: Tag, key: text, all: [text]) -> int
+  let out: [int] = []
+  let at = find(t.keys, key)
+  if at >= 0
+    push(out, text_value(e, t.values[at]))
+  else
+    for one in all
+      push(out, text_value(e, one))
+  return new_list_object(e, out)
+
+# The order of words. First the letters count, then their accents, and then whether they are large.
+
+fn read_order(e: Engine, wanted: [text], options: int, s: WordStyle)
+  let collation = option_word(e, options, "collation", "", "")
+  if collation != "" and not is_type_word(collation)
+    throw_range(e, "this isn't an order: " + collation)
+  let numeric = option_yes(e, options, "numeric")
+  let first = option_word(e, options, "caseFirst", "upper lower false", "")
+  if e.thrown
+    return
+  let m = match_locale(e, wanted)
+  let keeps: [text] = []
+  s.collation = chosen_key(m, "co", collation, "emoji eor", "default", keeps)
+  let word = ""
+  if numeric >= 0
+    word = ["false", "true"][numeric]
+  s.is_numeric = chosen_key(m, "kn", word, "true false", "false", keeps) == "true"
+  s.case_first = chosen_key(m, "kf", first, "upper lower false", "false", keeps)
+  s.locale = with_keys(m.locale, keeps)
+  s.data = m.data
+  s.width = option_word(e, options, "sensitivity", "base accent case variant", "variant")
+  s.ignores = option_yes(e, options, "ignorePunctuation") == 1 or option_yes(e, options, "ignorePunctuation") < 0 and starts_with(m.locale, "th")
+  s.after = own_order(split(s.data, "-")[0])
+
+# Letters that have a place of their own in an alphabet: each word begins with a letter, and the others come right behind it.
+fn own_order(language: text) -> [text]
+  let out = ""
+  if contains(["sv", "fi"], language)
+    out = "zåäö"
+  else if contains(["da", "nb", "nn", "no"], language)
+    out = "zæøå"
+  else if language == "es"
+    out = "nñ"
+  else if language == "vi"
+    out = "aăâ dđ eê oôơ uư"
+  else if language == "pl"
+    out = "aą cć eę lł nń oó sś zźż"
+  else if language == "cs" or language == "sk"
+    out = "cč rř sš zž"
+  else if language == "tr" or language == "az"
+    out = "cç gğ hı oö sş uü"
+  else if contains(["hr", "bs", "sr", "sl"], language)
+    out = "cčć dđ sš zž"
+  else if language == "hu"
+    out = "oö uü"
+  else if language == "ro"
+    out = "aăâ iî sș tț"
+  else if language == "et"
+    out = "zõäöü"
+  else if language == "is"
+    out = "aá dð eé ií oó uú yý zþæö"
+  if out == ""
+    return []
+  return split(out, " ")
+
+# The weights of a text: letters, accents and size, three numbers for each.
+fn weights_of(e: Engine, s: WordStyle, v: int) -> [int]
+  let out: [int] = []
+  let units = units_of(e, v)
+  let is_simple = true
+  for u in units
+    is_simple = is_simple and u < 128
+  if not is_simple
+    units = units_of(e, normal_text(e, v, false, true))
+  let i = 0
+  while i < length(units)
+    let c = units[i]
+    if c >= 55296 and c < 56320 and i + 1 < length(units)
+      c = (c - 55296) * 1024 + units[i + 1] - 56320 + 65536
+      i += 1
+    i += 1
+    if c >= 48 and c <= 57
+      if s.is_numeric
+        # The whole number counts, so 10 comes after 9.
+        let digits: [int] = []
+        i -= 1
+        while i < length(units) and units[i] >= 48 and units[i] <= 57
+          if units[i] != 48 or length(digits) > 0
+            push(digits, units[i] - 48)
+          i += 1
+        push(out, 3000 + length(digits), 0, 0)
+        for one in digits
+          push(out, 3000 + one, 0, 0)
+      else
+        push(out, 3000 + c - 48, 0, 0)
+      continue
+    if c < 128
+      push_ascii_weight(s, c, out)
+      continue
+    if own_weight(s, c, out)
+      continue
+    if c == 223
+      push(out, letter_weight(115), 0, 1, letter_weight(115), 0, 1)
+      continue
+    if c == 230 or c == 198
+      push(out, letter_weight(97), 0, 1, letter_weight(101), 0, 1)
+      continue
+    if c == 248 or c == 216
+      push(out, letter_weight(111), 47, truth_number(c == 216))
+      continue
+    if c == 273 or c == 272
+      push(out, letter_weight(100), 47, truth_number(c == 272))
+      continue
+    if c == 322 or c == 321
+      push(out, letter_weight(108), 47, truth_number(c == 321))
+      continue
+    if c == 305
+      push(out, letter_weight(105), 1, 0)
+      continue
+    # An accent goes with the letter in front of it.
+    let points = units_of(e, normal_text(e, one_point(e, c), false, false))
+    let first = points[0]
+    if length(points) > 1 and first < 55296
+      if first < 128
+        push_ascii_weight(s, first, out)
+      else
+        push(out, 100000 + small_letter(first), 0, truth_number(small_letter(first) != first))
+      for k in 1..length(points)
+        out[length(out) - 2] = out[length(out) - 2] * 1000 + points[k] - 700
+      continue
+    if has_property(c, "Grapheme_Extend")
+      if length(out) > 0
+        out[length(out) - 2] = out[length(out) - 2] * 1000 + c - 700
+      continue
+    if not has_property(c, "Alphabetic")
+      if not s.ignores
+        push(out, 2000 + c % 900, c, 0)
+      continue
+    let small = small_letter(c)
+    push(out, 100000 + small, 0, truth_number(small != c))
+  return out
+
+fn one_point(e: Engine, c: int) -> int
+  if c < 65536
+    return one_letter(e, c)
+  return letters_from(e, [55296 + (c - 65536) // 1024, 56320 + (c - 65536) % 1024])
+
+fn truth_number(v: bool) -> int
+  if v
+    return 1
+  return 0
+
+fn letter_weight(c: int) -> int
+  return 10000 + (c - 97) * 100
+
+fn push_ascii_weight(s: WordStyle, c: int, out: [int])
+  if c >= 97 and c <= 122
+    push(out, letter_weight(c), 0, 0)
+  else if c >= 65 and c <= 90
+    push(out, letter_weight(c + 32), 0, 1)
+  else if c < 32 and (c < 9 or c > 13) or c == 127
+    return
+  else if not s.ignores
+    let order = "\t\n\r _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$"
+    push(out, 1000 + find(order, from_bytes([c])), 0, 0)
+
+fn own_weight(s: WordStyle, c: int, out: [int]) -> bool
+  for one in s.after
+    let signs = signs_of(one)
+    for i in 1..length(signs)
+      let small = sign_code(signs[i])
+      if c == small or c < 512 and (c == small - 32 and small < 256 or c == small - 1 and small > 255) and sign_code(big_sign(signs[i])) == c
+        push(out, letter_weight(signs[0][0]) + i, 0, truth_number(c != small))
+        return true
+  return false
+
+fn big_sign(sign: text) -> text
+  return upper(sign)
+
+fn compare_words(e: Engine, s: WordStyle, a: int, b: int) -> int
+  if e.thrown or same_strictly(e, a, b)
+    return 0
+  let x = weights_of(e, s, a)
+  let y = weights_of(e, s, b)
+  for level in 0..3
+    if level == 1 and (s.width == "base" or s.width == "case")
+      continue
+    if level == 2 and (s.width == "base" or s.width == "accent")
+      continue
+    let i = level
+    while i < length(x) and i < length(y)
+      if x[i] != y[i]
+        let less = x[i] < y[i]
+        if level == 2 and s.case_first == "upper"
+          less = not less
+        if less
+          return -1
+        return 1
+      i += 3
+    if length(x) != length(y)
+      if length(x) < length(y)
+        return -1
+      return 1
+  return 0
+
+# `localeCompare`.
+fn compare_locale(e: Engine, a: int, b: int, locales: int, given: int) -> int
+  let quick = ""
+  if given == undefined and (locales == undefined or is_string(locales))
+    quick = "C|"
+    if locales == undefined
+      quick += default_locale(e)
+    else
+      quick += "=" + text_from(e, locales)
+    if contains(e.style_numbers, quick)
+      return compare_words(e, e.word_styles[e.style_numbers[quick]], a, b)
+  let wanted = locale_list(e, locales)
+  if e.thrown
+    return 0
+  let options = options_object(e, given, true)
+  let s = WordStyle(usage="sort")
+  if e.thrown
+    return 0
+  s.usage = option_word(e, options, "usage", "sort search", "sort")
+  option_word(e, options, "localeMatcher", "lookup best fit", "best fit")
+  read_order(e, wanted, options, s)
+  if e.thrown
+    return 0
+  let style = keep_words(e, s)
+  if quick != ""
+    e.style_numbers[quick] = style
+  return compare_words(e, e.word_styles[style], a, b)
+
+# Where letters, words and sentences end. 0 of the walk is its kind, 1 its style, 2 the text, and 3 where it is.
+
+fn segments_call(e: Engine, what: IntlDo, this: int, v: int) -> int
+  let words = own_cell(e, this, 2)
+  let count = letter_count(e, words)
+  let type = word_style(e, this).type
+  match what
+    IntlDo.containing
+      let n = to_integer(e, v)
+      if e.thrown or n < 0.0 or n >= number64(count)
+        return undefined
+      let units = units_of(e, words)
+      let from = 0
+      while true
+        let to = segment_end(e, units, from, type)
+        if number64(to) > n
+          return segment_object(e, words, units, from, to, type)
+        from = to
+      return undefined
+    IntlDo.walk_segments
+      let o = new_object(e, built(e, Built.segment_walk_proto), intl_class)
+      set_own_cell(e, o, 0, whole_0 + int(IntlKind.walk))
+      set_own_cell(e, o, 1, own_cell(e, this, 1))
+      set_own_cell(e, o, 2, words)
+      set_own_cell(e, o, 3, whole_0)
+      return o
+    else
+      let from = whole_of(own_cell(e, this, 3))
+      if from >= count
+        return iter_result(e, undefined, true)
+      let units = units_of(e, words)
+      let to = segment_end(e, units, from, type)
+      set_own_cell(e, this, 3, whole_0 + to)
+      return iter_result(e, segment_object(e, words, units, from, to, type), false)
+
+fn segment_object(e: Engine, words: int, units: [int], from: int, to: int, type: text) -> int
+  let o = plain_object(e)
+  put_named(e, o, "segment", slice_letters(e, words, from, to), all_flags)
+  put_named(e, o, "index", whole_0 + from, all_flags)
+  put_named(e, o, "input", words, all_flags)
+  if type == "word"
+    let any = false
+    for i in from..to
+      any = any or is_word_unit(point_at(units, i))
+    put_named(e, o, "isWordLike", truth(any), all_flags)
+  return o
+
+fn point_at(units: [int], i: int) -> int
+  let c = units[i]
+  if c >= 55296 and c < 56320 and i + 1 < length(units) and units[i + 1] >= 56320 and units[i + 1] < 57344
+    return (c - 55296) * 1024 + units[i + 1] - 56320 + 65536
+  return c
+
+fn is_word_unit(c: int) -> bool
+  if c < 128
+    return c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 95
+  return has_property(c, "Alphabetic") or has_property(c, "ID_Continue")
+
+fn is_picture_sign(c: int) -> bool
+  return c >= 169 and has_property(c, "Extended_Pictographic")
+
+fn segment_end(e: Engine, units: [int], from: int, type: text) -> int
+  if type == "word"
+    return word_end(units, from)
+  if type == "sentence"
+    return sentence_end(units, from)
+  return sign_end(units, from)
+
+# One letter as people see it, with all of its accents.
+fn sign_end(units: [int], from: int) -> int
+  let c = point_at(units, from)
+  let i = from + 1
+  if c > 65535
+    i += 1
+  if c == 13 and i < length(units) and units[i] == 10
+    return i + 1
+  if c < 32
+    return i
+  if c >= 127462 and c <= 127487
+    if i < length(units)
+      let next = point_at(units, i)
+      if next >= 127462 and next <= 127487
+        i += 2
+  let was_picture = is_picture_sign(c)
+  let was_joiner = false
+  let last = c
+  while i < length(units)
+    let next = point_at(units, i)
+    let size = 1
+    if next > 65535
+      size = 2
+    if next == 8205
+      was_joiner = true
+    else if next >= 768 and (has_property(next, "Grapheme_Extend") or next >= 127995 and next <= 127999 or is_spacing_mark(next))
+      was_joiner = false
+    else if was_joiner and was_picture and is_picture_sign(next)
+      was_joiner = false
+    else if joins_hangul(last, next)
+      was_joiner = false
+    else
+      break
+    last = next
+    i += size
+  return i
+
+fn is_spacing_mark(c: int) -> bool
+  return c > 2300 and has_property(c, "Mc")
+
+fn joins_hangul(a: int, b: int) -> bool
+  if b < 4352
+    return false
+  let first = hangul_kind(a)
+  let second = hangul_kind(b)
+  if first == 1
+    return second == 1 or second == 2 or second == 4 or second == 5
+  if first == 2 or first == 4
+    return second == 2 or second == 3
+  return (first == 3 or first == 5) and second == 3
+
+# 1 L, 2 V, 3 T, 4 LV, 5 LVT
+fn hangul_kind(c: int) -> int
+  if c >= 4352 and c < 4448
+    return 1
+  if c >= 4448 and c < 4520
+    return 2
+  if c >= 4520 and c < 4608
+    return 3
+  if c >= 44032 and c < 55204
+    if (c - 44032) % 28 == 0
+      return 4
+    return 5
+  return 0
+
+fn is_alone(c: int) -> bool
+  return c >= 12352 and c < 12544 or c >= 13312 and c < 40960 or c >= 131072 and c < 205744
+
+fn word_end(units: [int], from: int) -> int
+  let c = point_at(units, from)
+  let i = sign_end(units, from)
+  if not is_word_unit(c)
+    if c == 32
+      while i < length(units) and units[i] == 32
+        i += 1
+    return i
+  if is_alone(c)
+    return i
+  while i < length(units)
+    let next = point_at(units, i)
+    if is_word_unit(next) and not is_alone(next)
+      i = sign_end(units, i)
+      continue
+    # `don't` and `3.14` are one word.
+    if (next == 39 or next == 8217 or next == 46 or next == 44 and is_digit_unit(units[i - 1])) and i + 1 < length(units) and is_word_unit(point_at(units, i + 1)) and is_digit_unit(units[i - 1]) == is_digit_unit(units[i + 1])
+      i += 1
+      continue
+    break
+  return i
+
+fn is_digit_unit(c: int) -> bool
+  return c >= 48 and c <= 57
+
+fn sentence_end(units: [int], from: int) -> int
+  let i = from
+  while i < length(units)
+    let c = units[i]
+    i += 1
+    if c == 10 or c == 8233
+      return i
+    if c == 46 or c == 33 or c == 63 or c == 12290 or c == 65281 or c == 65311 or c == 8230
+      while i < length(units) and (units[i] == c or units[i] == 34 or units[i] == 39 or units[i] == 41 or units[i] == 8221 or units[i] == 8217)
+        i += 1
+      let blank = i
+      while i < length(units) and (units[i] == 32 or units[i] == 10)
+        i += 1
+      if i >= length(units) or c >= 12290
+        return i
+      if i > blank and not (c == 46 and units[i] >= 97 and units[i] <= 122)
+        return i
+  return i

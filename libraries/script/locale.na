@@ -1,0 +1,631 @@
+# Languages and countries: https://tc39.es/ecma402/
+#
+# `locales.bin` has what each language writes, out of the Unicode CLDR, packed one by one. It begins with a line that says where each one is.
+# Unpacked, a language has lines such as `m.w` for the months: tabs around entries such as `1=January`. A language only has what its parent
+# hasn't, and `und` is the parent of all. The part named `=` has what doesn't belong to one language.
+
+record LocaleData packed="" from=0 places:{text: [int]} shared:{text: text} has_shared=false
+
+# One language, with the name of its parent.
+record Locale name="" parent="" lines:{text: text}
+
+# What stands for an entry that isn't there.
+const nowhere = "\t"
+
+fn read_locale_data() -> LocaleData
+  let d = LocaleData()
+  d.packed = embed("locales.bin")
+  let end = find(d.packed, "\n")
+  d.from = end + 1
+  for one in split(slice(d.packed, 0, end), " ")
+    let parts = split(one, ":")
+    let place: [int] = []
+    for i in 1..4
+      let n = int(parts[i]) else 0
+      push(place, n)
+    d.places[parts[0]] = place
+  return d
+
+fn locale_data(e: Engine) -> LocaleData
+  if e.locale_data
+    return e.locale_data
+  e.locale_data = read_locale_data()
+  return locale_data(e)
+
+fn unpacked_locale(d: LocaleData, name: text) -> {text: text}
+  let out: {text: text} = {}
+  let place = d.places[name]
+  let words = nonion.unpacked_brotli(slice(d.packed, d.from + place[0], d.from + place[0] + place[1]), place[2])
+  for line in split(words, "\n")
+    let at = find(line, "\t")
+    if at > 0
+      out[slice(line, 0, at)] = slice(line, at, length(line))
+  return out
+
+fn entry_in_line(line: text, entry: text) -> text
+  let at = find(line, "\t" + entry + "=")
+  if at < 0
+    return nowhere
+  let from = at + length(entry) + 2
+  return slice(line, from, place_after(line, from, 9))
+
+# Something that doesn't belong to one language, or "".
+fn shared_line(d: LocaleData, line: text) -> text
+  if not d.has_shared
+    d.shared = unpacked_locale(d, "=")
+    d.has_shared = true
+  return get(d.shared, line, "")
+
+fn shared_entry(d: LocaleData, line: text, entry: text) -> text
+  let out = entry_in_line(shared_line(d, line), entry)
+  if out == nowhere
+    return ""
+  return out
+
+fn parent_of(d: LocaleData, name: text) -> text
+  if name == "und"
+    return ""
+  let known = shared_entry(d, "pa", name)
+  if known != ""
+    return known
+  let out = name
+  while contains(out, "-")
+    out = slice(out, 0, last_dash(out))
+    if contains(d.places, out)
+      return out
+  return "und"
+
+fn last_dash(what: text) -> int
+  let i = length(what) - 1
+  while i > 0 and what[i] != 45
+    i -= 1
+  return i
+
+fn locale_named(e: Engine, name: text) -> Locale
+  if not contains(e.locales, name)
+    let d = locale_data(e)
+    let l = Locale(name=name, parent=parent_of(d, name), lines=unpacked_locale(d, name))
+    e.locales[name] = l
+  return e.locales[name]
+
+# What a language writes for something, or "" when nobody knows.
+fn word_of(e: Engine, name: text, line: text, entry: text) -> text
+  let at = name
+  while at != ""
+    let l = locale_named(e, at)
+    if contains(l.lines, line)
+      let out = entry_in_line(l.lines[line], entry)
+      if out == "-"
+        return ""
+      if out != nowhere
+        return out
+    at = l.parent
+  return ""
+
+# The names of all entries in a line, from the language itself and its parents.
+fn entries_of(e: Engine, name: text, line: text) -> [text]
+  let out: [text] = []
+  let seen: {text: bool} = {}
+  let at = name
+  while at != ""
+    let l = locale_named(e, at)
+    for part in split(get(l.lines, line, ""), "\t")
+      let cut = find(part, "=")
+      if cut > 0
+        let entry = slice(part, 0, cut)
+        if not contains(seen, entry)
+          seen[entry] = true
+          push(out, entry)
+    at = l.parent
+  return out
+
+# Names of languages, such as `zh-Hant-TW-u-nu-hanidec`. `more` has other extensions, and `keys` and `values` what comes after `-u-`.
+record Tag good=true language="" script="" region="" variants:[text] more:[text] attributes:[text] keys:[text] values:[text] private=""
+
+fn is_letters(what: text, least: int, most: int) -> bool
+  if length(what) < least or length(what) > most
+    return false
+  for i in 0..length(what)
+    let b = what[i]
+    if b < 97 or b > 122
+      return false
+  return true
+
+fn is_digits(what: text) -> bool
+  for i in 0..length(what)
+    if what[i] < 48 or what[i] > 57
+      return false
+  return what != ""
+
+fn is_letters_or_digits(what: text, least: int, most: int) -> bool
+  if length(what) < least or length(what) > most
+    return false
+  for i in 0..length(what)
+    let b = what[i]
+    if (b < 97 or b > 122) and (b < 48 or b > 57)
+      return false
+  return true
+
+fn is_variant(what: text) -> bool
+  return is_letters_or_digits(what, 5, 8) or length(what) == 4 and is_letters_or_digits(what, 4, 4) and what[0] < 58
+
+fn is_region(what: text) -> bool
+  return is_letters(what, 2, 2) or length(what) == 3 and is_digits(what)
+
+fn big_first(what: text) -> text
+  return upper_ascii(slice(what, 0, 1)) + slice(what, 1, length(what))
+
+fn read_tag(what: text) -> Tag
+  let t = Tag()
+  let parts = split(lower_ascii(what), "-")
+  let i = read_head(parts, 0, t)
+  if i < 0
+    t.good = false
+    return t
+  let seen = ""
+  while i < length(parts)
+    let single = parts[i]
+    if not is_letters_or_digits(single, 1, 1) or contains(seen, single)
+      t.good = false
+      return t
+    seen += single
+    i += 1
+    let from = i
+    if single == "x"
+      while i < length(parts)
+        if not is_letters_or_digits(parts[i], 1, 8)
+          t.good = false
+          return t
+        i += 1
+      t.private = "x-" + join(slice(parts, from, i), "-")
+    else if single == "u"
+      while i < length(parts) and is_letters_or_digits(parts[i], 3, 8)
+        push(t.attributes, parts[i])
+        i += 1
+      while i < length(parts) and is_letters_or_digits(parts[i], 2, 2) and parts[i][1] >= 97
+        let key = parts[i]
+        i += 1
+        let first = i
+        while i < length(parts) and is_letters_or_digits(parts[i], 3, 8)
+          i += 1
+        if not contains(t.keys, key)
+          push(t.keys, key)
+          push(t.values, join(slice(parts, first, i), "-"))
+    else if single == "t"
+      let inner = Tag()
+      let words = ""
+      if i < length(parts) and is_letters(parts[i], 2, 8)
+        let after_head = read_head(parts, i, inner)
+        if after_head < 0
+          t.good = false
+          return t
+        i = after_head
+        canonical_head(read_locale_data(), inner)
+        words = lower_ascii(head_text(inner))
+      let fields: [text] = []
+      while i < length(parts) and length(parts[i]) == 2 and is_letters(slice(parts[i], 0, 1), 1, 1) and is_digits(slice(parts[i], 1, 2))
+        let first = i
+        i += 1
+        while i < length(parts) and is_letters_or_digits(parts[i], 3, 8)
+          i += 1
+        if i == first + 1
+          t.good = false
+          return t
+        push(fields, join(slice(parts, first, i), "-"))
+      sort(fields)
+      if words != ""
+        insert(fields, 0, words)
+      push(t.more, "t-" + join(fields, "-"))
+    else
+      while i < length(parts) and is_letters_or_digits(parts[i], 2, 8)
+        i += 1
+      push(t.more, single + "-" + join(slice(parts, from, i), "-"))
+    if i == from
+      t.good = false
+      return t
+  return t
+
+# Language, script, region and variants. Gives back where the rest begins, or -1.
+fn read_head(parts: [text], from: int, t: Tag) -> int
+  let i = from
+  if i >= length(parts) or not is_letters(parts[i], 2, 8) or length(parts[i]) == 4
+    return -1
+  t.language = parts[i]
+  i += 1
+  if i < length(parts) and is_letters(parts[i], 4, 4)
+    t.script = big_first(parts[i])
+    i += 1
+  if i < length(parts) and is_region(parts[i])
+    t.region = upper_ascii(parts[i])
+    i += 1
+  while i < length(parts) and is_variant(parts[i])
+    if contains(t.variants, parts[i])
+      return -1
+    push(t.variants, parts[i])
+    i += 1
+  return i
+
+fn head_text(t: Tag) -> text
+  let out = t.language
+  if t.script != ""
+    out += "-" + t.script
+  if t.region != ""
+    out += "-" + t.region
+  for one in t.variants
+    out += "-" + one
+  return out
+
+fn tag_text(t: Tag) -> text
+  let out = head_text(t)
+  let more = copy(t.more)
+  let words = "u"
+  for one in t.attributes
+    words += "-" + one
+  for i, key in t.keys
+    words += "-" + key
+    if t.values[i] != ""
+      words += "-" + t.values[i]
+  if words != "u"
+    push(more, words)
+  sort(more)
+  for one in more
+    out += "-" + one
+  if t.private != ""
+    out += "-" + t.private
+  return out
+
+fn canonical_head(d: LocaleData, t: Tag)
+  sort(t.variants)
+  let again = true
+  let rounds = 0
+  while again and rounds < 5
+    again = false
+    rounds += 1
+    for variant in copy(t.variants)
+      for front in [t.language, "und"]
+        let to = shared_entry(d, "al", front + "-" + variant)
+        if to != "" and contains(t.variants, variant)
+          remove(t.variants, find(t.variants, variant))
+          replace_head(t, to)
+          again = true
+      let other = shared_entry(d, "av", variant)
+      if other != "" and contains(t.variants, variant)
+        t.variants[find(t.variants, variant)] = other
+        sort(t.variants)
+        again = true
+    if t.region != ""
+      let to = shared_entry(d, "al", t.language + "-" + t.region)
+      if to != ""
+        t.region = ""
+        replace_head(t, to)
+        again = true
+    let to = shared_entry(d, "al", t.language)
+    if to != ""
+      replace_head(t, to)
+      again = true
+  let script = shared_entry(d, "as", t.script)
+  if t.script != "" and script != ""
+    t.script = script
+  if t.region != ""
+    let regions = shared_entry(d, "ar", t.region)
+    if regions != ""
+      let all = split(regions, " ")
+      let best = all[0]
+      if length(all) > 1
+        let guess = Tag(language=t.language, script=t.script)
+        maximize(d, guess)
+        if contains(all, guess.region)
+          best = guess.region
+      t.region = best
+
+# Puts another language in the place of one, and what else that says, where there was nothing.
+fn replace_head(t: Tag, to: text)
+  let other = Tag()
+  read_head(split(lower_ascii(to), "-"), 0, other)
+  if other.language != "und"
+    t.language = other.language
+  if t.script == ""
+    t.script = other.script
+  if t.region == ""
+    t.region = other.region
+  for one in other.variants
+    if not contains(t.variants, one)
+      push(t.variants, one)
+  sort(t.variants)
+
+fn canonical_tag(d: LocaleData, t: Tag)
+  canonical_head(d, t)
+  sort(t.attributes)
+  let clean: [text] = []
+  for i, one in t.attributes
+    if i == 0 or t.attributes[i - 1] != one
+      push(clean, one)
+  t.attributes = clean
+  let order = copy(t.keys)
+  sort(order)
+  let values: [text] = []
+  for key in order
+    let v = t.values[find(t.keys, key)]
+    if v == "yes" and contains(["kb", "kc", "kh", "kk", "kn"], key)
+      v = "true"
+    let line = "ta"
+    let other = shared_entry(d, line, key + "." + v)
+    if key == "tz"
+      other = zone_alias(d, v)
+    if (key == "rg" or key == "sd") and length(v) > 2
+      let to = shared_entry(d, "ab", v)
+      if to != ""
+        other = lower_ascii(split(to, " ")[0])
+        if length(other) == 2
+          other += "zzzz"
+    if other != ""
+      v = other
+    if v == "true"
+      v = ""
+    push(values, v)
+  t.keys = order
+  t.values = values
+
+# Older short names of zones after `-u-tz-`.
+fn zone_alias(d: LocaleData, v: text) -> text
+  return shared_entry(d, "ta", "tz." + v)
+
+# Fills in the script and region that most people with a language use.
+fn maximize(d: LocaleData, t: Tag) -> bool
+  if t.language != "und" and t.script != "" and t.region != ""
+    return true
+  for form in 0..4
+    let key = t.language
+    if form == 0
+      if t.script == "" or t.region == ""
+        continue
+      key += "-" + t.script + "-" + t.region
+    else if form == 1
+      if t.region == ""
+        continue
+      key += "-" + t.region
+    else if form == 2
+      if t.script == ""
+        continue
+      key += "-" + t.script
+    let to = shared_entry(d, "ls", key)
+    if to == "" and form == 3 and t.script != ""
+      to = shared_entry(d, "ls", "und-" + t.script)
+    if to != ""
+      let parts = split(to, "-")
+      if t.language == "und"
+        t.language = parts[0]
+      if t.script == ""
+        t.script = parts[1]
+      if t.region == ""
+        t.region = parts[2]
+      return true
+  return false
+
+fn minimize(d: LocaleData, t: Tag)
+  let full = Tag(language=t.language, script=t.script, region=t.region)
+  if not maximize(d, full)
+    return
+  let want = head_text(full)
+  for form in 0..3
+    let small = Tag(language=full.language)
+    if form == 1
+      small.region = full.region
+    else if form == 2
+      small.script = full.script
+    let back = copy(small)
+    maximize(d, back)
+    if head_text(back) == want
+      t.language = small.language
+      t.script = small.script
+      t.region = small.region
+      return
+  t.language = full.language
+  t.script = full.script
+  t.region = full.region
+
+# Which languages there are.
+
+# The name under which our data has a language, or "" when it hasn't.
+fn name_in_data(d: LocaleData, name: text) -> text
+  if name == "" or name == "und" or name == "="
+    return ""
+  if contains(d.places, name)
+    return name
+  let usual = " " + shared_entry(d, "dc", "all") + " "
+  if contains(usual, " " + name + " ")
+    return above_in_data(d, name)
+  let parts = split(name, "-")
+  if length(parts) == 2 and length(parts[1]) == 2
+    # `zh-TW` is `zh-Hant-TW`.
+    let to = shared_entry(d, "ls", name)
+    if to != "" and starts_with(to, parts[0] + "-") and (contains(d.places, to) or contains(usual, " " + to + " "))
+      if contains(d.places, to)
+        return to
+      return above_in_data(d, to)
+  return ""
+
+fn above_in_data(d: LocaleData, name: text) -> text
+  let at = name
+  while contains(at, "-")
+    at = slice(at, 0, last_dash(at))
+    if contains(d.places, at)
+      return at
+  return "und"
+
+fn best_available(d: LocaleData, name: text) -> text
+  let at = name
+  while true
+    if name_in_data(d, at) != ""
+      return at
+    let cut = last_dash(at)
+    if cut <= 0
+      return ""
+    if cut >= 2 and at[cut - 2] == 45
+      cut -= 2
+    at = slice(at, 0, cut)
+  return ""
+
+fn default_locale(e: Engine) -> text
+  let out = e.language
+  if uses(begin_page) and length(e.pages) > 0 and length(e.pages[0].languages) > 0
+    out = e.pages[0].languages[0]
+  let t = read_tag(out)
+  if not t.good
+    return "en-US"
+  t.keys = []
+  t.values = []
+  let best = best_available(locale_data(e), head_text(t))
+  if best == ""
+    return "en-US"
+  return best
+
+# The list of languages that a function got, each in its right form.
+fn locale_list(e: Engine, v: int) -> [text]
+  let out: [text] = []
+  if v == undefined
+    return out
+  if is_string(v) or is_locale_object(e, v)
+    add_locale(e, v, out)
+    return out
+  let o = to_object(e, v)
+  if e.thrown
+    return out
+  keep(e, o)
+  let count = length_of(e, o)
+  if e.thrown
+    return out
+  for i in 0..count
+    let key = whole_0 + i
+    if has_key(e, o, key)
+      let one = get_any(e, o, key)
+      if e.thrown
+        return out
+      if not is_string(one) and not is_object(one)
+        throw_type(e, "a language is a text, not " + shown_simple(e, one))
+        return out
+      add_locale(e, one, out)
+    if e.thrown
+      return out
+  return out
+
+fn add_locale(e: Engine, v: int, out: [text])
+  let words = ""
+  if is_locale_object(e, v)
+    words = word_style(e, v).locale
+  else
+    words = text_from(e, to_text(e, v))
+  if e.thrown
+    return
+  let t = read_tag(words)
+  if not t.good
+    throw_range(e, "this isn't a language: " + words)
+    return
+  canonical_tag(locale_data(e), t)
+  let clean = tag_text(t)
+  if not contains(out, clean)
+    push(out, clean)
+
+# The language that fits best, and what it said after `-u-`.
+record Match locale="" data="" keys:[text] values:[text]
+
+fn match_locale(e: Engine, wanted: [text]) -> Match
+  let usual = default_locale(e)
+  let d = locale_data(e)
+  for one in wanted
+    let t = read_tag(one)
+    let best = best_available(d, head_text(t))
+    if best != ""
+      return Match(locale=best, data=name_in_data(d, best), keys=copy(t.keys), values=copy(t.values))
+  return Match(locale=usual, data=name_in_data(d, usual))
+
+fn said_after_u(m: Match, key: text) -> text
+  let i = find(m.keys, key)
+  if i < 0
+    return ""
+  if m.values[i] == ""
+    return "true"
+  return m.values[i]
+
+# Chooses one of the things that come after `-u-`: from the options first, then from the name of the language. `keeps` gets what stays in
+# that name.
+fn chosen_key(m: Match, key: text, option: text, allowed: text, usual: text, keeps: [text]) -> text
+  let said = said_after_u(m, key)
+  let out = usual
+  if said != "" and contains(" " + allowed + " ", " " + said + " ")
+    out = said
+    if option == "" or option == said or not contains(" " + allowed + " ", " " + option + " ")
+      if said == "true"
+        push(keeps, key)
+      else
+        push(keeps, key + "-" + said)
+  if option != "" and contains(" " + allowed + " ", " " + option + " ")
+    out = option
+  return out
+
+fn with_keys(locale: text, keeps: [text]) -> text
+  if length(keeps) == 0
+    return locale
+  let sorted = copy(keeps)
+  sort(sorted)
+  return locale + "-u-" + join(sorted, "-")
+
+# Options.
+
+fn options_object(e: Engine, v: int, is_loose: bool) -> int
+  if v == undefined
+    return undefined
+  if is_loose
+    return to_object(e, v)
+  need_object(e, v, "the options")
+  return v
+
+fn option_word(e: Engine, options: int, name: text, allowed: text, usual: text) -> text
+  if options == undefined or e.thrown
+    return usual
+  let v = get_any(e, options, named(e, name))
+  if e.thrown or v == undefined
+    return usual
+  let out = text_from(e, to_text(e, v))
+  if e.thrown
+    return usual
+  if out == "best fit" and ends_with(allowed, out)
+    return out
+  if allowed != "" and (out == "" or contains(out, " ") or not contains(" " + allowed + " ", " " + out + " "))
+    throw_range(e, "`" + name + "` can't be `" + out + "`")
+    return usual
+  return out
+
+# -1 when it isn't there, or 0 and 1.
+fn option_yes(e: Engine, options: int, name: text) -> int
+  if options == undefined or e.thrown
+    return -1
+  let v = get_any(e, options, named(e, name))
+  if e.thrown or v == undefined
+    return -1
+  if to_bool(e, v)
+    return 1
+  return 0
+
+fn option_whole(e: Engine, options: int, name: text, least: int, most: int, usual: int) -> int
+  if options == undefined or e.thrown
+    return usual
+  let v = get_any(e, options, named(e, name))
+  if e.thrown or v == undefined
+    return usual
+  return whole_between(e, v, name, least, most)
+
+fn whole_between(e: Engine, v: int, name: text, least: int, most: int) -> int
+  let n = to_number(e, v)
+  if e.thrown
+    return least
+  if n != n or n < number64(least) or n > number64(most)
+    throw_range(e, f"`{name}` is between {least} and {most}")
+    return least
+  return int(n)
+
+fn is_type_word(what: text) -> bool
+  for part in split(lower_ascii(what), "-")
+    if not is_letters_or_digits(part, 3, 8)
+      return false
+  return true

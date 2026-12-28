@@ -10,7 +10,7 @@ library "bcrypt.dll"
   fn w_chance(way: int, out: bytes, count: int32, how: int32) -> int32 = "BCryptGenRandom"
 
 # An empty list when the system has none. Then whoever wanted them has to fail, because other numbers wouldn't be safe.
-fn chance_bytes(count: int) -> [int]
+fn system_chance(count: int) -> [int]
   let all: [int] = []
   while length(all) < count
     # Systems give at most 256 at once.
@@ -28,3 +28,64 @@ fn chance_bytes(count: int) -> [int]
     for i in 0..size
       push(all, get_byte(out, i))
   return all
+
+fn chance_bytes(e: Engine, count: int) -> [int]
+  if length(e.chance) == 32
+    return chance_from(e.chance, count)
+  return system_chance(count)
+
+# Where `Math.random` begins.
+fn begin_random(e: Engine)
+  let all = chance_bytes(e, 16)
+  if length(all) == 16
+    for i in 0..8
+      e.random_1 = bit_xor(shift_left(e.random_1, 8), all[i])
+      e.random_2 = bit_xor(shift_left(e.random_2, 8), all[i + 8])
+    if e.random_1 != 0 or e.random_2 != 0
+      return
+  e.random_1 = bit_xor(88172645463325252, wrapping_mul(int(time_now()), 1000003))
+
+# A locked process gets none from Windows. Then the program hands over 32 bytes, once, and all numbers come out of those with ChaCha20 (RFC
+# 8439). Each time the key becomes another one, so nobody can work out earlier numbers from what is in memory now.
+fn chance_from(key: [int], count: int) -> [int]
+  let old = copy(key)
+  let all: [int] = []
+  let block = 0
+  while length(all) < count + 32
+    push_all(all, chance_block(old, block, [0, 0, 0]))
+    block += 1
+  for i in 0..32
+    key[i] = all[i]
+  return slice(all, 32, 32 + count)
+
+fn chance_block(key: [int], count: int, nonce: [int]) -> [int]
+  let first = [1634760805, 857760878, 2036477234, 1797285236]
+  for i in 0..8
+    push(first, key[i * 4] + key[i * 4 + 1] * 256 + key[i * 4 + 2] * 65536 + key[i * 4 + 3] * 16777216)
+  push(first, count)
+  push_all(first, nonce)
+  let s = copy(first)
+  for i in 0..10
+    for k in 0..4
+      mix_four(s, k, k + 4, k + 8, k + 12)
+    for k in 0..4
+      mix_four(s, k, (k + 1) % 4 + 4, (k + 2) % 4 + 8, (k + 3) % 4 + 12)
+  let out: [int] = []
+  for i in 0..16
+    let n = bit_and(s[i] + first[i], 4294967295)
+    for k in 0..4
+      push(out, bit_and(shift_right(n, k * 8), 255))
+  return out
+
+fn mix_four(s: [int], a: int, b: int, c: int, d: int)
+  s[a] = bit_and(s[a] + s[b], 4294967295)
+  s[d] = turned_left(bit_xor(s[d], s[a]), 16)
+  s[c] = bit_and(s[c] + s[d], 4294967295)
+  s[b] = turned_left(bit_xor(s[b], s[c]), 12)
+  s[a] = bit_and(s[a] + s[b], 4294967295)
+  s[d] = turned_left(bit_xor(s[d], s[a]), 8)
+  s[c] = bit_and(s[c] + s[d], 4294967295)
+  s[b] = turned_left(bit_xor(s[b], s[c]), 7)
+
+fn turned_left(n: int, by: int) -> int
+  return bit_and(bit_or(shift_left(n, by), shift_right(n, 32 - by)), 4294967295)

@@ -1,0 +1,803 @@
+# `Intl`, and what numbers, dates and texts do in the words of a language: https://tc39.es/ecma402/
+#
+# An object of `Intl` has 0 what kind it is, 1 the number of its style, 2 the function that `format` or `compare` gave, and 3 the number of
+# a second style, for the numbers in it. A style belongs to all objects that were asked for the same.
+
+enum IntlKind collator dates numbers plurals lists relative names segmenter locale segments walk
+
+enum IntlDo
+  canonical_locales supported_values
+  collator_maker dates_maker numbers_maker plurals_maker lists_maker relative_maker names_maker segmenter_maker locale_maker
+  supported
+  compare_getter compare_now collator_options
+  date_getter date_now date_to_parts date_range date_range_to_parts date_options
+  number_getter number_now number_to_parts number_range number_range_to_parts number_options
+  plural_select plural_range plural_options
+  list_format list_to_parts list_options
+  relative_format relative_to_parts relative_options
+  names_of names_options
+  segment segmenter_options containing walk_segments next_segment
+  maximize minimize locale_text base_name calendar case_first collation first_day hour_cycle language numbering numeric region script variants
+  get_calendars get_collations get_hour_cycles get_numberings get_zones get_text_info get_week_info
+
+# What the smaller kinds remember.
+record WordStyle
+  locale=""
+  data=""
+  type=""
+  width="long"
+  usage=""
+  numbering="latn"
+  collation="default"
+  case_first="false"
+  is_numeric=false
+  ignores=false
+  after:[text]
+
+const intl_makers = "Collator DateTimeFormat NumberFormat PluralRules ListFormat RelativeTimeFormat DisplayNames Segmenter Locale"
+const all_calendars = "buddhist gregory iso8601 roc"
+
+fn set_up_intl(e: Engine)
+  let o = plain_object(e)
+  put_named(e, e.global, "Intl", o, hidden_flags)
+  set_tag(e, o, "Intl")
+  install(e, o, Group.intl, 0, "getCanonicalLocales:1 supportedValuesOf:1")
+  let protos = [Built.collator_proto, Built.dates_proto, Built.numbers_proto, Built.plurals_proto, Built.lists_proto, Built.relative_proto, Built.names_proto, Built.segmenter_proto, Built.locale_proto]
+  let members = ["get=compare:0 _:1 resolvedOptions:0", "get=format:0 _:1 formatToParts:1 formatRange:2 formatRangeToParts:2 resolvedOptions:0", "get=format:0 _:1 formatToParts:1 formatRange:2 formatRangeToParts:2 resolvedOptions:0", "select:1 selectRange:2 resolvedOptions:0", "format:1 formatToParts:1 resolvedOptions:0", "format:2 formatToParts:2 resolvedOptions:0", "of:1 resolvedOptions:0", "segment:1 resolvedOptions:0", "maximize:0 minimize:0 toString:0 get=baseName:0 get=calendar:0 get=caseFirst:0 get=collation:0 get=firstDayOfWeek:0 get=hourCycle:0 get=language:0 get=numberingSystem:0 get=numeric:0 get=region:0 get=script:0 get=variants:0 getCalendars:0 getCollations:0 getHourCycles:0 getNumberingSystems:0 getTimeZones:0 getTextInfo:0 getWeekInfo:0"]
+  let firsts = [IntlDo.compare_getter, IntlDo.date_getter, IntlDo.number_getter, IntlDo.plural_select, IntlDo.list_format, IntlDo.relative_format, IntlDo.names_of, IntlDo.segment, IntlDo.maximize]
+  for i, name in split(intl_makers, " ")
+    let proto = new_proto(e, protos[i], Built.object_proto)
+    let count = 0
+    if name == "DisplayNames"
+      count = 2
+    else if name == "Locale"
+      count = 1
+    let maker = add_maker(e, Group.intl, int(IntlDo.collator_maker) + i, name, count, proto)
+    delete_key(e, e.global, named(e, name))
+    put_named(e, o, name, maker, hidden_flags)
+    set_tag(e, proto, "Intl." + name)
+    install(e, proto, Group.intl, int(firsts[i]), members[i])
+    delete_key(e, proto, named(e, "_"))
+    if name != "Locale"
+      install(e, maker, Group.intl, int(IntlDo.supported), "supportedLocalesOf:1")
+  describe_native(e, native_id(Group.intl, int(IntlDo.compare_now)), "", 2)
+  describe_native(e, native_id(Group.intl, int(IntlDo.date_now)), "", 1)
+  describe_native(e, native_id(Group.intl, int(IntlDo.number_now)), "", 1)
+  let segments = new_proto(e, Built.segments_proto, Built.object_proto)
+  install(e, segments, Group.intl, int(IntlDo.containing), "containing:0 @iterator:0")
+  let walk = new_proto(e, Built.segment_walk_proto, Built.iterator_proto)
+  install(e, walk, Group.intl, int(IntlDo.next_segment), "next:0")
+  set_tag(e, walk, "Segmenter String Iterator")
+
+fn intl_kind(e: Engine, v: int) -> int
+  if not is_class(e, v, intl_class)
+    return -1
+  return whole_of(own_cell(e, v, 0))
+
+fn is_intl(e: Engine, v: int, kind: IntlKind) -> bool
+  return intl_kind(e, v) == int(kind)
+
+fn is_locale_object(e: Engine, v: int) -> bool
+  return is_intl(e, v, IntlKind.locale)
+
+fn word_style(e: Engine, v: int) -> WordStyle
+  return e.word_styles[whole_of(own_cell(e, v, 1))]
+
+fn number_style(e: Engine, v: int, i: int) -> NumberStyle
+  return e.number_styles[whole_of(own_cell(e, v, i))]
+
+fn date_style(e: Engine, v: int) -> DateStyle
+  return e.date_styles[whole_of(own_cell(e, v, 1))]
+
+# The number of a style. The same one is only there once.
+fn keep_numbers(e: Engine, take s: NumberStyle) -> int
+  let key = join(["n", s.locale, s.numbering, s.style, s.currency, s.currency_display, s.currency_sign, s.unit, s.unit_display, s.notation, s.compact, s.signs, s.grouping, s.rounding, s.mode, s.priority, s.zeros, f"{s.least_whole} {s.least_part} {s.most_part} {s.least_digits} {s.most_digits} {s.step}"], "|")
+  if contains(e.style_numbers, key)
+    return e.style_numbers[key]
+  push(e.number_styles, s)
+  e.style_numbers[key] = length(e.number_styles) - 1
+  return length(e.number_styles) - 1
+
+fn keep_dates(e: Engine, take s: DateStyle) -> int
+  let key = join(["d", s.locale, s.calendar, s.numbering, s.zone, s.hours, s.weekday, s.era, s.year, s.month, s.day, s.day_period, s.hour, s.minute, s.second, text(s.fraction), s.zone_name, s.date_style, s.time_style], "|")
+  if contains(e.style_numbers, key)
+    return e.style_numbers[key]
+  push(e.date_styles, s)
+  e.style_numbers[key] = length(e.date_styles) - 1
+  return length(e.date_styles) - 1
+
+fn keep_words(e: Engine, take s: WordStyle) -> int
+  let key = join(["w", s.locale, s.type, s.width, s.usage, s.numbering, s.collation, s.case_first, text(s.is_numeric), text(s.ignores)], "|")
+  if contains(e.style_numbers, key)
+    return e.style_numbers[key]
+  push(e.word_styles, s)
+  e.style_numbers[key] = length(e.word_styles) - 1
+  return length(e.word_styles) - 1
+
+fn new_intl(e: Engine, f: int, proto: Built, kind: IntlKind) -> int
+  let o = undefined
+  if is_new(e, f)
+    o = made_object(e, f, proto, intl_class)
+  else
+    o = new_object(e, built(e, proto), intl_class)
+  if e.thrown
+    return undefined
+  keep(e, o)
+  set_own_cell(e, o, 0, whole_0 + int(kind))
+  set_own_cell(e, o, 1, whole_0)
+  set_own_cell(e, o, 2, undefined)
+  set_own_cell(e, o, 3, undefined)
+  return o
+
+fn numbering_option(e: Engine, options: int) -> text
+  let out = option_word(e, options, "numberingSystem", "", "")
+  if out != "" and not is_type_word(out)
+    throw_range(e, "this isn't a numbering system: " + out)
+  return lower_ascii(out)
+
+fn known_numberings(e: Engine) -> text
+  let out = ""
+  for part in split(shared_line(locale_data(e), "dg"), "\t")
+    let cut = find(part, "=")
+    if cut > 0
+      out += " " + slice(part, 0, cut)
+  return trim(out)
+
+# Numbers.
+
+const money_steps = "1 2 5 10 20 25 50 100 200 250 500 1000 2000 2500 5000"
+const rounding_modes = "ceil floor expand trunc halfCeil halfFloor halfExpand halfTrunc halfEven"
+const simple_units = "acre bit byte celsius centimeter day degree fahrenheit fluid-ounce foot gallon gigabit gigabyte gram hectare hour inch kilobit kilobyte kilogram kilometer liter megabit megabyte meter microsecond mile mile-scandinavian milliliter millimeter millisecond minute month nanosecond ounce percent petabyte pound second stone terabit terabyte week yard year"
+
+fn is_unit(what: text) -> bool
+  if contains(" " + simple_units + " ", " " + what + " ")
+    return what != ""
+  let cut = find(what, "-per-")
+  if cut < 0
+    return false
+  let second = slice(what, cut + 5, length(what))
+  return is_unit(slice(what, 0, cut)) and is_unit(second) and not contains(second, "-per-")
+
+fn read_digit_options(e: Engine, options: int, s: NumberStyle, least: int, most: int)
+  let mxfd = most
+  s.least_whole = option_whole(e, options, "minimumIntegerDigits", 1, 21, 1)
+  let given = filled(4, undefined)
+  for i, name in ["minimumFractionDigits", "maximumFractionDigits", "minimumSignificantDigits", "maximumSignificantDigits"]
+    if options != undefined and not e.thrown
+      given[i] = get_any(e, options, named(e, name))
+      keep(e, given[i])
+  s.step = option_whole(e, options, "roundingIncrement", 1, 5000, 1)
+  if not e.thrown and not contains(" " + money_steps + " ", f" {s.step} ")
+    throw_range(e, "`roundingIncrement` can't have this value")
+  s.mode = option_word(e, options, "roundingMode", rounding_modes, "halfExpand")
+  s.priority = option_word(e, options, "roundingPriority", "auto morePrecision lessPrecision", "auto")
+  s.zeros = option_word(e, options, "trailingZeroDisplay", "auto stripIfInteger", "auto")
+  if e.thrown
+    return
+  if s.step != 1
+    mxfd = least
+  let has_digits = given[2] != undefined or given[3] != undefined
+  let has_parts = given[0] != undefined or given[1] != undefined
+  let needs_digits = true
+  let needs_parts = true
+  if s.priority == "auto"
+    needs_digits = has_digits
+    if needs_digits or not has_parts and s.notation == "compact"
+      needs_parts = false
+  if needs_digits
+    s.least_digits = 1
+    s.most_digits = 21
+    if has_digits
+      if given[2] != undefined
+        s.least_digits = whole_between(e, given[2], "minimumSignificantDigits", 1, 21)
+      if given[3] != undefined and not e.thrown
+        s.most_digits = whole_between(e, given[3], "maximumSignificantDigits", s.least_digits, 21)
+  if needs_parts and not e.thrown
+    s.least_part = least
+    s.most_part = mxfd
+    if has_parts
+      let low = -1
+      let high = -1
+      if given[0] != undefined
+        low = whole_between(e, given[0], "minimumFractionDigits", 0, 100)
+      if given[1] != undefined and not e.thrown
+        high = whole_between(e, given[1], "maximumFractionDigits", 0, 100)
+      if low < 0
+        low = min(least, high)
+      else if high < 0
+        high = max(mxfd, low)
+      else if low > high and not e.thrown
+        throw_range(e, "`minimumFractionDigits` is larger than `maximumFractionDigits`")
+      s.least_part = low
+      s.most_part = high
+  if e.thrown
+    return
+  if not needs_digits and not needs_parts
+    s.least_part = 0
+    s.most_part = 0
+    s.least_digits = 1
+    s.most_digits = 2
+    s.rounding = "compact"
+    s.priority = "morePrecision"
+  else if s.priority == "morePrecision"
+    s.rounding = "more"
+  else if s.priority == "lessPrecision"
+    s.rounding = "less"
+  else if has_digits
+    s.rounding = "significant"
+  else
+    s.rounding = "fraction"
+  if s.step != 1
+    if s.rounding != "fraction"
+      throw_type(e, "`roundingIncrement` only goes with digits behind the dot")
+    else if s.least_part != s.most_part
+      throw_range(e, "`roundingIncrement` needs the same smallest and largest number of digits behind the dot")
+
+fn set_locale(e: Engine, m: Match, numbering: text) -> text
+  # The numbers of a language, and what its name says about them.
+  let usual = word_of(e, m.data, "nu", "default")
+  let keeps: [text] = []
+  let out = chosen_key(m, "nu", numbering, known_numberings(e), usual, keeps)
+  m.locale = with_keys(m.locale, keeps)
+  return out
+
+fn read_number_style(e: Engine, locales: int, given: int) -> int
+  let quick = ""
+  if given == undefined and (locales == undefined or is_string(locales))
+    quick = "N|"
+    if locales == undefined
+      quick += default_locale(e)
+    else
+      quick += "=" + text_from(e, locales)
+    if contains(e.style_numbers, quick)
+      return e.style_numbers[quick]
+  let wanted = locale_list(e, locales)
+  if e.thrown
+    return 0
+  let options = options_object(e, given, true)
+  if e.thrown
+    return 0
+  keep(e, options)
+  option_word(e, options, "localeMatcher", "lookup best fit", "best fit")
+  let numbering = numbering_option(e, options)
+  if e.thrown
+    return 0
+  let m = match_locale(e, wanted)
+  let s = NumberStyle(data=m.data)
+  s.numbering = set_locale(e, m, numbering)
+  s.locale = m.locale
+  s.style = option_word(e, options, "style", "decimal percent currency unit", "decimal")
+  let currency = option_word(e, options, "currency", "", "")
+  if currency != "" and not is_letters(lower_ascii(currency), 3, 3)
+    throw_range(e, "this isn't a currency: " + currency)
+  if currency == "" and s.style == "currency" and not e.thrown
+    throw_type(e, "`currency` has to say which one")
+  s.currency_display = option_word(e, options, "currencyDisplay", "code symbol narrowSymbol name", "symbol")
+  s.currency_sign = option_word(e, options, "currencySign", "standard accounting", "standard")
+  let unit = option_word(e, options, "unit", "", "")
+  if unit != "" and not is_unit(unit)
+    throw_range(e, "this isn't a unit: " + unit)
+  if unit == "" and s.style == "unit" and not e.thrown
+    throw_type(e, "`unit` has to say which one")
+  s.unit_display = option_word(e, options, "unitDisplay", "short narrow long", "short")
+  if s.style == "currency"
+    s.currency = upper_ascii(currency)
+  if s.style == "unit"
+    s.unit = unit
+  s.notation = option_word(e, options, "notation", "standard scientific engineering compact", "standard")
+  let least = 0
+  let most = 3
+  if s.style == "currency" and s.notation == "standard"
+    let digits = shared_entry(locale_data(e), "cf", s.currency)
+    least = 2
+    if digits != ""
+      least = int(digits) else 2
+    most = least
+  else if s.style == "percent"
+    most = 0
+  read_digit_options(e, options, s, least, most)
+  s.compact = option_word(e, options, "compactDisplay", "short long", "short")
+  s.grouping = "auto"
+  if s.notation == "compact"
+    s.grouping = "min2"
+  if options != undefined and not e.thrown
+    let v = get_any(e, options, named(e, "useGrouping"))
+    if v == true_value
+      s.grouping = "always"
+    else if v != undefined and not e.thrown
+      if not to_bool(e, v)
+        s.grouping = "false"
+      else
+        let word = text_from(e, to_text(e, v))
+        if contains(["min2", "auto", "always"], word)
+          s.grouping = word
+        else if word != "true" and word != "false" and not e.thrown
+          throw_range(e, "`useGrouping` can't be `" + word + "`")
+  s.signs = option_word(e, options, "signDisplay", "auto never always exceptZero negative", "auto")
+  if e.thrown
+    return 0
+  let out = keep_numbers(e, s)
+  if quick != ""
+    e.style_numbers[quick] = out
+  return out
+
+fn number_text(e: Engine, style: int, a: Amount) -> int
+  return text_value(e, parts_text(number_parts(e, e.number_styles[style], a)))
+
+# `toLocaleString` of a number.
+fn number_in_words(e: Engine, v: int, f: int) -> int
+  let style = read_number_style(e, arg(e, f, 0), arg(e, f, 1))
+  if e.thrown
+    return undefined
+  return number_text(e, style, amount_from(e, v))
+
+# Dates.
+
+fn read_date_style(e: Engine, locales: int, given: int, needs: text, usual: text) -> int
+  let quick = ""
+  if given == undefined and (locales == undefined or is_string(locales))
+    quick = "D|" + needs + usual + e.zone_name + "|"
+    if locales == undefined
+      quick += default_locale(e)
+    else
+      quick += "=" + text_from(e, locales)
+    if contains(e.style_numbers, quick)
+      return e.style_numbers[quick]
+  let wanted = locale_list(e, locales)
+  if e.thrown
+    return 0
+  let options = options_object(e, given, true)
+  if e.thrown
+    return 0
+  keep(e, options)
+  option_word(e, options, "localeMatcher", "lookup best fit", "best fit")
+  let calendar = option_word(e, options, "calendar", "", "")
+  if calendar != "" and not is_type_word(calendar)
+    throw_range(e, "this isn't a calendar: " + calendar)
+  let numbering = numbering_option(e, options)
+  let half = option_yes(e, options, "hour12")
+  let hours = option_word(e, options, "hourCycle", "h11 h12 h23 h24", "")
+  if e.thrown
+    return 0
+  if half >= 0
+    hours = ""
+  let m = match_locale(e, wanted)
+  let s = DateStyle(data=m.data)
+  let keeps: [text] = []
+  let own = "gregory"
+  if starts_with(m.locale, "th")
+    own = "buddhist"
+  calendar = lower_ascii(calendar)
+  if calendar == "gregorian"
+    calendar = "gregory"
+  s.calendar = chosen_key(m, "ca", calendar, all_calendars, own, keeps)
+  let keeps_hours: [text] = []
+  let cycle = chosen_key(m, "hc", hours, "h11 h12 h23 h24", "", keeps_hours)
+  if half < 0
+    push_all(keeps, keeps_hours)
+  else
+    cycle = ""
+  let plain = m.locale
+  s.numbering = chosen_key(m, "nu", numbering, known_numberings(e), word_of(e, m.data, "nu", "default"), keeps)
+  s.locale = with_keys(m.locale, keeps)
+  s.digits = signs_of(shared_entry(locale_data(e), "dg", s.numbering))
+  s.zone = e.zone_name
+  if options != undefined
+    let v = get_any(e, options, named(e, "timeZone"))
+    if v != undefined and not e.thrown
+      let name = text_from(e, to_text(e, v))
+      if e.thrown
+        return 0
+      let offset = offset_zone(name)
+      if offset != ""
+        s.zone = offset
+      else if is_time_zone(zone_data(e), name)
+        s.zone = zone_word(zone_data(e), name)
+        if contains(["Etc/UTC", "Etc/GMT", "GMT"], s.zone)
+          s.zone = "UTC"
+      else
+        throw_range(e, "this isn't a time zone: " + name)
+  s.weekday = option_word(e, options, "weekday", "narrow short long", "")
+  s.era = option_word(e, options, "era", "narrow short long", "")
+  s.year = option_word(e, options, "year", "2-digit numeric", "")
+  s.month = option_word(e, options, "month", "2-digit numeric narrow short long", "")
+  s.day = option_word(e, options, "day", "2-digit numeric", "")
+  s.day_period = option_word(e, options, "dayPeriod", "narrow short long", "")
+  s.hour = option_word(e, options, "hour", "2-digit numeric", "")
+  s.minute = option_word(e, options, "minute", "2-digit numeric", "")
+  s.second = option_word(e, options, "second", "2-digit numeric", "")
+  s.fraction = option_whole(e, options, "fractionalSecondDigits", 1, 3, 0)
+  s.zone_name = option_word(e, options, "timeZoneName", "short long shortOffset longOffset shortGeneric longGeneric", "")
+  option_word(e, options, "formatMatcher", "basic best fit", "best fit")
+  s.date_style = option_word(e, options, "dateStyle", "full long medium short", "")
+  s.time_style = option_word(e, options, "timeStyle", "full long medium short", "")
+  if e.thrown
+    return 0
+  let has_fields = s.weekday + s.era + s.year + s.month + s.day + s.day_period + s.hour + s.minute + s.second + s.zone_name != "" or s.fraction > 0
+  if s.date_style != "" or s.time_style != ""
+    if has_fields
+      throw_type(e, "`dateStyle` and `timeStyle` don't go with single fields")
+    else if needs == "date" and s.time_style != ""
+      throw_type(e, "`timeStyle` doesn't go with a date")
+    else if needs == "time" and s.date_style != ""
+      throw_type(e, "`dateStyle` doesn't go with a time")
+    if e.thrown
+      return 0
+  else
+    let missing = true
+    if (needs == "date" or needs == "any") and s.weekday + s.year + s.month + s.day != ""
+      missing = false
+    if (needs == "time" or needs == "any") and (s.day_period + s.hour + s.minute + s.second != "" or s.fraction > 0)
+      missing = false
+    if missing and usual != "time"
+      s.year = "numeric"
+      s.month = "numeric"
+      s.day = "numeric"
+    if missing and usual != "date"
+      s.hour = "numeric"
+      s.minute = "numeric"
+      s.second = "numeric"
+  if s.fraction > 0 and s.second == "" and s.hour + s.minute != ""
+    s.second = "numeric"
+  if s.hour != "" or s.time_style != ""
+    s.hours = cycle
+    if half >= 0 or cycle == ""
+      s.hours = usual_hours(e, plain, half)
+  s.pattern = style_pattern(e, s)
+  if s.pattern == "" and s.fraction > 0
+    s.pattern = replace("SSS", "SSS", slice("SSS", 0, s.fraction))
+  let out = keep_dates(e, s)
+  if quick != ""
+    e.style_numbers[quick] = out
+  return out
+
+# `+07:00` out of `+7:00`, `+0700` and `+07`, or "".
+fn offset_zone(what: text) -> text
+  let count = length(what)
+  if count < 3 or what[0] != 43 and what[0] != 45
+    return ""
+  let digits = slice(what, 1, count)
+  if length(digits) == 5 and digits[2] == 58
+    digits = slice(digits, 0, 2) + slice(digits, 3, 5)
+  if length(digits) == 2
+    digits += "00"
+  if length(digits) != 4 or not is_digits(digits)
+    return ""
+  let hours = int(slice(digits, 0, 2)) else 99
+  let minutes = int(slice(digits, 2, 4)) else 99
+  if hours > 23 or minutes > 59
+    return ""
+  let sign = slice(what, 0, 1)
+  if digits == "0000"
+    sign = "+"
+  return sign + slice(digits, 0, 2) + ":" + slice(digits, 2, 4)
+
+fn date_in_words(e: Engine, t: number64, f: int, needs: text, usual: text) -> int
+  let style = read_date_style(e, arg(e, f, 0), arg(e, f, 1), needs, usual)
+  if e.thrown
+    return undefined
+  if t != t
+    return text_value(e, "Invalid Date")
+  return text_value(e, parts_text(date_parts(e, e.date_styles[style], t)))
+
+# The time that a function got: now, when there is none.
+fn time_from(e: Engine, v: int) -> number64
+  if v == undefined
+    return time_now()
+  let n = nan()
+  if is_class(e, v, date_class)
+    n = as_number64(own_cell(e, v, 0))
+  else
+    n = to_number(e, v)
+  let out = time_clip(n)
+  if out != out and not e.thrown
+    throw_range(e, "this time isn't valid")
+  return out
+
+# Small and large letters. Turkish has an `i` with a dot and one without, both small and large.
+fn local_letters(e: Engine, s: int, locales: int, is_large: bool) -> int
+  let language = ""
+  if locales != undefined
+    let wanted = locale_list(e, locales)
+    if e.thrown
+      return undefined
+    if length(wanted) > 0
+      language = read_tag(wanted[0]).language
+  let words = s
+  if language == "tr" or language == "az"
+    let units: [int] = []
+    for u in units_of(e, s)
+      if is_large and u == 105
+        push(units, 304)
+      else if not is_large and u == 73
+        push(units, 305)
+      else if not is_large and u == 304
+        push(units, 105)
+      else if is_large or u != 775 or length(units) == 0 or units[length(units) - 1] != 305
+        push(units, u)
+      else
+        units[length(units) - 1] = 105
+    words = letters_from(e, units)
+  if is_large
+    return large_text(e, words)
+  return small_text(e, words)
+
+# Lists of parts for scripts.
+fn part_list(e: Engine, parts: [WordPart], key: text) -> int
+  let out = new_list_with(e, length(parts))
+  for one in parts
+    let o = plain_object(e)
+    put_named(e, o, "type", text_value(e, one.kind), all_flags)
+    put_named(e, o, "value", text_value(e, one.words), all_flags)
+    if one.from != ""
+      put_named(e, o, "source", text_value(e, one.from), all_flags)
+    if one.unit != ""
+      put_named(e, o, "unit", text_value(e, one.unit), all_flags)
+    push_to_list(e, out, o)
+  return out
+
+fn put_word(e: Engine, o: int, name: text, word: text)
+  if word != ""
+    put_named(e, o, name, text_value(e, word), all_flags)
+
+fn put_digits(e: Engine, o: int, s: NumberStyle)
+  put_named(e, o, "minimumIntegerDigits", whole_0 + s.least_whole, all_flags)
+  if s.rounding != "significant"
+    put_named(e, o, "minimumFractionDigits", whole_0 + s.least_part, all_flags)
+    put_named(e, o, "maximumFractionDigits", whole_0 + s.most_part, all_flags)
+  if s.most_digits > 0
+    put_named(e, o, "minimumSignificantDigits", whole_0 + s.least_digits, all_flags)
+    put_named(e, o, "maximumSignificantDigits", whole_0 + s.most_digits, all_flags)
+
+fn put_rounding(e: Engine, o: int, s: NumberStyle)
+  put_named(e, o, "roundingIncrement", whole_0 + s.step, all_flags)
+  put_word(e, o, "roundingMode", s.mode)
+  put_word(e, o, "roundingPriority", s.priority)
+  put_word(e, o, "trailingZeroDisplay", s.zeros)
+
+fn intl_call(e: Engine, i: int, f: int) -> int
+  let what = IntlDo(i)
+  let v = arg(e, f, 0)
+  let how = arg(e, f, 1)
+  let this = this_of(e, f)
+  match what
+    IntlDo.canonical_locales
+      let all: [int] = []
+      for one in locale_list(e, v)
+        push(all, text_value(e, one))
+      if e.thrown
+        return undefined
+      return new_list_object(e, all)
+    IntlDo.supported_values
+      return supported_values(e, text_from(e, to_text(e, v)))
+    IntlDo.supported
+      let wanted = locale_list(e, v)
+      if e.thrown
+        return undefined
+      let options = options_object(e, how, true)
+      option_word(e, options, "localeMatcher", "lookup best fit", "best fit")
+      if e.thrown
+        return undefined
+      let all: [int] = []
+      for one in wanted
+        if best_available(locale_data(e), head_text(read_tag(one))) != ""
+          push(all, text_value(e, one))
+      return new_list_object(e, all)
+    IntlDo.numbers_maker
+      let o = new_intl(e, f, Built.numbers_proto, IntlKind.numbers)
+      if e.thrown
+        return undefined
+      let style = read_number_style(e, v, how)
+      if e.thrown
+        return undefined
+      set_own_cell(e, o, 1, whole_0 + style)
+      return o
+    IntlDo.dates_maker
+      let o = new_intl(e, f, Built.dates_proto, IntlKind.dates)
+      if e.thrown
+        return undefined
+      let style = read_date_style(e, v, how, "any", "date")
+      if e.thrown
+        return undefined
+      set_own_cell(e, o, 1, whole_0 + style)
+      return o
+    IntlDo.compare_now
+      return whole_0 + compare_words(e, word_style(e, kept_value(e, f, 1)), to_text(e, v), to_text(e, how))
+    IntlDo.date_now
+      let t = time_from(e, v)
+      if e.thrown
+        return undefined
+      return text_value(e, parts_text(date_parts(e, date_style(e, kept_value(e, f, 1)), t)))
+    IntlDo.number_now
+      let a = amount_from(e, v)
+      if e.thrown
+        return undefined
+      return number_text(e, whole_of(own_cell(e, kept_value(e, f, 1), 1)), a)
+    else
+      if i <= int(IntlDo.locale_maker)
+        if not need_new(e, f, "Intl." + split(intl_makers, " ")[i - int(IntlDo.collator_maker)])
+          return undefined
+        return make_words(e, what, f, v, how)
+  # The rest are members of one of the kinds.
+  let kind = IntlKind.locale
+  if i <= int(IntlDo.collator_options)
+    kind = IntlKind.collator
+  else if i <= int(IntlDo.date_options)
+    kind = IntlKind.dates
+  else if i <= int(IntlDo.number_options)
+    kind = IntlKind.numbers
+  else if i <= int(IntlDo.plural_options)
+    kind = IntlKind.plurals
+  else if i <= int(IntlDo.list_options)
+    kind = IntlKind.lists
+  else if i <= int(IntlDo.relative_options)
+    kind = IntlKind.relative
+  else if i <= int(IntlDo.names_options)
+    kind = IntlKind.names
+  else if i <= int(IntlDo.segmenter_options)
+    kind = IntlKind.segmenter
+  else if i <= int(IntlDo.walk_segments)
+    kind = IntlKind.segments
+  else if what == IntlDo.next_segment
+    kind = IntlKind.walk
+  if not is_intl(e, this, kind)
+    throw_type(e, "this only works for one of the " + text(kind) + " in `Intl`")
+    return undefined
+  match what
+    IntlDo.compare_getter, IntlDo.date_getter, IntlDo.number_getter
+      if own_cell(e, this, 2) == undefined
+        set_own_cell(e, this, 2, native_with(e, Group.intl, i + 1, this, undefined, undefined))
+      return own_cell(e, this, 2)
+    IntlDo.date_to_parts
+      let t = time_from(e, v)
+      if e.thrown
+        return undefined
+      return part_list(e, date_parts(e, date_style(e, this), t), "")
+    IntlDo.date_range, IntlDo.date_range_to_parts
+      if v == undefined or how == undefined
+        throw_type(e, "a range needs two dates")
+        return undefined
+      let first = time_from(e, v)
+      if e.thrown
+        return undefined
+      let second = time_from(e, how)
+      if e.thrown
+        return undefined
+      let parts = date_range_parts(e, date_style(e, this), first, second)
+      if what == IntlDo.date_range
+        return text_value(e, parts_text(parts))
+      return part_list(e, parts, "")
+    IntlDo.date_options
+      let s = date_style(e, this)
+      let o = plain_object(e)
+      put_word(e, o, "locale", s.locale)
+      put_word(e, o, "calendar", s.calendar)
+      put_word(e, o, "numberingSystem", s.numbering)
+      put_word(e, o, "timeZone", s.zone)
+      if s.hours != ""
+        put_word(e, o, "hourCycle", s.hours)
+        put_named(e, o, "hour12", truth(not is_day_clock(s.hours)), all_flags)
+      if s.date_style == "" and s.time_style == ""
+        put_fields(e, o, s)
+      put_word(e, o, "dateStyle", s.date_style)
+      put_word(e, o, "timeStyle", s.time_style)
+      return o
+    IntlDo.number_to_parts
+      let a = amount_from(e, v)
+      if e.thrown
+        return undefined
+      return part_list(e, number_parts(e, number_style(e, this, 1), a), "")
+    IntlDo.number_range, IntlDo.number_range_to_parts
+      if v == undefined or how == undefined
+        throw_type(e, "a range needs two numbers")
+        return undefined
+      let a = amount_from(e, v)
+      if e.thrown
+        return undefined
+      let b = amount_from(e, how)
+      if e.thrown
+        return undefined
+      if a.odd == "nan" or b.odd == "nan"
+        throw_range(e, "a range needs two numbers")
+        return undefined
+      let parts = range_parts(e, number_style(e, this, 1), a, b)
+      if what == IntlDo.number_range
+        return text_value(e, parts_text(parts))
+      return part_list(e, parts, "")
+    IntlDo.number_options
+      let s = number_style(e, this, 1)
+      let o = plain_object(e)
+      put_word(e, o, "locale", s.locale)
+      put_word(e, o, "numberingSystem", s.numbering)
+      put_word(e, o, "style", s.style)
+      if s.style == "currency"
+        put_word(e, o, "currency", s.currency)
+        put_word(e, o, "currencyDisplay", s.currency_display)
+        put_word(e, o, "currencySign", s.currency_sign)
+      if s.style == "unit"
+        put_word(e, o, "unit", s.unit)
+        put_word(e, o, "unitDisplay", s.unit_display)
+      put_digits(e, o, s)
+      if s.grouping == "false"
+        put_named(e, o, "useGrouping", false_value, all_flags)
+      else
+        put_word(e, o, "useGrouping", s.grouping)
+      put_word(e, o, "notation", s.notation)
+      if s.notation == "compact"
+        put_word(e, o, "compactDisplay", s.compact)
+      put_word(e, o, "signDisplay", s.signs)
+      put_rounding(e, o, s)
+      return o
+    else
+      return words_call(e, what, this, f)
+
+fn put_fields(e: Engine, o: int, s: DateStyle)
+  # As they are in the pattern, which can be longer than what was asked for.
+  let slots = slots_in_whole(s.pattern)
+  put_word(e, o, "weekday", s.weekday)
+  put_word(e, o, "era", s.era)
+  put_word(e, o, "year", digits_word(s.year, slots[1]))
+  if s.month == "numeric" or s.month == "2-digit"
+    put_word(e, o, "month", digits_word(s.month, slots[2]))
+  else
+    put_word(e, o, "month", s.month)
+  put_word(e, o, "day", digits_word(s.day, slots[4]))
+  if s.day_period != "" and not is_day_clock(s.hours)
+    put_word(e, o, "dayPeriod", s.day_period)
+  put_word(e, o, "hour", digits_word(s.hour, slots[6]))
+  put_word(e, o, "minute", digits_word(s.minute, slots[7]))
+  put_word(e, o, "second", digits_word(s.second, slots[8]))
+  if s.fraction > 0
+    put_named(e, o, "fractionalSecondDigits", whole_0 + s.fraction, all_flags)
+  put_word(e, o, "timeZoneName", s.zone_name)
+
+fn digits_word(asked: text, count: int) -> text
+  if asked == ""
+    return ""
+  if count == 2
+    return "2-digit"
+  return "numeric"
+
+fn slots_in_whole(pattern: text) -> [int]
+  let out = filled(10, 0)
+  let quoted = false
+  for i in 0..length(pattern)
+    if pattern[i] == 39
+      quoted = not quoted
+    let k = slot_of(pattern[i])
+    if not quoted and k >= 0
+      out[k] += 1
+  return out
+
+fn supported_values(e: Engine, key: text) -> int
+  if e.thrown
+    return undefined
+  let all: [text] = []
+  push_values(e, key, all)
+  if length(all) == 0
+    throw_range(e, "nobody knows the values of `" + key + "`")
+    return undefined
+  sort(all)
+  let out: [int] = []
+  for one in all
+    push(out, text_value(e, one))
+  return new_list_object(e, out)
+
+fn push_values(e: Engine, key: text, all: [text])
+  if key == "calendar"
+    push_all(all, split(all_calendars, " "))
+  else if key == "collation"
+    push(all, "emoji", "eor")
+  else if key == "currency"
+    for one in entries_of(e, "en", "cd")
+      if length(one) == 3
+        push(all, one)
+  else if key == "numberingSystem"
+    push_all(all, split(known_numberings(e), " "))
+  else if key == "unit"
+    push_all(all, split(simple_units, " "))
+  else if key == "timeZone"
+    let z = zone_data(e)
+    for name, at in z.at
+      if z.words[at] != 61 and contains(name, "/") and not starts_with(name, "Etc/") or name == "UTC"
+        push(all, name)

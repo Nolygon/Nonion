@@ -1,0 +1,293 @@
+# Time zones. `zones.bin` has all of them, from the public database that every system uses: https://www.iana.org/time-zones
+
+# From when on, in seconds since 1970, the clocks are `offsets` seconds before those in London, and whether that is summer time. After the
+# last of them, `rule` goes on.
+record Zone name="" first=0 from:[int] offsets:[int] summers:[bool] rule:Rule is_fixed=false
+
+# What the clocks do every year: the usual offset, the one in summer, and when both begin. `begins` and `ends` have a month, a week of it
+# with 5 for the last one, a day of the week, and the seconds since midnight. For days of the year, the month is 0 or, without the 29th of
+# February, -1.
+record Rule usual=0 summer=0 changes=false begins:[int] ends:[int]
+
+record Offset seconds=0 summer=false
+
+library "advapi32.dll"
+  fn w_open_key(top: int, path: bytes, options: int32, rights: int32, out: bytes) -> int32 = "RegOpenKeyExW"
+  fn w_read_key(key: int, name: bytes, unused: int, kind: int, out: bytes, size: bytes) -> int32 = "RegQueryValueExW"
+  fn w_close_key(key: int) -> int32 = "RegCloseKey"
+
+library "libc.so.6", "libSystem.B.dylib"
+  fn c_read_link(path: text, out: bytes, size: int) -> int = "readlink"
+
+# The zone of this computer, such as "Asia/Ho_Chi_Minh". A page in a process of its own can't ask, so the program asks for it.
+fn zone_of_system() -> text
+  if platform() == "windows"
+    let path = "SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation"
+    let key = bytes(8)
+    if w_open_key(-2147483646, wide_word(path), 0, 131097, key) != 0
+      return "UTC"
+    let out = bytes(512)
+    let size = bytes(4)
+    put_int32(size, 0, 510)
+    let failed = w_read_key(read_int64(key, 0), wide_word("TimeZoneKeyName"), 0, 0, out, size) != 0
+    w_close_key(read_int64(key, 0))
+    if failed
+      return "UTC"
+    let name = ""
+    let i = 0
+    while i < 510 and get_byte(out, i) != 0
+      name += from_bytes([get_byte(out, i)])
+      i += 2
+    let known = shared_entry(read_locale_data(), "wz", name)
+    if known == ""
+      return "UTC"
+    return known
+  let z = read_zones()
+  let named = environment("TZ") else ""
+  if starts_with(named, ":")
+    named = slice(named, 1, length(named))
+  if is_time_zone(z, named)
+    return zone_word(z, named)
+  let room = bytes(1024)
+  let count = c_read_link("/etc/localtime", room, 1024)
+  let where = ""
+  for i in 0..max(count, 0)
+    where += from_bytes([get_byte(room, i)])
+  let at = find(where, "zoneinfo/")
+  if at >= 0
+    where = slice(where, at + 9, length(where))
+    if is_time_zone(z, where)
+      return zone_word(z, where)
+  let written = read_file("/etc/timezone") else ""
+  if is_time_zone(z, trim(written))
+    return zone_word(z, trim(written))
+  return "UTC"
+
+fn wide_word(what: text) -> bytes
+  let out = bytes(length(what) * 2 + 2)
+  for i in 0..length(what)
+    put_byte(out, i * 2, what[i])
+  return out
+
+# All zones as text, unpacked once.
+record ZoneData words="" at:{text: int} names:{text: text}
+
+fn read_zones() -> ZoneData
+  let z = ZoneData()
+  let packed = embed("zones.bin")
+  let cut = find(packed, "\n")
+  let size = int(slice(packed, 0, cut)) else 0
+  z.words = nonion.unpacked_brotli(slice(packed, cut + 1, length(packed)), size)
+  let at = 0
+  while at < length(z.words)
+    let end = place_after(z.words, at, 10)
+    if end < 0
+      break
+    let name = slice(z.words, at, place_after(z.words, at, 32))
+    z.at[name] = at + length(name) + 1
+    z.names[lower_ascii(name)] = name
+    at = end + 1
+  return z
+
+fn zone_data(e: Engine) -> ZoneData
+  if e.zone_data
+    return e.zone_data
+  e.zone_data = read_zones()
+  return zone_data(e)
+
+fn is_time_zone(z: ZoneData, name: text) -> bool
+  return name != "" and contains(z.names, lower_ascii(name))
+
+# How a zone is written: `europe/paris` is `Europe/Paris`.
+fn zone_word(z: ZoneData, name: text) -> text
+  return get(z.names, lower_ascii(name), name)
+
+# The place of a letter from `from` on, or -1.
+fn place_after(what: text, from: int, letter: int) -> int
+  let i = from
+  while i < length(what)
+    if what[i] == letter
+      return i
+    i += 1
+  return -1
+
+fn number_word(what: text) -> int
+  let out = int(what) else 0
+  return out
+
+fn from_base36(what: text) -> int
+  let out = 0
+  let minus = starts_with(what, "-")
+  for i in 0..length(what)
+    let b = what[i]
+    if b >= 97
+      out = out * 36 + b - 87
+    else if b != 45
+      out = out * 36 + b - 48
+  if minus
+    return -out
+  return out
+
+fn zone_named(e: Engine, name: text) -> Zone
+  if contains(e.zones, name)
+    return e.zones[name]
+  let out = Zone(name=name)
+  let rule = Rule()
+  let first = name[0]
+  if first == 43 or first == 45
+    # `+07:00`
+    let minutes = number_word(slice(name, 1, 3)) * 60
+    minutes += int(slice(name, 4, 6)) else 0
+    if first == 45
+      minutes = -minutes
+    out.first = minutes * 60
+    rule.usual = out.first
+    out.rule = rule
+    out.is_fixed = true
+    e.zones[name] = out
+    return out
+  let z = zone_data(e)
+  let at = get(z.at, name, -1)
+  if at >= 0
+    let line = slice(z.words, at, place_after(z.words, at, 10))
+    if starts_with(line, "=")
+      let other = zone_named(e, slice(line, 1, length(line)))
+      out.first = other.first
+      out.from = copy(other.from)
+      out.offsets = copy(other.offsets)
+      out.summers = copy(other.summers)
+      out.rule = copy(other.rule)
+    else
+      let parts = split(line, " ")
+      out.first = from_base36(parts[0])
+      let last = 0
+      for i in 1..length(parts) - 1
+        let one = split(parts[i], ",")
+        last += from_base36(one[0])
+        push(out.from, last)
+        push(out.offsets, from_base36(one[1]))
+        push(out.summers, length(one) > 2)
+      read_rule(parts[length(parts) - 1], rule)
+      out.rule = rule
+  e.zones[name] = out
+  return out
+
+# `CET-1CEST,M3.5.0,M10.5.0/3`: the name and offset west of London, the same for summer, and when that begins and ends.
+fn read_rule(what: text, out: Rule)
+  let i = after_name(what, 0)
+  let parts = split(what, ",")
+  let head = parts[0]
+  let end = i
+  while end < length(head) and (head[end] < 65 and head[end] != 60)
+    end += 1
+  out.usual = -rule_time(slice(head, i, end))
+  out.summer = out.usual + 3600
+  if length(parts) < 3
+    return
+  let from = after_name(head, end)
+  if from < length(head)
+    out.summer = -rule_time(slice(head, from, length(head)))
+  out.changes = true
+  out.begins = rule_day(parts[1])
+  out.ends = rule_day(parts[2])
+
+fn after_name(what: text, from: int) -> int
+  let i = from
+  if i < length(what) and what[i] == 60
+    while i < length(what) and what[i] != 62
+      i += 1
+    return i + 1
+  while i < length(what) and what[i] >= 65
+    i += 1
+  return i
+
+fn rule_time(what: text) -> int
+  let minus = starts_with(what, "-")
+  let out = 0
+  let scale = 3600
+  for part in split(replace(replace(what, "-", ""), "+", ""), ":")
+    out += number_word(part) * scale
+    scale = scale // 60
+  if minus
+    return -out
+  return out
+
+fn rule_day(what: text) -> [int]
+  let cut = split(what, "/")
+  let time = 7200
+  if length(cut) > 1
+    time = rule_time(cut[1])
+  let day = cut[0]
+  if starts_with(day, "M")
+    let parts = split(slice(day, 1, length(day)), ".")
+    let out: [int] = []
+    for part in parts
+      let n = int(part) else 0
+      push(out, n)
+    push(out, time)
+    return out
+  if starts_with(day, "J")
+    let n = int(slice(day, 1, length(day))) else 1
+    return [-1, n, 0, time]
+  let n = int(day) else 0
+  return [0, n, 0, time]
+
+# When something of a rule happens in a year, in seconds since 1970 by the clock there.
+fn rule_moment(day: [int], year: int) -> int
+  let out = 0
+  if day[0] <= 0
+    out = days_before(year, 0) + day[1]
+    if day[0] < 0
+      out -= 1
+      if day[1] >= 60 and days_in(year, 1) == 29
+        out += 1
+  else
+    let first = days_before(year, day[0] - 1)
+    let weekday = (first + 4) - floor_div(first + 4, 7) * 7
+    let date = (day[2] - weekday + 7) % 7 + (day[1] - 1) * 7
+    while date >= days_in(year, day[0] - 1)
+      date -= 7
+    out = first + date
+  return out * 86400 + day[3]
+
+fn offset_at(z: Zone, seconds: int) -> Offset
+  if z.rule
+    return offset_by(z, z.rule, seconds)
+  return Offset(seconds=z.first)
+
+fn offset_by(z: Zone, r: Rule, seconds: int) -> Offset
+  let count = length(z.from)
+  if count == 0 and not r.changes
+    return Offset(seconds=r.usual)
+  if count > 0 and seconds < z.from[0]
+    return Offset(seconds=z.first)
+  if count > 0 and seconds < z.from[count - 1]
+    let low = 0
+    let high = count - 1
+    while high - low > 1
+      let middle = (low + high) // 2
+      if z.from[middle] <= seconds
+        low = middle
+      else
+        high = middle
+    return Offset(seconds=z.offsets[low], summer=z.summers[low])
+  if not r.changes
+    if count > 0
+      return Offset(seconds=z.offsets[count - 1], summer=z.summers[count - 1])
+    return Offset(seconds=r.usual)
+  let year = moment_of(number64((seconds + r.usual) * 1000)).year
+  let begins = rule_moment(r.begins, year) - r.usual
+  let ends = rule_moment(r.ends, year) - r.summer
+  let is_summer = seconds >= begins and seconds < ends
+  if begins > ends
+    # South of the equator.
+    is_summer = seconds >= begins or seconds < ends
+  if is_summer
+    return Offset(seconds=r.summer, summer=true)
+  return Offset(seconds=r.usual)
+
+# Milliseconds that a zone is before London at a time.
+fn zone_ms(e: Engine, name: text, t: number64) -> int
+  if name == "UTC" or t != t
+    return 0
+  return offset_at(zone_named(e, name), floor_div(int(t), 1000)).seconds * 1000

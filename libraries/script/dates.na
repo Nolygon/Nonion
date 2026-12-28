@@ -77,28 +77,23 @@ fn moment_of(t: number64) -> Moment
     out.year += 1
   return out
 
-# How many minutes the clock here is before London's at a time.
+# How many milliseconds the clock here is before London's at a time.
 fn zone_at(e: Engine, t: number64) -> int
-  let out = e.time_zone
-  let i = 0
-  while i < length(e.zone_from) and number64(e.zone_from[i]) <= t
-    out = e.zone_minutes[i]
-    i += 1
-  return out
+  return zone_ms(e, e.zone_name, t)
 
 fn to_local(e: Engine, t: number64) -> number64
-  return t + number64(zone_at(e, t) * 60000)
+  return t + number64(zone_at(e, t))
 
 fn to_utc(e: Engine, t: number64) -> number64
   if t != t or is_infinite(t)
     return nan()
   # Where the clock jumps, the time before the jump counts.
   let before = zone_at(e, t - 86400000.0)
-  let guess = t - number64(before * 60000)
+  let guess = t - number64(before)
   if zone_at(e, guess) == before
     return guess
   let after = zone_at(e, t + 86400000.0)
-  let other = t - number64(after * 60000)
+  let other = t - number64(after)
   if zone_at(e, other) == after
     return other
   return guess
@@ -249,7 +244,7 @@ fn date_part(e: Engine, what: DateDo, t: number64) -> int
   if what == DateDo.get_time
     return number_value(t)
   if what == DateDo.get_zone
-    return whole_0 - zone_at(e, t)
+    return whole_0 - zone_at(e, t) // 60000
   let i = int(what)
   let m = moment_of(t)
   if i < int(DateDo.utc_day) or what == DateDo.get_old_year
@@ -359,7 +354,7 @@ fn shown_clock(m: Moment) -> text
 fn shown_date(e: Engine, t: number64, day: bool, time: bool) -> text
   if t != t
     return "Invalid Date"
-  let zone = zone_at(e, t)
+  let zone = zone_at(e, t) // 60000
   let m = moment_of(to_local(e, t))
   let out = ""
   if day
@@ -370,7 +365,7 @@ fn shown_date(e: Engine, t: number64, day: bool, time: bool) -> text
     let sign = "+"
     if zone < 0
       sign = "-"
-    out += shown_clock(m) + " GMT" + sign + padded(abs(zone) // 60, 2) + padded(abs(zone) % 60, 2) + " (" + e.zone_name + ")"
+    out += shown_clock(m) + " GMT" + sign + padded(abs(zone) // 60, 2) + padded(abs(zone) % 60, 2) + " (" + zone_long_name(e, default_locale(e), e.zone_name, t) + ")"
   return out
 
 fn date_as_text(e: Engine, what: DateDo, t: number64, f: int) -> int
@@ -400,21 +395,11 @@ fn date_as_text(e: Engine, what: DateDo, t: number64, f: int) -> int
         year = "+" + padded(m.year, 6)
       return text_value(e, year + "-" + padded(m.month + 1, 2) + "-" + padded(m.date, 2) + "T" + shown_clock(m) + "." + padded(m.ms, 3) + "Z")
     else
-      # As in English.
-      let m = moment_of(to_local(e, t))
-      let year = m.year
-      if year < 1
-        year = 1 - year
-      let day = f"{m.month + 1}/{m.date}/{year}"
-      let half = "AM"
-      if m.hours >= 12
-        half = "PM"
-      let time = f"{(m.hours + 11) % 12 + 1}:" + padded(m.minutes, 2) + ":" + padded(m.seconds, 2) + " " + half
       if what == DateDo.local_day
-        return text_value(e, day)
+        return date_in_words(e, t, f, "date", "date")
       if what == DateDo.local_time
-        return text_value(e, time)
-      return text_value(e, day + ", " + time)
+        return date_in_words(e, t, f, "time", "time")
+      return date_in_words(e, t, f, "any", "all")
 
 # Reading. First the form of the standard, then whatever people write.
 

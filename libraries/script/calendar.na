@@ -1,0 +1,808 @@
+# Dates as people write them.
+#
+# What a page asks for becomes a pattern such as `EEE, d MMM y`, out of the ones that each language has. The letters are those of
+# https://www.unicode.org/reports/tr35/tr35-dates.html
+
+record DateStyle
+  locale=""
+  data=""
+  calendar="gregory"
+  numbering="latn"
+  zone="UTC"
+  # "h11", "h12", "h23" or "h24", or "" when no hours are shown.
+  hours=""
+  weekday=""
+  era=""
+  year=""
+  month=""
+  day=""
+  day_period=""
+  hour=""
+  minute=""
+  second=""
+  fraction=0
+  zone_name=""
+  date_style=""
+  time_style=""
+  pattern=""
+  digits:[text]
+
+# How often each kind of letter is in a pattern: G y M E d B h m s v
+const slot_letters = "GyMEdBhmsv"
+
+fn slot_of(letter: int) -> int
+  if letter == 71
+    return 0
+  else if letter == 121
+    return 1
+  else if letter == 77 or letter == 76
+    return 2
+  else if letter == 69 or letter == 99
+    return 3
+  else if letter == 100
+    return 4
+  else if letter == 66
+    return 5
+  else if letter == 104 or letter == 72 or letter == 75 or letter == 107
+    return 6
+  else if letter == 109
+    return 7
+  else if letter == 115
+    return 8
+  else if letter == 118 or letter == 122 or letter == 79
+    return 9
+  else
+    return -1
+
+fn slots_of(skeleton: text) -> [int]
+  let out = filled(10, 0)
+  for i in 0..length(skeleton)
+    let k = slot_of(skeleton[i])
+    if k >= 0
+      out[k] += 1
+  return out
+
+fn is_day_clock(hours: text) -> bool
+  return hours == "h23" or hours == "h24"
+
+fn width_count(word: text) -> int
+  if word == "long"
+    return 4
+  if word == "narrow"
+    return 5
+  if word == "2-digit"
+    return 2
+  if word == "" 
+    return 0
+  return 1
+
+fn wanted_slots(s: DateStyle) -> [int]
+  let out = filled(10, 0)
+  out[0] = width_count(s.era)
+  out[1] = width_count(s.year)
+  out[2] = width_count(s.month)
+  if s.month == "short"
+    out[2] = 3
+  out[3] = width_count(s.weekday)
+  out[4] = width_count(s.day)
+  out[5] = width_count(s.day_period)
+  out[6] = width_count(s.hour)
+  out[7] = width_count(s.minute)
+  out[8] = width_count(s.second)
+  if s.zone_name != ""
+    out[9] = 1
+  if is_day_clock(s.hours) and out[6] > 0
+    out[5] = 0
+  return out
+
+# How far a pattern is from what is wanted, or -1 when it has something that isn't.
+fn distance(there: [int], wanted: [int]) -> int
+  let out = 0
+  for i in 0..10
+    let a = there[i]
+    let b = wanted[i]
+    if a > 0 and b == 0
+      return -1
+    if a == 0 and b > 0
+      out += 4096
+    else if a != b
+      if i == 2 and (a < 3) != (b < 3)
+        out += 256
+      out += abs(a - b)
+  return out
+
+record Fit pattern="" skeleton="" far=-1
+
+fn best_fit(e: Engine, s: DateStyle, wanted: [int]) -> Fit
+  let out = Fit()
+  let day = is_day_clock(s.hours)
+  let all = entries_of(e, s.data, "fa")
+  push(all, "G", "m", "s", "v", "B")
+  for skeleton in all
+    if contains(skeleton, "-") or contains(skeleton, "yy")
+      continue
+    let is_day = contains(skeleton, "H")
+    if wanted[6] > 0 and (is_day or contains(skeleton, "h")) and is_day != day
+      continue
+    let far = distance(slots_of(skeleton), wanted)
+    if far >= 0 and (out.far < 0 or far < out.far)
+      out.far = far
+      out.skeleton = skeleton
+      if far == 0
+        break
+  if out.far < 0
+    return out
+  out.pattern = word_of(e, s.data, "fa", out.skeleton)
+  if out.pattern == ""
+    out.pattern = out.skeleton
+  return out
+
+# Makes the fields of a pattern as long as wanted, and puts the right letters for the hours and the zone in.
+fn adjusted(pattern: text, skeleton: text, wanted: [int], s: DateStyle) -> text
+  let there = slots_of(skeleton)
+  let out = ""
+  let i = 0
+  let quoted = false
+  while i < length(pattern)
+    let b = pattern[i]
+    if b == 39
+      quoted = not quoted
+    let k = slot_of(b)
+    if quoted or b == 39 or k < 0
+      out += slice(pattern, i, i + 1)
+      i += 1
+      continue
+    let end = i
+    while end < length(pattern) and pattern[end] == b
+      end += 1
+    let count = end - i
+    let letter = slice(pattern, i, i + 1)
+    let want = wanted[k]
+    if k == 6
+      letter = hour_letter(s.hours)
+      if want != there[k] and want > 0
+        count = want
+    else if k == 9
+      letter = zone_letter(s.zone_name)
+      count = zone_count(s.zone_name)
+    else if k == 3
+      if want == 4 or want == 5
+        count = want
+      else if count < 3
+        count = 3
+    else if k == 7 or k == 8
+      count = count
+    else if want > 0 and want != there[k] and (k != 2 or (want < 3) == (count < 3))
+      count = want
+    for n in 0..count
+      out += letter
+    if k == 8 and s.fraction > 0
+      out += "'fraction'"
+      for n in 0..s.fraction
+        out += "S"
+    i = end
+  return out
+
+fn hour_letter(hours: text) -> text
+  if hours == "h11"
+    return "K"
+  if hours == "h12"
+    return "h"
+  if hours == "h24"
+    return "k"
+  return "H"
+
+fn zone_letter(name: text) -> text
+  if ends_with(name, "Offset")
+    return "O"
+  if ends_with(name, "Generic")
+    return "v"
+  return "z"
+
+fn zone_count(name: text) -> int
+  if starts_with(name, "long")
+    return 4
+  return 1
+
+# The pattern for some of the fields, with what no pattern has at its end.
+fn half_pattern(e: Engine, s: DateStyle, wanted: [int]) -> text
+  let fit = best_fit(e, s, wanted)
+  if fit.far < 0
+    return ""
+  let out = adjusted(fit.pattern, fit.skeleton, wanted, s)
+  let there = slots_of(fit.skeleton)
+  let rest = filled(10, 0)
+  let any = false
+  for i in 0..10
+    if wanted[i] > 0 and there[i] == 0
+      rest[i] = wanted[i]
+      any = true
+  if not any
+    return out
+  let more = half_pattern(e, s, rest)
+  if more == ""
+    return out
+  let name = ""
+  if rest[0] > 0
+    name = "Era"
+  else if rest[9] > 0
+    name = "Timezone"
+  else if rest[3] > 0
+    name = "Day-Of-Week"
+  let around = "{0} {1}"
+  if name != ""
+    around = word_of(e, s.data, "fp", name)
+  return replace(replace(around, "{0}", out), "{1}", more)
+
+fn style_pattern(e: Engine, s: DateStyle) -> text
+  if s.date_style != "" or s.time_style != ""
+    let date = ""
+    let time = ""
+    if s.date_style != ""
+      date = word_of(e, s.data, "fd", s.date_style)
+    if s.time_style != ""
+      time = with_clock(e, s, word_of(e, s.data, "ft", s.time_style))
+    if time == ""
+      return date
+    if date == ""
+      return time
+    return both(word_of(e, s.data, "fw", s.date_style), date, time)
+  let wanted = wanted_slots(s)
+  let fit = best_fit(e, s, wanted)
+  if fit.far >= 0 and fit.far < 4096
+    return adjusted(fit.pattern, fit.skeleton, wanted, s)
+  let date = filled(10, 0)
+  let time = filled(10, 0)
+  let has_date = false
+  let has_time = false
+  for i in 0..10
+    if i < 5
+      date[i] = wanted[i]
+      has_date = has_date or wanted[i] > 0
+    else
+      time[i] = wanted[i]
+      has_time = has_time or wanted[i] > 0
+  if not has_time
+    return half_pattern(e, s, date)
+  if not has_date
+    return half_pattern(e, s, time)
+  let name = "short"
+  if date[2] >= 4
+    name = "long"
+    if date[3] > 0
+      name = "full"
+  else if date[2] == 3
+    name = "medium"
+  return both(word_of(e, s.data, "fw", name), half_pattern(e, s, date), half_pattern(e, s, time))
+
+fn both(around: text, date: text, time: text) -> text
+  return replace(replace(around, "{1}", date), "{0}", time)
+
+# A pattern for a time with the other kind of hours, when the page wants those.
+fn with_clock(e: Engine, s: DateStyle, pattern: text) -> text
+  let has_day = false
+  let quoted = false
+  let slots = filled(10, 0)
+  for i in 0..length(pattern)
+    if pattern[i] == 39
+      quoted = not quoted
+    if quoted
+      continue
+    if pattern[i] == 72 or pattern[i] == 107
+      has_day = true
+    let k = slot_of(pattern[i])
+    if k >= 0
+      slots[k] += 1
+  let zone = ""
+  if slots[9] == 4
+    zone = "long"
+  else if slots[9] > 0
+    zone = "short"
+  s.zone_name = zone
+  let out = pattern
+  if has_day != is_day_clock(s.hours)
+    for k in 0..10
+      slots[k] = min(slots[k], 1)
+    slots[5] = 0
+    out = half_pattern(e, s, slots)
+  else
+    let from = "h"
+    if has_day
+      from = "H"
+    out = replace(out, from, hour_letter(s.hours))
+  s.zone_name = ""
+  return out
+
+# The hours that a country uses, and whether they go with the 12 or 24 hours that were asked for: 1 for 12, 0 for 24, -1 for the usual ones.
+fn usual_hours(e: Engine, locale: text, half: int) -> text
+  let d = locale_data(e)
+  let t = read_tag(locale)
+  maximize(d, t)
+  let said = shared_entry(d, "hr", t.language + "-" + t.region)
+  if said == ""
+    said = shared_entry(d, "hr", t.region)
+  if said == ""
+    said = shared_entry(d, "hr", "001")
+  let parts = split(said, " ")
+  if half < 0
+    if parts[0] == "h"
+      return "h12"
+    if parts[0] == "K"
+      return "h11"
+    if parts[0] == "k"
+      return "h24"
+    return "h23"
+  if half == 0
+    return "h23"
+  for one in split(parts[1], ",")
+    if starts_with(one, "K")
+      return "h11"
+    if starts_with(one, "h")
+      return "h12"
+  return "h12"
+
+# One moment, as the parts of a pattern.
+
+record ShownDate year=0 era=1 month=0 date=0 weekday=0 hours=0 minutes=0 seconds=0 ms=0 time: number64 = 0.0
+
+fn shown_moment(e: Engine, s: DateStyle, t: number64) -> ShownDate
+  let m = moment_of(t + number64(zone_ms(e, s.zone, t)))
+  let out = ShownDate(year=m.year, month=m.month, date=m.date, weekday=m.weekday, hours=m.hours, minutes=m.minutes, seconds=m.seconds, ms=m.ms, time=t)
+  if s.calendar == "buddhist"
+    out.year += 543
+  else if s.calendar == "roc"
+    out.year -= 1911
+    if out.year < 1
+      out.year = 1 - out.year
+      out.era = 0
+  else if s.calendar != "iso8601" and out.year < 1
+    out.year = 1 - out.year
+    out.era = 0
+  return out
+
+fn padded_digits(s: DateStyle, n: int, count: int) -> text
+  let what = padded(n, count)
+  if s.numbering == "latn" or length(s.digits) < 10
+    return what
+  let out = ""
+  for i in 0..length(what)
+    if what[i] == 45
+      out += "-"
+    else
+      out += s.digits[what[i] - 48]
+  return out
+
+# The name of a month or a day, by the letter and how often it is there.
+fn long_or_short(e: Engine, data: text, line: text, count: int, i: int, alone: bool) -> text
+  let width = "a"
+  if count == 4
+    width = "w"
+  else if count == 5
+    width = "n"
+  else if count == 6
+    width = "s"
+  let entry = text(i)
+  if alone
+    let out = word_of(e, data, line + "s." + width, entry)
+    if out != "=" and out != ""
+      return out
+  return word_of(e, data, line + "." + width, entry)
+
+fn day_part_word(e: Engine, data: text, width: text, m: ShownDate, is_exact: bool) -> text
+  let rules = shared_entry(locale_data(e), "dy", split(data, "-")[0])
+  let best = ""
+  for rule in split(rules, ";")
+    let cut = find(rule, "@")
+    let dash = find(rule, "-")
+    if cut < 0 or dash < cut
+      continue
+    let name = slice(rule, 0, cut)
+    let from = int(slice(rule, cut + 1, dash)) else 0
+    let to = int(slice(rule, dash + 1, length(rule))) else 0
+    if from == to % 24
+      if is_exact and m.hours == from
+        let out = word_of(e, data, "p." + width, name)
+        if out != "" and name != "midnight"
+          return out
+    else if from < to and m.hours >= from and m.hours < to or from > to and (m.hours >= from or m.hours < to)
+      best = name
+  let out = ""
+  if best != ""
+    out = word_of(e, data, "p." + width, best)
+  if out == ""
+    let half = "am"
+    if m.hours >= 12
+      half = "pm"
+    out = word_of(e, data, "p." + width, half)
+  return out
+
+fn push_pattern(e: Engine, s: DateStyle, pattern: text, m: ShownDate, from: text, out: [WordPart])
+  let i = 0
+  let plain = ""
+  while i < length(pattern)
+    let b = pattern[i]
+    if b == 39
+      if i + 1 < length(pattern) and pattern[i + 1] == 39
+        plain += "'"
+        i += 2
+        continue
+      let end = i + 1
+      let words = ""
+      while end < length(pattern)
+        if pattern[end] == 39
+          if end + 1 < length(pattern) and pattern[end + 1] == 39
+            words += "'"
+            end += 2
+            continue
+          break
+        words += slice(pattern, end, end + 1)
+        end += 1
+      if words == "fraction"
+        words = word_of(e, s.data, "ns.latn", "decimal")
+      plain += words
+      i = end + 1
+      continue
+    let is_field = b >= 65 and b <= 90 or b >= 97 and b <= 122
+    if not is_field
+      plain += slice(pattern, i, i + 1)
+      i += 1
+      continue
+    let end = i
+    while end < length(pattern) and pattern[end] == b
+      end += 1
+    let count = end - i
+    i = end
+    let kind = ""
+    let words = ""
+    if b == 71
+      kind = "era"
+      let width = "a"
+      if count == 4
+        width = "w"
+      else if count == 5
+        width = "n"
+      words = word_of(e, s.data, "e." + width, text(m.era))
+      if s.calendar == "buddhist"
+        words = "BE"
+      else if s.calendar == "roc"
+        words = ["B.R.O.C.", "Minguo"][m.era]
+    else if b == 121 or b == 117 or b == 89
+      kind = "year"
+      if count == 2
+        words = padded_digits(s, m.year % 100, 2)
+      else
+        words = padded_digits(s, m.year, count)
+    else if b == 77 or b == 76
+      kind = "month"
+      if count < 3
+        words = padded_digits(s, m.month + 1, count)
+      else
+        words = long_or_short(e, s.data, "m", count, m.month + 1, b == 76)
+    else if b == 100
+      kind = "day"
+      words = padded_digits(s, m.date, count)
+    else if b == 69 or b == 99
+      kind = "weekday"
+      words = long_or_short(e, s.data, "d", count, m.weekday, b == 99)
+    else if b == 97
+      kind = "dayPeriod"
+      let half = "am"
+      if m.hours >= 12
+        half = "pm"
+      words = word_of(e, s.data, "p.a", half)
+    else if b == 66
+      kind = "dayPeriod"
+      let width = "a"
+      if s.day_period == "long"
+        width = "w"
+      else if s.day_period == "narrow"
+        width = "n"
+      words = day_part_word(e, s.data, width, m, m.minutes == 0 and m.seconds == 0 or not contains(pattern, "m"))
+    else if b == 104
+      kind = "hour"
+      words = padded_digits(s, (m.hours + 11) % 12 + 1, count)
+    else if b == 75
+      kind = "hour"
+      words = padded_digits(s, m.hours % 12, count)
+    else if b == 72
+      kind = "hour"
+      words = padded_digits(s, m.hours, count)
+    else if b == 107
+      kind = "hour"
+      let hour = m.hours
+      if hour == 0
+        hour = 24
+      words = padded_digits(s, hour, count)
+    else if b == 109
+      kind = "minute"
+      words = padded_digits(s, m.minutes, count)
+    else if b == 115
+      kind = "second"
+      words = padded_digits(s, m.seconds, count)
+    else if b == 83
+      kind = "fractionalSecond"
+      words = padded_digits(s, slice_number(m.ms, count), count)
+    else if b == 122 or b == 79 or b == 118
+      kind = "timeZoneName"
+      words = zone_shown(e, s.data, s.zone, m.time, b, count)
+    else
+      kind = "literal"
+    if words == ""
+      continue
+    if plain != ""
+      push(out, WordPart(kind="literal", words=plain, from=from))
+      plain = ""
+    push(out, WordPart(kind=kind, words=words, from=from))
+  if plain != ""
+    push(out, WordPart(kind="literal", words=plain, from=from))
+  # Browsers show the narrow blanks of the data as usual ones, because too many websites look for those.
+  for one in out
+    one.words = replace(replace(one.words, thin_blank(), " "), from_bytes([226, 128, 137]), " ")
+
+fn slice_number(ms: int, count: int) -> int
+  if count == 1
+    return ms // 100
+  if count == 2
+    return ms // 10
+  return ms
+
+fn date_parts(e: Engine, s: DateStyle, t: number64) -> [WordPart]
+  let out: [WordPart] = []
+  push_pattern(e, s, s.pattern, shown_moment(e, s, t), "", out)
+  return out
+
+# Names of zones.
+
+fn data_zone(e: Engine, zone: text) -> text
+  let d = locale_data(e)
+  let known = shared_entry(d, "tz", zone)
+  if known != ""
+    return known
+  return zone
+
+fn zone_shown(e: Engine, data: text, zone: text, t: number64, letter: int, count: int) -> text
+  if letter == 79
+    return zone_offset(e, data, zone, t, count == 4)
+  let line = "zs"
+  if count == 4
+    line = "zl"
+  let known = data_zone(e, zone)
+  if contains(["UTC", "Etc/UTC", "Etc/UCT", "Etc/GMT", "GMT", "Etc/Zulu", "Zulu", "UCT", "Universal", "Etc/Universal"], zone)
+    if contains(zone, "GMT")
+      let out = word_of(e, data, line, "GMT.s")
+      if out != ""
+        return out
+      return word_of(e, data, "z", "zero")
+    let out = word_of(e, data, line, "UTC.s")
+    if out != ""
+      return out
+    return zone_offset(e, data, zone, t, count == 4)
+  let meta = shared_entry(locale_data(e), "mz", known)
+  if meta != ""
+    let now = "s"
+    if letter == 118
+      now = "g"
+    else if zone_is_summer(e, zone, t)
+      now = "d"
+    if now == "d"
+      let own = word_of(e, data, line, known + ".d")
+      if own != ""
+        return own
+    let out = word_of(e, data, line, meta + "." + now)
+    if out == "" and now == "g" and not changes_in_summer(zone_named(e, zone).rule)
+      out = word_of(e, data, line, meta + ".s")
+    if out != ""
+      return out
+  return zone_offset(e, data, zone, t, count == 4)
+
+fn zone_is_summer(e: Engine, zone: text, t: number64) -> bool
+  return offset_at(zone_named(e, zone), floor_div(int(t), 1000)).summer
+
+fn zone_offset(e: Engine, data: text, zone: text, t: number64, is_long: bool) -> text
+  let minutes = zone_ms(e, zone, t) // 60000
+  if minutes == 0
+    return word_of(e, data, "z", "zero")
+  let forms = split(word_of(e, data, "z", "hour"), ";")
+  let form = forms[0]
+  if minutes < 0 and length(forms) > 1
+    form = forms[1]
+  minutes = abs(minutes)
+  let out = ""
+  if is_long
+    out = replace(replace(replace(form, "HH", padded(minutes // 60, 2)), "H", text(minutes // 60)), "mm", padded(minutes % 60, 2))
+  else
+    let cut = find(form, "m")
+    let dot = find(form, "H")
+    while dot < length(form) and form[dot] == 72
+      dot += 1
+    out = replace(replace(slice(form, 0, dot), "HH", "H"), "H", text(minutes // 60))
+    if minutes % 60 != 0
+      out += slice(form, dot, cut) + padded(minutes % 60, 2)
+  return replace(word_of(e, data, "z", "gmt"), "{0}", out)
+
+# For `Date`: `Indochina Time`.
+fn zone_long_name(e: Engine, locale: text, zone: text, t: number64) -> text
+  return zone_shown(e, name_in_data(locale_data(e), locale), zone, t, 122, 4)
+
+# Two moments, such as `Jan 3 – 5, 2030`.
+
+fn largest_change(a: ShownDate, b: ShownDate) -> text
+  if a.era != b.era
+    return "G"
+  if a.year != b.year
+    return "y"
+  if a.month != b.month
+    return "M"
+  if a.date != b.date
+    return "d"
+  if (a.hours < 12) != (b.hours < 12)
+    return "a"
+  if a.hours != b.hours
+    return "h"
+  if a.minutes != b.minutes
+    return "m"
+  if a.seconds != b.seconds
+    return "s"
+  if a.ms != b.ms
+    return "S"
+  return ""
+
+# The two halves of a pattern for a range: the second one begins where a field comes for the second time.
+fn range_cut(pattern: text) -> int
+  let seen = filled(12, false)
+  let quoted = false
+  let i = 0
+  while i < length(pattern)
+    let b = pattern[i]
+    if b == 39
+      quoted = not quoted
+    let k = slot_of(b)
+    if b == 97
+      k = 10
+    if not quoted and b != 39 and k >= 0
+      if seen[k]
+        return i
+      seen[k] = true
+      while i + 1 < length(pattern) and pattern[i + 1] == b
+        i += 1
+    i += 1
+  return -1
+
+fn range_fit(e: Engine, s: DateStyle, wanted: [int], change: text) -> text
+  let best = -1
+  let found = ""
+  for entry in entries_of(e, s.data, "fi")
+    let dot = find(entry, ".")
+    if dot < 0
+      continue
+    let last = slice(entry, dot + 1, length(entry))
+    if last == "H"
+      last = "h"
+    if last != change
+      continue
+    let skeleton = slice(entry, 0, dot)
+    let is_day = contains(skeleton, "H")
+    if wanted[6] > 0 and is_day != is_day_clock(s.hours)
+      continue
+    let far = distance(slots_of(skeleton), wanted)
+    if far >= 0 and far < 4096 and (best < 0 or far < best)
+      best = far
+      found = entry
+  if found == ""
+    return ""
+  return adjusted(word_of(e, s.data, "fi", found), split(found, ".")[0], wanted, s)
+
+fn date_range_parts(e: Engine, s: DateStyle, first: number64, second: number64) -> [WordPart]
+  let a = shown_moment(e, s, first)
+  let b = shown_moment(e, s, second)
+  let out: [WordPart] = []
+  let one = date_parts(e, s, first)
+  let two = date_parts(e, s, second)
+  if parts_text(one) == parts_text(two)
+    for part in one
+      push(out, WordPart(kind=part.kind, words=part.words, from="shared"))
+    return out
+  let wanted = wanted_slots(s)
+  if s.date_style != "" or s.time_style != ""
+    wanted = slots_in_pattern(s.pattern)
+  let change = largest_change(a, b)
+  let in_date = contains(["G", "y", "M", "d"], change)
+  let has_time = wanted[5] + wanted[6] + wanted[7] + wanted[8] > 0
+  let has_date = wanted[0] + wanted[1] + wanted[2] + wanted[3] + wanted[4] > 0
+  if change == "a" and is_day_clock(s.hours)
+    change = "h"
+  let pattern = ""
+  if change != "s" and change != "S" and not (in_date and has_time)
+    if has_time and has_date
+      let time = filled(10, 0)
+      let date = filled(10, 0)
+      for i in 0..10
+        if i < 5
+          date[i] = wanted[i]
+        else
+          time[i] = wanted[i]
+      pattern = range_fit(e, s, time, change)
+      if pattern != ""
+        # The date is there once.
+        let around = word_of(e, s.data, "fx", "medium")
+        let front = half_pattern(e, s, date)
+        let cut = range_cut(pattern)
+        let halves = find(around, "{0}")
+        let dates = find(around, "{1}")
+        if dates < halves
+          push_pattern(e, s, front, a, "shared", out)
+          push_pattern(e, s, slice(around, dates + 3, halves), a, "shared", out)
+        push_two(e, s, pattern, cut, a, b, out)
+        if dates > halves
+          push_pattern(e, s, slice(around, halves + 3, dates), a, "shared", out)
+          push_pattern(e, s, front, a, "shared", out)
+        return out
+    else
+      pattern = range_fit(e, s, wanted, change)
+  let cut = range_cut(pattern)
+  if pattern == "" or cut < 0
+    let around = word_of(e, s.data, "fi", "fallback")
+    let from = find(around, "{0}") + 3
+    push_pattern(e, s, s.pattern, a, "startRange", out)
+    push(out, WordPart(kind="literal", words=replace(slice(around, from, find(around, "{1}")), from_bytes([226, 128, 137]), " "), from="shared"))
+    push_pattern(e, s, s.pattern, b, "endRange", out)
+    return out
+  push_two(e, s, pattern, cut, a, b, out)
+  return out
+
+# What only stands once in a pattern is for both, and so is what is between the halves.
+fn push_two(e: Engine, s: DateStyle, pattern: text, cut: int, a: ShownDate, b: ShownDate, out: [WordPart])
+  let from = length(out)
+  push_pattern(e, s, slice(pattern, 0, cut), a, "startRange", out)
+  let middle = length(out)
+  push_pattern(e, s, slice(pattern, cut, length(pattern)), b, "endRange", out)
+  let first: [text] = []
+  let second: [text] = []
+  for i in from..length(out)
+    if i < middle
+      push(first, out[i].kind)
+    else
+      push(second, out[i].kind)
+  let begins = -1
+  let ends = -1
+  for i in from..middle
+    if out[i].kind != "literal" and contains(second, out[i].kind)
+      if begins < 0
+        begins = i
+      ends = i
+  for i in from..middle
+    if i < begins or i > ends
+      out[i].from = "shared"
+  begins = -1
+  ends = -1
+  for i in middle..length(out)
+    if out[i].kind != "literal" and contains(first, out[i].kind)
+      if begins < 0
+        begins = i
+      ends = i
+  for i in middle..length(out)
+    if i < begins or i > ends
+      out[i].from = "shared"
+
+fn slots_in_pattern(pattern: text) -> [int]
+  let out = filled(10, 0)
+  let quoted = false
+  for i in 0..length(pattern)
+    if pattern[i] == 39
+      quoted = not quoted
+    let k = slot_of(pattern[i])
+    if not quoted and k >= 0
+      out[k] += 1
+  for k in 6..9
+    out[k] = min(out[k], 1)
+  if out[3] > 0 and out[3] < 4
+    out[3] = 1
+  return out
+
+fn thin_blank() -> text
+  return from_bytes([226, 128, 175])
+
+fn changes_in_summer(r: Rule?) -> bool
+  if r
+    return r.changes
+  return false

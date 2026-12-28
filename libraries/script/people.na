@@ -1,0 +1,890 @@
+# Numbers as people write them, and which form of a word goes with a number.
+
+# A number to show: digits without zeros in front, and the dot is behind `dot` of them. 0 has no digits.
+record Amount minus=false odd="" digits:[int] dot=0
+
+# One part of what is shown. `from` is "startRange", "endRange" or "shared" when two values are shown together, and `unit` belongs to it.
+record WordPart kind="" words="" from="" unit=""
+
+record NumberStyle
+  locale=""
+  data=""
+  numbering="latn"
+  # What to show: "decimal", "percent", "currency" or "unit".
+  style="decimal"
+  currency=""
+  currency_display="symbol"
+  currency_sign="standard"
+  unit=""
+  unit_display="short"
+  notation="standard"
+  compact="short"
+  signs="auto"
+  grouping="auto"
+  least_whole=1
+  # "fraction", "significant", "more", "less" or "compact".
+  rounding="fraction"
+  least_part=0
+  most_part=3
+  least_digits=0
+  most_digits=0
+  step=1
+  mode="halfExpand"
+  priority="auto"
+  zeros="auto"
+  # Read from the data when it is used for the first time.
+  is_ready=false
+  digits:[text]
+  dot="."
+  comma=","
+  minus="-"
+  plus="+"
+  percent="%"
+  exponent="E"
+  infinite="∞"
+  odd="NaN"
+  about="~"
+  range="{0}–{1}"
+  group_least=1
+  first_group=3
+  other_groups=3
+
+fn amount_of(n: number64) -> Amount
+  let a = Amount(minus=number64_bits(n) < 0)
+  if n != n
+    a.minus = false
+    a.odd = "nan"
+  else if is_infinite(n)
+    a.odd = "infinity"
+  else if n != 0.0
+    a.dot = digits_of(abs(n), a.digits)
+  return a
+
+fn amount_of_text(what: text) -> Amount
+  let a = Amount()
+  let words = what
+  if starts_with(words, "-")
+    a.minus = true
+    words = slice(words, 1, length(words))
+  let power = 0
+  let dot = -1
+  let i = 0
+  while i < length(words)
+    let b = words[i]
+    if b == 46
+      dot = length(a.digits)
+    else if b == 101 or b == 69
+      power = int(replace(slice(words, i + 1, length(words)), "+", "")) else 0
+      break
+    else if b >= 48 and b <= 57
+      push(a.digits, b - 48)
+    i += 1
+  if dot < 0
+    dot = length(a.digits)
+  a.dot = dot + power
+  clean_amount(a)
+  return a
+
+fn clean_amount(a: Amount)
+  let first = 0
+  while first < length(a.digits) and a.digits[first] == 0
+    first += 1
+  if first > 0
+    a.digits = slice(a.digits, first, length(a.digits))
+    a.dot -= first
+  while length(a.digits) > 0 and a.digits[length(a.digits) - 1] == 0
+    pop(a.digits)
+  if length(a.digits) == 0
+    a.dot = 0
+
+# What the scripts hand over: a number, a long whole number, or a text with a number in it.
+fn amount_from(e: Engine, v: int) -> Amount
+  let p = to_simple(e, v, Wish.number)
+  if e.thrown
+    return Amount()
+  if is_big(p)
+    return amount_of_text(text_from(e, to_text(e, p)))
+  if is_string(p)
+    let words = trim(text_from(e, trimmed(e, p, true, true)))
+    let body = words
+    if starts_with(body, "-") or starts_with(body, "+")
+      body = slice(body, 1, length(body))
+    let plain = body != ""
+    let digits = 0
+    let dots = 0
+    let i = 0
+    while i < length(body) and plain
+      let b = body[i]
+      if b >= 48 and b <= 57
+        digits += 1
+      else if b == 46 and dots == 0
+        dots += 1
+      else if (b == 101 or b == 69) and digits > 0 and length(body) - i < 9
+        let rest = slice(body, i + 1, length(body))
+        if starts_with(rest, "-") or starts_with(rest, "+")
+          rest = slice(rest, 1, length(rest))
+        plain = is_digits(rest)
+        break
+      else
+        plain = false
+      i += 1
+    if plain and digits > 0
+      return amount_of_text(replace(words, "+", ""))
+  return amount_of(to_number(e, p))
+
+# Rounding.
+
+# Leaves `places` digits behind the dot, or fewer in front of it when that is less than 0, in steps of `step` of the last one.
+fn round_amount(a: Amount, places: int, mode: text, step: int)
+  let keep = a.dot + places
+  if step == 1 and keep >= length(a.digits)
+    return
+  while length(a.digits) < keep
+    push(a.digits, 0)
+  # What goes away, compared with a half: -2 nothing, -1 less, 0 the same, 1 more.
+  let rest = -2
+  if keep < 0
+    if length(a.digits) > 0
+      rest = -1
+  else if keep < length(a.digits)
+    rest = -1
+    if a.digits[keep] > 5
+      rest = 1
+    else if a.digits[keep] == 5
+      rest = 0
+    for i in keep + 1..length(a.digits)
+      if a.digits[i] != 0
+        if rest == 0
+          rest = 1
+    if rest == -1
+      let any = false
+      for i in keep..length(a.digits)
+        any = any or a.digits[i] != 0
+      if not any
+        rest = -2
+  let kept: [int] = []
+  if keep > 0
+    kept = slice(a.digits, 0, keep)
+  let is_odd = length(kept) > 0 and kept[length(kept) - 1] % 2 == 1
+  let over = 0
+  if step > 1
+    for one in kept
+      over = (over * 10 + one) % step
+    let twice = over * 2
+    if over == 0 and rest == -2
+      rest = -2
+    else if twice > step or twice == step and rest > -2
+      rest = 1
+    else if twice == step
+      rest = 0
+    else if twice == step - 1 and rest != -2
+      # Steps are even numbers, except for 1, 5 and 25.
+      rest = rest
+    else
+      rest = -1
+    is_odd = steps_are_odd(kept, step)
+  let up = false
+  if rest > -2
+    match_mode(a, mode, rest, is_odd)
+    up = a.odd == "up"
+    a.odd = ""
+  if over > 0
+    add_small(kept, -over)
+  if up
+    if add_small(kept, step)
+      a.dot += 1
+  if keep < 0
+    # Everything went away. What is left is one step, or nothing.
+    a.dot = length(kept) - places
+  a.digits = kept
+  clean_amount(a)
+
+fn steps_are_odd(kept: [int], step: int) -> bool
+  let over = 0
+  for one in kept
+    over = (over * 10 + one) % (step * 2)
+  return over >= step
+
+# Says in `odd` whether to go up.
+fn match_mode(a: Amount, mode: text, rest: int, is_odd: bool)
+  let up = false
+  if mode == "ceil"
+    up = not a.minus
+  else if mode == "floor"
+    up = a.minus
+  else if mode == "expand"
+    up = true
+  else if mode == "trunc"
+    up = false
+  else if rest != 0
+    up = rest > 0
+  else if mode == "halfCeil"
+    up = not a.minus
+  else if mode == "halfFloor"
+    up = a.minus
+  else if mode == "halfExpand"
+    up = true
+  else if mode == "halfEven"
+    up = is_odd
+  if up
+    a.odd = "up"
+
+# Adds a small number to the last digits. True when there is one digit more in front.
+fn add_small(digits: [int], by: int) -> bool
+  let carry = by
+  let i = length(digits) - 1
+  while carry != 0 and i >= 0
+    let sum = digits[i] + carry
+    let left = sum - floor_div(sum, 10) * 10
+    digits[i] = left
+    carry = floor_div(sum, 10)
+    i -= 1
+  let any = false
+  while carry > 0
+    insert(digits, 0, carry % 10)
+    carry = carry // 10
+    any = true
+  return any
+
+# A number after rounding, as digits in front of the dot and behind it.
+record Rounded whole="" part="" minus=false odd="" is_zero=false
+
+# Rounds to significant digits: how many places behind the dot that is.
+fn places_for(a: Amount, count: int) -> int
+  if length(a.digits) == 0
+    return count - 1
+  return count - a.dot
+
+fn write_amount(given: Amount, s: NumberStyle) -> Rounded
+  let a = copy(given)
+  let out = Rounded(minus=a.minus, odd=a.odd)
+  if a.odd != ""
+    return out
+  let least = s.least_part
+  let by_digits = s.rounding == "significant"
+  if s.rounding == "more" or s.rounding == "less" or s.rounding == "compact"
+    let fine = places_for(a, s.most_digits)
+    let is_finer = fine > s.most_part
+    by_digits = is_finer == (s.rounding != "less")
+    if fine == s.most_part
+      by_digits = true
+  if by_digits
+    round_amount(a, places_for(a, s.most_digits), s.mode, 1)
+    least = max(places_for(a, s.least_digits), 0)
+    if s.rounding == "compact" or length(a.digits) == 0 and s.least_digits <= 1
+      least = 0
+  else
+    round_amount(a, s.most_part, s.mode, s.step)
+  out.is_zero = length(a.digits) == 0
+  out.whole = digits_between(a, 0, a.dot)
+  out.part = digits_between(a, a.dot, max(length(a.digits), a.dot))
+  if a.dot < 0 and not out.is_zero
+    out.whole = ""
+    let zeros = ""
+    for i in 0..-a.dot
+      zeros += "0"
+    out.part = zeros + digits_between(a, 0, length(a.digits))
+  while length(out.part) < least
+    out.part += "0"
+  if s.zeros == "stripIfInteger" and is_all_zeros(out.part)
+    out.part = ""
+  while length(out.whole) < s.least_whole
+    out.whole = "0" + out.whole
+  return out
+
+fn is_all_zeros(what: text) -> bool
+  for i in 0..length(what)
+    if what[i] != 48
+      return false
+  return true
+
+fn digits_between(a: Amount, from: int, to: int) -> text
+  let out: [int] = []
+  for i in max(from, 0)..to
+    if i < length(a.digits)
+      push(out, a.digits[i] + 48)
+    else
+      push(out, 48)
+  return from_bytes(out)
+
+# Forms of words. English has "one" and "other", Polish has four and Arabic six.
+
+fn plural_form(e: Engine, data: text, line: text, w: Rounded, power: int) -> text
+  if w.odd != ""
+    return "other"
+  let d = locale_data(e)
+  let rules = ""
+  let at = data
+  while rules == "" and at != ""
+    rules = shared_entry(d, line, at)
+    if contains(at, "-")
+      at = slice(at, 0, last_dash(at))
+    else
+      at = ""
+  for rule in split(rules, ";")
+    let cut = find(rule, ":")
+    if cut > 0 and slice(rule, 0, cut) != "other" and fits_rule(slice(rule, cut + 1, length(rule)), w, power)
+      return slice(rule, 0, cut)
+  return "other"
+
+fn fits_rule(rule: text, w: Rounded, power: int) -> bool
+  for some in split(rule, " or ")
+    let all = true
+    for one in split(some, " and ")
+      all = all and fits_part(trim(one), w, power)
+    if all
+      return true
+  return false
+
+# `n % 100 = 3..10,103` or `v != 0`.
+fn fits_part(what: text, w: Rounded, power: int) -> bool
+  let parts = split(what, " ")
+  let strip = w.part
+  while ends_with(strip, "0")
+    strip = slice(strip, 0, length(strip) - 1)
+  let n = 0
+  let is_whole_one = true
+  let letter = parts[0]
+  if letter == "n" or letter == "i"
+    # Long numbers only count with their last digits, which is all that the rules ask for.
+    let last = slice(w.whole, max(length(w.whole) - 15, 0), length(w.whole))
+    n = int(last) else 0
+    if length(w.whole) > 15
+      n += 1000000000000000
+    if letter == "n" and strip != ""
+      is_whole_one = false
+  else if letter == "v"
+    n = length(w.part)
+  else if letter == "w"
+    n = length(strip)
+  else if letter == "f"
+    n = int(slice(w.part, 0, min(15, length(w.part)))) else 0
+  else if letter == "t"
+    n = int(slice(strip, 0, min(15, length(strip)))) else 0
+  else
+    n = power
+  let i = 1
+  if parts[i] == "%"
+    let by = int(parts[2]) else 1
+    n = n % by
+    i = 3
+  let wants = parts[i] == "="
+  let found = false
+  for range in split(parts[i + 1], ",")
+    let dots = find(range, "..")
+    let low = 0
+    let high = 0
+    if dots >= 0
+      low = int(slice(range, 0, dots)) else 0
+      high = int(slice(range, dots + 2, length(range))) else 0
+    else
+      low = int(range) else 0
+      high = low
+    if n >= low and n <= high
+      found = true
+  return (found and is_whole_one) == wants
+
+fn plural_forms(e: Engine, data: text, line: text) -> [text]
+  let d = locale_data(e)
+  let out: [text] = []
+  let rules = shared_entry(d, line, data)
+  if rules == ""
+    rules = shared_entry(d, line, split(data, "-")[0])
+  for form in ["few", "many", "one", "two", "zero", "other"]
+    if form == "other" or starts_with(rules, form + ":") or contains(rules, ";" + form + ":")
+      push(out, form)
+  return out
+
+# An entry for a number, such as `day.f.one`, or the one for all other numbers.
+fn word_for(e: Engine, data: text, line: text, entry: text, form: text) -> text
+  let out = word_of(e, data, line, entry + "." + form)
+  if out == ""
+    out = word_of(e, data, line, entry + ".other")
+  return out
+
+# Numbers in the words of a language.
+
+fn ready_style(e: Engine, s: NumberStyle)
+  if s.is_ready
+    return
+  s.is_ready = true
+  let line = "ns." + s.numbering
+  if word_of(e, s.data, line, "decimal") == ""
+    line = "ns.latn"
+  s.dot = word_of(e, s.data, line, "decimal")
+  s.comma = word_of(e, s.data, line, "group")
+  s.minus = word_of(e, s.data, line, "minus")
+  s.plus = word_of(e, s.data, line, "plus")
+  s.percent = word_of(e, s.data, line, "percent")
+  s.exponent = word_of(e, s.data, line, "exp")
+  s.infinite = word_of(e, s.data, line, "inf")
+  s.odd = word_of(e, s.data, line, "nan")
+  s.about = word_of(e, s.data, line, "about")
+  let range = word_of(e, s.data, line, "range")
+  if range != ""
+    s.range = range
+  s.group_least = int(word_of(e, s.data, "nu", "group")) else 1
+  let digits = shared_entry(locale_data(e), "dg", s.numbering)
+  if digits == ""
+    digits = "0123456789"
+  s.digits = signs_of(digits)
+  let pattern = split(word_of(e, s.data, line, "dec"), ";")[0]
+  let front = split(pattern, ".")[0]
+  let groups = split(front, ",")
+  if length(groups) > 1
+    s.first_group = length(groups[length(groups) - 1])
+    s.other_groups = s.first_group
+    if length(groups) > 2
+      s.other_groups = length(groups[length(groups) - 2])
+
+fn in_digits(s: NumberStyle, what: text) -> text
+  if s.numbering == "latn"
+    return what
+  let out = ""
+  for i in 0..length(what)
+    out += s.digits[what[i] - 48]
+  return out
+
+fn push_part(out: [WordPart], kind: text, words: text)
+  if words != ""
+    push(out, WordPart(kind=kind, words=words))
+
+fn number_line(e: Engine, s: NumberStyle) -> text
+  if word_of(e, s.data, "ns." + s.numbering, "decimal") == ""
+    return "latn"
+  return s.numbering
+
+# Digits with their groups and the dot.
+fn push_digits(s: NumberStyle, w: Rounded, out: [WordPart])
+  if w.odd == "nan"
+    push_part(out, "nan", s.odd)
+    return
+  if w.odd != ""
+    push_part(out, "infinity", s.infinite)
+    return
+  let whole = w.whole
+  let count = length(whole)
+  let least = s.group_least
+  if s.grouping == "always"
+    least = 1
+  else if s.grouping == "min2"
+    least = 2
+  if s.grouping == "false" or s.first_group == 0 or count < s.first_group + least
+    push_part(out, "integer", in_digits(s, whole))
+  else
+    let cuts: [int] = []
+    let at = count - s.first_group
+    while at > 0
+      insert(cuts, 0, at)
+      at -= s.other_groups
+    let from = 0
+    for cut in cuts
+      push_part(out, "integer", in_digits(s, slice(whole, from, cut)))
+      push_part(out, "group", s.comma)
+      from = cut
+    push_part(out, "integer", in_digits(s, slice(whole, from, count)))
+  if w.part != ""
+    push_part(out, "decimal", s.dot)
+    push_part(out, "fraction", in_digits(s, w.part))
+
+# What is around the digits in a pattern such as `¤#,##0.00`. Without quotes.
+record Around front="" back=""
+
+fn around_digits(pattern: text) -> Around
+  let out = Around()
+  let quoted = false
+  let seen = false
+  for sign in signs_of(pattern)
+    if sign == "'"
+      quoted = not quoted
+      continue
+    if not quoted and contains("#0,.", sign)
+      seen = true
+      continue
+    if seen
+      out.back += sign
+    else
+      out.front += sign
+  return out
+
+fn is_blank_sign(sign: text) -> bool
+  return contains([32, 160, 8239, 8201, 8206, 8207, 1564], sign_code(sign))
+
+# A blank where no line ends.
+fn hard_blank() -> text
+  return from_bytes([194, 160])
+
+# The letters of a text, one by one, and the number of one of them.
+fn signs_of(what: text) -> [text]
+  let out: [text] = []
+  let i = 0
+  while i < length(what)
+    let size = 1
+    if what[i] >= 240
+      size = 4
+    else if what[i] >= 224
+      size = 3
+    else if what[i] >= 192
+      size = 2
+    push(out, slice(what, i, min(i + size, length(what))))
+    i += size
+  return out
+
+fn sign_code(sign: text) -> int
+  let count = length(sign)
+  if count == 1
+    return sign[0]
+  if count == 2
+    return (sign[0] - 192) * 64 + sign[1] - 128
+  if count == 3
+    return (sign[0] - 224) * 4096 + (sign[1] - 128) * 64 + sign[2] - 128
+  if count == 4
+    return (sign[0] - 240) * 262144 + (sign[1] - 128) * 4096 + (sign[2] - 128) * 64 + sign[3] - 128
+  return 0
+
+# Puts what is in front of the digits or behind them into parts.
+fn push_around(s: NumberStyle, what: text, currency: text, sign_kind: text, word_kind: text, out: [WordPart])
+  let plain = ""
+  let words = ""
+  for sign in signs_of(what)
+    let kind = ""
+    let shown = ""
+    if sign == "¤"
+      kind = "currency"
+      shown = currency
+    else if sign == "%"
+      kind = "percentSign"
+      shown = s.percent
+    else if sign == "-"
+      kind = sign_kind
+      shown = s.minus
+      if sign_kind == "plusSign"
+        shown = s.plus
+    if kind == "" and word_kind != "literal" and not is_blank_sign(sign)
+      push_part(out, "literal", plain)
+      plain = ""
+      words += sign
+      continue
+    push_part(out, word_kind, words)
+    words = ""
+    if kind == ""
+      plain += sign
+      continue
+    push_part(out, "literal", plain)
+    plain = ""
+    push_part(out, kind, shown)
+  push_part(out, "literal", plain)
+  push_part(out, word_kind, words)
+
+fn currency_word(e: Engine, s: NumberStyle) -> text
+  if s.currency_display == "code"
+    return s.currency
+  let out = ""
+  if s.currency_display == "narrowSymbol"
+    out = word_of(e, s.data, "cn", s.currency)
+  if out == ""
+    out = word_of(e, s.data, "cs", s.currency)
+  if out == ""
+    return s.currency
+  return out
+
+fn ends_in_letter(what: text, first: bool) -> bool
+  if what == ""
+    return false
+  let all = signs_of(what)
+  let one = all[length(all) - 1]
+  if first
+    one = all[0]
+  let c = sign_code(one)
+  return c >= 65 and c <= 90 or c >= 97 and c <= 122 or one == "." or c >= 192 and c != 215 and c != 247 and c < 8352
+
+# All parts of a number.
+fn number_parts(e: Engine, s: NumberStyle, given: Amount) -> [WordPart]
+  ready_style(e, s)
+  let a = copy(given)
+  if s.style == "percent" and a.odd == "" and length(a.digits) > 0
+    a.dot += 2
+  let power = 0
+  let compact = ""
+  let w = Rounded()
+  if s.notation == "scientific" or s.notation == "engineering"
+    power = power_of_ten(a, s)
+    let small = copy(a)
+    small.dot -= power
+    w = write_amount(small, s)
+    if length(w.whole) > 1 and power_after(w) != 0 and s.notation == "scientific" or s.notation == "engineering" and length(w.whole) > 3
+      # Rounding made it one digit longer.
+      power += 1
+      if s.notation == "engineering"
+        power += 2
+      small = copy(a)
+      small.dot -= power
+      w = write_amount(small, s)
+  else if s.notation == "compact" and a.odd == ""
+    let line = "nc."
+    if s.style == "currency" and s.currency_display != "name"
+      line = "nk."
+    else if s.compact == "long"
+      line = "nl."
+    line += number_line(e, s)
+    let at = compact_power(e, s, line, a.dot - 1)
+    let small = copy(a)
+    small.dot -= at.power
+    w = write_amount(small, s)
+    if not w.is_zero and length(w.whole) > at.zeros and (at.zeros > 0 or length(w.whole) > 3)
+      at = compact_power(e, s, line, a.dot)
+      small = copy(a)
+      small.dot -= at.power
+      w = write_amount(small, s)
+    if at.zeros > 0
+      compact = word_for(e, s.data, line, text(at.entry), plural_form(e, s.data, "pc", w, at.power))
+      power = at.power
+  else
+    w = write_amount(a, s)
+  # The sign.
+  let sign = ""
+  if s.signs != "never"
+    let is_minus = w.minus
+    if s.signs == "negative" or s.signs == "exceptZero"
+      is_minus = is_minus and not (w.is_zero and w.odd == "")
+    if w.odd == "nan"
+      is_minus = false
+    if is_minus
+      sign = "minusSign"
+    else if s.signs == "always" or s.signs == "exceptZero" and not (w.is_zero and w.odd == "") and w.odd != "nan"
+      sign = "plusSign"
+  let pattern = "#"
+  let line = "ns." + number_line(e, s)
+  let money = ""
+  if s.style == "percent"
+    pattern = word_of(e, s.data, line, "pct")
+  else if s.style == "currency" and s.currency_display != "name"
+    money = currency_word(e, s)
+    let entry = "cur"
+    if s.currency_sign == "accounting"
+      entry = "acc"
+    pattern = word_of(e, s.data, line, entry)
+    if compact != ""
+      pattern = compact
+      if s.currency_sign == "accounting" and contains(word_of(e, s.data, line, "acc"), ";(")
+        pattern += ";(" + compact + ")"
+    let sides = around_digits(split(pattern, ";")[0])
+    # A blank between letters and digits.
+    if ends_with(sides.front, "¤") and ends_in_letter(money, false)
+      pattern = replace(pattern, "¤", "¤" + hard_blank())
+    else if starts_with(sides.back, "¤") and ends_in_letter(money, true)
+      pattern = replace(pattern, "¤", hard_blank() + "¤")
+  let halves = split(pattern, ";")
+  let front = ""
+  let back = ""
+  if sign == "minusSign" and length(halves) > 1
+    let sides = around_digits(halves[1])
+    front = sides.front
+    back = sides.back
+  else
+    let sides = around_digits(halves[0])
+    front = sides.front
+    back = sides.back
+    if sign != ""
+      front = "-" + front
+  let out: [WordPart] = []
+  let kind = "literal"
+  if money != "" and compact != ""
+    kind = "compact"
+  push_around(s, front, money, sign, kind, out)
+  push_digits(s, w, out)
+  if s.notation == "scientific" or s.notation == "engineering"
+    if w.odd == ""
+      push_part(out, "exponentSeparator", s.exponent)
+      if power < 0
+        push_part(out, "exponentMinusSign", s.minus)
+      push_part(out, "exponentInteger", in_digits(s, text(abs(power))))
+  if compact != "" and money == ""
+    let sides = around_digits(compact)
+    let before: [WordPart] = []
+    push_around(s, sides.front, "", "", "compact", before)
+    if length(before) > 0
+      let i = 0
+      while i < length(out) and (out[i].kind == "minusSign" or out[i].kind == "plusSign")
+        i += 1
+      for k, one in before
+        insert(out, i + k, copy(one))
+    push_around(s, sides.back, "", "", "compact", out)
+  push_around(s, back, money, sign, kind, out)
+  if s.style == "unit"
+    return with_unit(e, s, out, plural_form(e, s.data, "pc", w, power))
+  if s.style == "currency" and s.currency_display == "name"
+    let form = plural_form(e, s.data, "pc", w, power)
+    let name = word_for(e, s.data, "cl", s.currency, form)
+    if name == ""
+      name = word_of(e, s.data, "cd", s.currency)
+    if name == ""
+      name = s.currency
+    let around = word_of(e, s.data, "cp", form)
+    if around == ""
+      around = word_of(e, s.data, "cp", "other")
+    return with_words(out, replace(around, "{1}", name), "currency")
+  return out
+
+# Puts parts in the place of `{0}`. The words next to it are of another kind than the blanks between.
+fn with_words(inner: [WordPart], pattern: text, kind: text) -> [WordPart]
+  let out: [WordPart] = []
+  let cut = find(pattern, "{0}")
+  if cut < 0
+    push_part(out, kind, pattern)
+    return out
+  push_edge(slice(pattern, 0, cut), kind, out)
+  for one in inner
+    push(out, copy(one))
+  push_edge(slice(pattern, cut + 3, length(pattern)), kind, out)
+  return out
+
+fn push_edge(what: text, kind: text, out: [WordPart])
+  let all = signs_of(what)
+  let from = 0
+  let to = length(all)
+  while from < to and is_blank_sign(all[from])
+    from += 1
+  while to > from and is_blank_sign(all[to - 1])
+    to -= 1
+  push_part(out, "literal", join(slice(all, 0, from), ""))
+  push_part(out, kind, join(slice(all, from, to), ""))
+  push_part(out, "literal", join(slice(all, to, length(all)), ""))
+
+fn with_unit(e: Engine, s: NumberStyle, inner: [WordPart], form: text) -> [WordPart]
+  let line = "u." + slice(s.unit_display, 0, 1)
+  let pattern = word_for(e, s.data, line, s.unit, form)
+  if s.unit == "percent" and pattern == ""
+    pattern = "{0}" + s.percent
+  if pattern == "" and contains(s.unit, "-per-")
+    let cut = find(s.unit, "-per-")
+    let first = slice(s.unit, 0, cut)
+    let second = slice(s.unit, cut + 5, length(s.unit))
+    let above = word_for(e, s.data, line, first, form)
+    let below = word_of(e, s.data, line, second + ".per")
+    if below != ""
+      pattern = replace(below, "{0}", above)
+    else
+      let name = trim(replace(replace(word_for(e, s.data, line, second, "one"), "{0}", ""), hard_blank(), " "))
+      pattern = replace(replace(word_of(e, s.data, line, "per"), "{0}", above), "{1}", name)
+  if pattern == ""
+    pattern = "{0} " + s.unit
+  let kind = "unit"
+  if s.unit == "percent"
+    kind = "unit"
+  return with_words(inner, pattern, kind)
+
+fn power_after(w: Rounded) -> int
+  if w.is_zero
+    return 0
+  return 1
+
+fn power_of_ten(a: Amount, s: NumberStyle) -> int
+  if a.odd != "" or length(a.digits) == 0
+    return 0
+  let out = a.dot - 1
+  if s.notation == "engineering"
+    out = floor_div(out, 3) * 3
+  return out
+
+# Which short form a number gets: 12,300 is 12 with "K" and three places less.
+record Shorter entry=0 power=0 zeros=0
+
+fn compact_power(e: Engine, s: NumberStyle, line: text, size: int) -> Shorter
+  let out = Shorter()
+  if size < 3
+    return out
+  let at = min(size, 14)
+  let pattern = word_of(e, s.data, line, text(at) + ".other")
+  if pattern == "" or pattern == "0"
+    return out
+  let zeros = 0
+  let quoted = false
+  for sign in signs_of(pattern)
+    if sign == "'"
+      quoted = not quoted
+    if sign == "0" and not quoted
+      zeros += 1
+  if zeros == 0
+    return out
+  out.entry = at
+  out.zeros = zeros + size - at
+  out.power = at - zeros + 1
+  if around_is_empty(pattern)
+    out.zeros = 0
+    out.power = 0
+  return out
+
+fn around_is_empty(pattern: text) -> bool
+  let sides = around_digits(pattern)
+  return trim(replace(sides.front + sides.back, "¤", "")) == ""
+
+fn parts_text(parts: [WordPart]) -> text
+  let out = ""
+  for one in parts
+    out += one.words
+  return out
+
+# Two numbers, such as `$3 – $5` or `3–5 km`. What is the same behind both is only written once.
+fn range_parts(e: Engine, s: NumberStyle, a: Amount, b: Amount) -> [WordPart]
+  let first = number_parts(e, s, a)
+  let second = number_parts(e, s, b)
+  let out: [WordPart] = []
+  if parts_text(first) == parts_text(second)
+    push(out, WordPart(kind="approximatelySign", words=s.about, from="shared"))
+    for one in first
+      push(out, WordPart(kind=one.kind, words=one.words, from="shared"))
+    return out
+  let same = 0
+  while same < length(first) and same < length(second) and is_around(first[length(first) - 1 - same]) and first[length(first) - 1 - same].words == second[length(second) - 1 - same].words
+    same += 1
+  let ahead = 0
+  while ahead < length(first) and ahead < length(second) and is_around(first[ahead]) and first[ahead].words == second[ahead].words
+    ahead += 1
+  let between = s.range
+  let cut = find(between, "{0}") + 3
+  between = slice(between, cut, find(between, "{1}"))
+  if ahead > 0 and same == 0
+    between = " " + trim(between) + " "
+  for i in 0..length(first) - same
+    push(out, WordPart(kind=first[i].kind, words=first[i].words, from="startRange"))
+  push(out, WordPart(kind="literal", words=between, from="shared"))
+  for i in 0..length(second) - same
+    push(out, WordPart(kind=second[i].kind, words=second[i].words, from="endRange"))
+  for i in length(second) - same..length(second)
+    push(out, WordPart(kind=second[i].kind, words=second[i].words, from="shared"))
+  return out
+
+fn is_around(one: WordPart) -> bool
+  return contains(["literal", "currency", "unit", "percentSign", "compact"], one.kind)
+
+# Lists of words, such as `a, b, and c`.
+fn list_parts(e: Engine, data: text, line: text, all: [text]) -> [WordPart]
+  let out: [WordPart] = []
+  let count = length(all)
+  if count == 0
+    return out
+  if count == 1
+    push(out, WordPart(kind="element", words=all[0]))
+    return out
+  if count == 2
+    push_pair(out, word_of(e, data, line, "2"), 0, all)
+    return out
+  push_pair(out, word_of(e, data, line, "start"), 0, all)
+  for i in 1..count - 2
+    push_pair(out, word_of(e, data, line, "middle"), i, all)
+  push_pair(out, word_of(e, data, line, "end"), count - 2, all)
+  return out
+
+# What stands between number `i` and the next one, with that one behind it. The first pair brings the first one along.
+fn push_pair(out: [WordPart], pattern: text, i: int, all: [text])
+  let first = find(pattern, "{0}")
+  let second = find(pattern, "{1}")
+  if first < 0 or second < 0
+    return
+  if i == 0
+    push_part(out, "literal", slice(pattern, 0, first))
+    push(out, WordPart(kind="element", words=all[0]))
+  push_part(out, "literal", slice(pattern, first + 3, second))
+  push(out, WordPart(kind="element", words=all[i + 1]))
+  push_part(out, "literal", slice(pattern, second + 3, length(pattern)))
