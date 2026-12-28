@@ -329,7 +329,7 @@ On Windows, put `-c core.autocrlf=false` behind the `git` words that clone, beca
 
 - Pages in other encodings than UTF-8
 - Pages that arrive bit by bit. The parser wants the whole source at once
-- Shadow trees aren't drawn yet, although scripts can make and use them. `template` elements that change another part of the page (`for`) do nothing
+- In shadow trees, `:host-context()` and slots that a script fills by hand (`assign`). `template` elements that change another part of the page (`for`) do nothing
 - Elements more than 512 deep go next to each other instead of into each other, as in Chrome and Safari
 - `@container` and `@scope`. Sizes that count from a container, such as `cqw`, count from the window
 - `subgrid`, and boxes with a place of their own that are placed by the lines of a grid

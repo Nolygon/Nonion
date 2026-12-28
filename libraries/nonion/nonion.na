@@ -15,6 +15,7 @@ use write
 use css
 use values
 use selectors
+use shadows
 use sheets
 use sums
 use colors
@@ -220,6 +221,13 @@ record Document
   drawing_sizes:{int: Size}
   # What scripts drew into `<canvas>`, by its element, and the fonts for that. The program hands on those whose `changed` went up.
   surfaces:{int: canvas.Surface}
+  # The shadow of each host, the host of each shadow, and which slot shows which child of a host, as it was when `edits` was `slots_at`.
+  shadows:{int: int}
+  hosts:{int: int}
+  slot_of:{int: int}
+  slot_place:{int: int}
+  slotted:{int: Slotted}
+  slots_at=-1
   shelf:canvas.Shelf
   # Pictures that scripts can draw into them, by the address that `got_picture` has too. The program puts them there before it says that a
   # picture is loaded. When one is missing, its address goes into `wanted_drawables`, and it's there a little later.
@@ -375,6 +383,19 @@ record Looks
   # What the sheets were read from, and how long the lists were after that.
   sign=""
   marks:[int]
+  # Shadows have rules of their own. `trees` numbers them by the words of their sheets, and `tree_homes` has a shadow for each number.
+  # `tree_of` is the number for each shadow, and `tree` the one that is read or styled now: 0 is the page, and -1 the browser.
+  trees:{text: int}
+  tree_homes:[int]
+  tree_of:{int: int}
+  node_trees:{int: int}
+  tree=0
+  inner:{int: Inner}
+  part_rules:[int]
+  slots_were:{int: int}
+  # The element that `::slotted()` and `::part()` are asked about, and what its parts are called.
+  asked=0
+  asked_parts:[text]
   # Which kinds of selectors there are: those that count or look at elements beside, `:empty`, the ones that look at a `style`
   # attribute, and those that ask for what is ticked or for another state.
   asks_order=false
@@ -753,7 +774,11 @@ fn new_looks(width: number, height: number) -> Looks
 # again after a change of the page as long as `still_fits` says so, which is much faster because the sheets aren't read again.
 fn dress(page: Document, looks: Looks)
   let sign = sheets_sign(looks, page)
-  if looks.sign != "" and looks.sign == sign
+  let new = false
+  if length(page.shadows) > 0
+    settle_slots(page)
+    new = settle_sheets(looks, page)
+  if looks.sign != "" and looks.sign == sign and not new
     settle_radios(page)
     looks.partial = restyle(looks, page)
     if looks.partial
@@ -767,7 +792,7 @@ fn dress(page: Document, looks: Looks)
 
 # Whether `dress` can use these looks again: the sheets and the window are the same as the last time.
 fn still_fits(page: Document, looks: Looks) -> bool
-  return looks.sign != "" and looks.sign == sheets_sign(looks, page)
+  return looks.sign != "" and looks.sign == sheets_sign(looks, page) and (length(page.shadows) == 0 or not settle_sheets(looks, page))
 
 # The value of a property for a node, as a browser would tell it to a script: `rgb(0, 0, 0)` or `16px`.
 fn value_text(looks: Looks, node: int, property: text) -> text
@@ -798,6 +823,14 @@ fn outline_styles(page: Document, looks: Looks) -> text
       out += "|" + value_text(looks, node, name)
     out += "\n"
   return out
+
+# Gives a host its shadow, which is a fragment. From then on, changes in it count as changes of the page, and the page shows it.
+fn show_shadow(page: Document, host: int, shadow: int)
+  put_shadow(page, host, shadow)
+
+# What is around a node as the page shows it, across shadows and slots, or 0.
+fn shown_above(page: Document, node: int) -> int
+  return above_seen(page, node)
 
 # All elements, in the order of the page.
 fn elements(page: Document) -> [int]

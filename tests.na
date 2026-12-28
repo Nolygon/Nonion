@@ -942,6 +942,62 @@ fn test_linked_sheets()
   let p = elements[length(elements) - 1]
   expect(nonion.value_text(looks, p, "color") == "rgb(255, 0, 0)")
 
+# Shadows come out of templates here, because no script runs. `words_shown` has each word once.
+fn test_shadows()
+  let sheet = "<style>:host { display: block; color: purple } :host(.big) .in { font-size: 30px } .in { color: red } ::slotted(p) { font-style: italic; color: blue } p { color: brown }</style>"
+  let inside = "<div class=in part=label>in</div><slot>nothing</slot><slot name=end></slot>"
+  let source = f"<style>p {{ color: green }} .in {{ color: black; font-size: 50px }} x-a::part(label) {{ width: 70px }}</style><x-a class=big><template>{sheet}{inside}</template><p>light</p><b slot=end>end</b><i slot=no>never</i></x-a><x-a id=other><template>{sheet}{inside}</template></x-a>"
+  let page = nonion.parse(source, false)
+  let hosts: [int] = []
+  for node in nonion.elements(page)
+    if nonion.name_of(page, node) == "x-a"
+      push(hosts, node)
+  let looks = nonion.new_looks(600.0, 400.0)
+  let shadows: [int] = []
+  for host in hosts
+    let template = page.nodes[host].first
+    push(shadows, int(page.nodes[template].from))
+    nonion.take_out(page, template)
+    nonion.show_shadow(page, host, shadows[length(shadows) - 1])
+  nonion.dress(page, looks)
+  let first = in_shadow(page, shadows[0], "div")
+  let p = first_of(page, "p")
+  expect(nonion.value_text(looks, first, "color") == "rgb(255, 0, 0)" and nonion.value_text(looks, first, "font-size") == "30px" and nonion.value_text(looks, first, "width") == "70px")
+  expect(nonion.value_text(looks, in_shadow(page, shadows[1], "div"), "font-size") == "16px")
+  expect(nonion.value_text(looks, p, "color") == "rgb(0, 128, 0)" and nonion.value_text(looks, p, "font-style") == "italic")
+  expect(nonion.value_text(looks, hosts[0], "color") == "rgb(128, 0, 128)")
+  expect(words_shown(page, looks) == "in light end nothing")
+  # Another child takes the place of what the slot has itself, and only the styles that this touches are made again.
+  let new = nonion.make_node(page, nonion.Kind.element, "p", "")
+  nonion.put_node(page, new, hosts[1], 0)
+  nonion.put_node(page, nonion.make_node(page, nonion.Kind.words, "", "late"), new, 0)
+  nonion.dress(page, looks)
+  expect(looks.partial and nonion.value_text(looks, new, "font-style") == "italic")
+  expect(words_shown(page, looks) == "in light end late")
+  nonion.take_out(page, new)
+  nonion.dress(page, looks)
+  expect(words_shown(page, looks) == "in light end nothing" and nonion.shown_above(page, p) == in_shadow(page, shadows[0], "slot"))
+
+fn in_shadow(page: nonion.Document, shadow: int, name: text) -> int
+  let at = page.nodes[shadow].first
+  while at > 0 and nonion.name_of(page, at) != name
+    at = page.nodes[at].next
+  return at
+
+fn first_of(page: nonion.Document, name: text) -> int
+  for node in nonion.elements(page)
+    if nonion.name_of(page, node) == name
+      return node
+  return 0
+
+fn words_shown(page: nonion.Document, looks: nonion.Looks) -> text
+  let plan = nonion.make_plan(page, looks)
+  let out: [text] = []
+  for word in plan.words
+    if trim(word.what) != ""
+      push(out, word.what)
+  return join(out, " ")
+
 fn main()
   let folders = args()
   if length(folders) != 3

@@ -25,13 +25,17 @@ fn is_in_page(d: Document, node: int) -> bool
 # Marks a node and all in it when it comes into the page, and looks at the ids.
 fn enter_page(d: Document, top: int)
   push(d.changed, Edit(what=4, node=top, at=d.edits + 1))
+  # The ids in shadows are only for themselves.
+  let named = d.placed and not is_shaded(d, top)
   let node = top
   while node > 0
     d.nodes[node].flags = bit_or(d.nodes[node].flags, flag_inside)
-    if d.placed and d.nodes[node].attributes > 0 and d.nodes[node].kind == Kind.element
+    if named and d.nodes[node].attributes > 0 and d.nodes[node].kind == Kind.element
       let id = attribute(d, node, "id")
       if id != ""
         add_id(d, node, id)
+    if length(d.shadows) > 0 and contains(d.shadows, node)
+      enter_page(d, d.shadows[node])
     node = next_node(d, node, top)
 
 # Takes an element out of those that are above everything. False when it wasn't there.
@@ -45,10 +49,11 @@ fn take_down(d: Document, node: int) -> bool
   return false
 
 fn leave_page(d: Document, top: int)
+  let named = d.placed and not is_shaded(d, top)
   let node = top
   while node > 0
     d.nodes[node].flags -= flag_inside
-    if d.placed and d.nodes[node].attributes > 0 and d.nodes[node].kind == Kind.element
+    if named and d.nodes[node].attributes > 0 and d.nodes[node].kind == Kind.element
       let id = attribute(d, node, "id")
       if id != ""
         lose_id(d, id)
@@ -56,6 +61,8 @@ fn leave_page(d: Document, top: int)
       forget_state(d, node, false)
       if length(d.raised) > 0
         take_down(d, node)
+    if length(d.shadows) > 0 and contains(d.shadows, node)
+      leave_page(d, d.shadows[node])
     node = next_node(d, node, top)
 
 # With several of the same id, the first one in the page counts. That one is only looked for when somebody asks.
@@ -151,6 +158,12 @@ fn free_tree(d: Document, top: int)
             push(left, int(d.nodes[node].from))
         if contains(d.surfaces, node)
           remove(d.surfaces, node)
+        if contains(d.shadows, node)
+          let shadow = d.shadows[node]
+          push(left, shadow)
+          remove(d.shadows, node)
+          remove(d.hosts, shadow)
+          d.slots_at = -1
         d.nodes[node].flags = flag_free
         push(d.resting, node)
       node = next
@@ -190,7 +203,7 @@ fn copied_attributes(d: Document, first: int) -> int
 fn set_trait(d: Document, node: int, name: int, space: Space, value: text)
   own_attributes(d, node)
   let inside = is_in_page(d, node)
-  let is_id = inside and d.placed and space == Space.plain and d.names[name] == "id"
+  let is_id = inside and d.placed and space == Space.plain and d.names[name] == "id" and not is_shaded(d, node)
   let last = 0
   let at = d.nodes[node].attributes
   while at > 0 and (d.attributes[at].name != name or d.attributes[at].space != space)
@@ -221,7 +234,7 @@ fn drop_trait(d: Document, node: int, name: int, space: Space)
     at = d.attributes[at].next
   if at == 0
     return
-  if is_in_page(d, node) and d.placed and space == Space.plain and d.names[name] == "id" and value_of(d, at) != ""
+  if is_in_page(d, node) and d.placed and space == Space.plain and d.names[name] == "id" and value_of(d, at) != "" and not is_shaded(d, node)
     lose_id(d, value_of(d, at))
   if last == 0
     d.nodes[node].attributes = d.attributes[at].next

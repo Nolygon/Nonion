@@ -22,7 +22,7 @@ fn with_above(d: Document, node: int) -> {int: bool}
         let field = labeled(d, at)
         if field > 0
           out[field] = true
-    at = d.nodes[at].parent
+    at = above_seen(d, at)
   return out
 
 fn label_name(d: Document) -> int
@@ -31,7 +31,7 @@ fn label_name(d: Document) -> int
 # The field that a label is for, or 0.
 fn labeled(d: Document, label: int) -> int
   if has_attribute(d, label, "for")
-    let found = find_id(d, attribute(d, label, "for"))
+    let found = find_beside(d, label, attribute(d, label, "for"))
     if found > 0 and can_have_label(d, found)
       return found
     return 0
@@ -143,7 +143,7 @@ fn mouse_goes_down(d: Document, l: Looks, g: Plan, x: number, y: number, clicks:
   # The keys go to what is under the mouse, or to what is around that.
   let at = node
   while at > 0 and not can_focus(d, at)
-    at = int(d.nodes[at].parent)
+    at = above_seen(d, at)
   if at > 0 and at != node and d.nodes[at].kind != Kind.element
     at = 0
   let known = d.focused == at and at > 0
@@ -214,7 +214,7 @@ fn mouse_goes_up(d: Document, l: Looks, g: Plan, x: number, y: number, ctrl: boo
   # The click is for what is around both the place where the button went down and where it came up.
   let node = element_under(l, g, x, y)
   while node > 0 and not is_node_in(d, held, node)
-    node = int(d.nodes[node].parent)
+    node = above_seen(d, node)
   if node > 0
     # Moving over words selects them or takes a link along, and then it is no click for a link or a label.
     let moved = abs(x - d.press_x) + abs(y - d.press_y) > 3.0
@@ -225,7 +225,7 @@ fn is_node_in(d: Document, node: int, outer: int) -> bool
   while at > 0
     if at == outer
       return true
-    at = int(d.nodes[at].parent)
+    at = above_seen(d, at)
   return false
 
 # What a click does. The first element from the inside that knows what to do does it.
@@ -236,7 +236,7 @@ fn click_on(d: Document, l: Looks, g: Plan, from: int, x: number, y: number, ctr
     while moved and node > 0
       if d.nodes[node].name == n_a and has_attribute(d, node, "href") or d.on_words and d.nodes[node].name == label_name(d)
         return
-      node = int(d.nodes[node].parent)
+      node = above_seen(d, node)
     d.clicked = from
     return
   while node > 0
@@ -269,7 +269,7 @@ fn click_on(d: Document, l: Looks, g: Plan, from: int, x: number, y: number, ctr
           if d.nodes[field].name == n_input or d.nodes[field].name == n_button
             press_field(d, g, field, 0.0, 0.0)
         return
-    node = int(d.nodes[node].parent)
+    node = above_seen(d, node)
 
 fn is_first_summary(d: Document, node: int) -> bool
   let details = int(d.nodes[node].parent)
@@ -421,7 +421,7 @@ fn focus_on(d: Document, node: int, by_keys: bool)
   let at = node
   while at > 0
     d.near[at] = true
-    at = int(d.nodes[at].parent)
+    at = above_seen(d, at)
   if has_text(d, node)
     begin_typing(d, node)
     if by_keys and d.nodes[node].name != n_textarea
@@ -445,7 +445,7 @@ fn stations(d: Document, g: Plan) -> [int]
       seen[box.node] = true
   let first: [Station] = []
   let out: [int] = []
-  let at = next_node(d, 0, 0)
+  let at = next_seen(d, 0, 0)
   while at > 0
     if d.nodes[at].kind == Kind.element and contains(seen, at) and can_focus(d, at)
       let rank = 0
@@ -460,7 +460,7 @@ fn stations(d: Document, g: Plan) -> [int]
         push(first, Station(node=at, rank=rank))
       else if stands
         push(out, at)
-    at = next_node(d, at, 0)
+    at = next_seen(d, at, 0)
   sort(first, by=rank)
   let all: [int] = []
   for one in first
@@ -505,11 +505,11 @@ fn go_on(d: Document, l: Looks, g: Plan, back: bool)
     # From the place where the mouse was last.
     let order: {int: int} = {}
     let count = 0
-    let at = next_node(d, 0, 0)
+    let at = next_seen(d, 0, 0)
     while at > 0
       count += 1
       order[at] = count
-      at = next_node(d, at, 0)
+      at = next_seen(d, at, 0)
     let from = get(order, d.begin, 0)
     next = -1
     if back

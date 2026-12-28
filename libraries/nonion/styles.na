@@ -63,12 +63,22 @@ fn read_sheets(l: Looks, d: Document)
   l.letter_sizes = copy(d.letter_sizes)
   l.id_name = name_id(d, "id")
   l.class_name = name_id(d, "class")
+  l.tree = -1
   read_sheet(l, d, embed("browser.css"), level_browser)
   if d.quirks == Quirks.full
     read_sheet(l, d, embed("quirks.css"), level_browser)
   if d.scripted
     read_sheet(l, d, "noscript { display: none !important }", level_browser)
-  let at = next_node(d, 0, 0)
+  l.tree = 0
+  read_tree(l, d, 0)
+  for i, home in l.tree_homes
+    l.tree = i + 1
+    read_tree(l, d, home)
+  l.tree = 0
+
+# The sheets of the page's own tree, or of a shadow.
+fn read_tree(l: Looks, d: Document, top: int)
+  let at = next_node(d, top, top)
   while at > 0
     if d.nodes[at].kind == Kind.element and d.nodes[at].space == Space.html
       let name = d.nodes[at].name
@@ -80,9 +90,9 @@ fn read_sheets(l: Looks, d: Document)
         let words = split(small_letters(attribute(d, at, "rel")))
         if contains(words, "stylesheet") and not contains(words, "alternate") and media_text_fits(l, attribute(d, at, "media"))
           read_file_of(l, d, trim(attribute(d, at, "href")), Around(level=level_sheet, layer=no_layer))
-    at = next_node(d, at, 0)
-  if contains(d.sheets, 0)
-    read_sheet(l, d, d.sheets[0], level_sheet)
+    at = next_node(d, at, top)
+  if contains(d.sheets, top)
+    read_sheet(l, d, d.sheets[top], level_sheet)
 
 # What is in a `style` element, or what a script made of it.
 fn sheet_words(d: Document, node: int) -> text
@@ -102,7 +112,11 @@ fn sheets_sign(l: Looks, d: Document) -> text
   let out = f"{l.width} {l.height} {l.dots} {l.dark} {d.quirks == Quirks.full} {length(d.letter_sizes)}"
   for address, sheet in l.files
     out += f"\n{address} {length(sheet)}"
-  let at = next_node(d, 0, 0)
+  return out + tree_sign(d, 0)
+
+fn tree_sign(d: Document, top: int) -> text
+  let out = ""
+  let at = next_node(d, top, top)
   while at > 0
     if d.nodes[at].kind == Kind.element and d.nodes[at].space == Space.html
       let name = d.nodes[at].name
@@ -110,9 +124,9 @@ fn sheets_sign(l: Looks, d: Document) -> text
         out += f"\nstyle {small_letters(attribute(d, at, "type"))} {attribute(d, at, "media")}\n{sheet_words(d, at)}"
       else if name == n_link and has_attribute(d, at, "href")
         out += f"\nlink {has_attribute(d, at, "disabled")} {attribute(d, at, "rel")} {attribute(d, at, "media")} {attribute(d, at, "href")}"
-    at = next_node(d, at, 0)
-  if contains(d.sheets, 0)
-    out += "\nadded " + d.sheets[0]
+    at = next_node(d, at, top)
+  if contains(d.sheets, top)
+    out += "\nadded " + d.sheets[top]
   return out
 
 # Remembers how much there is after reading the sheets. What comes later is by the elements, and `rewind` takes it away again.
@@ -237,7 +251,11 @@ fn sort_selectors(l: Looks, d: Document)
   l.by_id = filled(length(d.names), -1)
   l.by_none = -1
   l.spots = []
+  l.inner = {}
+  l.part_rules = []
   for selector in l.used
+    if set_aside(l, selector)
+      continue
     let above = bits_above(l, selector)
     let best = best_part(l, selector)
     if best.check == Check.any and put_choices(l, selector, above)
@@ -288,9 +306,11 @@ fn put_choices(l: Looks, selector: int, above: int) -> bool
 fn rank(level: int, layer: int, weight: int, rule: int) -> int
   return ((level * 4096 + layer) * 16777216 + weight) * 16777216 + rule
 
-fn add_ranks(l: Looks, rule: int, weight: int, into: [int])
+# Rules of a shadow for its host, and for what is in its slots, count less than those of the tree around it, and `part` is 0 for them. It's 1
+# for the usual ones, and 2 for those of the tree around about parts. With `!important` it is the other way round.
+fn add_ranks(l: Looks, rule: int, weight: int, part: int, into: [int])
   let level = l.rules[rule].level
-  let layer = l.rules[rule].layer
+  let layer = part * 1024 + min(int(l.rules[rule].layer), 1023)
   if l.rules[rule].usual
     push(into, rank(level, layer, weight, rule))
   if l.rules[rule].serious
@@ -299,27 +319,34 @@ fn add_ranks(l: Looks, rule: int, weight: int, into: [int])
       high = 7
     push(into, rank(high, no_layer - layer, weight, rule))
 
-fn try_list(l: Looks, d: Document, first: int, node: int, above: int, out: [int], before: [int], behind: [int])
+fn try_list(l: Looks, d: Document, first: int, node: int, above: int, lists: Ranks)
   let at = first
   while at >= 0
     let needed = l.spots[at].above
     if bit_and(needed, above) == needed
       let selector = l.spots[at].selector
-      if fits(l, d, l.selectors[selector].from, l.selectors[selector].to, node) == fits_here
-        let pseudo = l.selectors[selector].pseudo
-        if pseudo == 0
-          add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, out)
-        else if pseudo == 1
-          add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, before)
-        else if pseudo == 2
-          add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, behind)
-        else if pseudo == 5
-          add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, l.hint_ranks)
-        else if pseudo == 6
-          add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, l.back_ranks)
-        else
-          add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, l.mark_ranks)
+      let tree = l.selectors[selector].tree
+      if (tree == l.tree or tree < 0) and fits(l, d, l.selectors[selector].from, l.selectors[selector].to, node) == fits_here
+        add_fit(l, selector, lists, 1)
     at = l.spots[at].next
+
+# Notes the rule of a selector that fits.
+fn add_fit(l: Looks, selector: int, lists: Ranks, part: int)
+  let rule = int(l.selectors[selector].rule)
+  let weight = int(l.selectors[selector].weight)
+  let pseudo = l.selectors[selector].pseudo
+  if pseudo == 0
+    add_ranks(l, rule, weight, part, lists.ranks)
+  else if pseudo == 1
+    add_ranks(l, rule, weight, part, lists.before)
+  else if pseudo == 2
+    add_ranks(l, rule, weight, part, lists.behind)
+  else if pseudo == 5
+    add_ranks(l, rule, weight, part, l.hint_ranks)
+  else if pseudo == 6
+    add_ranks(l, rule, weight, part, l.back_ranks)
+  else
+    add_ranks(l, rule, weight, part, l.mark_ranks)
 
 fn style_all(l: Looks, d: Document)
   sort_selectors(l, d)
@@ -352,11 +379,13 @@ fn style_all(l: Looks, d: Document)
     # It also looks at elements that come later.
     for node in elements(d)
       read_classes(l, d, node)
-  let node = next_node(d, 0, 0)
+  l.node_trees = {}
+  l.tree = 0
+  let node = next_seen(d, 0, 0)
   while node > 0
     if d.nodes[node].kind == Kind.element
       style_node(l, d, node, lists)
-    node = next_node(d, node, 0)
+    node = next_seen(d, node, 0)
   l.first_styles = length(l.styles)
   l.first_cuts = length(l.cuts)
   remember_state(l, d)
@@ -383,15 +412,26 @@ fn style_node(l: Looks, d: Document, node: int, lists: Ranks)
   for i in l.class_from[node]..l.class_from[node] + l.class_count[node]
     bits = bit_or(bits, name_bit(l.classes[i]))
   l.names_above[node] = bits
+  let shaded = length(d.hosts) > 0
+  if shaded
+    let above = int(d.nodes[node].parent)
+    if contains(d.hosts, above)
+      l.tree = get(l.tree_of, above, 0)
+    else
+      l.tree = get(l.node_trees, above, 0)
+    if l.tree > 0
+      l.node_trees[node] = l.tree
   if id >= 0 and id < known and l.by_id[id] >= 0
-    try_list(l, d, l.by_id[id], node, above_bits, lists.ranks, lists.before, lists.behind)
+    try_list(l, d, l.by_id[id], node, above_bits, lists)
   for i in l.class_from[node]..l.class_from[node] + l.class_count[node]
     let class = l.classes[i]
     if class < known and l.by_class[class] >= 0
-      try_list(l, d, l.by_class[class], node, above_bits, lists.ranks, lists.before, lists.behind)
+      try_list(l, d, l.by_class[class], node, above_bits, lists)
   if name < known
-    try_list(l, d, l.by_name[name], node, above_bits, lists.ranks, lists.before, lists.behind)
-  try_list(l, d, l.by_none, node, above_bits, lists.ranks, lists.before, lists.behind)
+    try_list(l, d, l.by_name[name], node, above_bits, lists)
+  try_list(l, d, l.by_none, node, above_bits, lists)
+  if shaded
+    try_inner(l, d, node, lists)
   if (name == n_td or name == n_th) and d.nodes[node].space == Space.html
     let old = table_says(d, node)
     if old != ""
@@ -404,7 +444,7 @@ fn style_node(l: Looks, d: Document, node: int, lists: Ranks)
     let own = attribute(d, node, "style")
     if own != ""
       add_own(l, d, own, level_inline, lists.ranks)
-  let above = l.style_of[d.nodes[node].parent]
+  let above = l.style_of[above_seen(d, node)]
   let style = shared_style(l, d, above, lists.ranks)
   l.style_of[node] = style
   if length(lists.before) > 0
@@ -428,6 +468,8 @@ fn style_node(l: Looks, d: Document, node: int, lists: Ranks)
 fn remember_state(l: Looks, d: Document)
   l.raised = copy(d.raised)
   l.done = d.edits
+  if length(d.hosts) > 0 or length(l.slots_were) > 0
+    l.slots_were = copy(d.slot_of)
   l.state = [d.over, d.held, d.focused, d.aimed]
 
 # Works out only the styles that the changes since the last time can have touched. False when that isn't known, and then everything has to
@@ -472,6 +514,8 @@ fn restyle(l: Looks, d: Document) -> bool
       return false
     else
       push(tops, up_from(l, d, node))
+  if length(d.hosts) > 0
+    moved_slots(l, d, tops)
   if noted != d.edits - l.done or length(tops) > 100
     return false
   let count = length(d.nodes)
@@ -526,7 +570,7 @@ fn restyle(l: Looks, d: Document) -> bool
     while node > 0
       if d.nodes[node].kind == Kind.element
         style_node(l, d, node, lists)
-      node = next_node(d, node, top)
+      node = next_seen(d, node, top)
   remember_state(l, d)
   return true
 
@@ -550,12 +594,13 @@ fn highest(l: Looks, d: Document, tops: [int]) -> [int]
   for top in tops
     if top <= 0 or top == l.root
       return none_of
-    whole[top] = true
+    # For the top of a shadow, it's the host.
+    whole[get(d.hosts, top, top)] = true
   let out: [int] = []
   for top, _yes in whole
-    let above = d.nodes[top].parent
+    let above = above_seen(d, top)
     while above > 0 and not contains(whole, above)
-      above = d.nodes[above].parent
+      above = above_seen(d, above)
     if above == 0
       push(out, top)
   return out
@@ -577,7 +622,7 @@ fn forget_styles(l: Looks, d: Document, top: int) -> bool
     drop_int(l.mark_of, node)
     drop_int(l.hint_of, node)
     drop_int(l.back_of, node)
-    node = next_node(d, node, top)
+    node = next_seen(d, node, top)
   return true
 
 # Where a change of an element begins to count: at the element, or at its parent when selectors look at those beside it.
@@ -610,7 +655,7 @@ fn add_own(l: Looks, d: Document, source: text, level: int, ranks: [int])
     rule = finish_rule(l, from, level, no_layer)
     l.own_rules[key] = rule
   if rule > 0
-    add_ranks(l, rule, 0, ranks)
+    add_ranks(l, rule, 0, 1, ranks)
 
 fn shared_style(l: Looks, d: Document, above: int, ranks: [int]) -> int
   sort(ranks)

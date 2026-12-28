@@ -1,0 +1,232 @@
+# Shadow trees: an element that has one, the host, shows what is in the tree instead of its own children. A `slot` in the tree shows those
+# children that ask for it by its name. https://drafts.csswg.org/css-scoping-1/ and https://dom.spec.whatwg.org/#shadow-trees
+#
+# A shadow is a fragment without a parent. Where something looks at how things are shown, it goes with `above_seen` and `next_seen` through
+# the tree that comes out of all that. Selectors and scripts stay in one tree.
+
+# The children of a host that one slot shows.
+record Slotted nodes:[int]
+
+fn put_shadow(d: Document, host: int, shadow: int)
+  d.shadows[host] = shadow
+  d.hosts[shadow] = host
+  d.slots_at = -1
+  let inside = is_in_page(d, host)
+  if inside
+    enter_page(d, shadow)
+  note_edit(d, 1, host, 0)
+
+# Whether a node is in a shadow, and not in the page's own tree.
+fn is_shaded(d: Document, node: int) -> bool
+  return length(d.hosts) > 0 and contains(d.hosts, tree_top(d, node))
+
+# The node at the top of the tree that a node is in: 0 for the page's own, or a shadow.
+fn tree_top(d: Document, node: int) -> int
+  let at = node
+  while at > 0 and d.nodes[at].parent >= 0
+    at = d.nodes[at].parent
+  return at
+
+# The host of the shadow that a node is in, or 0.
+fn host_of(d: Document, node: int) -> int
+  if length(d.hosts) == 0
+    return 0
+  return get(d.hosts, tree_top(d, node), 0)
+
+# The first element with this id in the same tree as another one, or 0.
+fn find_beside(d: Document, node: int, wanted: text) -> int
+  if not is_shaded(d, node)
+    return find_id(d, wanted)
+  let top = tree_top(d, node)
+  let at = next_node(d, top, top)
+  while at > 0
+    if d.nodes[at].kind == Kind.element and attribute(d, at, "id") == wanted
+      return at
+    at = next_node(d, at, top)
+  return 0
+
+# Finds out which slot shows which child of a host.
+fn settle_slots(d: Document)
+  if d.slots_at == d.edits
+    return
+  d.slots_at = d.edits
+  d.slot_of = {}
+  d.slot_place = {}
+  d.slotted = {}
+  for host, shadow in d.shadows
+    if not is_in_page(d, host)
+      continue
+    let slots: {text: int} = {}
+    let at = next_node(d, shadow, shadow)
+    while at > 0
+      if is_slot(d, at)
+        let name = attribute(d, at, "name")
+        if not contains(slots, name)
+          slots[name] = at
+      at = next_node(d, at, shadow)
+    if length(slots) == 0
+      continue
+    let child = d.nodes[host].first
+    while child > 0
+      let slot = 0
+      if d.nodes[child].kind == Kind.element
+        slot = get(slots, attribute(d, child, "slot"), 0)
+      else if d.nodes[child].kind == Kind.words
+        slot = get(slots, "", 0)
+      if slot > 0
+        if not contains(d.slotted, slot)
+          d.slotted[slot] = Slotted()
+        d.slot_of[child] = slot
+        d.slot_place[child] = length(d.slotted[slot].nodes)
+        push(d.slotted[slot].nodes, child)
+      child = d.nodes[child].next
+
+fn is_slot(d: Document, node: int) -> bool
+  return d.nodes[node].kind == Kind.element and d.nodes[node].space == Space.html and d.names[d.nodes[node].name] == "slot"
+
+# What is around a node as it's shown: the slot for a child of a host, and the host for what is at the top of its shadow. 0 above the page.
+fn above_seen(d: Document, node: int) -> int
+  let above = int(d.nodes[node].parent)
+  if length(d.hosts) == 0
+    return max(above, 0)
+  if above < 0
+    return get(d.hosts, node, 0)
+  if contains(d.hosts, above)
+    return d.hosts[above]
+  if contains(d.shadows, above)
+    settle_slots(d)
+    return get(d.slot_of, node, above)
+  return above
+
+# The first thing that is shown in a node, or 0.
+fn first_seen(d: Document, node: int) -> int
+  if node > 0 and d.nodes[node].kind == Kind.words
+    return 0
+  if length(d.hosts) > 0
+    if contains(d.shadows, node)
+      return d.nodes[d.shadows[node]].first
+    settle_slots(d)
+    if contains(d.slotted, node)
+      return d.slotted[node].nodes[0]
+  return d.nodes[node].first
+
+# What is shown next to a node, in the same one, or 0.
+fn beside_seen(d: Document, node: int) -> int
+  if length(d.hosts) > 0
+    settle_slots(d)
+    if contains(d.slot_of, node)
+      let slot = d.slot_of[node]
+      let place = d.slot_place[node] + 1
+      if place < length(d.slotted[slot].nodes)
+        return d.slotted[slot].nodes[place]
+      return 0
+  return d.nodes[node].next
+
+# The next node in the order in which things are shown, or 0 behind all that is in `top`.
+fn next_seen(d: Document, node: int, top: int) -> int
+  if length(d.hosts) == 0
+    return next_node(d, node, top)
+  let first = first_seen(d, node)
+  if first > 0
+    return first
+  let at = node
+  while at != top and at > 0
+    let next = beside_seen(d, at)
+    if next > 0
+      return next
+    at = above_seen(d, at)
+  return 0
+
+# Styles. Each shadow has its own sheets, and those with the same words share their rules, because pages often have many hosts of one kind.
+
+# What the rules in shadows are for besides elements in there: hosts, what is in a slot, and parts that others may style.
+record Inner hosts:[int] slots:[int]
+
+# Gives each shadow in the page the number of its rules. True when there are some that weren't read yet.
+fn settle_sheets(l: Looks, d: Document) -> bool
+  l.tree_of = {}
+  let new = false
+  for host, shadow in d.shadows
+    if not is_in_page(d, host)
+      continue
+    let words = tree_sign(d, shadow)
+    if not contains(l.trees, words)
+      l.trees[words] = length(l.trees) + 1
+      push(l.tree_homes, shadow)
+      new = true
+    l.tree_of[shadow] = l.trees[words]
+  return new
+
+# The rules for what is around the tree of an element that is styled now, for the element itself.
+fn try_inner(l: Looks, d: Document, node: int, lists: Ranks)
+  if contains(d.shadows, node)
+    let tree = get(l.tree_of, d.shadows[node], 0)
+    if contains(l.inner, tree)
+      for selector in l.inner[tree].hosts
+        if fits(l, d, l.selectors[selector].from, l.selectors[selector].to, node) == fits_here
+          add_fit(l, selector, lists, 0)
+  let slot = get(d.slot_of, node, 0)
+  while slot > 0
+    let tree = get(l.tree_of, tree_top(d, slot), 0)
+    if contains(l.inner, tree)
+      for selector in l.inner[tree].slots
+        l.asked = node
+        if fits(l, d, l.selectors[selector].from, l.selectors[selector].to, slot) == fits_here
+          add_fit(l, selector, lists, 0)
+    slot = get(d.slot_of, slot, 0)
+  if length(l.part_rules) > 0 and has_attribute(d, node, "part")
+    let names = split(attribute(d, node, "part"))
+    let host = host_of(d, node)
+    while host > 0 and length(names) > 0
+      let tree = get(l.tree_of, tree_top(d, host), 0)
+      l.asked = node
+      l.asked_parts = copy(names)
+      for selector in l.part_rules
+        if l.selectors[selector].tree == tree and fits(l, d, l.selectors[selector].from, l.selectors[selector].to, host) == fits_here
+          add_fit(l, selector, lists, 2)
+      # `exportparts="label, icon: sign"` hands them on to the tree around, under the same or another name.
+      let handed: [text] = []
+      for one in split(attribute(d, host, "exportparts"), ",")
+        let both = split(one, ":")
+        if contains(names, trim(both[0]))
+          push(handed, trim(both[length(both) - 1]))
+      names = handed
+      host = host_of(d, host)
+
+# Whether the step from `from` on asks for the host itself.
+fn wants_host(l: Looks, from: int, to: int) -> bool
+  for i in from..to
+    if is_link(l.parts[i].check)
+      return false
+    if l.parts[i].check == Check.host
+      return true
+  return false
+
+# Sets a selector aside that is for a host, a slot or a part. False for all others.
+fn set_aside(l: Looks, selector: int) -> bool
+  for i in l.selectors[selector].from..l.selectors[selector].to
+    let check = l.parts[i].check
+    if is_link(check)
+      return false
+    if check == Check.part
+      push(l.part_rules, selector)
+      return true
+    if check == Check.host or check == Check.slotted
+      let tree = int(l.selectors[selector].tree)
+      if not contains(l.inner, tree)
+        l.inner[tree] = Inner()
+      if check == Check.host
+        push(l.inner[tree].hosts, selector)
+      else
+        push(l.inner[tree].slots, selector)
+      return true
+  return false
+
+# The slots that other children stand in than when the styles were made: their styles have to be made again.
+fn moved_slots(l: Looks, d: Document, tops: [int])
+  for child, slot in d.slot_of
+    if get(l.slots_were, child, 0) != slot
+      push(tops, child)
+  for child, slot in l.slots_were
+    if get(d.slot_of, child, 0) != slot and is_in_page(d, slot)
+      push(tops, slot)
