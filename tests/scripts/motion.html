@@ -1,0 +1,91 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>What moves</title>
+<style>
+@keyframes fade { from { opacity: 0 } to { opacity: 1 } }
+@keyframes wide { to { width: 200px } }
+#a { animation: fade 300ms linear 2 }
+#b { opacity: 0; transition: opacity 200ms linear }
+#b.on { opacity: 1 }
+#c { width: 50px; height: 10px }
+#d { width: 100px; color: rgb(0, 0, 0); border: 1px solid }
+#e::before { content: "x"; padding-left: 0 }
+#e.on::before { padding-left: 20px; transition: padding-left 1s linear }
+#f { visibility: hidden; transition: all 100s linear -50s }
+</style>
+<div id="a">a</div><div id="b">b</div><div id="c">c</div><div id="d">d</div><div id="e">e</div><div id="f">f</div>
+<script>
+const say = (...words) => console.log(words.join(' '))
+const read = (one, name, part) => getComputedStyle(one, part)[name]
+const [a, b, c, d, e, f] = [...document.querySelectorAll('div')]
+for (const type of ['animationstart', 'animationiteration', 'animationend', 'transitionrun', 'transitionstart', 'transitionend', 'transitioncancel'])
+  document.addEventListener(type, event => event.target !== f && event.target !== e && say(type, event.target.id, event.animationName || event.propertyName, event.elapsedTime, event.pseudoElement))
+
+// From style sheets.
+const fade = a.getAnimations()[0]
+say(a.getAnimations().length, fade.animationName, fade.playState, fade instanceof CSSAnimation)
+say(JSON.stringify(fade.effect.getKeyframes()))
+say(JSON.stringify(fade.effect.getComputedTiming()))
+say(read(b, 'opacity'))
+b.classList.add('on')
+say(read(b, 'opacity'), b.getAnimations().map(one => one.constructor.name + ' ' + one.transitionProperty))
+d.style.animation = 'wide 1s linear -500ms'
+say(read(d, 'width'), d.style.animationDelay, d.style.animationName, read(d, 'animation'))
+d.style.animation = ''
+say(read(d, 'width'), d.getAnimations().length)
+d.style.transition = 'opacity 1s ease-in 2s, all 1s'
+say(d.style.transition, d.style.transitionProperty, read(d, 'transition'))
+d.style.color = 'red'
+say(d.getAnimations().map(one => one.transitionProperty))
+say(read(e, 'paddingLeft', '::before'))
+e.classList.add('on')
+say(read(e, 'paddingLeft', '::before'))
+const pad = document.getAnimations().find(one => one.effect.pseudoElement)
+pad.currentTime = 500
+say(read(e, 'paddingLeft', '::before'), pad.transitionProperty)
+pad.cancel()
+
+// Halfway, one kind of value after the other.
+read(f, 'opacity')
+const halfway = {
+  width: ['100px', '200px'], color: ['rgb(0, 0, 0)', 'rgb(255, 0, 100)'], backgroundColor: ['transparent', 'white'],
+  transform: ['translateX(10px) rotate(0deg)', 'translateX(30px) rotate(90deg)'], filter: ['blur(2px)', 'none'], zIndex: ['1', '4'],
+  boxShadow: ['none', 'rgb(0, 0, 0) 2px 4px 6px'], margin: ['0px', '10px 20px'], visibility: ['hidden', 'visible'], display: ['block', 'inline'],
+}
+for (const [name, values] of Object.entries(halfway)) {
+  const one = c.animate({ [name]: values }, 1000)
+  one.pause()
+  one.currentTime = 500
+  say(name, read(c, name))
+  one.cancel()
+}
+f.style.visibility = 'visible'
+f.style.height = '40px'
+say(read(f, 'visibility'), f.getAnimations().length)
+
+// From scripts.
+const mine = c.animate([{ transform: 'none' }, { opacity: 0.5, transform: 'translate(100px, 0px)' }], { duration: 1000, fill: 'both', id: 'mine' })
+say(mine.id, mine.playState, mine.pending, mine.currentTime, mine.startTime, mine.effect.target.id)
+mine.pause()
+mine.currentTime = 500
+say(read(c, 'transform'), read(c, 'opacity'), mine.playState)
+mine.finished.then(one => say('finished', one === mine, one.playState, one.currentTime))
+mine.finish()
+mine.commitStyles()
+say(c.getAttribute('style'))
+const added = c.animate({ marginLeft: ['10px', '20px'] }, { duration: 1000, composite: 'add', easing: 'steps(2)' })
+added.pause()
+added.currentTime = 600
+say(read(c, 'marginLeft'), added.effect.getComputedTiming().progress)
+added.reverse()
+say(added.playbackRate, added.playState)
+added.finished.catch(mistake => say(mistake.name))
+added.cancel()
+say(added.playState, added.currentTime)
+for (const wrong of [{ duration: -1 }, { duration: 1, easing: 'no' }, { duration: 1, iterations: NaN }])
+  try { c.animate({ opacity: [0, 1] }, wrong) } catch (mistake) { say(mistake.name) }
+setTimeout(() => {
+  say(read(a, 'opacity'), read(b, 'opacity'), a.getAnimations().length)
+  say(document.timeline.currentTime > 800, c.getAnimations().length)
+}, 900)
+</script>

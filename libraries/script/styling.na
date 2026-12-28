@@ -206,7 +206,96 @@ fn add_long(words: [text], name: text, value: text, important: text)
     put_declaration(words, pairs[0], parts[0], important)
     put_declaration(words, pairs[1], parts[length(parts) - 1], important)
     return
+  if (starts_with(name, "animation") or starts_with(name, "transition")) and add_motion(words, name, value, important)
+    return
   put_declaration(words, name, value, important)
+
+# `animation`, `transition` and their parts.
+fn add_motion(words: [text], name: text, value: text, important: text) -> bool
+  if contains(value, "var(")
+    return false
+  let said = nonion.motion_words(name, value)
+  let i = 0
+  while i < length(said)
+    let count = int(said[i + 1]) else 0
+    let items = slice(said, i + 2, i + 2 + count)
+    if said[i] == "animation-name" or said[i] == "transition-property"
+      for k, item in items
+        items[k] = escaped_name(item)
+    put_declaration(words, said[i], join(items, ", "), important)
+    i += 2 + count
+  return length(said) > 0
+
+const animation_order = "animation-duration animation-timing-function animation-delay animation-iteration-count animation-direction animation-fill-mode animation-play-state animation-name"
+const transition_order = "transition-property transition-duration transition-timing-function transition-delay transition-behavior"
+
+# The other way round, in the shortest way that says the same. `words` has the parts, and "" comes back when that can't be said in one.
+fn joined_motion(words: [text], name: text) -> text
+  let names = split(animation_order)
+  let usual = split("0s ease 0s 1 normal none running none")
+  if name == "transition"
+    names = split(transition_order)
+    usual = split("all 0s ease 0s normal")
+  let lists: [[text]] = []
+  let important = ""
+  for i, part in names
+    let at = declared_at(words, part)
+    if at < 0 or contains(words[at + 1], "var(") or is_wide_word(words[at + 1])
+      return ""
+    if i > 0 and words[at + 2] != important
+      return ""
+    important = words[at + 2]
+    push(lists, comma_parts(words[at + 1]))
+    if length(lists[i]) != length(lists[0])
+      return ""
+  for pair in ["animation-timeline auto", "animation-composition replace"]
+    let cut = split(pair)
+    let at = declared_at(words, cut[0])
+    if name == "animation" and at >= 0
+      for one in comma_parts(words[at + 1])
+        if one != cut[1]
+          return ""
+  let out: [text] = []
+  for k in 0..length(lists[0])
+    let parts: [text] = []
+    # A name such as `ease` only counts as one behind everything else that could be meant.
+    let own = lists[length(names) - 1][k]
+    let whole = name == "animation" and own != "none" and (contains(usual, own) or contains(split("infinite reverse alternate alternate-reverse forwards backwards both paused linear ease-in ease-out ease-in-out step-start step-end"), own))
+    for i in 0..length(names)
+      let needed = lists[i][k] != usual[i] or whole
+      # The first of two times is how long it takes.
+      if ends_with(names[i], "-duration") and lists[i + 2][k] != "0s"
+        needed = true
+      if needed
+        push(parts, lists[i][k])
+    if length(parts) == 0
+      push(parts, own_name_of(name))
+    push(out, join(parts, " "))
+  return join(out, ", ")
+
+fn own_name_of(name: text) -> text
+  if name == "transition"
+    return "all"
+  return "none"
+
+fn is_wide_word(value: text) -> bool
+  return contains(["inherit", "initial", "unset", "revert", "revert-layer"], value)
+
+# The parts of a list between its commas, but not inside of brackets.
+fn comma_parts(value: text) -> [text]
+  let out: [text] = []
+  let depth = 0
+  let from = 0
+  for i in 0..length(value)
+    if value[i] == 40
+      depth += 1
+    else if value[i] == 41
+      depth -= 1
+    else if value[i] == 44 and depth == 0 and (i == 0 or value[i - 1] != 92)
+      push(out, trim(slice(value, from, i)))
+      from = i + 1
+  push(out, trim(slice(value, from, length(value))))
+  return out
 
 fn put_declaration(words: [text], name: text, value: text, important: text)
   for i in 0..length(words) // 3
@@ -244,6 +333,20 @@ fn short_words(words: [text]) -> [text]
         else
           push(left, out[i * 3], out[i * 3 + 1], out[i * 3 + 2])
       out = left
+  for name in ["animation", "transition"]
+    let value = joined_motion(out, name)
+    if value == ""
+      continue
+    let place = -1
+    let left: [text] = []
+    for i in 0..length(out) // 3
+      if starts_with(out[i * 3], name + "-")
+        if place < 0
+          place = length(left)
+          push(left, name, value, out[i * 3 + 2])
+      else
+        push(left, out[i * 3], out[i * 3 + 1], out[i * 3 + 2])
+    out = left
   return out
 
 # `1px 2px` for four sides, or nothing when one is missing.
@@ -291,6 +394,8 @@ fn style_value(words: [text], name: text) -> text
     parts = pairs_of(name)
   if length(parts) > 0
     return joined_value(long, parts)
+  if name == "animation" or name == "transition"
+    return joined_motion(long, name)
   # `background-color` in `background`, and the lines of `border`.
   if name == "background-color" or name == "background-image"
     let whole = declared_at(long, "background")
@@ -345,7 +450,7 @@ fn set_property(e: Engine, p: Page, d: nonion.Document, o: int, name: text, give
     return
   if not starts_with(name, "--")
     value = with_units(name, settled_value(value))
-  if length(words) == 0 and length(sides_of(name)) + length(pairs_of(name)) == 0
+  if length(words) == 0 and length(sides_of(name)) + length(pairs_of(name)) == 0 and not starts_with(name, "animation") and not starts_with(name, "transition")
     write_style(e, p, d, o, [name, value, important])
     return
   add_long(words, name, value, important)
@@ -386,6 +491,10 @@ fn drop_property(words: [text], name: text) -> bool
   let names = [name]
   push_all(names, sides_of(name))
   push_all(names, pairs_of(name))
+  if name == "animation" or name == "transition"
+    for one in nonion.motion_names()
+      if starts_with(one, name)
+        push(names, one)
   if name == "border"
     for side in ["top", "right", "bottom", "left"]
       push(names, "border-" + side, "border-" + side + "-width", "border-" + side + "-style", "border-" + side + "-color")
@@ -403,7 +512,22 @@ fn drop_property(words: [text], name: text) -> bool
 
 fn read_style(e: Engine, p: Page, d: nonion.Document, o: int, name: text) -> text
   if Host(field_int(e, o, 0)) == Host.computed
-    return computed(e, p, d, node_in(e, field(e, o, 1)), name)
+    let n = node_in(e, field(e, o, 1))
+    let part = field(e, o, 2)
+    if is_string(part) and n > 0 and not starts_with(name, "--")
+      let word = text_from(e, part)
+      let pseudo = 0
+      if word == "::before" or word == ":before"
+        pseudo = 1
+      else if word == "::after" or word == ":after"
+        pseudo = 2
+      if pseudo > 0
+        tell_states(e, p, d)
+        see_motions(e, p, d)
+        let out = nonion.current_part(d, p.looks[0], n, pseudo, name)
+        if out != ""
+          return out
+    return computed(e, p, d, n, name)
   return style_value(style_words(e, d, o), name)
 
 fn style_do(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, f: int) -> int
@@ -523,6 +647,7 @@ fn computed(e: Engine, p: Page, d: nonion.Document, n: int, name: text) -> text
   if n < 0 or not nonion.is_there(d, n)
     return ""
   tell_states(e, p, d)
+  see_motions(e, p, d)
   if starts_with(name, "--")
     return nonion.current_custom(d, p.looks[0], n, name)
   if name == "width" or name == "height"
@@ -550,12 +675,23 @@ fn computed(e: Engine, p: Page, d: nonion.Document, n: int, name: text) -> text
     if name == "border"
       from = "border-top"
     return computed(e, p, d, n, from + "-width") + " " + computed(e, p, d, n, from + "-style") + " " + computed(e, p, d, n, from + "-color")
+  if name == "animation" or name == "transition"
+    let words: [text] = []
+    for one in nonion.motion_names()
+      if starts_with(one, name)
+        push(words, one, computed(e, p, d, n, one), "")
+    return joined_motion(words, name)
   if contains(short_names, " " + name + " ")
     return computed_short(e, p, d, n, name)
   if name == "transform" or name == "transform-origin"
     # `%` in them goes by the size of the box.
     extent_of(p, d, n)
   let out = nonion.current_value(d, p.looks[0], n, name)
+  if name == "animation-name" and out != "none" or name == "transition-property"
+    let names = split(out, ", ")
+    for i, one in names
+      names[i] = escaped_name(one)
+    return join(names, ", ")
   if name == "font-family"
     let families = split(out, ",")
     for i, one in families

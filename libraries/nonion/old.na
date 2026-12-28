@@ -362,13 +362,27 @@ fn color_text(color: int) -> text
     part = round(number(solid) / 0.255) / 1000.0
   return "rgba(" + parts + ", " + number_text(part) + ")"
 
+# With the first six digits that count, as Chrome writes the numbers of `matrix()`.
+fn six_digits(value: number64) -> text
+  let size = abs(value)
+  if size < 0.000001
+    return "0"
+  if size > 1000000000000.0
+    return motion_number(value)
+  let by: number64 = 1.0
+  while size * by < 100000.0
+    by *= 10.0
+  while size * by >= 1000000.0
+    by /= 10.0
+  return motion_number(round(value * by) / by)
+
 # Those that are kept as they stand in the sheet.
 fn told_row(l: Looks, s: Style, which: int, w: number, h: number) -> text
   if which == p_transform
     let c = transformed(l, s, w, h, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
     let sizes: [text] = []
     for one in c
-      push(sizes, f"{round(number64(one) * 100000.0) / 100000.0}")
+      push(sizes, six_digits(number64(one)))
     return "matrix(" + join(sizes, ", ") + ")"
   if which == p_translate or which == p_scale or which == p_rotate or which == p_filter or which == p_clip or which == p_clip_path
     return cuts_text(l, l.rows[s.values[which].word - own_text].from[0], last_to(l.rows[s.values[which].word - own_text]))
@@ -466,6 +480,8 @@ fn told_value(l: Looks, style: int, property: text, w: number, h: number) -> tex
   if value.word <= first_bend
     let bend = l.bends[first_bend - value.word - 1]
     return cuts_text(l, bend.from, bend.to)
+  if is_motion(which)
+    return join(told_list(l, l.styles[style], which), ", ")
   if value.word >= own_text
     # What these are made of isn't told yet.
     if which == p_content

@@ -1,0 +1,2434 @@
+# What moves, for scripts and for style sheets: https://drafts.csswg.org/web-animations/, https://drafts.csswg.org/css-animations-2/ and
+# https://drafts.csswg.org/css-transitions-2/
+#
+# Everything that moves is an `Animation` with a `KeyframeEffect`, also what style sheets begin. `motion.na` of Nonion knows the values
+# between two others. Here is the clock: `move_all` brings all of it to the time of a new picture and sends the events, and `see_motions` looks
+# whether new styles begin or end something, and hands the declarations of this moment to the styles.
+#
+# A time that nobody knows is `null` for scripts, and here a number that is none.
+
+enum MotionDo
+  animate motionsOf motionClock motionTime motionLength
+  motionId motionEffect motionTimeline motionStart motionNow motionRate motionState motionReplaced motionPending motionProgress motionReady motionFinished
+  motionCancel motionFinish motionPlay motionPause motionNewRate motionReverse motionPersist motionCommit
+  motionName motionProperty
+  motionTiming motionTimingNow motionTimingNew
+  motionTarget motionPseudo motionAcross motionMix motionFrames motionFramesNew
+  end_of_motion
+
+# The fields of an `Animation`.
+const m_id = 0
+const m_effect = 1
+const m_clock = 2
+const m_start = 3
+# The time where it stands still.
+const m_hold = 4
+const m_rate = 5
+# The rate that counts once it goes on, and what it waits for.
+const m_next_rate = 6
+const m_waits = 7
+const m_ready = 8
+const m_finished = 9
+const m_is_finished = 10
+const m_before = 11
+# `active`, `removed` or `persisted`.
+const m_replaced = 12
+const m_kind = 13
+# The name of the `@keyframes`, or the property of a transition.
+const m_name = 14
+# The element that has it from its styles, as a key. It is `undefined` once the styles don't have it any more.
+const m_owner = 15
+const m_order = 16
+const m_asked = 17
+# What scripts set themselves, so that styles don't change it any more.
+const m_own = 18
+# For a transition: where it goes from and to, what counts as its beginning when it turns around, and how much shorter it is.
+const m_from = 19
+const m_to = 20
+const m_turned = 21
+const m_part = 22
+# What events were sent for.
+const m_phase = 23
+const m_round = 24
+const m_place = 25
+const m_fields = 26
+
+const kind_script = 0
+const kind_animation = 1
+const kind_transition = 2
+const waits_play = 1
+const waits_pause = 2
+const own_play = 1
+const own_timing = 2
+const own_frames = 4
+const own_effect = 8
+
+# The fields of a `KeyframeEffect`.
+const k_target = 0
+const k_pseudo = 1
+const k_mix = 2
+const k_across = 3
+const k_delay = 4
+const k_end_delay = 5
+const k_fill = 6
+const k_start = 7
+const k_count = 8
+const k_length = 9
+const k_direction = 10
+const k_ease = 11
+# A list with a list for each: 0 its place or null, 1 the place that it gets, 2 its easing, 3 how it goes together with others, and then names and
+# values in turn. An empty name stands for declarations of a style sheet.
+const k_frames = 12
+const k_motion = 13
+# How fast it goes where nothing says it, for `@keyframes`.
+const k_usual = 14
+const k_fields = 15
+
+# When something is, for one moment.
+enum Phase idle before active after
+record Instant phase=Phase.idle active:number64 overall:number64 round:number64 progress:number64 end:number64
+
+# A property of an effect with all its places in time. A value of "" is whatever is there without the effect.
+record KeySpot at:number64 value="" mix="" ease:[nonion.Easing]
+record Track name="" spots:[KeySpot]
+# What an effect does to an element with one style.
+record Worked style=-1 batch=-1 tracks:[Track] ease:[nonion.Easing]
+
+# The size of the box of an element.
+record SeenSize w:number64 h:number64 is_new=false
+
+# The values that an element had the last time, as a place in `value_sets`, and whether anybody could see it.
+record Still set=-1 shown=false
+record ValueSet values:[text]
+
+record Happened motion=0 at:number64 type="" elapsed:number64 key=0 name=""
+
+fn time_in(e: Engine, o: int, i: int) -> number64
+  let v = field(e, o, i)
+  if is_nullish(v)
+    return nan()
+  return as_number64(v)
+
+fn put_time(e: Engine, o: int, i: int, t: number64)
+  if t != t
+    set_field(e, o, i, null_value)
+  else
+    set_field(e, o, i, number_value(t))
+
+fn time_shown(t: number64) -> int
+  if t != t
+    return null_value
+  return number_value(t)
+
+fn is_known(t: number64) -> bool
+  return t == t
+
+# The clock of the page stands still between two pictures.
+fn clock_now(p: Page) -> number64
+  let now = page_time(p)
+  if now - p.frame_time > 40.0
+    p.frame_time = now
+  return p.frame_time
+
+fn page_clock(e: Engine, p: Page) -> int
+  if p.clock == 0
+    p.clock = new_thing(e, p, "DocumentTimeline", 1)
+    set_field(e, p.clock, 0, whole_0)
+  return p.clock
+
+fn clock_of(e: Engine, p: Page, m: int) -> number64
+  let clock = field(e, m, m_clock)
+  if not is_object(clock)
+    return nan()
+  return time_on(e, p, clock)
+
+fn time_on(e: Engine, p: Page, clock: int) -> number64
+  let page = page_of(e, clock)
+  if not has_page(e, page)
+    return nan()
+  return clock_now(e.pages[page]) - as_number64(field(e, clock, 0))
+
+# Animations.
+
+fn new_motion(e: Engine, p: Page, interface: text, effect: int, clock: int) -> int
+  let m = new_thing(e, p, interface, m_fields)
+  keep(e, m)
+  set_field(e, m, m_id, letters_of_nothing(e))
+  set_field(e, m, m_effect, null_value)
+  set_field(e, m, m_clock, clock)
+  set_field(e, m, m_start, null_value)
+  set_field(e, m, m_hold, null_value)
+  set_field(e, m, m_rate, whole_0 + 1)
+  set_field(e, m, m_waits, whole_0)
+  let ready = new_promise(e)
+  set_field(e, m, m_ready, ready)
+  settle(e, ready, 1, m)
+  set_field(e, m, m_finished, new_promise(e))
+  set_field(e, m, m_is_finished, false_value)
+  set_field(e, m, m_before, null_value)
+  set_field(e, m, m_replaced, text_value(e, "active"))
+  set_field(e, m, m_kind, whole_0)
+  set_field(e, m, m_own, whole_0)
+  set_field(e, m, m_phase, whole_0)
+  p.motion_count += 1
+  set_field(e, m, m_order, whole_0 + p.motion_count)
+  if is_object(effect)
+    take_effect(e, m, effect)
+  return m
+
+fn take_effect(e: Engine, m: int, effect: int)
+  let old = field(e, effect, k_motion)
+  if is_object(old) and old != m
+    let p = e.pages[page_of(e, old)]
+    set_effect(e, p, old, null_value)
+  set_field(e, m, m_effect, effect)
+  set_field(e, effect, k_motion, m)
+
+fn set_effect(e: Engine, p: Page, m: int, effect: int)
+  let old = field(e, m, m_effect)
+  if old == effect
+    return
+  if is_object(old)
+    set_field(e, old, k_motion, undefined)
+  if is_object(effect)
+    take_effect(e, m, effect)
+  else
+    set_field(e, m, m_effect, null_value)
+  settle_finish(e, p, m, false, false)
+  watch_motion(p, m)
+
+# Notes one that counts for an element, or could soon.
+fn watch_motion(p: Page, m: int)
+  p.motions_new = true
+  if not contains(p.motions, m)
+    push(p.motions, m)
+
+fn motion_now(e: Engine, p: Page, m: int) -> number64
+  let hold = time_in(e, m, m_hold)
+  if is_known(hold)
+    return hold
+  return (clock_of(e, p, m) - time_in(e, m, m_start)) * time_in(e, m, m_rate)
+
+fn next_rate(e: Engine, m: int) -> number64
+  let next = field(e, m, m_next_rate)
+  if next == undefined
+    return time_in(e, m, m_rate)
+  return as_number64(next)
+
+fn take_next_rate(e: Engine, m: int)
+  let next = field(e, m, m_next_rate)
+  if next != undefined
+    set_field(e, m, m_rate, next)
+    set_field(e, m, m_next_rate, undefined)
+
+fn motion_end(e: Engine, m: int) -> number64
+  let effect = field(e, m, m_effect)
+  if not is_object(effect)
+    return 0.0
+  return effect_end(e, effect)
+
+fn effect_length(e: Engine, effect: int) -> number64
+  let length_of_it = field(e, effect, k_length)
+  if is_string(length_of_it)
+    return 0.0
+  return as_number64(length_of_it)
+
+fn effect_active(e: Engine, effect: int) -> number64
+  let one = effect_length(e, effect)
+  let count = time_in(e, effect, k_count)
+  if one == 0.0 or count == 0.0
+    return 0.0
+  return one * count
+
+fn effect_end(e: Engine, effect: int) -> number64
+  return max(time_in(e, effect, k_delay) + effect_active(e, effect) + time_in(e, effect, k_end_delay), 0.0)
+
+fn motion_state(e: Engine, p: Page, m: int) -> text
+  let now = motion_now(e, p, m)
+  let waits = field_int(e, m, m_waits)
+  let begun = is_known(time_in(e, m, m_start))
+  if not is_known(now) and not begun and waits == 0
+    return "idle"
+  if waits == waits_pause or not begun and waits != waits_play
+    return "paused"
+  let rate = next_rate(e, m)
+  if is_known(now) and (rate > 0.0 and now >= motion_end(e, m) or rate < 0.0 and now <= 0.0)
+    return "finished"
+  return "running"
+
+fn new_ready(e: Engine, m: int)
+  set_field(e, m, m_ready, new_promise(e))
+
+fn say_ready(e: Engine, m: int)
+  settle(e, field(e, m, m_ready), 1, m)
+
+fn play_motion(e: Engine, p: Page, m: int, rewinds: bool)
+  if not starts_playing(e, p, m, rewinds)
+    throw_dom(e, p, "InvalidStateError", "something without an end can't be played from there")
+
+# False when it would have to begin at an end that it doesn't have.
+fn starts_playing(e: Engine, p: Page, m: int, rewinds: bool) -> bool
+  let waits = field_int(e, m, m_waits)
+  let was_pausing = waits == waits_pause
+  let now = motion_now(e, p, m)
+  let rate = next_rate(e, m)
+  let seek = nan()
+  let end = motion_end(e, m)
+  if rate >= 0.0 and (not is_known(now) or rewinds and (now < 0.0 or now >= end))
+    seek = 0.0
+  else if rate < 0.0 and (not is_known(now) or rewinds and (now <= 0.0 or now > end))
+    if end == infinity()
+      return false
+    seek = end
+  if is_known(seek)
+    put_time(e, m, m_hold, seek)
+  let held = is_known(time_in(e, m, m_hold))
+  if held
+    set_field(e, m, m_start, null_value)
+  if not held and not was_pausing and field(e, m, m_next_rate) == undefined
+    return true
+  if waits == 0
+    new_ready(e, m)
+  set_field(e, m, m_waits, whole_0 + waits_play)
+  settle_finish(e, p, m, false, false)
+  watch_motion(p, m)
+  return true
+
+fn pause_motion(e: Engine, p: Page, m: int)
+  if not stops_playing(e, p, m)
+    throw_dom(e, p, "InvalidStateError", "something without an end can't stand at it")
+
+fn stops_playing(e: Engine, p: Page, m: int) -> bool
+  let waits = field_int(e, m, m_waits)
+  if waits == waits_pause or motion_state(e, p, m) == "paused"
+    return true
+  if not is_known(motion_now(e, p, m))
+    let seek: number64 = 0.0
+    if time_in(e, m, m_rate) < 0.0
+      seek = motion_end(e, m)
+      if seek == infinity()
+        return false
+    put_time(e, m, m_hold, seek)
+  if waits == 0
+    new_ready(e, m)
+  set_field(e, m, m_waits, whole_0 + waits_pause)
+  settle_finish(e, p, m, false, false)
+  watch_motion(p, m)
+  return true
+
+# Does what an animation waited for, at the first picture after it was asked.
+fn begin_motion(e: Engine, p: Page, m: int)
+  let waits = field_int(e, m, m_waits)
+  let ready = clock_of(e, p, m)
+  if waits == 0 or not is_known(ready)
+    return
+  set_field(e, m, m_waits, whole_0)
+  let hold = time_in(e, m, m_hold)
+  let start = time_in(e, m, m_start)
+  if waits == waits_play
+    if is_known(hold)
+      take_next_rate(e, m)
+      let rate = time_in(e, m, m_rate)
+      if rate == 0.0
+        put_time(e, m, m_start, ready)
+      else
+        put_time(e, m, m_start, ready - hold / rate)
+        set_field(e, m, m_hold, null_value)
+    else if is_known(start) and field(e, m, m_next_rate) != undefined
+      let there = (ready - start) * time_in(e, m, m_rate)
+      take_next_rate(e, m)
+      let rate = time_in(e, m, m_rate)
+      if rate == 0.0
+        put_time(e, m, m_hold, there)
+        put_time(e, m, m_start, ready)
+      else
+        put_time(e, m, m_start, ready - there / rate)
+  else
+    if is_known(start) and not is_known(hold)
+      put_time(e, m, m_hold, (ready - start) * time_in(e, m, m_rate))
+    take_next_rate(e, m)
+    set_field(e, m, m_start, null_value)
+  say_ready(e, m)
+  settle_finish(e, p, m, false, false)
+
+# Finds out whether an animation is at its end. `did_seek` says that somebody put it where it is, and `at_once` that nobody waits.
+fn settle_finish(e: Engine, p: Page, m: int, did_seek: bool, at_once: bool)
+  let start = time_in(e, m, m_start)
+  let rate = time_in(e, m, m_rate)
+  let hold = time_in(e, m, m_hold)
+  let now = (clock_of(e, p, m) - start) * rate
+  if did_seek
+    now = motion_now(e, p, m)
+  let end = motion_end(e, m)
+  let before = time_in(e, m, m_before)
+  if is_known(now) and is_known(start) and field_int(e, m, m_waits) == 0
+    if rate > 0.0 and now >= end
+      if did_seek
+        put_time(e, m, m_hold, now)
+      else if is_known(before)
+        put_time(e, m, m_hold, max(before, end))
+      else
+        put_time(e, m, m_hold, end)
+    else if rate < 0.0 and now <= 0.0
+      if did_seek
+        put_time(e, m, m_hold, now)
+      else if is_known(before)
+        put_time(e, m, m_hold, min(before, 0.0))
+      else
+        put_time(e, m, m_hold, 0.0)
+    else if rate != 0.0
+      if did_seek and is_known(hold)
+        put_time(e, m, m_start, clock_of(e, p, m) - hold / rate)
+      set_field(e, m, m_hold, null_value)
+  put_time(e, m, m_before, motion_now(e, p, m))
+  let has_ended = motion_state(e, p, m) == "finished"
+  if has_ended and field(e, m, m_is_finished) != true_value
+    if at_once
+      set_field(e, m, m_asked, undefined)
+      tell_finished(e, p, m)
+    else if field(e, m, m_asked) != true_value
+      set_field(e, m, m_asked, true_value)
+      add_job(e, for_page, m, undefined, p.number, undefined)
+  else if not has_ended and field(e, m, m_is_finished) == true_value
+    set_field(e, m, m_finished, new_promise(e))
+    set_field(e, m, m_is_finished, false_value)
+
+# The job that `settle_finish` asked for.
+fn finish_job(e: Engine, p: Page, m: int)
+  if field(e, m, m_asked) != true_value
+    return
+  set_field(e, m, m_asked, undefined)
+  tell_finished(e, p, m)
+
+fn tell_finished(e: Engine, p: Page, m: int)
+  if motion_state(e, p, m) != "finished" or field(e, m, m_is_finished) == true_value
+    return
+  set_field(e, m, m_is_finished, true_value)
+  settle(e, field(e, m, m_finished), 1, m)
+  let event = new_event(e, p, "AnimationPlaybackEvent", "finish", bit_trusted)
+  set_event_more(e, event, EventDo.eventNow, time_shown(motion_now(e, p, m)))
+  set_event_more(e, event, EventDo.timelineTime, time_shown(clock_of(e, p, m)))
+  let start = time_in(e, m, m_start)
+  let rate = time_in(e, m, m_rate)
+  let at = clock_of(e, p, m)
+  if is_known(start) and rate != 0.0
+    let end: number64 = 0.0
+    if rate > 0.0
+      end = motion_end(e, m)
+    at = start + end / rate
+  later_event(e, p, m, event, at)
+
+fn later_event(e: Engine, p: Page, m: int, event: int, at: number64)
+  push(p.motion_events, event)
+  push(p.motion_events_by, m)
+  push(p.motion_events_at, at)
+
+fn set_now(e: Engine, p: Page, m: int, seek: number64)
+  let hold = time_in(e, m, m_hold)
+  let clock = clock_of(e, p, m)
+  let rate = time_in(e, m, m_rate)
+  if is_known(hold) or not is_known(time_in(e, m, m_start)) or not is_known(clock) or rate == 0.0
+    put_time(e, m, m_hold, seek)
+  else
+    put_time(e, m, m_start, clock - seek / rate)
+  if not is_known(clock)
+    set_field(e, m, m_start, null_value)
+  set_field(e, m, m_before, null_value)
+
+fn seek_motion(e: Engine, p: Page, m: int, seek: number64)
+  set_now(e, p, m, seek)
+  if field_int(e, m, m_waits) == waits_pause
+    put_time(e, m, m_hold, seek)
+    take_next_rate(e, m)
+    set_field(e, m, m_start, null_value)
+    set_field(e, m, m_waits, whole_0)
+    say_ready(e, m)
+  settle_finish(e, p, m, true, false)
+  watch_motion(p, m)
+
+fn set_start(e: Engine, p: Page, m: int, start: number64)
+  if not is_known(clock_of(e, p, m)) and is_known(start)
+    set_field(e, m, m_hold, null_value)
+  let before = motion_now(e, p, m)
+  take_next_rate(e, m)
+  put_time(e, m, m_start, start)
+  if is_known(start)
+    if time_in(e, m, m_rate) != 0.0
+      set_field(e, m, m_hold, null_value)
+  else
+    put_time(e, m, m_hold, before)
+  if field_int(e, m, m_waits) != 0
+    set_field(e, m, m_waits, whole_0)
+    say_ready(e, m)
+  settle_finish(e, p, m, true, false)
+  watch_motion(p, m)
+
+fn new_rate(e: Engine, p: Page, m: int, rate: number64)
+  let state = motion_state(e, p, m)
+  put_time(e, m, m_next_rate, rate)
+  if field_int(e, m, m_waits) != 0
+    return
+  if state == "idle" or state == "paused"
+    take_next_rate(e, m)
+  else if state == "finished"
+    let clock = clock_of(e, p, m)
+    let now = (clock - time_in(e, m, m_start)) * time_in(e, m, m_rate)
+    if rate == 0.0
+      put_time(e, m, m_start, clock)
+    else
+      put_time(e, m, m_start, clock - now / rate)
+    take_next_rate(e, m)
+    settle_finish(e, p, m, false, false)
+  else
+    play_motion(e, p, m, false)
+  watch_motion(p, m)
+
+fn finish_motion(e: Engine, p: Page, m: int)
+  let rate = next_rate(e, m)
+  let end = motion_end(e, m)
+  if rate == 0.0 or rate > 0.0 and end == infinity()
+    throw_dom(e, p, "InvalidStateError", "it has no end")
+    return
+  take_next_rate(e, m)
+  let limit: number64 = 0.0
+  if rate > 0.0
+    limit = end
+  set_now(e, p, m, limit)
+  let clock = clock_of(e, p, m)
+  if not is_known(time_in(e, m, m_start)) and is_known(clock)
+    put_time(e, m, m_start, clock - limit / rate)
+  if field_int(e, m, m_waits) != 0 and is_known(time_in(e, m, m_start))
+    if field_int(e, m, m_waits) == waits_pause
+      set_field(e, m, m_hold, null_value)
+    set_field(e, m, m_waits, whole_0)
+    say_ready(e, m)
+  settle_finish(e, p, m, true, true)
+  watch_motion(p, m)
+
+fn cancel_motion(e: Engine, p: Page, m: int)
+  if motion_state(e, p, m) != "idle"
+    if field_int(e, m, m_waits) != 0
+      set_field(e, m, m_waits, whole_0)
+      take_next_rate(e, m)
+      break_promise(e, p, field(e, m, m_ready))
+      new_ready(e, m)
+      say_ready(e, m)
+    break_promise(e, p, field(e, m, m_finished))
+    set_field(e, m, m_finished, new_promise(e))
+    set_field(e, m, m_is_finished, false_value)
+    let event = new_event(e, p, "AnimationPlaybackEvent", "cancel", bit_trusted)
+    set_event_more(e, event, EventDo.eventNow, null_value)
+    set_event_more(e, event, EventDo.timelineTime, time_shown(clock_of(e, p, m)))
+    later_event(e, p, m, event, clock_of(e, p, m))
+  tell_cancelled(e, p, m)
+  set_field(e, m, m_hold, null_value)
+  set_field(e, m, m_start, null_value)
+  watch_motion(p, m)
+
+fn break_promise(e: Engine, p: Page, promise: int)
+  if own_cell(e, promise, 0) != whole_0
+    return
+  # Nobody has to look after it.
+  set_own_cell(e, promise, 3, true_value)
+  settle(e, promise, 2, new_mistake(e, p, "AbortError", "somebody called it off"))
+
+fn reverse_motion(e: Engine, p: Page, m: int)
+  if not is_known(clock_of(e, p, m))
+    throw_dom(e, p, "InvalidStateError", "it has no clock")
+    return
+  let was = field(e, m, m_next_rate)
+  put_time(e, m, m_next_rate, 0.0 - next_rate(e, m))
+  play_motion(e, p, m, true)
+  if e.thrown
+    set_field(e, m, m_next_rate, was)
+
+# Where an effect is.
+
+fn instant_of(e: Engine, effect: int, now: number64, rate: number64, how: nonion.Easing) -> Instant
+  let out = Instant(active=nan(), overall=nan(), round=nan(), progress=nan())
+  let delay = time_in(e, effect, k_delay)
+  let one = effect_length(e, effect)
+  let count = time_in(e, effect, k_count)
+  let first = time_in(e, effect, k_start)
+  let active = effect_active(e, effect)
+  let end = effect_end(e, effect)
+  let fill = text_from(e, field(e, effect, k_fill))
+  let direction = text_from(e, field(e, effect, k_direction))
+  out.end = end
+  if not is_known(now)
+    return out
+  let begins = max(min(delay, end), 0.0)
+  let ends = max(min(delay + active, end), 0.0)
+  if now < begins or rate < 0.0 and now == begins
+    out.phase = Phase.before
+    if fill == "backwards" or fill == "both"
+      out.active = max(now - delay, 0.0)
+  else if now > ends or rate >= 0.0 and now == ends
+    out.phase = Phase.after
+    if fill == "forwards" or fill == "both"
+      out.active = max(min(now - delay, active), 0.0)
+  else
+    out.phase = Phase.active
+    out.active = now - delay
+  if not is_known(out.active)
+    return out
+  if one == 0.0
+    if out.phase == Phase.before
+      out.overall = 0.0
+    else
+      out.overall = count
+  else
+    out.overall = out.active / one
+  out.overall += first
+  let level: number64 = 0.0
+  if out.overall == infinity()
+    level = first - floor(first)
+  else
+    level = out.overall - floor(out.overall)
+  if level == 0.0 and (out.phase == Phase.active or out.phase == Phase.after) and out.active == active and count != 0.0
+    level = 1.0
+  if out.phase == Phase.after and count == infinity()
+    out.round = infinity()
+  else if level == 1.0
+    out.round = floor(out.overall) - 1.0
+  else
+    out.round = floor(out.overall)
+  let forwards = direction == "normal"
+  if direction == "alternate" or direction == "alternate-reverse"
+    let turn = out.round
+    if direction == "alternate-reverse"
+      turn += 1.0
+    forwards = turn == infinity() or turn - 2.0 * floor(turn / 2.0) == 0.0
+  if not forwards
+    level = 1.0 - level
+  let early = out.phase == Phase.before and forwards or out.phase == Phase.after and not forwards
+  out.progress = nonion.ease(how, level, early)
+  return out
+
+fn easing_in(e: Engine, effect: int) -> nonion.Easing
+  return nonion.read_easing(text_from(e, field(e, effect, k_ease)))
+
+fn instant_now(e: Engine, p: Page, m: int) -> Instant
+  let effect = field(e, m, m_effect)
+  if not is_object(effect)
+    return Instant()
+  return instant_of(e, effect, motion_now(e, p, m), time_in(e, m, m_rate), easing_in(e, effect))
+
+# Whether an animation does something to its element now, or will without anybody's help.
+fn is_relevant(e: Engine, p: Page, m: int) -> bool
+  let effect = field(e, m, m_effect)
+  if not is_object(effect) or text_from(e, field(e, m, m_replaced)) == "removed"
+    return false
+  let now = instant_now(e, p, m)
+  if is_known(now.active) or now.phase == Phase.active
+    return true
+  let rate = time_in(e, m, m_rate)
+  let runs = motion_state(e, p, m) != "finished"
+  return runs and (now.phase == Phase.before and rate > 0.0 or now.phase == Phase.after and rate < 0.0)
+
+# Effects.
+
+fn new_effect(e: Engine, p: Page, target: int, pseudo: int) -> int
+  let out = new_thing(e, p, "KeyframeEffect", k_fields)
+  keep(e, out)
+  set_field(e, out, k_target, target)
+  set_field(e, out, k_pseudo, pseudo)
+  set_field(e, out, k_mix, text_value(e, "replace"))
+  set_field(e, out, k_across, text_value(e, "replace"))
+  set_field(e, out, k_delay, whole_0)
+  set_field(e, out, k_end_delay, whole_0)
+  set_field(e, out, k_fill, text_value(e, "auto"))
+  set_field(e, out, k_start, whole_0)
+  set_field(e, out, k_count, whole_0 + 1)
+  set_field(e, out, k_length, text_value(e, "auto"))
+  set_field(e, out, k_direction, text_value(e, "normal"))
+  set_field(e, out, k_ease, text_value(e, "linear"))
+  set_field(e, out, k_usual, text_value(e, "linear"))
+  set_field(e, out, k_frames, new_list_with(e, 0))
+  return out
+
+# The key of the element that an effect is for, or -1.
+fn effect_key(e: Engine, p: Page, effect: int) -> int
+  if not is_object(effect)
+    return -1
+  let n = node_in(e, field(e, effect, k_target))
+  if n <= 0
+    return -1
+  let pseudo = field(e, effect, k_pseudo)
+  if is_nullish(pseudo)
+    return n
+  let word = text_from(e, pseudo)
+  if word == "::before"
+    return nonion.key_of_node(n, 1)
+  if word == "::after"
+    return nonion.key_of_node(n, 2)
+  return -1
+
+fn pseudo_word(key: int) -> text
+  return split(" ::before ::after", " ")[nonion.pseudo_of_key(key)]
+
+# A word out of a few, as in the options of effects.
+fn word_option(e: Engine, options: int, name: text, allowed: text, i: int, o: int)
+  let v = option(e, options, name)
+  if e.thrown or v == undefined
+    return
+  let word = text_from(e, to_text(e, v))
+  if e.thrown
+    return
+  if not contains(split(allowed, " "), word)
+    throw_type(e, "`" + name + "` can't be `" + word + "`")
+    return
+  set_field(e, o, i, text_value(e, word))
+
+fn timing_option(e: Engine, options: int, name: text, least: number64, i: int, o: int)
+  let v = option(e, options, name)
+  if e.thrown or v == undefined
+    return
+  let n = to_number(e, v)
+  if e.thrown
+    return
+  if n != n or n < least or n == infinity() and name != "iterations"
+    throw_type(e, "`" + name + "` can't be this number")
+    return
+  set_field(e, o, i, number_value(n))
+
+# `delay`, `duration` and the like. Nothing changes when one of them is wrong.
+fn take_timing(e: Engine, p: Page, effect: int, options: int)
+  let was: [int] = []
+  for i in k_delay..k_ease + 1
+    push(was, field(e, effect, i))
+  let least = 0.0 - infinity()
+  timing_option(e, options, "delay", least + 0.0, k_delay, effect)
+  if not e.thrown and time_in(e, effect, k_delay) == least
+    throw_type(e, "`delay` can't be endless")
+  word_option(e, options, "direction", "normal reverse alternate alternate-reverse", k_direction, effect)
+  let v = option(e, options, "duration")
+  if not e.thrown and v != undefined
+    take_length(e, effect, v)
+  let how = option(e, options, "easing")
+  if not e.thrown and how != undefined
+    let words = text_from(e, to_text(e, how))
+    if not e.thrown
+      let clean = nonion.easing_text(words)
+      if clean == ""
+        throw_type(e, "`" + words + "` is no easing")
+      else
+        set_field(e, effect, k_ease, text_value(e, clean))
+  timing_option(e, options, "endDelay", least, k_end_delay, effect)
+  if not e.thrown and time_in(e, effect, k_end_delay) == least
+    throw_type(e, "`endDelay` can't be endless")
+  word_option(e, options, "fill", "none forwards backwards both auto", k_fill, effect)
+  timing_option(e, options, "iterationStart", 0.0, k_start, effect)
+  timing_option(e, options, "iterations", 0.0, k_count, effect)
+  if e.thrown
+    for i, one in was
+      set_field(e, effect, k_delay + i, one)
+
+fn take_length(e: Engine, effect: int, v: int)
+  if is_string(v)
+    let word = text_from(e, v)
+    if word != "auto"
+      throw_type(e, "`" + word + "` is no duration")
+      return
+    set_field(e, effect, k_length, v)
+    return
+  let n = to_number(e, v)
+  if e.thrown
+    return
+  if n != n or n < 0.0
+    throw_type(e, "a duration can't be this number")
+    return
+  set_field(e, effect, k_length, number_value(n))
+
+fn pseudo_given(e: Engine, p: Page, v: int) -> int
+  if is_nullish(v)
+    return null_value
+  let word = text_from(e, to_text(e, v))
+  if e.thrown
+    return undefined
+  if contains([":before", ":after", ":first-line", ":first-letter"], word)
+    word = ":" + word
+  if not starts_with(word, "::") or not contains(["::before", "::after", "::first-line", "::first-letter", "::marker", "::backdrop", "::placeholder", "::selection", "::file-selector-button"], word)
+    throw_dom(e, p, "SyntaxError", "`" + word + "` is no pseudo-element")
+    return undefined
+  return text_value(e, word)
+
+# `new KeyframeEffect(target, keyframes, options)` and what `animate` makes.
+fn make_effect(e: Engine, p: Page, d: nonion.Document, target: int, frames: int, options: int) -> int
+  if target != null_value and target != undefined
+    if interface_of(e, target) < 0 or not is_named(e, p, target, "Element")
+      throw_type(e, "only elements can move")
+      return undefined
+  let to = target
+  if to == undefined
+    to = null_value
+  let out = new_effect(e, p, to, null_value)
+  if is_object(options)
+    word_option(e, options, "composite", "replace add accumulate", k_mix, out)
+    word_option(e, options, "iterationComposite", "replace accumulate", k_across, out)
+    let pseudo = option(e, options, "pseudoElement")
+    if not e.thrown
+      set_field(e, out, k_pseudo, pseudo_given(e, p, pseudo))
+    if not e.thrown
+      take_timing(e, p, out, options)
+  else if not is_nullish(options)
+    take_length(e, out, options)
+  if e.thrown
+    return undefined
+  let list = read_frames(e, p, d, frames)
+  if e.thrown
+    return undefined
+  set_field(e, out, k_frames, list)
+  return out
+
+fn copy_effect(e: Engine, p: Page, from: int) -> int
+  let out = new_effect(e, p, null_value, null_value)
+  for i in 0..k_motion
+    set_field(e, out, i, field(e, from, i))
+  return out
+
+# Keyframes: https://drafts.csswg.org/web-animations-1/#processing-a-keyframes-argument
+
+record Base offset=0 ease=0 mix=0
+
+fn motion_property(e: Engine, p: Page, d: nonion.Document, name: text) -> text
+  if starts_with(name, "--")
+    return name
+  if name == "cssOffset"
+    return "offset"
+  if name == "offset" or name == "float" or contains(name, "-")
+    return ""
+  let out = property_named(e, p, d, name)
+  if starts_with(out, "animation") or starts_with(out, "transition") or out == "direction" or out == "unicode-bidi"
+    return ""
+  return out
+
+# The other way round: `background-color` as `backgroundColor`.
+fn name_in_script(name: text) -> text
+  if name == "float"
+    return "cssFloat"
+  if name == "offset"
+    return "cssOffset"
+  if starts_with(name, "--")
+    return name
+  let out: [int] = []
+  let up = false
+  for i in 0..length(name)
+    let c = name[i]
+    if c == 45
+      up = i > 0
+      continue
+    if up and c >= 97 and c <= 122
+      c -= 32
+    up = false
+    push(out, c)
+  return from_bytes(out)
+
+# The names in an object that are properties of style sheets, in the order of the letters.
+fn motion_keys(e: Engine, p: Page, d: nonion.Document, o: int) -> [text]
+  let out: [text] = []
+  for key in own_keys(e, o)
+    if is_symbol(key)
+      continue
+    let name = text_from(e, key_value(e, key))
+    if motion_property(e, p, d, name) == "" or not is_seen_key(e, o, key)
+      continue
+    push(out, name)
+  sort(out)
+  return out
+
+fn is_seen_key(e: Engine, o: int, key: int) -> bool
+  let f = Found()
+  return find_own(e, o, key, f) and bit_and(f.flags, can_see) != 0
+
+fn offset_given(e: Engine, v: int) -> int
+  if is_nullish(v)
+    return null_value
+  let n = to_number(e, v)
+  if e.thrown
+    return null_value
+  if n != n or abs(n) == infinity()
+    throw_type(e, "an offset can't be this number")
+    return null_value
+  return number_value(n)
+
+fn easing_given(e: Engine, v: int) -> int
+  if v == undefined
+    return text_value(e, "linear")
+  return to_text(e, v)
+
+fn mix_given(e: Engine, v: int) -> int
+  if v == undefined
+    return text_value(e, "auto")
+  let word = to_text(e, v)
+  if not e.thrown and not contains(["replace", "add", "accumulate", "auto"], text_from(e, word))
+    throw_type(e, "`composite` can't be `" + text_from(e, word) + "`")
+  return word
+
+fn new_frame(e: Engine, offset: int, ease: int, mix: int) -> int
+  let out = new_list_with(e, 8)
+  for v in [offset, undefined, ease, mix]
+    push_to_list(e, out, v)
+  return out
+
+# Adds a value to a keyframe, if a style sheet could have it.
+fn add_to_frame(e: Engine, p: Page, d: nonion.Document, frame: int, name: text, value: text)
+  let clean = trim(value)
+  if clean == "" or contains(lower_ascii(clean), "!important") or contains(clean, ";") or not nonion.understands(d, p.finder_looks[0], name, clean)
+    return
+  if not starts_with(name, "--")
+    clean = with_units(name, settled_value(clean))
+  push_to_list(e, frame, text_value(e, name))
+  push_to_list(e, frame, text_value(e, clean))
+
+fn read_frames(e: Engine, p: Page, d: nonion.Document, given: int) -> int
+  let out = new_list_with(e, 4)
+  keep(e, out)
+  if given == null_value or given == undefined
+    return out
+  if not is_object(given)
+    throw_type(e, "keyframes are an object or a list")
+    return undefined
+  let walk = get_from(e, given, built(e, Built.sym_iterator), given)
+  if e.thrown
+    return undefined
+  if not is_nullish(walk)
+    let all = list_from_walk(e, given)
+    if e.thrown
+      return undefined
+    keep(e, all)
+    for one in items_of(e, all)
+      if not is_nullish(one) and not is_object(one)
+        throw_type(e, "a keyframe is an object")
+        return undefined
+      let mix = mix_given(e, option(e, one, "composite"))
+      let ease = undefined
+      if not e.thrown
+        ease = easing_given(e, option(e, one, "easing"))
+      let offset = null_value
+      if not e.thrown
+        offset = offset_given(e, option(e, one, "offset"))
+      if e.thrown
+        return undefined
+      let frame = new_frame(e, offset, ease, mix)
+      push_to_list(e, out, frame)
+      if is_object(one)
+        for name in motion_keys(e, p, d, one)
+          let v = option(e, one, name)
+          if e.thrown
+            return undefined
+          let words = text_from(e, to_text(e, v))
+          if e.thrown
+            return undefined
+          add_to_frame(e, p, d, frame, motion_property(e, p, d, name), words)
+  else
+    let mixes = values_given(e, option(e, given, "composite"))
+    let eases: [int] = []
+    if not e.thrown
+      eases = values_given(e, option(e, given, "easing"))
+    let offsets: [int] = []
+    if not e.thrown
+      offsets = values_given(e, option(e, given, "offset"))
+    if e.thrown
+      return undefined
+    for i, one in mixes
+      mixes[i] = mix_given(e, one)
+      keep(e, mixes[i])
+    for i, one in eases
+      eases[i] = easing_given(e, one)
+      keep(e, eases[i])
+    for i, one in offsets
+      offsets[i] = offset_given(e, one)
+      keep(e, offsets[i])
+    if e.thrown
+      return undefined
+    let places: [number64] = []
+    let frames: [int] = []
+    for name in motion_keys(e, p, d, given)
+      let v = option(e, given, name)
+      if e.thrown
+        return undefined
+      let values = values_given(e, v)
+      if e.thrown
+        return undefined
+      let count = length(values)
+      for i, one in values
+        let words = text_from(e, to_text(e, one))
+        if e.thrown
+          return undefined
+        let at: number64 = 1.0
+        if count > 1
+          at = number64(i) / number64(count - 1)
+        let place = 0
+        while place < length(places)
+          if places[place] >= at
+            break
+          place += 1
+        let is_new = place == length(places)
+        if not is_new
+          is_new = places[place] != at
+        if is_new
+          let frame = new_frame(e, null_value, text_value(e, "linear"), text_value(e, "auto"))
+          keep(e, frame)
+          insert(places, place, at)
+          insert(frames, place, frame)
+        add_to_frame(e, p, d, frames[place], motion_property(e, p, d, name), words)
+    for i, frame in frames
+      if i < length(offsets)
+        put_part(e, frame, 0, offsets[i])
+      if length(eases) > 0
+        put_part(e, frame, 2, eases[i % length(eases)])
+      if length(mixes) > 0
+        put_part(e, frame, 3, mixes[i % length(mixes)])
+      push_to_list(e, out, frame)
+    # Easings are looked at even where nothing uses them.
+    for one in eases
+      if nonion.easing_text(text_from(e, one)) == ""
+        throw_type(e, "`" + text_from(e, one) + "` is no easing")
+        return undefined
+  # In order, and within the time that there is.
+  let last = 0.0 - infinity()
+  for frame in items_of(e, out)
+    let at = time_of_frame(e, frame, 0)
+    if is_known(at)
+      if at < last or at < 0.0 or at > 1.0
+        throw_type(e, "keyframes have to be in order, from 0 to 1")
+        return undefined
+      last = at
+    let ease = text_from(e, items_of(e, frame)[2])
+    let clean = nonion.easing_text(ease)
+    if clean == ""
+      throw_type(e, "`" + ease + "` is no easing")
+      return undefined
+    put_part(e, frame, 2, text_value(e, clean))
+  place_frames(e, out)
+  return out
+
+fn values_given(e: Engine, v: int) -> [int]
+  if v == undefined or e.thrown
+    return []
+  if is_object(v)
+    let walk = get_from(e, v, built(e, Built.sym_iterator), v)
+    if e.thrown
+      return []
+    if not is_nullish(walk)
+      let all = list_from_walk(e, v)
+      if e.thrown
+        return []
+      keep(e, all)
+      return items_of(e, all)
+  return [v]
+
+fn time_of_frame(e: Engine, frame: int, i: int) -> number64
+  let v = items_of(e, frame)[i]
+  if is_nullish(v)
+    return nan()
+  return as_number64(v)
+
+# Gives a place to each keyframe that has none.
+fn place_frames(e: Engine, list: int)
+  let all = items_of(e, list)
+  let count = length(all)
+  if count == 0
+    return
+  let places: [number64] = []
+  for one in all
+    push(places, time_of_frame(e, one, 0))
+  if not is_known(places[count - 1])
+    places[count - 1] = 1.0
+  if count > 1 and not is_known(places[0])
+    places[0] = 0.0
+  let i = 1
+  while i < count
+    if not is_known(places[i])
+      let next = i
+      while not is_known(places[next])
+        next += 1
+      let from = places[i - 1]
+      let step = (places[next] - from) / number64(next - i + 1)
+      for k in i..next
+        places[k] = from + step * number64(k - i + 1)
+    i += 1
+  for k in 0..count
+    put_part(e, all[k], 1, number_value(places[k]))
+
+# What `getKeyframes` gives.
+fn shown_frames(e: Engine, p: Page, d: nonion.Document, effect: int) -> int
+  let out = new_list_with(e, 4)
+  keep(e, out)
+  let list = field(e, effect, k_frames)
+  let key = effect_key(e, p, effect)
+  for frame in items_of(e, list)
+    let parts = items_of(e, frame)
+    let one = plain_object(e)
+    push_to_list(e, out, one)
+    put_named(e, one, "offset", parts[0], all_flags)
+    put_named(e, one, "easing", parts[2], all_flags)
+    put_named(e, one, "composite", parts[3], all_flags)
+    let i = 4
+    while i + 1 < length(parts)
+      let name = text_from(e, parts[i])
+      if name == ""
+        # Of a style sheet: with the values that it has for this element.
+        if key >= 0
+          let l = nonion.styles_now(d, p.looks[0])
+          let all = nonion.spelled_out(d, l, key, text_from(e, parts[i + 1]))
+          for k in 0..length(all.names)
+            put_named(e, one, name_in_script(all.names[k]), text_value(e, all.values[k]), all_flags)
+      else
+        put_named(e, one, name_in_script(name), parts[i + 1], all_flags)
+      i += 2
+    put_named(e, one, "computedOffset", parts[1], all_flags)
+  if key >= 0 and length(items_of(e, list)) > 0 and is_from_sheet(e, list)
+    return whole_frames(e, p, d, out, key, field(e, effect, k_usual))
+  return out
+
+fn is_from_sheet(e: Engine, list: int) -> bool
+  for frame in items_of(e, list)
+    let parts = items_of(e, frame)
+    if length(parts) > 4 and text_from(e, parts[4]) == ""
+      return true
+  return false
+
+# What a style sheet leaves out at the beginning and at the end is there for scripts too, with the values of the element.
+fn whole_frames(e: Engine, p: Page, d: nonion.Document, list: int, key: int, ease: int) -> int
+  let names: [text] = []
+  let all = items_of(e, list)
+  for one in all
+    for k in own_keys(e, one)
+      let name = text_from(e, key_value(e, k))
+      if not contains(["offset", "computedOffset", "easing", "composite"], name) and not contains(names, name)
+        push(names, name)
+  let values: [text] = []
+  let l = nonion.styles_now(d, p.looks[0])
+  for name in names
+    push(values, nonion.still_value(d, l, nonion.still_style(l, key), motion_property(e, p, d, name)))
+  let first = undefined
+  let last = undefined
+  for one in all
+    let at = to_number(e, get_named_text(e, one, "computedOffset"))
+    if at == 0.0 and first == undefined
+      first = one
+    if at == 1.0
+      last = one
+  let out = new_list_with(e, 4)
+  keep(e, out)
+  if first == undefined
+    first = end_frame(e, whole_0, ease)
+    push_to_list(e, out, first)
+  for one in all
+    push_to_list(e, out, one)
+  if last == undefined
+    last = end_frame(e, whole_0 + 1, ease)
+    push_to_list(e, out, last)
+  for k, name in names
+    for edge in 0..2
+      let one = first
+      let at: number64 = 0.0
+      if edge == 1
+        one = last
+        at = 1.0
+      let there = false
+      for other in items_of(e, out)
+        if to_number(e, get_named_text(e, other, "computedOffset")) == at and get_named_text(e, other, name) != undefined
+          there = true
+      if not there
+        put_named(e, one, name, text_value(e, values[k]), all_flags)
+  return out
+
+fn end_frame(e: Engine, at: int, ease: int) -> int
+  let one = plain_object(e)
+  put_named(e, one, "offset", at, all_flags)
+  put_named(e, one, "easing", ease, all_flags)
+  put_named(e, one, "composite", text_value(e, "replace"), all_flags)
+  put_named(e, one, "computedOffset", at, all_flags)
+  return one
+
+# Values for one moment.
+
+fn worked_out(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks, effect: int, key: int)
+  let style = nonion.still_style(l, key)
+  let batch = nonion.styles_batch(l)
+  if contains(p.motion_work, effect)
+    if p.motion_work[effect].style == style and p.motion_work[effect].batch == batch
+      return
+  let out = Worked(style=style, batch=batch)
+  push(out.ease, easing_in(e, effect))
+  let usual = text_from(e, field(e, effect, k_mix))
+  let at_name: {text: int} = {}
+  for frame in items_of(e, field(e, effect, k_frames))
+    let parts = items_of(e, frame)
+    let at = time_of_frame(e, frame, 1)
+    let mix = text_from(e, parts[3])
+    if mix == "auto"
+      mix = usual
+    let words = ""
+    let i = 4
+    while i + 1 < length(parts)
+      let name = text_from(e, parts[i])
+      if name == ""
+        words += text_from(e, parts[i + 1]) + ";"
+      else
+        words += name + ": " + text_from(e, parts[i + 1]) + ";"
+      i += 2
+    let all = nonion.spelled_out(d, l, key, words)
+    for k in 0..length(all.names)
+      let which = get(at_name, all.names[k], -1)
+      if which < 0
+        which = length(out.tracks)
+        at_name[all.names[k]] = which
+        push(out.tracks, Track(name=all.names[k]))
+      push(out.tracks[which].spots, KeySpot(at=at, value=all.values[k], mix=mix, ease=[nonion.read_easing(text_from(e, parts[2]))]))
+  let usual_ease = text_from(e, field(e, effect, k_usual))
+  for one in out.tracks
+    let count = length(one.spots)
+    # They come in order from scripts, and in any from style sheets.
+    for i in 1..count
+      let k = i
+      while k > 0
+        if one.spots[k - 1].at <= one.spots[k].at
+          break
+        let other = copy(one.spots[k - 1])
+        one.spots[k - 1] = copy(one.spots[k])
+        one.spots[k] = other
+        k -= 1
+    if one.spots[0].at > 0.0
+      let first = KeySpot(at=0.0)
+      push(first.ease, nonion.read_easing(usual_ease))
+      insert(one.spots, 0, first)
+    if one.spots[length(one.spots) - 1].at < 1.0
+      let last = KeySpot(at=1.0)
+      push(last.ease, nonion.read_easing(usual_ease))
+      push(one.spots, last)
+  for one in out.tracks
+    if contains(["transform", "translate"], one.name)
+      for spot in one.spots
+        # Percentages next to lengths go by the size of the box.
+        if contains(spot.value, "%") and not contains(p.sized, key)
+          p.sized[key] = SeenSize(is_new=true)
+  p.motion_work[effect] = out
+
+# The value of a property at `level` of an effect. `below_it` is what is there without it.
+fn track_value(one: Track, level: number64, below_it: text, round_of: number64, across: bool, w: number64, h: number64) -> text
+  let count = length(one.spots)
+  let from = 0
+  let to = 1
+  if level < 0.0 and one.spots[1].at == 0.0
+    to = 0
+  else if level >= 1.0 and one.spots[count - 2].at == 1.0
+    from = count - 1
+    to = count - 1
+  else
+    for i in 0..count
+      if one.spots[i].at <= level and one.spots[i].at < 1.0 or one.spots[i].at == 0.0
+        from = i
+    to = min(from + 1, count - 1)
+  let a = spot_value(one, from, below_it, round_of, across)
+  if from == to
+    return a
+  let b = spot_value(one, to, below_it, round_of, across)
+  let way = one.spots[to].at - one.spots[from].at
+  let part = level
+  if way > 0.0
+    part = (level - one.spots[from].at) / way
+  part = nonion.ease(one.spots[from].ease[0], part, false)
+  let out = nonion.value_between(one.name, a, b, part, w, h)
+  if out == ""
+    if part < 0.5
+      return a
+    return b
+  return out
+
+fn spot_value(one: Track, i: int, below_it: text, round_of: number64, across: bool) -> text
+  let value = one.spots[i].value
+  if value == ""
+    return copy(below_it)
+  if across and round_of > 0.0
+    let last = one.spots[length(one.spots) - 1].value
+    if last != ""
+      for k in 0..min(int(min(round_of, 1000.0)), 1000)
+        value = nonion.value_on_top(one.name, last, value, true)
+  if one.spots[i].mix == "add"
+    return nonion.value_on_top(one.name, below_it, value, false)
+  if one.spots[i].mix == "accumulate"
+    return nonion.value_on_top(one.name, below_it, value, true)
+  return copy(value)
+
+# Whether `a` comes before `b`, so that `b` wins.
+fn comes_first(e: Engine, a: int, b: int) -> bool
+  let x = motion_rank(e, a)
+  let y = motion_rank(e, b)
+  if x != y
+    return x < y
+  if x == 1
+    return field_int(e, a, m_place) < field_int(e, b, m_place)
+  if x == 0 and field_int(e, a, m_round) != field_int(e, b, m_round)
+    return field_int(e, a, m_order) < field_int(e, b, m_order)
+  return field_int(e, a, m_order) < field_int(e, b, m_order)
+
+fn motion_rank(e: Engine, m: int) -> int
+  if field(e, m, m_owner) == undefined
+    return 2
+  if field_int(e, m, m_kind) == kind_transition
+    return 0
+  return 1
+
+fn put_in_order(e: Engine, all: [int])
+  for i in 1..length(all)
+    let k = i
+    while k > 0
+      if not comes_first(e, all[k], all[k - 1])
+        break
+      let other = all[k - 1]
+      all[k - 1] = all[k]
+      all[k] = other
+      k -= 1
+
+# What all animations of an element do to it now. `last` ends with that one, for `commitStyles`.
+record Moved names:[text] values:[text] turned:[bool]
+
+fn moved_values(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks, key: int, all: [int], last: int) -> Moved
+  let out = Moved()
+  let style = nonion.still_style(l, key)
+  if style < 0
+    return out
+  let w: number64 = 0.0
+  let h: number64 = 0.0
+  if contains(p.sized, key)
+    w = p.sized[key].w
+    h = p.sized[key].h
+  for m in all
+    let effect = field(e, m, m_effect)
+    worked_out(e, p, d, l, effect, key)
+    let work = p.motion_work[effect]
+    let now = instant_of(e, effect, motion_now(e, p, m), time_in(e, m, m_rate), work.ease[0])
+    if is_known(now.progress)
+      let across = text_from(e, field(e, effect, k_across)) == "accumulate"
+      for one in work.tracks
+        let at = find(out.names, one.name)
+        let below_it = ""
+        if at >= 0
+          below_it = out.values[at]
+        else
+          below_it = nonion.still_value(d, l, style, one.name)
+        let value = track_value(one, now.progress, below_it, now.round, across, w, h)
+        let turns = motion_rank(e, m) == 0
+        if at >= 0
+          out.values[at] = value
+          out.turned[at] = turns
+        else
+          push(out.names, one.name)
+          push(out.values, value)
+          push(out.turned, turns)
+    if m == last
+      break
+  return out
+
+# Hands the declarations of this moment to the styles.
+fn apply_motions(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks)
+  let by_key: {int: [int]} = {}
+  for m in p.motions
+    let effect = field(e, m, m_effect)
+    let key = effect_key(e, p, effect)
+    if key < 0 or text_from(e, field(e, m, m_replaced)) == "removed" or not is_connected(p, d, nonion.node_of_key(key))
+      continue
+    if not contains(by_key, key)
+      by_key[key] = []
+    push(by_key[key], m)
+  for key, all in by_key
+    let order = copy(all)
+    put_in_order(e, order)
+    let now = moved_values(e, p, d, l, key, order, 0)
+    let words = ""
+    let turns = ""
+    for i, name in now.names
+      if now.turned[i]
+        turns += name + ": " + now.values[i] + ";"
+      else
+        words += name + ": " + now.values[i] + ";"
+    nonion.move_element(d, key, words)
+    nonion.turn_element(d, key, turns)
+    p.moved_keys[key] = true
+  let gone: [int] = []
+  for key, yes in p.moved_keys
+    if not contains(by_key, key)
+      push(gone, key)
+  for key in gone
+    remove(p.moved_keys, key)
+    nonion.move_element(d, key, "")
+    nonion.turn_element(d, key, "")
+
+# A new picture.
+
+# Brings everything to the time of a new picture, and sends the events that belong to it.
+fn move_all(e: Engine, p: Page, d: nonion.Document)
+  p.frame_time = page_time(p)
+  if length(p.motions) == 0 and length(p.motion_events) == 0
+    return
+  for m in copy(p.motions)
+    begin_motion(e, p, m)
+    settle_finish(e, p, m, false, false)
+  p.motions_new = true
+  replace_motions(e, p, d)
+  for m in copy(p.motions)
+    note_phase(e, p, m)
+  after_callback(e, p)
+  send_motion_events(e, p, d)
+  drop_motions(e, p)
+
+# Forgets those that don't do anything any more.
+fn drop_motions(e: Engine, p: Page)
+  let left: [int] = []
+  for m in p.motions
+    if field_int(e, m, m_waits) != 0 or is_relevant(e, p, m)
+      push(left, m)
+    else
+      let effect = field(e, m, m_effect)
+      if is_object(effect) and contains(p.motion_work, effect)
+        remove(p.motion_work, effect)
+  p.motions = left
+
+# Whether pictures have to go on by themselves.
+fn has_motion(e: Engine, p: Page) -> bool
+  if length(p.motion_events) > 0 or p.motions_new
+    return true
+  for m in p.motions
+    if field_int(e, m, m_waits) != 0 and is_object(field(e, m, m_clock)) or motion_state(e, p, m) == "running" and time_in(e, m, m_rate) != 0.0
+      return true
+  return false
+
+fn send_motion_events(e: Engine, p: Page, d: nonion.Document)
+  let count = length(p.motion_events)
+  if count == 0
+    return
+  let order: [int] = []
+  for i in 0..count
+    let k = 0
+    while k < length(order)
+      let other = order[k]
+      let sooner = p.motion_events_at[i] < p.motion_events_at[other] or not is_known(p.motion_events_at[i]) and is_known(p.motion_events_at[other])
+      let same = p.motion_events_at[i] == p.motion_events_at[other]
+      if sooner or same and p.motion_events_by[i] != p.motion_events_by[other] and comes_first(e, p.motion_events_by[i], p.motion_events_by[other])
+        break
+      k += 1
+    insert(order, k, i)
+  let events = copy(p.motion_events)
+  let from = copy(p.motion_events_by)
+  clear(p.motion_events)
+  clear(p.motion_events_by)
+  clear(p.motion_events_at)
+  for i in 0..count
+    keep(e, events[i])
+    keep(e, from[i])
+  for i in order
+    let target = from[i]
+    if interface_of(e, events[i]) != p.numbers["AnimationPlaybackEvent"]
+      target = field(e, events[i], ev_real)
+      set_field(e, events[i], ev_real, undefined)
+    send_event(e, p, d, events[i], target)
+    after_callback(e, p)
+    if e.stopped
+      return
+
+# `animationstart` and all the others: https://drafts.csswg.org/css-animations-2/#event-dispatch
+fn note_phase(e: Engine, p: Page, m: int)
+  let kind = field_int(e, m, m_kind)
+  if kind == kind_script or field(e, m, m_owner) == undefined and field_int(e, m, m_phase) == 0
+    return
+  let effect = field(e, m, m_effect)
+  if not is_object(effect)
+    if field_int(e, m, m_phase) != 0
+      tell_cancelled(e, p, m)
+    return
+  let now = instant_now(e, p, m)
+  let last = Phase(field_int(e, m, m_phase))
+  let waits = field_int(e, m, m_waits) != 0
+  let phase = now.phase
+  if waits and last == Phase.idle and phase == Phase.active
+    phase = Phase.before
+  if phase == last and phase != Phase.active
+    return
+  let delay = time_in(e, effect, k_delay)
+  let active = effect_active(e, effect)
+  let begins = max(min(0.0 - delay, active), 0.0)
+  let ends = max(min(motion_end(e, m) - delay, active), 0.0)
+  set_field(e, m, m_phase, whole_0 + int(phase))
+  if phase == Phase.idle
+    return
+  let first = "animation"
+  if kind == kind_transition
+    first = "transition"
+    if last == Phase.idle
+      motion_event(e, p, m, "transitionrun", begins, 0.0)
+  let was_early = last == Phase.idle or last == Phase.before
+  if phase == Phase.active and was_early
+    motion_event(e, p, m, first + "start", begins, delay)
+    set_field(e, m, m_round, number_value(now.round))
+  else if phase == Phase.after and was_early
+    motion_event(e, p, m, first + "start", begins, delay)
+    motion_event(e, p, m, first + "end", ends, delay + active)
+  else if phase == Phase.before and last == Phase.active
+    motion_event(e, p, m, first + "end", 0.0, 0.0)
+  else if phase == Phase.after and last == Phase.active
+    motion_event(e, p, m, first + "end", ends, delay + active)
+  else if phase == Phase.active and last == Phase.after
+    motion_event(e, p, m, first + "start", ends, delay + active)
+    set_field(e, m, m_round, number_value(now.round))
+  else if phase == Phase.before and last == Phase.after
+    motion_event(e, p, m, first + "start", ends, delay + active)
+    motion_event(e, p, m, first + "end", begins, 0.0)
+  else if phase == Phase.active and kind == kind_animation
+    let round_of = time_in(e, m, m_round)
+    if round_of != now.round
+      let one = effect_length(e, effect)
+      let at = now.round
+      if round_of > now.round
+        at = now.round + 1.0
+      let elapsed = one * (at - time_in(e, effect, k_start))
+      motion_event(e, p, m, "animationiteration", elapsed, delay + elapsed)
+      set_field(e, m, m_round, number_value(now.round))
+
+fn tell_cancelled(e: Engine, p: Page, m: int)
+  let last = Phase(field_int(e, m, m_phase))
+  let kind = field_int(e, m, m_kind)
+  if kind == kind_script or last == Phase.idle
+    return
+  set_field(e, m, m_phase, whole_0)
+  if last == Phase.after
+    return
+  let effect = field(e, m, m_effect)
+  let elapsed: number64 = 0.0
+  if is_object(effect)
+    let now = motion_now(e, p, m)
+    if is_known(now)
+      elapsed = max(min(now - time_in(e, effect, k_delay), effect_active(e, effect)), 0.0)
+  if kind == kind_transition
+    motion_event(e, p, m, "transitioncancel", elapsed, nan())
+  else
+    motion_event(e, p, m, "animationcancel", elapsed, nan())
+
+# `at` is the time of the animation that the event is about.
+fn motion_event(e: Engine, p: Page, m: int, type: text, elapsed: number64, at: number64)
+  let interface = "AnimationEvent"
+  let what = EventDo.animationName
+  if field_int(e, m, m_kind) == kind_transition
+    interface = "TransitionEvent"
+    what = EventDo.propertyName
+  let key = field(e, m, m_owner)
+  if key == undefined
+    key = field(e, m, m_from)
+    if field_int(e, m, m_kind) == kind_transition or key == undefined
+      key = whole_0 + effect_key(e, p, field(e, m, m_effect))
+  let n = nonion.node_of_key(whole_of(key))
+  if n <= 0
+    return
+  let event = new_event(e, p, interface, type, bit_bubbles + bit_trusted)
+  set_event_more(e, event, what, field(e, m, m_name))
+  set_event_more(e, event, EventDo.elapsedTime, number_value(elapsed / 1000.0))
+  set_event_more(e, event, EventDo.pseudoElement, text_value(e, pseudo_word(whole_of(key))))
+  set_field(e, event, ev_real, object_of(e, p, n))
+  let start = time_in(e, m, m_start)
+  let rate = time_in(e, m, m_rate)
+  let when = at
+  if is_known(at)
+    when = clock_of(e, p, m)
+    if is_known(start) and rate != 0.0
+      when = start + at / rate
+  later_event(e, p, m, event, when)
+
+# Finished ones that others hide for good: https://drafts.csswg.org/web-animations-1/#replacing-animations
+fn replace_motions(e: Engine, p: Page, d: nonion.Document)
+  let done: [int] = []
+  for m in p.motions
+    if field(e, m, m_owner) == undefined and motion_state(e, p, m) == "finished" and text_from(e, field(e, m, m_replaced)) != "removed" and effect_key(e, p, field(e, m, m_effect)) >= 0 and is_known(instant_now(e, p, m).progress)
+      push(done, m)
+  if length(done) < 2
+    return
+  put_in_order(e, done)
+  let l = nonion.styles_now(d, p.looks[0])
+  let hidden: {text: bool} = {}
+  let i = length(done) - 1
+  while i >= 0
+    let m = done[i]
+    let effect = field(e, m, m_effect)
+    let key = effect_key(e, p, effect)
+    worked_out(e, p, d, l, effect, key)
+    let work = p.motion_work[effect]
+    let all_hidden = true
+    for one in work.tracks
+      if not contains(hidden, f"{key} {one.name}")
+        all_hidden = false
+    for one in work.tracks
+      hidden[f"{key} {one.name}"] = true
+    if all_hidden and text_from(e, field(e, m, m_replaced)) == "active"
+      set_field(e, m, m_replaced, text_value(e, "removed"))
+      let event = new_event(e, p, "AnimationPlaybackEvent", "remove", bit_trusted)
+      set_event_more(e, event, EventDo.eventNow, time_shown(motion_now(e, p, m)))
+      set_event_more(e, event, EventDo.timelineTime, time_shown(clock_of(e, p, m)))
+      later_event(e, p, m, event, clock_of(e, p, m))
+    i -= 1
+
+# Styles.
+
+# Looks whether the styles as they are now begin or end something, and hands them what moves. Whoever asks for a style or a size comes here first.
+fn see_motions(e: Engine, p: Page, d: nonion.Document)
+  if p.seen_edits == d.edits and not p.motions_new or p.is_seeing or length(p.looks) == 0
+    return
+  p.is_seeing = true
+  let mark = e.fresh_at
+  see_styles(e, p, d, nonion.styles_now(d, p.looks[0]))
+  for m in p.ending
+    cancel_motion(e, p, m)
+    set_field(e, m, m_owner, undefined)
+  clear(p.ending)
+  if length(p.motions) > 0 or length(p.moved_keys) > 0
+    apply_motions(e, p, d, nonion.styles_now(d, p.looks[0]))
+  if length(p.sized) > 0 and length(p.plans) > 0
+    let found = false
+    for key, one in p.sized
+      if one.is_new
+        let x = extent_of(p, d, nonion.node_of_key(key))
+        one.w = number64(x.w)
+        one.h = number64(x.h)
+        one.is_new = false
+        found = true
+    if found
+      apply_motions(e, p, d, nonion.styles_now(d, p.looks[0]))
+  e.fresh_at = mark
+  p.seen_edits = d.edits
+  p.motions_new = false
+  p.is_seeing = false
+
+fn see_styles(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks)
+  see_animations(e, p, d, l)
+  see_transitions(e, p, d, l)
+
+fn list_item(all: [text], i: int) -> text
+  return all[i % length(all)]
+
+fn time_word(word: text) -> number64
+  if word == "auto"
+    return 0.0
+  let out = number64(slice(word, 0, length(word) - 1)) else 0.0
+  return out * 1000.0
+
+fn see_animations(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks)
+  let keys = nonion.movers_in(l)
+  for key, all in p.sheet_motions
+    if not contains(keys, key)
+      push(keys, key)
+  for key in keys
+    let n = nonion.node_of_key(key)
+    let old: [int] = []
+    if contains(p.sheet_motions, key)
+      old = copy(p.sheet_motions[key])
+    let names: [text] = []
+    let style = -1
+    if is_connected(p, d, n)
+      style = nonion.still_style(l, key)
+    if style >= 0 and nonion.is_shown_style(l, style) and nonion.has_content(l, style, nonion.pseudo_of_key(key))
+      names = nonion.motion_list(l, style, "animation-name")
+    if length(old) == 0 and (length(names) == 0 or length(names) == 1 and names[0] == "none")
+      continue
+    let new: [int] = []
+    let i = length(names) - 1
+    while i >= 0
+      if names[i] != "none" and nonion.has_keyframes(d, l, n, names[i])
+        let m = 0
+        let k = length(old) - 1
+        while k >= 0 and m == 0
+          if text_from(e, field(e, old[k], m_name)) == names[i]
+            m = old[k]
+            remove(old, k)
+          k -= 1
+        let begins = m == 0
+        if begins
+          m = new_motion(e, p, "CSSAnimation", new_effect(e, p, object_of(e, p, n), null_value), page_clock(e, p))
+          let effect = field(e, m, m_effect)
+          if nonion.pseudo_of_key(key) > 0
+            set_field(e, effect, k_pseudo, text_value(e, pseudo_word(key)))
+          set_field(e, m, m_kind, whole_0 + kind_animation)
+          set_field(e, m, m_name, text_value(e, names[i]))
+          set_field(e, m, m_owner, whole_0 + key)
+        set_field(e, m, m_place, whole_0 + i)
+        style_motion(e, p, d, l, m, key, style, i, begins)
+        insert(new, 0, m)
+      i -= 1
+    for m in old
+      set_field(e, m, m_from, field(e, m, m_owner))
+      push(p.ending, m)
+    if length(new) == 0
+      if contains(p.sheet_motions, key)
+        remove(p.sheet_motions, key)
+    else
+      p.sheet_motions[key] = new
+
+fn cell_text(e: Engine, v: int) -> text
+  if is_string(v)
+    return text_from(e, v)
+  return shown_number(as_number64(v))
+
+# Gives an animation what the styles say about it now.
+fn style_motion(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks, m: int, key: int, style: int, i: int, begins: bool)
+  let own = field_int(e, m, m_own)
+  let effect = field(e, m, m_effect)
+  if is_object(effect) and bit_and(own, own_effect) == 0
+    if bit_and(own, own_timing) == 0
+      let was = ""
+      for k in k_delay..k_ease + 1
+        was += cell_text(e, field(e, effect, k)) + " "
+      set_field(e, effect, k_length, number_value(time_word(list_item(nonion.motion_list(l, style, "animation-duration"), i))))
+      set_field(e, effect, k_delay, number_value(time_word(list_item(nonion.motion_list(l, style, "animation-delay"), i))))
+      let count = list_item(nonion.motion_list(l, style, "animation-iteration-count"), i)
+      if count == "infinite"
+        set_field(e, effect, k_count, number_value(infinity()))
+      else
+        let times = number64(count) else 1.0
+        set_field(e, effect, k_count, number_value(times))
+      set_field(e, effect, k_direction, text_value(e, list_item(nonion.motion_list(l, style, "animation-direction"), i)))
+      set_field(e, effect, k_fill, text_value(e, list_item(nonion.motion_list(l, style, "animation-fill-mode"), i)))
+      let now = ""
+      for k in k_delay..k_ease + 1
+        now += cell_text(e, field(e, effect, k)) + " "
+      if was != now and not begins
+        settle_finish(e, p, m, false, false)
+        watch_motion(p, m)
+    let mix = list_item(nonion.motion_list(l, style, "animation-composition"), i)
+    if bit_and(own, own_frames) == 0
+      set_field(e, effect, k_mix, text_value(e, mix))
+      let blocks = nonion.keyframes_named(d, l, nonion.node_of_key(key), text_from(e, field(e, m, m_name)))
+      let usual = list_item(nonion.motion_list(l, style, "animation-timing-function"), i)
+      let sign = usual + "|" + mix
+      for one in blocks
+        for at in one.at
+          sign += f"|{at}"
+        sign += one.words
+      if field(e, m, m_to) == undefined or text_from(e, field(e, m, m_to)) != sign
+        set_field(e, m, m_to, text_value(e, sign))
+        set_field(e, effect, k_usual, text_value(e, usual))
+        set_field(e, effect, k_frames, sheet_frames(e, p, d, l, key, blocks, usual))
+        if contains(p.motion_work, effect)
+          remove(p.motion_work, effect)
+        if not begins
+          watch_motion(p, m)
+  if bit_and(own, own_play) != 0
+    return
+  let paused = list_item(nonion.motion_list(l, style, "animation-play-state"), i) == "paused"
+  if begins
+    starts_playing(e, p, m, true)
+    if paused
+      stops_playing(e, p, m)
+  else
+    let state = motion_state(e, p, m)
+    if paused and field(e, m, m_part) != true_value
+      stops_playing(e, p, m)
+    else if not paused and field(e, m, m_part) == true_value and state == "paused"
+      starts_playing(e, p, m, false)
+  set_field(e, m, m_part, truth(paused))
+
+# `@keyframes` as a list of keyframes. Those for the same time with the same easing are one.
+fn sheet_frames(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks, key: int, blocks: [nonion.KeyBlock], usual: text) -> int
+  let out = new_list_with(e, 4)
+  keep(e, out)
+  let places: [number64] = []
+  let signs: [text] = []
+  let frames: [int] = []
+  for block in blocks
+    let all = nonion.spelled_out(d, l, key, block.words)
+    let ease = all.pace
+    if ease == ""
+      ease = usual
+    let mix = all.mix
+    if mix == ""
+      mix = "auto"
+    for at in block.at
+      let sign = ease + "|" + mix
+      let place = 0
+      let there = -1
+      while place < length(places)
+        if places[place] > at
+          break
+        if places[place] == at and signs[place] == sign
+          there = place
+        place += 1
+      if there < 0
+        let frame = new_frame(e, number_value(at), text_value(e, ease), text_value(e, mix))
+        keep(e, frame)
+        put_part(e, frame, 1, number_value(at))
+        push_to_list(e, frame, letters_of_nothing(e))
+        push_to_list(e, frame, letters_of_nothing(e))
+        insert(places, place, at)
+        insert(signs, place, sign)
+        insert(frames, place, frame)
+        there = place
+      let words = text_from(e, items_of(e, frames[there])[5]) + block.words + ";"
+      put_part(e, frames[there], 5, text_value(e, words))
+  for frame in frames
+    push_to_list(e, out, frame)
+  return out
+
+# Transitions.
+
+# The values of a style, which many elements can share.
+fn value_set(p: Page, l: nonion.Looks, style: int) -> int
+  let batch = nonion.styles_batch(l)
+  if p.sets_batch != batch
+    p.sets_batch = batch
+    p.set_of = {}
+  let there = get(p.set_of, style, -1)
+  if there >= 0
+    return there
+  if length(p.motion_names) == 0
+    p.motion_names = nonion.moving_names(l)
+  push(p.value_sets, ValueSet(values=nonion.still_values(l, style)))
+  p.set_of[style] = length(p.value_sets) - 1
+  return length(p.value_sets) - 1
+
+# Forgets the sets that no element has any more.
+fn drop_sets(p: Page)
+  if length(p.value_sets) < 200 or length(p.value_sets) < length(p.still) * 2
+    return
+  let new_at: {int: int} = {}
+  let left: [ValueSet] = []
+  for key, one in p.still
+    if not contains(new_at, one.set)
+      new_at[one.set] = length(left)
+      push(left, copy(p.value_sets[one.set]))
+    one.set = new_at[one.set]
+  p.value_sets = left
+  p.set_of = {}
+
+fn see_transitions(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks)
+  drop_sets(p)
+  let keys: [int] = []
+  for key in nonion.movers_in(l)
+    push(keys, key)
+  for key, one in p.still
+    if not contains(keys, key)
+      push(keys, key)
+  let gone: [int] = []
+  for key in keys
+    let n = nonion.node_of_key(key)
+    let style = -1
+    if is_connected(p, d, n)
+      style = nonion.still_style(l, key)
+    if style < 0 or not nonion.is_shown_style(l, style)
+      push(gone, key)
+      continue
+    let times = nonion.motion_list(l, style, "transition-duration")
+    let delays = nonion.motion_list(l, style, "transition-delay")
+    let some = length(times) > 1 or length(delays) > 1 or time_word(times[0]) + time_word(delays[0]) > 0.0
+    if not some and not contains(p.turns, key)
+      push(gone, key)
+      continue
+    let set = value_set(p, l, style)
+    let was = -1
+    if nonion.is_new_here(l, key)
+      # It came into the page only now, so nobody saw what it was before.
+      was = -1
+    else if contains(p.still, key)
+      was = p.still[key].set
+    else
+      let before = nonion.style_before(l, key)
+      if before >= 0 and nonion.is_shown_style(l, before)
+        was = value_set(p, l, before)
+    if was >= 0 and was != set
+      turn_values(e, p, d, l, key, style, was, set)
+    p.still[key] = Still(set=set, shown=true)
+  for key in gone
+    if contains(p.still, key)
+      remove(p.still, key)
+    if contains(p.turns, key)
+      for m in copy(p.turns[key])
+        end_turn(e, p, key, m)
+      if contains(p.turns, key)
+        remove(p.turns, key)
+    if contains(p.turned, key)
+      remove(p.turned, key)
+  nonion.forget_before(l)
+
+fn end_turn(e: Engine, p: Page, key: int, m: int)
+  push(p.ending, m)
+  lose_turn(p, key, m)
+
+fn lose_turn(p: Page, key: int, m: int)
+  if contains(p.turns, key)
+    let at = find(p.turns[key], m)
+    if at >= 0
+      remove(p.turns[key], at)
+
+fn turn_values(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks, key: int, style: int, was: int, set: int)
+  let names = nonion.motion_list(l, style, "transition-property")
+  # Which of the items counts for each property. The last one does.
+  let which: {text: int} = {}
+  for i, name in names
+    if name == "none"
+      continue
+    if name == "all"
+      for one in p.motion_names
+        which[one] = i
+    else
+      for one in nonion.long_names(l, name)
+        which[one] = i
+  let running: {text: int} = {}
+  if contains(p.turns, key)
+    for m in copy(p.turns[key])
+      let name = text_from(e, field(e, m, m_name))
+      if motion_state(e, p, m) == "finished" or motion_state(e, p, m) == "idle"
+        # What went all its way is remembered by where it went.
+        if motion_state(e, p, m) == "finished"
+          p.turned[key][name] = text_from(e, field(e, m, m_to))
+        lose_turn(p, key, m)
+      else if not contains(which, name)
+        end_turn(e, p, key, m)
+      else
+        running[name] = m
+  if not contains(p.turned, key)
+    p.turned[key] = {}
+  for k, name in copy(p.motion_names)
+    let i = get(which, name, -1)
+    if i < 0
+      continue
+    let a = p.value_sets[was].values[k]
+    let b = p.value_sets[set].values[k]
+    turn_value(e, p, d, l, key, style, name, i, a, b, get(running, name, 0))
+
+fn turn_value(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks, key: int, style: int, name: text, i: int, was: text, will: text, running: int)
+  let before = plain_color(was)
+  let after = plain_color(will)
+  if starts_with(was, "currentcolor ") and starts_with(will, "currentcolor ")
+    # It goes with `color`, which has a transition of its own.
+    before = after
+  if running == 0 and before == after
+    return
+  if running != 0
+    if text_from(e, field(e, running, m_to)) == after
+      return
+  let time = time_word(list_item(nonion.motion_list(l, style, "transition-duration"), i))
+  let delay = time_word(list_item(nonion.motion_list(l, style, "transition-delay"), i))
+  let discrete = list_item(nonion.motion_list(l, style, "transition-behavior"), i) == "allow-discrete"
+  let from = before
+  let part: number64 = 1.0
+  let origin = before
+  if running != 0
+    from = turn_now(e, p, d, l, key, running, name)
+    origin = from
+  else if get(p.turned[key], name, "") == after and contains(p.turned[key], name)
+    return
+  if contains(p.turned[key], name)
+    remove(p.turned[key], name)
+  let fits = nonion.value_between(name, from, after, 0.5, 0.0, 0.0) != "" or discrete and name != "display"
+  if name == "visibility" and not discrete
+    fits = from != after and nonion.value_between(name, from, after, 0.5, 0.0, 0.0) != ""
+  if name == "display" and not discrete
+    fits = false
+  if not fits or from == after or max(time, 0.0) + delay <= 0.0
+    if running != 0
+      end_turn(e, p, key, running)
+    return
+  if running != 0
+    if text_from(e, field(e, running, m_turned)) == after
+      # It turns around on its way, so it takes only as long as it went already.
+      let old = field(e, running, m_effect)
+      let level: number64 = 0.0
+      if is_object(old)
+        let now = instant_now(e, p, running)
+        if is_known(now.progress)
+          level = now.progress
+      let was_part = as_number64(field(e, running, m_part))
+      part = clamp(abs(level * was_part + 1.0 - was_part), 0.0, 1.0)
+      origin = text_from(e, field(e, running, m_to))
+      if delay < 0.0
+        delay *= part
+      time *= part
+    end_turn(e, p, key, running)
+  let n = nonion.node_of_key(key)
+  let effect = new_effect(e, p, object_of(e, p, n), null_value)
+  if nonion.pseudo_of_key(key) > 0
+    set_field(e, effect, k_pseudo, text_value(e, pseudo_word(key)))
+  set_field(e, effect, k_fill, text_value(e, "backwards"))
+  set_field(e, effect, k_delay, number_value(delay))
+  set_field(e, effect, k_length, number_value(time))
+  set_field(e, effect, k_ease, text_value(e, list_item(nonion.motion_list(l, style, "transition-timing-function"), i)))
+  let frames = new_list_with(e, 2)
+  set_field(e, effect, k_frames, frames)
+  for at in 0..2
+    let frame = new_frame(e, whole_0 + at, text_value(e, "linear"), text_value(e, "auto"))
+    put_part(e, frame, 1, whole_0 + at)
+    push_to_list(e, frame, text_value(e, name))
+    if at == 0
+      push_to_list(e, frame, text_value(e, from))
+    else
+      push_to_list(e, frame, text_value(e, after))
+    push_to_list(e, frames, frame)
+  let m = new_motion(e, p, "CSSTransition", effect, page_clock(e, p))
+  set_field(e, m, m_kind, whole_0 + kind_transition)
+  set_field(e, m, m_name, text_value(e, name))
+  set_field(e, m, m_owner, whole_0 + key)
+  set_field(e, m, m_from, text_value(e, from))
+  set_field(e, m, m_to, text_value(e, after))
+  set_field(e, m, m_turned, text_value(e, origin))
+  set_field(e, m, m_part, number_value(part))
+  starts_playing(e, p, m, true)
+  if not contains(p.turns, key)
+    p.turns[key] = []
+  push(p.turns[key], m)
+
+fn plain_color(what: text) -> text
+  if starts_with(what, "currentcolor ")
+    return slice(what, 13, length(what))
+  return copy(what)
+
+# Where a transition is right now.
+fn turn_now(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks, key: int, m: int, name: text) -> text
+  let now = moved_values(e, p, d, l, key, [m], m)
+  let at = find(now.names, name)
+  if at >= 0
+    return now.values[at]
+  return text_from(e, field(e, m, m_from))
+
+# What scripts call.
+
+fn motions_for(e: Engine, p: Page, d: nonion.Document, o: int, below: bool, pseudos: bool) -> int
+  see_motions(e, p, d)
+  let n = node_in(e, o)
+  let found: [int] = []
+  for m in p.motions
+    let effect = field(e, m, m_effect)
+    if not is_object(effect) or not is_relevant(e, p, m)
+      continue
+    let target = node_in(e, field(e, effect, k_target))
+    if target < 0
+      continue
+    let fits = target == n and (pseudos or is_nullish(field(e, effect, k_pseudo)))
+    if below and not fits
+      let at = target
+      while at > 0 and at != n
+        at = int(d.nodes[at].parent)
+      fits = at == n and (n != 0 or is_connected(p, d, target))
+    if fits
+      push(found, m)
+  put_in_order(e, found)
+  # Those of style sheets go by the place of their elements first.
+  let i = 1
+  while i < length(found)
+    let k = i
+    while k > 0
+      let x = motion_rank(e, found[k - 1])
+      if x == 2 or x != motion_rank(e, found[k]) or not sits_before(e, p, d, found[k], found[k - 1])
+        break
+      let other = found[k - 1]
+      found[k - 1] = found[k]
+      found[k] = other
+      k -= 1
+    i += 1
+  return new_list_object(e, found)
+
+fn sits_before(e: Engine, p: Page, d: nonion.Document, a: int, b: int) -> bool
+  let x = whole_of(field(e, a, m_owner))
+  let y = whole_of(field(e, b, m_owner))
+  if x == y
+    if motion_rank(e, a) == 1
+      return field_int(e, a, m_place) < field_int(e, b, m_place)
+    let first = field_int(e, a, m_order)
+    let second = field_int(e, b, m_order)
+    # Those that began together go by the name of their property.
+    if time_shown(time_in(e, a, m_start)) == time_shown(time_in(e, b, m_start))
+      let both = [text_from(e, field(e, a, m_name)), text_from(e, field(e, b, m_name))]
+      sort(both)
+      return both[0] == text_from(e, field(e, a, m_name))
+    return first < second
+  let n = nonion.node_of_key(x)
+  let k = nonion.node_of_key(y)
+  if n == k
+    return x < y
+  return compare_places(p, d, n, 0, k, 0) < 0
+
+# What styles say doesn't count for these any more, once a script did it.
+fn note_own(e: Engine, m: int, what: int)
+  if field_int(e, m, m_kind) == kind_animation
+    set_field(e, m, m_own, whole_0 + bit_or(field_int(e, m, m_own), what))
+
+fn effect_changed(e: Engine, effect: int)
+  let m = field(e, effect, k_motion)
+  let p = e.pages[page_of(e, effect)]
+  if contains(p.motion_work, effect)
+    remove(p.motion_work, effect)
+  if is_object(m)
+    let q = e.pages[page_of(e, m)]
+    settle_finish(e, q, m, false, false)
+    watch_motion(q, m)
+
+# What scripts made themselves doesn't depend on the styles.
+fn see_for(e: Engine, p: Page, d: nonion.Document, o: int)
+  let m = o
+  if interface_of(e, o) == p.numbers["KeyframeEffect"]
+    m = field(e, o, k_motion)
+  if is_object(m)
+    if field_int(e, m, m_kind) != kind_script
+      see_motions(e, p, d)
+
+fn motion_do(e: Engine, p: Page, d: nonion.Document, what: MotionDo, o: int, n: int, f: int) -> int
+  match what
+    MotionDo.animate
+      let options = arg(e, f, 1)
+      let effect = make_effect(e, p, d, o, arg(e, f, 0), options)
+      if e.thrown
+        return undefined
+      let clock = page_clock(e, p)
+      let id = undefined
+      if is_object(options)
+        id = option(e, options, "id")
+        if id != undefined and not e.thrown
+          id = to_text(e, id)
+        let other = option(e, options, "timeline")
+        if other != undefined
+          clock = other
+      if e.thrown
+        return undefined
+      if clock != null_value and (interface_of(e, clock) < 0 or not is_named(e, p, clock, "AnimationTimeline"))
+        throw_type(e, "this is no timeline")
+        return undefined
+      let m = new_motion(e, p, "Animation", effect, clock)
+      if id != undefined
+        set_field(e, m, m_id, id)
+      play_motion(e, p, m, true)
+      return m
+    MotionDo.motionsOf
+      let below = n == 0 or n > 0 and d.nodes[n].kind == nonion.Kind.fragment
+      let options = arg(e, f, 0)
+      if not below
+        below = option_on(e, options, "subtree")
+        if e.thrown
+          return undefined
+      return motions_for(e, p, d, o, below, below)
+    MotionDo.motionClock
+      return page_clock(e, p)
+    MotionDo.motionTime
+      return time_shown(time_on(e, p, o))
+    MotionDo.motionLength
+      return null_value
+    MotionDo.motionId
+      return field(e, o, m_id)
+    MotionDo.motionEffect
+      see_for(e, p, d, o)
+      return field(e, o, m_effect)
+    MotionDo.motionTimeline
+      return field(e, o, m_clock)
+    MotionDo.motionStart
+      see_for(e, p, d, o)
+      return time_shown(time_in(e, o, m_start))
+    MotionDo.motionNow
+      see_for(e, p, d, o)
+      return time_shown(motion_now(e, p, o))
+    MotionDo.motionRate
+      return field(e, o, m_rate)
+    MotionDo.motionState
+      see_for(e, p, d, o)
+      return text_value(e, motion_state(e, p, o))
+    MotionDo.motionReplaced
+      return field(e, o, m_replaced)
+    MotionDo.motionPending
+      see_for(e, p, d, o)
+      return truth(field_int(e, o, m_waits) != 0)
+    MotionDo.motionProgress
+      let end = motion_end(e, o)
+      let now = motion_now(e, p, o)
+      if not is_object(field(e, o, m_effect)) or not is_known(now)
+        return null_value
+      if end == 0.0
+        return whole_0 + number_of_yes(now >= 0.0)
+      if end == infinity()
+        return whole_0
+      return number_value(clamp(now / end, 0.0, 1.0))
+    MotionDo.motionReady
+      see_for(e, p, d, o)
+      return field(e, o, m_ready)
+    MotionDo.motionFinished
+      see_for(e, p, d, o)
+      return field(e, o, m_finished)
+    MotionDo.motionCancel
+      cancel_motion(e, p, o)
+      if field(e, o, m_kind) != whole_0 and field(e, o, m_owner) != undefined
+        note_own(e, o, own_play)
+      return undefined
+    MotionDo.motionFinish
+      finish_motion(e, p, o)
+      return undefined
+    MotionDo.motionPlay
+      see_for(e, p, d, o)
+      play_motion(e, p, o, true)
+      if not e.thrown
+        note_own(e, o, own_play)
+      return undefined
+    MotionDo.motionPause
+      see_for(e, p, d, o)
+      pause_motion(e, p, o)
+      if not e.thrown
+        note_own(e, o, own_play)
+      return undefined
+    MotionDo.motionNewRate
+      see_for(e, p, d, o)
+      let rate = to_number(e, arg(e, f, 0))
+      if not e.thrown and (rate != rate or abs(rate) == infinity())
+        throw_type(e, "a rate can't be this number")
+      if not e.thrown
+        new_rate(e, p, o, rate)
+      return undefined
+    MotionDo.motionReverse
+      see_for(e, p, d, o)
+      reverse_motion(e, p, o)
+      if not e.thrown
+        note_own(e, o, own_play)
+      return undefined
+    MotionDo.motionPersist
+      set_field(e, o, m_replaced, text_value(e, "persisted"))
+      watch_motion(p, o)
+      return undefined
+    MotionDo.motionCommit
+      commit_motion(e, p, d, o)
+      return undefined
+    MotionDo.motionName, MotionDo.motionProperty
+      return field(e, o, m_name)
+    MotionDo.motionTiming, MotionDo.motionTimingNow
+      see_for(e, p, d, o)
+      return shown_timing(e, p, o, what == MotionDo.motionTimingNow)
+    MotionDo.motionTimingNew
+      see_for(e, p, d, o)
+      if is_object(arg(e, f, 0))
+        take_timing(e, p, o, arg(e, f, 0))
+      if not e.thrown
+        if is_object(field(e, o, k_motion))
+          note_own(e, field(e, o, k_motion), own_timing)
+        effect_changed(e, o)
+      return undefined
+    MotionDo.motionTarget
+      return field(e, o, k_target)
+    MotionDo.motionPseudo
+      return field(e, o, k_pseudo)
+    MotionDo.motionAcross
+      return field(e, o, k_across)
+    MotionDo.motionMix
+      see_for(e, p, d, o)
+      return field(e, o, k_mix)
+    MotionDo.motionFrames
+      see_for(e, p, d, o)
+      return shown_frames(e, p, d, o)
+    MotionDo.motionFramesNew
+      let list = read_frames(e, p, d, arg(e, f, 0))
+      if e.thrown
+        return undefined
+      set_field(e, o, k_frames, list)
+      if is_object(field(e, o, k_motion))
+        note_own(e, field(e, o, k_motion), own_frames)
+      effect_changed(e, o)
+      return undefined
+    else
+      return undefined
+
+fn number_of_yes(yes: bool) -> int
+  if yes
+    return 1
+  return 0
+
+fn motion_set(e: Engine, p: Page, d: nonion.Document, what: MotionDo, o: int, v: int)
+  match what
+    MotionDo.motionId
+      let words = to_text(e, v)
+      if not e.thrown
+        set_field(e, o, m_id, words)
+    MotionDo.motionEffect
+      if v != null_value and (interface_of(e, v) < 0 or not is_named(e, p, v, "AnimationEffect"))
+        throw_type(e, "this is no effect")
+        return
+      see_for(e, p, d, o)
+      set_effect(e, p, o, v)
+      note_own(e, o, own_effect)
+    MotionDo.motionTimeline
+      if v != null_value and (interface_of(e, v) < 0 or not is_named(e, p, v, "AnimationTimeline"))
+        throw_type(e, "this is no timeline")
+        return
+      if v == field(e, o, m_clock)
+        return
+      set_field(e, o, m_clock, v)
+      if is_known(time_in(e, o, m_start))
+        set_field(e, o, m_hold, null_value)
+      settle_finish(e, p, o, false, false)
+      watch_motion(p, o)
+    MotionDo.motionStart, MotionDo.motionNow
+      let t = nan()
+      if not is_nullish(v)
+        t = to_number(e, v)
+        if e.thrown
+          return
+        if t != t or abs(t) == infinity()
+          throw_type(e, "a time can't be this number")
+          return
+      see_for(e, p, d, o)
+      if what == MotionDo.motionStart
+        set_start(e, p, o, t)
+        note_own(e, o, own_play)
+      else if is_known(t)
+        seek_motion(e, p, o, t)
+      else if is_known(motion_now(e, p, o))
+        throw_type(e, "the time can't be taken away")
+    MotionDo.motionRate
+      let rate = to_number(e, v)
+      if e.thrown
+        return
+      if rate != rate or abs(rate) == infinity()
+        throw_type(e, "a rate can't be this number")
+        return
+      see_for(e, p, d, o)
+      set_field(e, o, m_next_rate, undefined)
+      let before = motion_now(e, p, o)
+      set_field(e, o, m_rate, number_value(rate))
+      if is_known(before) and is_object(field(e, o, m_clock))
+        seek_motion(e, p, o, before)
+      watch_motion(p, o)
+    MotionDo.motionTarget
+      if v != null_value and (interface_of(e, v) < 0 or not is_named(e, p, v, "Element"))
+        throw_type(e, "only elements can move")
+        return
+      set_field(e, o, k_target, v)
+      effect_changed(e, o)
+    MotionDo.motionPseudo
+      let word = pseudo_given(e, p, v)
+      if e.thrown
+        return
+      set_field(e, o, k_pseudo, word)
+      effect_changed(e, o)
+    MotionDo.motionMix, MotionDo.motionAcross
+      let word = to_text(e, v)
+      if e.thrown
+        return
+      let said = text_from(e, word)
+      if said == "replace" or said == "accumulate" or said == "add" and what == MotionDo.motionMix
+        if what == MotionDo.motionMix
+          set_field(e, o, k_mix, word)
+        else
+          set_field(e, o, k_across, word)
+        effect_changed(e, o)
+    else
+      return
+
+fn shown_timing(e: Engine, p: Page, effect: int, now: bool) -> int
+  let out = plain_object(e)
+  keep(e, out)
+  let names = ["delay", "direction", "duration", "easing", "endDelay", "fill", "iterationStart", "iterations"]
+  let at = [k_delay, k_direction, k_length, k_ease, k_end_delay, k_fill, k_start, k_count]
+  for i, name in names
+    let v = field(e, effect, at[i])
+    if now and at[i] == k_length and is_string(v)
+      v = whole_0
+    if now and at[i] == k_fill and text_from(e, v) == "auto"
+      v = text_value(e, "none")
+    put_named(e, out, name, v, all_flags)
+  if not now
+    return out
+  let m = field(e, effect, k_motion)
+  let local = nan()
+  let rate: number64 = 1.0
+  if is_object(m)
+    let q = e.pages[page_of(e, m)]
+    local = motion_now(e, q, m)
+    rate = time_in(e, m, m_rate)
+  let there = instant_of(e, effect, local, rate, easing_in(e, effect))
+  put_named(e, out, "activeDuration", number_value(effect_active(e, effect)), all_flags)
+  put_named(e, out, "currentIteration", time_shown(there.round), all_flags)
+  put_named(e, out, "endTime", number_value(effect_end(e, effect)), all_flags)
+  put_named(e, out, "localTime", time_shown(local), all_flags)
+  put_named(e, out, "progress", time_shown(there.progress), all_flags)
+  return out
+
+# Writes what an animation does to its element into the `style` of that.
+fn commit_motion(e: Engine, p: Page, d: nonion.Document, m: int)
+  let effect = field(e, m, m_effect)
+  if not is_object(effect)
+    return
+  let target = field(e, effect, k_target)
+  let n = node_in(e, target)
+  if n <= 0
+    return
+  if not is_nullish(field(e, effect, k_pseudo)) or not is_a(e, p, target, p.numbers["HTMLElement"]) and not is_a(e, p, target, p.numbers["SVGElement"])
+    throw_dom(e, p, "NoModificationAllowedError", "this element has no `style`")
+    return
+  see_motions(e, p, d)
+  let l = nonion.styles_now(d, p.looks[0])
+  let style = nonion.still_style(l, n)
+  if not is_connected(p, d, n) or style < 0 or not nonion.is_shown_style(l, style)
+    throw_dom(e, p, "InvalidStateError", "this element isn't shown")
+    return
+  let all: [int] = []
+  for one in p.motions
+    if one != m and effect_key(e, p, field(e, one, m_effect)) == n and text_from(e, field(e, one, m_replaced)) != "removed"
+      push(all, one)
+  push(all, m)
+  put_in_order(e, all)
+  let now = moved_values(e, p, d, l, n, all, m)
+  let own: {text: bool} = {}
+  worked_out(e, p, d, l, effect, n)
+  for one in p.motion_work[effect].tracks
+    own[one.name] = true
+  let words = declarations(nonion.attribute(d, n, "style"))
+  words = long_words(words)
+  for i, name in now.names
+    if contains(own, name)
+      add_long(words, name, now.values[i], "")
+  change_attribute(e, p, d, n, "style", nonion.Space.plain, style_source(short_words(words)))
+
+# `new Animation(effect, timeline)`, `new KeyframeEffect(...)` and `new DocumentTimeline({originTime})`.
+fn make_motion(e: Engine, p: Page, d: nonion.Document, name: text, f: int) -> int
+  if name == "DocumentTimeline"
+    let out = new_thing(e, p, name, 1)
+    keep(e, out)
+    let origin: number64 = 0.0
+    let given = option(e, arg(e, f, 0), "originTime")
+    if given != undefined and not e.thrown
+      origin = to_number(e, given)
+      if not e.thrown and (origin != origin or abs(origin) == infinity())
+        throw_type(e, "a clock can't begin at this number")
+    if e.thrown
+      return undefined
+    set_field(e, out, 0, number_value(origin))
+    return out
+  if name == "KeyframeEffect"
+    let first = arg(e, f, 0)
+    if arg_count(e, f) == 1 and interface_of(e, first) >= 0 and is_named(e, p, first, "KeyframeEffect")
+      return copy_effect(e, p, first)
+    if arg_count(e, f) < 2
+      throw_type(e, "an effect needs an element and keyframes")
+      return undefined
+    if first == undefined
+      throw_type(e, "only elements can move")
+      return undefined
+    return make_effect(e, p, d, first, arg(e, f, 1), arg(e, f, 2))
+  let effect = arg(e, f, 0)
+  if effect == undefined
+    effect = null_value
+  let clock = arg(e, f, 1)
+  if clock == undefined
+    clock = page_clock(e, p)
+  if effect != null_value and (interface_of(e, effect) < 0 or not is_named(e, p, effect, "AnimationEffect")) or clock != null_value and (interface_of(e, clock) < 0 or not is_named(e, p, clock, "AnimationTimeline"))
+    throw_type(e, "an animation needs an effect and a clock")
+    return undefined
+  return new_motion(e, p, "Animation", effect, clock)
+
+fn mark_motions(e: Engine, p: Page)
+  mark_value(e, p.clock)
+  for m in p.motions
+    mark_value(e, m)
+  for one in p.motion_events
+    mark_value(e, one)
+  for one in p.motion_events_by
+    mark_value(e, one)
+  for key, all in p.sheet_motions
+    for m in all
+      mark_value(e, m)
+  for key, all in p.turns
+    for m in all
+      mark_value(e, m)
+
+# Changes an item of a list that only the engine has.
+fn put_part(e: Engine, list: int, i: int, v: int)
+  put_item(e, list - object_0, i, v, all_flags)

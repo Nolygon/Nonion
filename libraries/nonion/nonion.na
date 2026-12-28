@@ -51,6 +51,7 @@ use fontfiles
 use sources
 use frozen
 use fades
+use motion
 
 enum Kind document element words comment instruction doctype fragment
 enum Space html svg math xlink xml xmlns plain
@@ -120,7 +121,7 @@ record Choices nodes:[int] said=0 needs=false
 
 # Something that a script, or the reading of a page, changed. `what` is 1 for the children of `node`, 2 for its attribute `name`, and 3 for
 # its text.
-# 4 is for a node that came into the page. `at` is what `edits` was then.
+# 4 is for a node that came into the page, and 5 for one that moves. `at` is what `edits` was then.
 record Edit what=0 node=0 name=0 at=0
 
 # What reading a part of a page needs, kept for the next time.
@@ -237,6 +238,12 @@ record Document
   # Own elements of scripts that belong into forms, with what they stand for: a name, a value, and for a file its name and type, which are
   # empty for all else. An empty name is that of the element itself.
   own_fields:{int: [text]}
+  # The declarations of what moves right now, by the keys of motion.na: those of animations, and those of transitions.
+  moving:{int: text}
+  turning:{int: text}
+  # Whether scripts want to know what styles were before a change, see `style_before`, and how often all styles were worked out.
+  keeps_styles=false
+  batches=0
   # Fields of which a script says that something is wrong with them, and the words of `:state()` that its own elements have now.
   wrong_fields:{int: bool}
   states:{int: [text]}
@@ -357,6 +364,20 @@ record Looks
   unnamed_layers=0
   reading:[text]
   own_rules:{text: int}
+  # What moves: the lists of `animation` and `transition`, whether times are read, `@keyframes` by the number of their tree and their name, and
+  # those that only have the old name with `-webkit-`.
+  lists:[Listed]
+  reads_times=false
+  keyframes:{text: [KeyBlock]}
+  old_keyframes:{text: bool}
+  # The elements with an `animation` or a `transition`, and the styles that elements would have if nothing moved, by the keys of motion.na.
+  movers:{int: bool}
+  base_of:{int: int}
+  # The styles before the last changes, by the same keys, the elements that came into the page again since then, and which of `batches` the
+  # styles are from.
+  were:{int: int}
+  again:{int: bool}
+  batch=0
   shared:{int: int}
   step_weight=0
 
@@ -832,6 +853,7 @@ fn dress(page: Document, looks: Looks)
     new = settle_sheets(looks, page)
   if looks.sign != "" and looks.sign == sign and not new
     settle_radios(page)
+    note_arrivals(looks, page)
     looks.partial = restyle(looks, page)
     if looks.partial
       return
@@ -976,6 +998,18 @@ fn current_value(page: Document, looks: Looks, node: int, property: text) -> tex
   if not contains(looks.properties, property)
     return ""
   return told_now(page, looks, node, property)
+
+# The same for what stands before (1) or behind (2) the content of an element, or "" when nothing does.
+fn current_part(page: Document, looks: Looks, node: int, pseudo: int, property: text) -> text
+  if not contains(looks.properties, property)
+    return ""
+  let l = styles_now(page, looks)
+  let style = get(l.before, node, -1)
+  if pseudo == 2
+    style = get(l.behind, node, -1)
+  if style < 0
+    return ""
+  return told_value(l, style, property, 0.0, 0.0)
 
 fn current_extent(page: Document, looks: Looks, plan: Plan, node: int) -> Extent
   return extent_now(page, looks, plan, node)
@@ -1433,3 +1467,227 @@ fn unpacked_brotli(what: text, size: int) -> text
   for i in 0..length(out)
     push(all, get_byte(out, i))
   return from_bytes(all)
+
+# What moves. Nonion has no clock, so whoever shows a page says which declarations count for an element right now. `key` is a node, and
+# `pseudo_key` more for what stands before its content, or twice that for what stands behind it.
+
+# One part of `@keyframes`: when it is, from 0 to 1, and its declarations.
+record KeyBlock at:[number64] words=""
+
+# How a level of 0 to 1 is turned into another one.
+enum Pace steady curve steps points
+record Easing
+  pace=Pace.steady
+  # The two points of a curve, or for `linear()` the values and places in turn.
+  spots:[number64]
+  count=1
+  # Whether a step comes at the beginning and at the end.
+  early=false
+  late=true
+
+# The properties that some declarations have for an element, each with its value in the way that `value_between` reads. `pace` and `mix` are
+# from `animation-timing-function` and `animation-composition`.
+record Spelled names:[text] values:[text] pace="" mix=""
+
+fn key_of_node(node: int, pseudo: int) -> int
+  return node + pseudo * pseudo_key
+
+fn node_of_key(key: int) -> int
+  return key % pseudo_key
+
+fn pseudo_of_key(key: int) -> int
+  return key // pseudo_key
+
+# Sets the declarations that move an element, or takes them away with "". The second function is for those of transitions, which win over
+# everything.
+fn move_element(page: Document, key: int, words: text)
+  if get(page.moving, key, "") == words
+    return
+  if words == ""
+    remove(page.moving, key)
+  else
+    page.moving[key] = copy(words)
+  note_edit(page, 5, key % pseudo_key, 0)
+
+fn turn_element(page: Document, key: int, words: text)
+  if get(page.turning, key, "") == words
+    return
+  if words == ""
+    remove(page.turning, key)
+  else
+    page.turning[key] = replace(words, ";", " !important;")
+  note_edit(page, 5, key % pseudo_key, 0)
+
+# The styles as they are now: `looks`, or newer ones when the page changed since then.
+fn styles_now(page: Document, looks: Looks) -> Looks
+  if page.stale < 3
+    return looks
+  renew_styles(page, looks)
+  let l = page.now_looks
+  if l
+    return l
+  return looks
+
+# The elements that have an `animation` or a `transition`.
+fn movers_in(looks: Looks) -> [int]
+  let out: [int] = []
+  for key, on in looks.movers
+    push(out, key)
+  sort(out)
+  return out
+
+# A number for the style that an element has without what moves it. It means the same as long as `styles_batch` does. -1 is no style.
+fn still_style(looks: Looks, key: int) -> int
+  return base_style(looks, key)
+
+fn styles_batch(looks: Looks) -> int
+  return looks.batch
+
+# The style that an element had before the last changes, or -1, and whether it came into the page anew. Both are kept until `forget_before`,
+# and only when `keeps_styles` of the page is set.
+fn style_before(looks: Looks, key: int) -> int
+  return get(looks.were, key, -1)
+
+fn is_new_here(looks: Looks, key: int) -> bool
+  return contains(looks.again, key % pseudo_key)
+
+fn forget_before(looks: Looks)
+  if length(looks.were) > 0
+    looks.were = {}
+  if length(looks.again) > 0
+    looks.again = {}
+
+# Whether something stands there, which only matters for what is before and behind the content.
+fn has_content(looks: Looks, style: int, pseudo: int) -> bool
+  return pseudo == 0 or word_in(looks.styles[style], p_content) >= own_text
+
+# The lists of `animation-name`, `transition-duration` and the like.
+fn motion_list(looks: Looks, style: int, name: text) -> [text]
+  return told_list(looks, looks.styles[style], looks.properties[name])
+
+# Whether an element has a box, as far as `display` says.
+fn is_shown_style(looks: Looks, style: int) -> bool
+  let at = style
+  while at > 0
+    if word_in(looks.styles[at], p_display) == w_none
+      return false
+    at = looks.styles[at].above
+  return true
+
+# All values of a style that can go from one to another, by the names of `moving_names`. Those that follow the color of the text begin with
+# `currentcolor`.
+fn still_values(looks: Looks, style: int) -> [text]
+  let out: [text] = []
+  for i in 0..property_count
+    if not is_motion(i)
+      if looks.styles[style].values[i].word == current_color and ends_with(looks.kinds[i].name, "color")
+        push(out, "currentcolor " + motion_text(looks, style, i))
+      else
+        push(out, motion_text(looks, style, i))
+  return out
+
+fn moving_names(looks: Looks) -> [text]
+  let out: [text] = []
+  for i in 0..property_count
+    if not is_motion(i)
+      push(out, copy(looks.kinds[i].name))
+  return out
+
+fn still_value(page: Document, looks: Looks, style: int, name: text) -> text
+  if starts_with(name, "--")
+    return custom_said(looks, page, style, name)
+  let property = get(looks.properties, name, -1)
+  if property < 0 or property >= property_count
+    return ""
+  return motion_text(looks, style, property)
+
+# The properties that a name stands for, such as those four of `margin`.
+fn long_names(looks: Looks, name: text) -> [text]
+  let out: [text] = []
+  if starts_with(name, "--")
+    push(out, copy(name))
+    return out
+  let property = get(looks.properties, name, -1)
+  if property < 0
+    return out
+  for part in parts_of(property)
+    if not is_motion(part)
+      push(out, copy(looks.kinds[part].name))
+  return out
+
+fn spelled_out(page: Document, looks: Looks, key: int, words: text) -> Spelled
+  return spelled(looks, page, key, words)
+
+# The parts of `@keyframes`, and whether there are any with this name for the element.
+fn has_keyframes(page: Document, looks: Looks, node: int, name: text) -> bool
+  return keyframes_for(looks, page, node, name) >= 0
+
+fn keyframes_named(page: Document, looks: Looks, node: int, name: text) -> [KeyBlock]
+  let tree = keyframes_for(looks, page, node, name)
+  if tree < 0
+    let none_of: [KeyBlock] = []
+    return none_of
+  return copy(looks.keyframes[f"{tree} {name}"])
+
+# What `animation`, `transition` or one of their parts says, as one property after the other: its name, how many items it has, and the items
+# in the usual way to write them. Nothing for words such as `inherit` and for what is wrong.
+fn motion_words(name: text, what: text) -> [text]
+  let l = Looks()
+  let first = cut_css(l, what)
+  let to = before_space(l, first, length(l.cuts) - 1)
+  let from = after_space(l, first, to)
+  let out: [text] = []
+  if from >= to or wide_word(l, from) != Worth.nothing
+    return out
+  let names = motion_names()
+  let place = find(names, name)
+  let which = p_animation_name + place
+  if name == "animation"
+    which = s_animation
+  else if name == "transition"
+    which = s_transition
+  else if place < 0
+    return out
+  let good = false
+  if which == s_animation or which == s_transition
+    good = read_motions(l, which, from, to)
+  else
+    good = read_motion(l, which, from, to)
+  if not good
+    return out
+  for one in l.declared
+    push(out, copy(names[one.property - p_animation_name]))
+    let items = l.lists[one.word - own_text].items
+    push(out, text(length(items)))
+    push_all(out, items)
+  return out
+
+fn motion_names() -> [text]
+  return split("animation-name animation-duration animation-timing-function animation-iteration-count animation-direction animation-fill-mode animation-play-state animation-delay animation-composition animation-timeline transition-property transition-duration transition-timing-function transition-delay transition-behavior")
+
+# Reads `ease-in`, `steps(3)` and the like, and gives them back as browsers write them, or "" when they are wrong.
+fn easing_text(what: text) -> text
+  let l = Looks()
+  let first = cut_css(l, what)
+  let to = before_space(l, first, length(l.cuts) - 1)
+  let from = after_space(l, first, to)
+  if from >= to
+    return ""
+  return easing_from(l, from, to)
+
+fn read_easing(what: text) -> Easing
+  return easing_of(what)
+
+fn ease(how: Easing, level: number64, before: bool) -> number64
+  return eased(how, level, before)
+
+# The value at `level` of the way between two others, or "" when there is none. `w` and `h` are the size of the box, for percentages.
+fn value_between(name: text, from: text, to: text, level: number64, w: number64, h: number64) -> text
+  return between(name, from, to, level, w, h)
+
+# A value on top of another one. With `builds` both go into one, as `accumulate` wants.
+fn value_on_top(name: text, below: text, value: text, builds: bool) -> text
+  return on_top(name, below, value, builds)
+
+fn amount_words(value: number64) -> text
+  return motion_number(value)

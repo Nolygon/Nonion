@@ -327,6 +327,29 @@ fn plural_form(e: Engine, data: text, line: text, w: Rounded, power: int) -> tex
       return slice(rule, 0, cut)
   return "other"
 
+# `1.5E3` as 1500, because words go by the whole number.
+fn spread_out(w: Rounded, power: int) -> Rounded
+  let out = copy(w)
+  if w.odd != "" or power == 0 or abs(power) > 400
+    return out
+  let by = power
+  while by > 0
+    if out.part == ""
+      out.whole += "0"
+    else
+      out.whole += slice(out.part, 0, 1)
+      out.part = slice(out.part, 1, length(out.part))
+    by -= 1
+  while by < 0
+    out.part = slice(out.whole, length(out.whole) - 1, length(out.whole)) + out.part
+    out.whole = slice(out.whole, 0, length(out.whole) - 1)
+    if out.whole == ""
+      out.whole = "0"
+    by += 1
+  while length(out.whole) > 1 and starts_with(out.whole, "0")
+    out.whole = slice(out.whole, 1, length(out.whole))
+  return out
+
 fn fits_rule(rule: text, w: Rounded, power: int) -> bool
   for some in split(rule, " or ")
     let all = true
@@ -712,9 +735,9 @@ fn number_parts(e: Engine, s: NumberStyle, given: Amount) -> [WordPart]
     push_around(s, sides.back, "", "", "compact", out)
   push_around(s, back, money, sign, kind, out)
   if s.style == "unit"
-    return with_unit(e, s, out, plural_form(e, s.data, "pc", w, power))
+    return with_unit(e, s, out, plural_form(e, s.data, "pc", spread_out(w, power), power))
   if s.style == "currency" and s.currency_display == "name"
-    let form = plural_form(e, s.data, "pc", w, power)
+    let form = plural_form(e, s.data, "pc", spread_out(w, power), power)
     let name = word_for(e, s.data, "cl", s.currency, form)
     if name == ""
       name = word_of(e, s.data, "cd", s.currency)

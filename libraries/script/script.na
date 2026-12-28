@@ -88,6 +88,7 @@ use frames
 use moving
 use packing
 use crossing
+use motions
 
 # One function of a script, after `steps.na` turned it into steps. `from` is where those begin in `Engine.steps`.
 record Code
@@ -573,6 +574,34 @@ record Page
   pending: [int]
   will_tell = false
   watching: [int]
+  # What moves, see motions.na: the clock and the time of the last picture, all animations that can still do something, those of
+  # `animation` and of `transition` by the keys of Nonion, and the events that wait for the next picture, by whom and with their times.
+  clock = 0
+  frame_time: number64
+  motions: [int]
+  motions_new = false
+  motion_count = 0
+  # Those that styles ended just now.
+  ending: [int]
+  sheet_motions: {int: [int]}
+  turns: {int: [int]}
+  motion_events: [int]
+  motion_events_by: [int]
+  motion_events_at: [number64]
+  # What effects say about their elements, and which elements have declarations of this moment.
+  motion_work: {int: Worked}
+  moved_keys: {int: bool}
+  sized: {int: SeenSize}
+  # The change of the page at which somebody looked for new animations the last time.
+  seen_edits = -1
+  is_seeing = false
+  # The values of elements with a `transition`, as they were then, and where transitions that are over went.
+  motion_names: [text]
+  still: {int: Still}
+  value_sets: [ValueSet]
+  set_of: {int: int}
+  sets_batch = -1
+  turned: {int: {text: text}}
   # Own elements: what they are, which one each node is or -1 when making it failed, and those that are made just now.
   definitions: [Definition]
   awaited: {text: int}
@@ -952,8 +981,15 @@ fn wants_frame(e: Engine) -> bool
   for i in 0..length(e.pages)
     if has_page(e, i)
       let p = e.pages[i]
-      if length(p.frames) > 0 or length(p.watching) > 0 or length(p.scrolled) > 0
+      if length(p.frames) > 0 or length(p.watching) > 0 or length(p.scrolled) > 0 or has_motion(e, p)
         return true
+  return false
+
+# Whether something in the page moves by itself.
+fn moves(e: Engine) -> bool
+  for i in 0..length(e.pages)
+    if has_page(e, i) and has_motion(e, e.pages[i])
+      return true
   return false
 
 # Calls what waits for the next picture. The program does it right before it draws, and brings the styles up to date afterwards.

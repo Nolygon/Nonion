@@ -34,6 +34,8 @@ record Style
   dressed=false
   # Whether it was a block before its place out of the flow made it one.
   was_block=false
+  # Whether it has an `animation` or a `transition`.
+  moves=false
   # Its elements are out of the usual flow, or have a box around lines although they said they had none.
   next:int32=-1
 
@@ -168,7 +170,7 @@ fn mark_sheets(l: Looks, d: Document)
       l.asks_style = true
     else if check == Check.checked or check == Check.state
       l.asks_checked = true
-  l.marks = [length(l.cuts), length(l.homes), length(l.declared), length(l.rules), length(l.customs), length(l.bends), length(l.tracks), length(l.areas), length(l.edges), length(l.contents), length(l.rows), length(l.texts), length(l.sets), length(l.selectors), length(l.parts), length(l.members), length(l.used), length(l.source), length(l.made)]
+  l.marks = [length(l.cuts), length(l.homes), length(l.declared), length(l.rules), length(l.customs), length(l.bends), length(l.tracks), length(l.areas), length(l.edges), length(l.contents), length(l.rows), length(l.texts), length(l.sets), length(l.selectors), length(l.parts), length(l.members), length(l.used), length(l.source), length(l.made), length(l.lists)]
 
 fn rewind(l: Looks)
   while length(l.cuts) > l.marks[0]
@@ -205,6 +207,8 @@ fn rewind(l: Looks)
     pop(l.members)
   while length(l.used) > l.marks[16]
     pop(l.used)
+  while length(l.lists) > l.marks[19]
+    pop(l.lists)
   l.source = slice(l.source, 0, l.marks[17])
   l.made = slice(l.made, 0, l.marks[18])
   l.own_rules = {}
@@ -335,6 +339,9 @@ fn rank(level: int, layer: int, weight: int, rule: int) -> int
 # for the usual ones, and 2 for those of the tree around about parts. With `!important` it is the other way round.
 fn add_ranks(l: Looks, rule: int, weight: int, part: int, into: [int])
   let level = l.rules[rule].level
+  if level == level_turning
+    push(into, rank(7, no_layer, 16777215, rule))
+    return
   let layer = part * 1024 + min(int(l.rules[rule].layer), 1023)
   if l.rules[rule].usual
     push(into, rank(level, layer, weight, rule))
@@ -396,6 +403,11 @@ fn style_all(l: Looks, d: Document)
   l.mark_of = {}
   l.hint_of = {}
   l.back_of = {}
+  l.base_of = {}
+  l.movers = {}
+  l.were = {}
+  d.batches += 1
+  l.batch = d.batches
   l.styles = []
   l.shared = {}
   # Style 0 is what the whole page begins with.
@@ -479,7 +491,8 @@ fn style_node(l: Looks, d: Document, node: int, lists: Ranks)
     let own = attribute(d, node, "style")
     if own != ""
       add_own(l, d, own, level_inline, lists.ranks)
-  let above = l.style_of[above_seen(d, node)]
+  let outer = above_seen(d, node)
+  let above = l.style_of[outer]
   if l.asks_room
     let around = room_around(l, d, above_seen(d, node), "")
     l.room_w = -1.0
@@ -488,12 +501,23 @@ fn style_node(l: Looks, d: Document, node: int, lists: Ranks)
       l.room_w = d.room_sizes[around].w
       if word_in(l.styles[l.style_of[around]], p_container_type) == w_size
         l.room_h = d.room_sizes[around].h
+  # Something that moves changes what its elements get from it. What they would get without that stays known too.
+  let base = -1
+  if length(d.moving) + length(d.turning) > 0
+    base = get(l.base_of, outer, -1)
+    if base >= 0 or contains(d.moving, node) or contains(d.turning, node)
+      if base < 0
+        base = above
+      base = shared_style(l, d, base, lists.ranks)
+      l.base_of[node] = base
+      put_moving(l, d, node, lists.ranks)
   let style = shared_style(l, d, above, lists.ranks)
   l.style_of[node] = style
+  note_mover(l, node, style)
   if length(lists.before) > 0
-    l.before[node] = shared_style(l, d, style, lists.before)
+    l.before[node] = pseudo_style(l, d, node + pseudo_key, style, base, lists.before)
   if length(lists.behind) > 0
-    l.behind[node] = shared_style(l, d, style, lists.behind)
+    l.behind[node] = pseudo_style(l, d, node + pseudo_key * 2, style, base, lists.behind)
   if length(l.hint_ranks) > 0
     let hints = copy(l.hint_ranks)
     l.hint_of[node] = shared_style(l, d, style, hints)
@@ -506,6 +530,17 @@ fn style_node(l: Looks, d: Document, node: int, lists: Ranks)
   if l.root == 0
     l.root = node
     l.root_style = style
+
+fn pseudo_style(l: Looks, d: Document, key: int, style: int, base: int, ranks: [int]) -> int
+  if base >= 0 or contains(d.moving, key) or contains(d.turning, key)
+    let around = base
+    if base < 0
+      around = style
+    l.base_of[key] = shared_style(l, d, around, ranks)
+    put_moving(l, d, key, ranks)
+  let out = shared_style(l, d, style, ranks)
+  note_mover(l, key, out)
+  return out
 
 # What the page did besides changing its nodes, which selectors such as `:hover` ask for.
 fn remember_state(l: Looks, d: Document)
@@ -544,7 +579,7 @@ fn restyle(l: Looks, d: Document) -> bool
         around = d.nodes[node].parent
       if d.nodes[around].name == n_textarea or d.nodes[around].name == n_select or d.nodes[around].name == n_option or d.nodes[around].name == n_optgroup
         return false
-    if edit.what == 4
+    if edit.what == 4 or edit.what == 5
       push(tops, node)
     else if edit.what == 3
       if l.asks_empty
@@ -663,13 +698,40 @@ fn forget_styles(l: Looks, d: Document, top: int) -> bool
       return false
     forget_place(l, node)
     l.class_from[node] = -1
-    drop_int(l.before, node)
-    drop_int(l.behind, node)
     drop_int(l.mark_of, node)
     drop_int(l.hint_of, node)
     drop_int(l.back_of, node)
+    for k in 0..3
+      if d.keeps_styles
+        keep_style(l, node, node + pseudo_key * k)
+      drop_int(l.base_of, node + pseudo_key * k)
+      if contains(l.movers, node + pseudo_key * k)
+        remove(l.movers, node + pseudo_key * k)
+    drop_int(l.before, node)
+    drop_int(l.behind, node)
     node = next_seen(d, node, top)
   return true
+
+fn keep_style(l: Looks, node: int, key: int)
+  if l.style_of[node] == 0 or contains(l.were, key) or contains(l.again, node)
+    return
+  let style = base_style(l, key)
+  if style > 0
+    l.were[key] = style
+
+# Notes what was in the page already and came into it once more.
+fn note_arrivals(l: Looks, d: Document)
+  if not d.keeps_styles
+    return
+  for edit in d.changed
+    let top = int(edit.node)
+    if edit.what != 4 or edit.at <= l.done or top <= 0 or top >= length(l.style_of)
+      continue
+    let node = top
+    while node > 0
+      if node < length(l.style_of) and l.style_of[node] > 0
+        l.again[node] = true
+      node = next_seen(d, node, top)
 
 # Where a change of an element begins to count: at the element, or at its parent when selectors look at those beside it.
 fn up_from(l: Looks, d: Document, node: int) -> int
@@ -734,7 +796,7 @@ fn make_style(l: Looks, d: Document, above: int, ranks: [int]) -> Style
     if level > level_browser and length(plain) == 0
       plain = copy(chosen)
     for i in l.rules[rule].from..l.rules[rule].to
-      if l.declared[i].serious != (level > level_inline)
+      if l.declared[i].serious != (level > level_moving)
         continue
       let property = l.declared[i].property
       if property < 0
@@ -791,6 +853,7 @@ fn make_style(l: Looks, d: Document, above: int, ranks: [int]) -> Style
     else if is_line_width(i)
       s.values[i] = Value(size=3.0)
   settle(l, s, parent)
+  s.moves = s.values[p_animation_name].word >= own_text or s.values[p_transition_duration].word >= own_text or s.values[p_transition_delay].word >= own_text
   # Menus and simple buttons that look like the system's have lines as high as their letters.
   let looks = s.values[p_appearance].word
   if looks == w_checkbox or looks == w_radio

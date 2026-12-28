@@ -194,6 +194,8 @@ Pages can have other pages inside of them. An empty `iframe` has its window and 
 
 Frames of other websites need an engine of their own, best in a process of its own. The program says so with `frame_elsewhere`, begins their page with `begin_page_in_frame`, and carries messages: each `Wants.message` goes to `got_message` of the other engine. Such pages see nothing of each other but what browsers allow, and `sandbox` holds for a frame and for all inside of it. Still missing are the history of a frame and windows that `window.open` makes.
 
+`transition`, `animation` with `@keyframes` and `Element.animate` move things, with their events and everything that scripts can ask about them. `wants_frame` says that a picture has to follow, and `begin_frame` moves everything to the time of that picture. Of the 8,410 public tests for it, 6,135 are right. Most of the others ask for properties that Nonion doesn't know, or for animations that follow the scroll bar.
+
 Scripts draw on a canvas with `getContext("2d")`, `OffscreenCanvas`, `Path2D`, `ImageData`, `createImageBitmap`, `toDataURL` and `toBlob`. What a picture from another website was drawn on can't be read any more. Of the 1,524 public tests for a canvas in the page, 1,051 are right. Most of the others ask for layers, colors with 16 bits and `CanvasFilter`, which few websites use. `toDataURL` always gives a .png file, `filter` and the space between words don't change the drawing yet, and there is no WebGL. Fonts from `FontFace` load like those of a style sheet, but `load()` says yes before the font is there.
 
 `Intl` writes numbers, dates and lists in 398 languages and regions, with the data of Unicode's CLDR 49.1. `locales.bin` and `zones.bin` hold that data and the time zones of the world. Two Python scripts packed them. The engine counts in UTC and writes in English until the program sets `engine.zone_name = script.system_time_zone()` and `engine.language = "vi"`.
@@ -343,7 +345,7 @@ On Windows, put `-c core.autocrlf=false` behind the `git` words that clone, beca
 - Elements more than 512 deep go next to each other instead of into each other, as in Chrome and Safari
 - `@scope`, and questions of `@container` about styles (`style()`). Questions about sizes work, and so do lengths such as `cqw`
 - `subgrid`, and boxes with a place of their own that are placed by the lines of a grid
-- Movement. Words stay level in a box that is turned with `transform`, and nothing leans or has a depth
+- Words stay level in a box that is turned with `transform`, and nothing leans or has a depth
 - Slow changes of color work as lines and circles (`linear-gradient`, `radial-gradient` and their repeating forms). `conic-gradient` shows one color from the middle of all of them
 - Masks only cut a shape out of a background, which is what websites use for icons. `clip-path` knows `inset` without round corners, and cuts circles and shapes with corners (`polygon`) only out of the background of a box. `filter: blur()` works for pictures and for boxes with nothing in them, but not for text
 - Corners that are wider than high

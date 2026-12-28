@@ -1,0 +1,1439 @@
+# What moves: `transition`, `animation` and `@keyframes`, the values between two others, and how fast they go from one to the other.
+# https://drafts.csswg.org/css-transitions/, https://drafts.csswg.org/css-animations/ and https://drafts.csswg.org/web-animations/
+#
+# Nonion has no clock. Whoever has one says with `move_element` which declarations count for an element right now. They stand between the
+# usual ones and the important ones, and those of transitions win over all. `motion_text` writes a value in the way that `between` reads.
+
+# The lists of these properties as they are written: whole texts, because they mean the same for every element.
+record Listed items:[text]
+
+const motion_firsts = "none 0s ease 1 normal none running 0s replace auto all 0s ease 0s normal"
+
+fn is_motion(property: int) -> bool
+  return property >= p_animation_name and property <= p_transition_behavior
+
+fn motion_first(property: int) -> text
+  return split(motion_firsts)[property - p_animation_name]
+
+fn say_list(l: Looks, property: int, take items: [text]) -> bool
+  push(l.lists, Listed(items=items))
+  return say(l, property, Worth.plain, own_text + length(l.lists) - 1, 0.0)
+
+fn told_list(l: Looks, s: Style, property: int) -> [text]
+  let word = s.values[property].word
+  if word < own_text
+    return [motion_first(property)]
+  return copy(l.lists[word - own_text].items)
+
+fn read_motion(l: Looks, property: int, from: int, to: int) -> bool
+  let items: [text] = []
+  let start = from
+  while true
+    let end = comma_from(l, start, to)
+    let first = after_space(l, start, end)
+    let last = before_space(l, first, end)
+    if first >= last
+      return false
+    let one = motion_item(l, property, first, last)
+    if one == "" or wide_word(l, first) != Worth.nothing
+      return false
+    push(items, one)
+    if end >= to
+      break
+    start = end + 1
+  if property == p_transition_property and length(items) > 1 and contains(items, "none")
+    return false
+  return say_list(l, property, items)
+
+# One value between the commas in the way that scripts see it, or "".
+fn motion_item(l: Looks, property: int, from: int, to: int) -> text
+  if property == p_animation_timing_function or property == p_transition_timing_function
+    return easing_from(l, from, to)
+  if after(l, from) < to
+    return ""
+  if property == p_animation_duration or property == p_animation_delay or property == p_transition_duration or property == p_transition_delay
+    if property == p_animation_duration and is_word(l, from, to, "auto")
+      return "auto"
+    let time = time_from(l, from, to)
+    if time.kind != Worth.length or time.size < 0.0 and (property == p_animation_duration or property == p_transition_duration) and l.cuts[from].sign != Sign.function
+      return ""
+    if property == p_animation_duration or property == p_transition_duration
+      time.size = max(time.size, 0.0)
+    return motion_number(number64(time.size) / 1000.0) + "s"
+  if property == p_animation_iteration_count
+    if is_word(l, from, to, "infinite")
+      return "infinite"
+    let sum = add_up(l, from, to, Measures())
+    if sum.kind != Worth.digits or sum.size < 0.0 and l.cuts[from].sign != Sign.function
+      return ""
+    return motion_number(number64(max(sum.size, 0.0)))
+  if property == p_animation_name
+    if l.cuts[from].sign == Sign.words
+      let name = cut_text(l, from)
+      if name == ""
+        return ""
+      return name
+    if l.cuts[from].sign != Sign.ident
+      return ""
+    if is_word(l, from, to, "none")
+      return "none"
+    return cut_text(l, from)
+  if l.cuts[from].sign != Sign.ident
+    return ""
+  let word = small_letters(cut_text(l, from))
+  if property == p_transition_property
+    if starts_with(word, "--")
+      return cut_text(l, from)
+    let known = get(l.properties, word, -1)
+    if known >= 0 and known < property_count
+      return copy(l.kinds[known].name)
+    return word
+  let choices = ""
+  if property == p_animation_direction
+    choices = " normal reverse alternate alternate-reverse "
+  else if property == p_animation_fill_mode
+    choices = " none forwards backwards both "
+  else if property == p_animation_play_state
+    choices = " running paused "
+  else if property == p_animation_composition
+    choices = " replace add accumulate "
+  else if property == p_transition_behavior
+    choices = " normal allow-discrete "
+  else if property == p_animation_timeline
+    choices = " auto none "
+  if contains(choices, " " + word + " ")
+    return word
+  return ""
+
+fn time_from(l: Looks, from: int, to: int) -> Sum
+  l.reads_times = true
+  let out = add_up(l, from, to, Measures())
+  l.reads_times = false
+  return out
+
+# `animation` and `transition`: each part says some of the properties, in nearly any order.
+fn read_motions(l: Looks, property: int, from: int, to: int) -> bool
+  let first = p_animation_name
+  let count = p_animation_timeline - p_animation_name + 1
+  if property == s_transition
+    first = p_transition_property
+    count = p_transition_behavior - p_transition_property + 1
+  let lists: [Listed] = []
+  for i in 0..count
+    push(lists, Listed())
+  let start = from
+  while true
+    let end = comma_from(l, start, to)
+    let at = after_space(l, start, end)
+    let last = before_space(l, at, end)
+    if at >= last
+      return false
+    let said: [text] = filled(count, "")
+    while at < last
+      let next = after(l, at)
+      let there = false
+      # The order in which they are tried. A name comes last, because it can be anything.
+      let order = [p_animation_duration, p_animation_timing_function, p_animation_delay, p_animation_iteration_count, p_animation_direction, p_animation_fill_mode, p_animation_play_state, p_animation_name]
+      if property == s_transition
+        order = [p_transition_duration, p_transition_timing_function, p_transition_delay, p_transition_behavior, p_transition_property]
+      if wide_word(l, at) != Worth.nothing
+        return false
+      for one in order
+        if there or said[one - first] != ""
+          continue
+        if one == p_animation_duration and is_word(l, at, next, "auto")
+          continue
+        let word = motion_item(l, one, at, next)
+        if word != ""
+          said[one - first] = word
+          there = true
+      if not there
+        return false
+      at = after_space(l, next, last)
+    for i in 0..count
+      if said[i] == ""
+        said[i] = motion_first(first + i)
+      push(lists[i].items, said[i])
+    if end >= to
+      break
+    start = end + 1
+  if property == s_transition and length(lists[0].items) > 1 and contains(lists[0].items, "none")
+    return false
+  for i in 0..count
+    if first + i == p_animation_timeline
+      say_list(l, first + i, ["auto"])
+    else
+      say_list(l, first + i, copy(lists[i].items))
+  return true
+
+# A number with at most six digits behind the point.
+fn motion_number(value: number64) -> text
+  if value != value or abs(value) > 1000000000000.0
+    if value > 0.0
+      return "1000000000000"
+    if value < 0.0
+      return "-1000000000000"
+    return "0"
+  let whole = int(round(value * 1000000.0))
+  let sign = ""
+  if whole < 0
+    sign = "-"
+    whole = 0 - whole
+  let out = sign + text(whole // 1000000)
+  let rest = whole % 1000000
+  if rest == 0
+    return out
+  let digits = text(1000000 + rest)
+  let end = length(digits)
+  while digits[end - 1] == 48
+    end -= 1
+  return out + "." + slice(digits, 1, end)
+
+# How fast it goes.
+
+# The usual way to write it, or "" when it's wrong.
+fn easing_from(l: Looks, from: int, to: int) -> text
+  if after(l, from) < to
+    return ""
+  if l.cuts[from].sign == Sign.ident
+    let word = small_letters(cut_text(l, from))
+    if word == "step-start"
+      return "steps(1, start)"
+    if word == "step-end"
+      return "steps(1)"
+    if word == "linear" or word == "ease" or word == "ease-in" or word == "ease-out" or word == "ease-in-out"
+      return word
+    return ""
+  if l.cuts[from].sign != Sign.function
+    return ""
+  let name = small_letters(cut_text(l, from))
+  let end = l.cuts[from].close
+  let parts: [int] = []
+  let ends: [int] = []
+  let at = from + 1
+  while true
+    let next = comma_from(l, at, end)
+    push(parts, after_space(l, at, next))
+    push(ends, before_space(l, parts[length(parts) - 1], next))
+    if parts[length(parts) - 1] >= next
+      return ""
+    if next >= end
+      break
+    at = next + 1
+  if name == "cubic-bezier"
+    if length(parts) != 4
+      return ""
+    let out: [text] = []
+    for i in 0..4
+      let sum = add_up(l, parts[i], ends[i], Measures())
+      if sum.kind != Worth.digits or i % 2 == 0 and (sum.size < 0.0 or sum.size > 1.0)
+        return ""
+      push(out, motion_number(number64(sum.size)))
+    return "cubic-bezier(" + join(out, ", ") + ")"
+  if name == "steps"
+    if length(parts) > 2
+      return ""
+    let sum = add_up(l, parts[0], ends[0], Measures())
+    if sum.kind != Worth.digits or sum.size != floor(sum.size) or sum.size > 1000000000.0
+      return ""
+    let word = "end"
+    if length(parts) == 2
+      if ends[1] > parts[1] + 1 or l.cuts[parts[1]].sign != Sign.ident
+        return ""
+      word = small_letters(cut_text(l, parts[1]))
+      if not contains(" start end jump-start jump-end jump-both jump-none ", " " + word + " ")
+        return ""
+    if sum.size < 1.0 or word == "jump-none" and sum.size < 2.0
+      return ""
+    if word == "end" or word == "jump-end"
+      return f"steps({int(sum.size)})"
+    return f"steps({int(sum.size)}, {word})"
+  if name != "linear"
+    return ""
+  # `linear(0, 0.2 10% 30%, 1)`: values, each with up to two places.
+  let values: [number64] = []
+  let places: [number64] = []
+  for i in 0..length(parts)
+    let value = 0.0
+    let has_value = false
+    let spots: [number] = []
+    let one = parts[i]
+    while one < ends[i]
+      let sum = add_up(l, one, after(l, one), Measures())
+      if sum.kind == Worth.percent
+        push(spots, sum.part)
+      else if sum.kind == Worth.digits and not has_value
+        value = sum.size
+        has_value = true
+      else
+        return ""
+      one = after_space(l, after(l, one), ends[i])
+    if not has_value or length(spots) > 2
+      return ""
+    if length(spots) == 0
+      push(values, number64(value))
+      push(places, -1000000.0)
+    for spot in spots
+      push(values, number64(value))
+      push(places, number64(spot))
+  let count = length(values)
+  if count == 1
+    push(values, values[0])
+    push(places, 100.0)
+    places[0] = 0.0
+    count = 2
+  if places[0] == -1000000.0
+    places[0] = 0.0
+  if places[count - 1] == -1000000.0
+    places[count - 1] = 100.0
+  let most = places[0]
+  for i in 0..count
+    if places[i] != -1000000.0
+      most = max(most, places[i])
+      places[i] = most
+  let i = 1
+  while i < count
+    if places[i] == -1000000.0
+      let next = i
+      while places[next] == -1000000.0
+        next += 1
+      let step = (places[next] - places[i - 1]) / number64(next - i + 1)
+      for k in i..next
+        places[k] = places[i - 1] + step * number64(k - i + 1)
+    i += 1
+  let out: [text] = []
+  for k in 0..count
+    push(out, motion_number(values[k]) + " " + motion_number(places[k]) + "%")
+  return "linear(" + join(out, ", ") + ")"
+
+# Reads what `easing_from` wrote.
+fn easing_of(words: text) -> Easing
+  let out = Easing(pace=Pace.curve)
+  if words == "ease"
+    out.spots = [0.25, 0.1, 0.25, 1.0]
+  else if words == "ease-in"
+    out.spots = [0.42, 0.0, 1.0, 1.0]
+  else if words == "ease-out"
+    out.spots = [0.0, 0.0, 0.58, 1.0]
+  else if words == "ease-in-out"
+    out.spots = [0.42, 0.0, 0.58, 1.0]
+  else if starts_with(words, "cubic-bezier(")
+    for part in split(slice(words, 13, length(words) - 1), ", ")
+      push(out.spots, amount_in(part, 0.0))
+  else if starts_with(words, "steps(")
+    out.pace = Pace.steps
+    let parts = split(slice(words, 6, length(words) - 1), ", ")
+    let count = int(parts[0]) else 1
+    out.count = count
+    if length(parts) > 1
+      out.early = parts[1] == "start" or parts[1] == "jump-start" or parts[1] == "jump-both"
+      out.late = parts[1] == "jump-both"
+  else if starts_with(words, "linear(")
+    out.pace = Pace.points
+    for part in split(slice(words, 7, length(words) - 1), ", ")
+      let two = split(part, " ")
+      push(out.spots, amount_in(two[0], 0.0))
+      push(out.spots, amount_in(slice(two[1], 0, length(two[1]) - 1), 0.0) / 100.0)
+  else
+    out.pace = Pace.steady
+  if out.pace == Pace.curve and length(out.spots) != 4
+    out.pace = Pace.steady
+  return out
+
+# `before` says that it has not begun yet, which only matters at the edge of a step.
+fn eased(how: Easing, x: number64, before: bool) -> number64
+  match how.pace
+    Pace.steady
+      return x
+    Pace.steps
+      let count = number64(how.count)
+      let now = floor(x * count + 0.0000001)
+      if how.early
+        now += 1.0
+      if before and abs(x * count - round(x * count)) < 0.0000001
+        now -= 1.0
+      if x >= 0.0 and now < 0.0
+        now = 0.0
+      let jumps = count
+      if how.early and how.late
+        jumps = count + 1.0
+      else if not how.early and not how.late
+        jumps = count - 1.0
+      if x <= 1.0 and now > jumps
+        now = jumps
+      return now / jumps
+    Pace.points
+      let count = length(how.spots) // 2
+      # The last point at or before `x`, but never the last one of all.
+      let i = 0
+      for k in 0..count - 1
+        if how.spots[k * 2 + 1] <= x
+          i = k
+      let from = how.spots[i * 2 + 1]
+      let to = how.spots[i * 2 + 3]
+      if to <= from
+        return how.spots[i * 2 + 2]
+      return how.spots[i * 2] + (how.spots[i * 2 + 2] - how.spots[i * 2]) * (x - from) / (to - from)
+    Pace.curve
+      let ax = how.spots[0]
+      let ay = how.spots[1]
+      let bx = how.spots[2]
+      let by = how.spots[3]
+      if x <= 0.0
+        # On beyond the ends it goes in a straight line.
+        if ax > 0.0
+          return x * ay / ax
+        if ay == 0.0 and bx > 0.0
+          return x * by / bx
+        if ax == 0.0 and bx == 0.0 and ay == 0.0 and by == 0.0
+          return x
+        return 0.0
+      if x >= 1.0
+        if bx < 1.0
+          return 1.0 + (x - 1.0) * (by - 1.0) / (bx - 1.0)
+        if by == 1.0 and ax < 1.0
+          return 1.0 + (x - 1.0) * (ay - 1.0) / (ax - 1.0)
+        return 1.0
+      let low: number64 = 0.0
+      let high: number64 = 1.0
+      let t: number64 = x
+      for round_of in 0..60
+        let now = bent(ax, bx, t)
+        if abs(now - x) < 0.0000000001
+          break
+        if now < x
+          low = number64(t)
+        else
+          high = number64(t)
+        # Newton first, and the middle where that leads out.
+        let rise = 3.0 * (1.0 - t) * (1.0 - t) * ax + 6.0 * (1.0 - t) * t * (bx - ax) + 3.0 * t * t * (1.0 - bx)
+        let next = (low + high) / 2.0
+        if abs(rise) > 0.000001
+          let guess = t - (now - x) / rise
+          if guess > low and guess < high
+            next = guess
+        t = next
+      return bent(ay, by, t)
+
+fn bent(a: number64, b: number64, t: number64) -> number64
+  let u = 1.0 - t
+  return 3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+
+# `@keyframes`.
+
+fn read_keyframes(l: Looks, from: int, open: int, end: int, old: bool)
+  let word = after_space(l, from, open)
+  if word >= open or after_space(l, word + 1, open) < open or l.cuts[word].sign != Sign.ident and l.cuts[word].sign != Sign.words
+    return
+  if l.cuts[word].sign == Sign.ident and (wide_word(l, word) != Worth.nothing or is_word(l, word, open, "none"))
+    return
+  let name = f"{l.tree} " + cut_text(l, word)
+  if old and contains(l.keyframes, name) and not contains(l.old_keyframes, name)
+    return
+  let out: [KeyBlock] = []
+  let at = open + 1
+  while at < end
+    let start = after_space(l, at, end)
+    let curly = start
+    while curly < end and l.cuts[curly].sign != Sign.open_curly
+      curly = after(l, curly)
+    if curly >= end
+      break
+    let one = KeyBlock(words=cuts_text(l, curly + 1, l.cuts[curly].close))
+    let part = start
+    let fine = true
+    while part < curly
+      let stop = comma_from(l, part, curly)
+      let place = after_space(l, part, stop)
+      if place >= stop or after_space(l, place + 1, stop) < stop
+        fine = false
+      else if is_word(l, place, stop, "from")
+        push(one.at, 0.0)
+      else if is_word(l, place, stop, "to")
+        push(one.at, 1.0)
+      else if l.cuts[place].sign == Sign.percent and l.cuts[place].value >= 0.0 and l.cuts[place].value <= 100.0
+        push(one.at, l.cuts[place].value / 100.0)
+      else
+        fine = false
+      part = stop + 1
+    if fine and length(one.at) > 0
+      push(out, one)
+    at = l.cuts[curly].close + 1
+  l.keyframes[name] = out
+  if old
+    l.old_keyframes[name] = true
+  else if contains(l.old_keyframes, name)
+    remove(l.old_keyframes, name)
+
+# Those with a name that an element can use, in its own tree or in the page.
+fn keyframes_for(l: Looks, d: Document, node: int, name: text) -> int
+  let tree = 0
+  if length(d.hosts) > 0
+    tree = get(l.node_trees, node, 0)
+  if contains(l.keyframes, f"{tree} {name}")
+    return tree
+  # What is in a slot, or a host itself, can have a name from a sheet in the shadow.
+  if contains(l.keyframes, f"0 {name}")
+    return 0
+  return -1
+
+# What moves. A key is a node, and more for what stands before (1) or behind (2) its content.
+const pseudo_key = 4294967296
+
+fn put_moving(l: Looks, d: Document, key: int, ranks: [int])
+  if contains(d.moving, key)
+    let words = d.moving[key]
+    if words != ""
+      add_own(l, d, words, level_moving, ranks)
+  if contains(d.turning, key)
+    let words = d.turning[key]
+    if words != ""
+      add_own(l, d, words, level_turning, ranks)
+
+# The style that an element has without what moves it, which the ones in it don't count from either.
+fn base_style(l: Looks, key: int) -> int
+  let there = get(l.base_of, key, -1)
+  if there >= 0
+    return there
+  let node = key % pseudo_key
+  if key // pseudo_key == 1
+    return get(l.before, node, -1)
+  if key // pseudo_key == 2
+    return get(l.behind, node, -1)
+  if node >= length(l.style_of) or l.style_of[node] == 0
+    return -1
+  return l.style_of[node]
+
+fn note_mover(l: Looks, key: int, style: int)
+  if l.styles[style].moves
+    l.movers[key] = true
+
+# Values as texts.
+
+# What some declarations mean for an element: its properties one by one, each with the value that it would have.
+fn spelled(l: Looks, d: Document, key: int, words: text) -> Spelled
+  let out = Spelled()
+  let base = base_style(l, key)
+  if base < 0
+    return out
+  let ranks = copy(l.styles[base].keys)
+  let count = length(ranks)
+  add_own(l, d, words, level_moving, ranks)
+  if length(ranks) == count
+    return out
+  let rule = ranks[count] % 16777216
+  let above = int(l.styles[base].above)
+  l.room_w = l.styles[base].room_w
+  l.room_h = l.styles[base].room_h
+  let style = shared_style(l, d, above, ranks)
+  for i in l.rules[rule].from..l.rules[rule].to
+    if l.declared[i].serious
+      continue
+    let property = int(l.declared[i].property)
+    if property < 0
+      let name = d.names[l.declared[i].word]
+      put_spelled(out, name, custom_said(l, d, style, name))
+      continue
+    for part in parts_of(property)
+      if part == p_animation_timing_function
+        out.pace = told_list(l, l.styles[style], part)[0]
+      else if part == p_animation_composition
+        out.mix = told_list(l, l.styles[style], part)[0]
+      else if not is_motion(part) and part != p_direction
+        put_spelled(out, l.kinds[part].name, motion_text(l, style, part))
+  return out
+
+fn put_spelled(out: Spelled, name: text, value: text)
+  let at = find(out.names, name)
+  if at >= 0
+    out.values[at] = copy(value)
+    return
+  push(out.names, copy(name))
+  push(out.values, copy(value))
+
+fn custom_said(l: Looks, d: Document, style: int, name: text) -> text
+  let id = get(d.ids, name, -1)
+  let which = int(l.styles[style].customs)
+  if id < 0 or not contains(l.customs[which].items, id)
+    return ""
+  return cuts_text(l, l.customs[which].items[id].from, l.customs[which].items[id].to)
+
+# The value of a property in the way that `between` takes it. Lengths are in px, angles in degrees and colors are `rgb()`.
+fn motion_text(l: Looks, style: int, property: int) -> text
+  let value = l.styles[style].values[property]
+  if property == p_line_height and value.word == plain_number
+    return motion_number(number64(value.size))
+  if property == p_aspect_ratio and value.word != w_auto
+    return motion_number(number64(value.size))
+  if value.word >= own_text and (property == p_transform or property == p_translate or property == p_rotate or property == p_scale or property == p_filter or property == p_clip_path or property == p_transform_origin or property == p_mask_position)
+    let m = measures_of(l, l.styles[style])
+    let row = copy(l.rows[value.word - own_text])
+    let out: [text] = []
+    for i in 0..length(row.from)
+      push(out, plain_tokens(l, row.from[i], row.to[i], m, property))
+    return join(out, ", ")
+  if value.word == w_none and property == p_transform_origin
+    return "50% 50%"
+  return told_value(l, style, l.kinds[property].name, 0.0, 0.0)
+
+# Tokens with their lengths and angles worked out.
+fn plain_tokens(l: Looks, from: int, to: int, m: Measures, property: int) -> text
+  let out = ""
+  let at = from
+  while at < to
+    let sign = l.cuts[at].sign
+    if sign == Sign.space
+      if out != "" and at + 1 < to and not is_mark(l, at + 1, to, slash) and l.cuts[at + 1].sign != Sign.comma and not ends_with(out, " ")
+        out += " "
+      at += 1
+    else if sign == Sign.comma
+      out += ", "
+      at = after_space(l, at + 1, to)
+    else if sign == Sign.function and read_color(l, at) != no_color
+      out += color_text(read_color(l, at))
+      at = after(l, at)
+    else if sign == Sign.function and starts_with(small_letters(cut_text(l, at)), "calc")
+      out += plain_sum(l, at, m)
+      at = after(l, at)
+    else if sign == Sign.function and property != p_filter and add_up(l, at, after(l, at), m).kind != Worth.nothing
+      out += plain_sum(l, at, m)
+      at = after(l, at)
+    else if sign == Sign.function
+      let end = l.cuts[at].close
+      out += small_letters(cut_text(l, at)) + "(" + plain_tokens(l, after_space(l, at + 1, end), before_space(l, at + 1, end), m, property) + ")"
+      at = after(l, at)
+    else if sign == Sign.measure and unit_id(l, at) < 0
+      let angle = color_hue(l, at, false)
+      if angle.bad
+        out += cuts_text(l, at, at + 1)
+      else
+        out += motion_number(angle.value) + "deg"
+      at += 1
+    else if sign == Sign.measure
+      out += plain_sum(l, at, m)
+      at += 1
+    else if sign == Sign.ident and property == p_filter and read_color(l, at) != no_color
+      out += color_text(read_color(l, at))
+      at += 1
+    else if sign == Sign.ident and property == p_transform_origin
+      out += told_place(small_letters(cut_text(l, at)))
+      at += 1
+    else
+      out += cuts_text(l, at, at + 1)
+      at += 1
+  return out
+
+fn told_place(word: text) -> text
+  if word == "left" or word == "top"
+    return "0%"
+  if word == "right" or word == "bottom"
+    return "100%"
+  if word == "center"
+    return "50%"
+  return copy(word)
+
+fn plain_sum(l: Looks, at: int, m: Measures) -> text
+  let sum = add_up(l, at, after(l, at), m)
+  if sum.kind == Worth.nothing or sum.bent
+    return cuts_text(l, at, after(l, at))
+  if sum.kind == Worth.digits
+    return motion_number(number64(sum.size))
+  return length_words(number64(sum.size), number64(sum.part), sum.kind == Worth.percent)
+
+fn length_words(size: number64, part: number64, percents: bool) -> text
+  if part == 0.0 and not (percents and size == 0.0)
+    return motion_number(size) + "px"
+  if size == 0.0
+    return motion_number(part) + "%"
+  if size < 0.0
+    return "calc(" + motion_number(part) + "% - " + motion_number(0.0 - size) + "px)"
+  return "calc(" + motion_number(part) + "% + " + motion_number(size) + "px)"
+
+# Values between two others.
+
+enum Grains word number color sum
+
+# A part of a value: a word or a sign, a number with its unit, a color or a `calc()`.
+record Grain what=Grains.word n:number64 part:number64 unit="" word="" color:[number64]
+
+fn amount_in(what: text, other: number64) -> number64
+  let out = number64(what) else other
+  return out
+
+fn is_number_start(what: text, at: int) -> bool
+  let c = what[at]
+  if is_digit(c)
+    return true
+  if at + 1 >= length(what) or c != 45 and c != 43 and c != 46
+    return false
+  let next = what[at + 1]
+  return is_digit(next) or next == 46 and c != 46 and at + 2 < length(what) and is_digit(what[at + 2])
+
+fn closing(what: text, from: int) -> int
+  let depth = 0
+  for i in from..length(what)
+    if what[i] == 40
+      depth += 1
+    if what[i] == 41
+      depth -= 1
+      if depth == 0
+        return i + 1
+  return length(what)
+
+fn grains_of(what: text) -> [Grain]
+  let out: [Grain] = []
+  let at = 0
+  while at < length(what)
+    let c = what[at]
+    if c == 34 or c == 39
+      let end = at + 1
+      while end < length(what) and what[end] != c
+        end += 1
+      push(out, Grain(word=slice(what, at, min(end + 1, length(what)))))
+      at = end + 1
+    else if is_number_start(what, at)
+      let end = at + 1
+      while end < length(what) and (is_digit(what[end]) or what[end] == 46 or (what[end] == 101 or what[end] == 69) and end + 1 < length(what) and (is_digit(what[end + 1]) or what[end + 1] == 45 and end + 2 < length(what) and is_digit(what[end + 2])) or what[end] == 45 and (what[end - 1] == 101 or what[end - 1] == 69))
+        end += 1
+      let one = Grain(what=Grains.number, n=amount_in(slice(what, at, end), 0.0))
+      let stop = end
+      while stop < length(what) and (is_plain_letter(what[stop]) or what[stop] == 37)
+        stop += 1
+      one.unit = slice(what, end, stop)
+      push(out, one)
+      at = stop
+    else if is_plain_letter(c) or c == 45 or c == 35 or c == 95 or c >= 128
+      let end = at + 1
+      while end < length(what) and (is_plain_letter(what[end]) or is_digit(what[end]) or what[end] == 45 or what[end] == 95 or what[end] >= 128)
+        end += 1
+      let word = slice(what, at, end)
+      if end < length(what) and what[end] == 40
+        let close = closing(what, end)
+        if word == "rgb" or word == "rgba"
+          push(out, Grain(what=Grains.color, color=color_parts(slice(what, end + 1, close - 1))))
+          at = close
+          continue
+        if word == "calc" or word == "min" or word == "max" or word == "clamp"
+          push(out, sum_grain(slice(what, at, close)))
+          at = close
+          continue
+        if word == "url"
+          push(out, Grain(word=slice(what, at, close)))
+          at = close
+          continue
+      let grain = Grain()
+      grain.word = copy(word)
+      push(out, grain)
+      at = end
+    else
+      push(out, Grain(word=slice(what, at, at + 1)))
+      at += 1
+  return out
+
+# `calc(50% + 10px)` as its two parts, and everything else as it is.
+fn sum_grain(words: text) -> Grain
+  if starts_with(words, "calc(") and find(words, "(") == 4 and length(split(words, " ")) == 3
+    let parts = split(slice(words, 5, length(words) - 1), " ")
+    if ends_with(parts[0], "%") and ends_with(parts[2], "px")
+      let part = amount_in(slice(parts[0], 0, length(parts[0]) - 1), 0.0)
+      let size = amount_in(slice(parts[2], 0, length(parts[2]) - 2), 0.0)
+      if parts[1] == "-"
+        size = 0.0 - size
+      return Grain(what=Grains.number, n=size, part=part, unit="mixed")
+  return Grain(what=Grains.sum, word=words)
+
+fn color_parts(words: text) -> [number64]
+  let out: [number64] = []
+  for part in split(words, ",")
+    push(out, amount_in(trim(part), 0.0))
+  while length(out) < 3
+    push(out, 0.0)
+  if length(out) < 4
+    push(out, 1.0)
+  return out
+
+# To the next whole number, and up from the middle, also where the middle can't be written exactly.
+fn half_up(value: number64) -> number64
+  return floor(value + 0.5000001)
+
+fn color_between(a: [number64], b: [number64], x: number64, y: number64) -> text
+  let solid = a[3] * x + b[3] * y
+  let out: [text] = []
+  for i in 0..3
+    let part = a[i] * a[3] * x + b[i] * b[3] * y
+    if solid > 0.0
+      part = part / solid
+    push(out, text(int(half_up(clamp(part, 0.0, 255.0)))))
+  solid = clamp(solid, 0.0, 1.0)
+  if solid >= 1.0
+    return "rgb(" + join(out, ", ") + ")"
+  return "rgba(" + join(out, ", ") + ", " + motion_number(solid) + ")"
+
+# Two parts of a value together: `a` times `x` and `b` times `y`. "" when they don't fit.
+fn mixed_grain(a: Grain, b: Grain, x: number64, y: number64) -> text
+  if a.what == Grains.color and b.what == Grains.color
+    return color_between(a.color, b.color, x, y)
+  if a.what == Grains.word or b.what == Grains.word or a.what == Grains.color or b.what == Grains.color
+    return ""
+  if a.what == Grains.number and b.what == Grains.number
+    if a.unit == b.unit and a.unit != "mixed"
+      return motion_number(a.n * x + b.n * y) + a.unit
+    let size: number64 = 0.0
+    let part: number64 = 0.0
+    let fits = true
+    for i in 0..2
+      let one = a
+      let much = x
+      if i == 1
+        one = b
+        much = y
+      if one.unit == "mixed"
+        size += one.n * much
+        part += one.part * much
+      else if one.unit == "%"
+        part += one.n * much
+      else if one.unit == "px" or one.unit == "" and one.n == 0.0
+        size += one.n * much
+      else
+        fits = false
+    if fits
+      return length_words(size, part, true)
+    if (a.unit == "") != (b.unit == "")
+      return ""
+  return "calc(" + grain_words(a) + " * " + motion_number(x) + " + " + grain_words(b) + " * " + motion_number(y) + ")"
+
+fn grain_words(one: Grain) -> text
+  if one.what == Grains.sum
+    return copy(one.word)
+  if one.unit == "mixed"
+    return length_words(one.n, one.part, true)
+  return motion_number(one.n) + one.unit
+
+# Two values that have the same form. "" when they don't.
+fn blended(a: text, b: text, x: number64, y: number64) -> text
+  let first = grains_of(a)
+  let second = grains_of(b)
+  if length(first) != length(second)
+    return ""
+  let out: [text] = []
+  for i in 0..length(first)
+    if first[i].what == Grains.word and second[i].what == Grains.word
+      if first[i].word != second[i].word
+        return ""
+      push(out, first[i].word)
+      continue
+    let one = mixed_grain(first[i], second[i], x, y)
+    if one == ""
+      return ""
+    push(out, one)
+  return join(out, "")
+
+# The parts between commas, or functions one behind the other, that don't stand in brackets.
+fn outer_parts(what: text, letter: int) -> [text]
+  let out: [text] = []
+  let depth = 0
+  let from = 0
+  for i in 0..length(what)
+    if what[i] == 40
+      depth += 1
+    if what[i] == 41
+      depth -= 1
+    if what[i] == letter and depth == 0
+      if trim(slice(what, from, i)) != ""
+        push(out, trim(slice(what, from, i)))
+      from = i + 1
+  if trim(slice(what, from, length(what))) != ""
+    push(out, trim(slice(what, from, length(what))))
+  return out
+
+fn mixed_shadows(a: text, b: text, x: number64, y: number64) -> text
+  let first: [text] = []
+  let second: [text] = []
+  if a != "none"
+    first = outer_parts(a, 44)
+  if b != "none"
+    second = outer_parts(b, 44)
+  let out: [text] = []
+  for i in 0..max(length(first), length(second))
+    let one = ""
+    let other = ""
+    if i < length(first)
+      one = first[i]
+    if i < length(second)
+      other = second[i]
+    if one == ""
+      one = no_shadow(other)
+    if other == ""
+      other = no_shadow(one)
+    let both = blended(one, other, x, y)
+    if both == ""
+      return ""
+    # What makes it soft can't be less than nothing.
+    let words = outer_parts(both, 32)
+    let sizes = 0
+    for k, word in words
+      if ends_with(word, "px")
+        sizes += 1
+        if sizes == 3 and starts_with(word, "-")
+          words[k] = "0px"
+    push(out, join(words, " "))
+  if length(out) == 0
+    return "none"
+  return join(out, ", ")
+
+fn no_shadow(like: text) -> text
+  let out = "rgba(0, 0, 0, 0)"
+  for word in outer_parts(like, 32)
+    if ends_with(word, "px")
+      out += " 0px"
+    else if word == "inset"
+      out += " inset"
+  return out
+
+# A function such as `translate(10px, 20px)`: its name and what is in it.
+record Call name="" parts:[text]
+
+fn calls_of(what: text) -> [Call]
+  let out: [Call] = []
+  if what == "none"
+    return out
+  for part in outer_parts(what, 32)
+    let open = find(part, "(")
+    if open < 0
+      push(out, Call(name=part))
+    else
+      push(out, Call(name=slice(part, 0, open), parts=outer_parts(slice(part, open + 1, length(part) - 1), 44)))
+  return out
+
+fn mixed_filters(a: text, b: text, x: number64, y: number64) -> text
+  let first = calls_of(a)
+  let second = calls_of(b)
+  let out: [text] = []
+  for i in 0..max(length(first), length(second))
+    if i < length(first) and i < length(second) and first[i].name != second[i].name
+      return ""
+    let name = ""
+    let one = ""
+    let other = ""
+    if i < length(first)
+      name = first[i].name
+      one = join(first[i].parts, ", ")
+      if one == ""
+        one = no_filter(name, "")
+    if i < length(second)
+      name = second[i].name
+      other = join(second[i].parts, ", ")
+      if other == ""
+        other = no_filter(name, "")
+    if name == "url"
+      return ""
+    if i >= length(first)
+      one = no_filter(name, other)
+    if i >= length(second)
+      other = no_filter(name, one)
+    if name == "drop-shadow"
+      one = color_first(one)
+      other = color_first(other)
+    else if ends_with(one, "%") != ends_with(other, "%") and name != "blur" and name != "hue-rotate"
+      one = as_part(one)
+      other = as_part(other)
+    let both = blended(one, other, x, y)
+    if both == ""
+      return ""
+    push(out, name + "(" + both + ")")
+  if length(out) == 0
+    return "none"
+  return join(out, " ")
+
+fn as_part(what: text) -> text
+  if ends_with(what, "%")
+    return motion_number((amount_in(slice(what, 0, length(what) - 1), 0.0)) / 100.0)
+  return copy(what)
+
+fn color_first(shadow: text) -> text
+  let color = "rgb(0, 0, 0)"
+  let sizes: [text] = []
+  for one in outer_parts(shadow, 32)
+    if starts_with(one, "rgb")
+      color = one
+    else if one == "0"
+      push(sizes, "0px")
+    else
+      push(sizes, one)
+  while length(sizes) < 3
+    push(sizes, "0px")
+  return color + " " + join(sizes, " ")
+
+# What changes nothing, in the form of the other one.
+fn no_filter(name: text, like: text) -> text
+  if name == "blur"
+    return "0px"
+  if name == "hue-rotate"
+    return "0deg"
+  if name == "drop-shadow"
+    return "rgba(0, 0, 0, 0) 0px 0px 0px"
+  if name == "brightness" or name == "contrast" or name == "saturate" or name == "opacity"
+    if ends_with(like, "%")
+      return "100%"
+    return "1"
+  if ends_with(like, "%")
+    return "0%"
+  return "0"
+
+# Transforms: https://drafts.csswg.org/css-transforms-2/#interpolation-of-transforms
+
+fn number_in(what: text) -> number64
+  let bits = grains_of(what)
+  if length(bits) == 0 or bits[0].what != Grains.number
+    return 0.0
+  if bits[0].unit == "%"
+    return bits[0].n / 100.0
+  return bits[0].n
+
+# The same in a form that others of its kind share, with all three directions.
+fn full_call(one: Call) -> Call
+  let name = one.name
+  let parts = copy(one.parts)
+  if length(parts) == 0
+    return copy(one)
+  if name == "translate" or name == "translate3d" or name == "translatex" or name == "translatey" or name == "translatez"
+    let out = ["0px", "0px", "0px"]
+    if name == "translatey"
+      out[1] = parts[0]
+    else if name == "translatez"
+      out[2] = parts[0]
+    else
+      for i in 0..min(length(parts), 3)
+        out[i] = parts[i]
+    for i in 0..3
+      if out[i] == "0"
+        out[i] = "0px"
+    return Call(name="translate3d", parts=out)
+  if name == "scale" or name == "scale3d" or name == "scalex" or name == "scaley" or name == "scalez"
+    let out = ["1", "1", "1"]
+    if name == "scaley"
+      out[1] = as_part(parts[0])
+    else if name == "scalez"
+      out[2] = as_part(parts[0])
+    else
+      out[0] = as_part(parts[0])
+      if name == "scale"
+        out[1] = as_part(parts[length(parts) - 1])
+      if name == "scale3d" and length(parts) == 3
+        out[1] = as_part(parts[1])
+        out[2] = as_part(parts[2])
+    return Call(name="scale3d", parts=out)
+  if name == "rotatez"
+    return Call(name="rotate", parts=parts)
+  if name == "skew" and length(parts) == 1
+    return Call(name="skew", parts=[parts[0], "0deg"])
+  return copy(one)
+
+fn no_call(like: Call) -> Call
+  let out = copy(like)
+  for i in 0..length(out.parts)
+    if like.name == "translate3d" or like.name == "perspective"
+      out.parts[i] = "0px"
+    else if like.name == "scale3d"
+      out.parts[i] = "1"
+    else if like.name == "matrix"
+      out.parts[i] = split("1 0 0 1 0 0")[min(i, 5)]
+    else if like.name == "matrix3d"
+      out.parts[i] = split("1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1")[min(i, 15)]
+    else if like.name == "rotate3d" and i < 3
+      out.parts[i] = like.parts[i]
+    else
+      out.parts[i] = "0deg"
+  return out
+
+fn call_words(one: Call) -> text
+  let name = one.name
+  let parts = copy(one.parts)
+  if name == "translate3d" and parts[2] == "0px"
+    name = "translate"
+    pop(parts)
+  else if name == "scale3d" and parts[2] == "1"
+    name = "scale"
+    pop(parts)
+  return name + "(" + join(parts, ", ") + ")"
+
+fn mixed_transforms(a: text, b: text, x: number64, y: number64, w: number64, h: number64) -> text
+  let first: [Call] = []
+  let second: [Call] = []
+  for one in calls_of(a)
+    push(first, full_call(one))
+  for one in calls_of(b)
+    push(second, full_call(one))
+  let out: [text] = []
+  let most = max(length(first), length(second))
+  for i in 0..most
+    let one = Call()
+    let other = Call()
+    if i < length(first)
+      one = copy(first[i])
+    if i < length(second)
+      other = copy(second[i])
+    if i >= length(first)
+      one = no_call(other)
+    if i >= length(second)
+      other = no_call(one)
+    let both = ""
+    if one.name == other.name and one.name != "matrix" and one.name != "matrix3d"
+      both = blended(call_words_plain(one), call_words_plain(other), x, y)
+    if both == ""
+      # From here on they go together, as one matrix.
+      push(out, matrix_words(matrix_between(matrix_of(first, i, w, h), matrix_of(second, i, w, h), x, y)))
+      return join(out, " ")
+    push(out, short_call(both))
+  if length(out) == 0
+    return "none"
+  return join(out, " ")
+
+fn call_words_plain(one: Call) -> text
+  return one.name + "(" + join(one.parts, ", ") + ")"
+
+fn short_call(what: text) -> text
+  let one = calls_of(what)
+  if length(one) != 1
+    return copy(what)
+  return call_words(one[0])
+
+fn matrix_of(calls: [Call], from: int, w: number64, h: number64) -> [number64]
+  let out: [number64] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+  for i in from..length(calls)
+    let name = calls[i].name
+    let step: [number64] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    let n: [number64] = []
+    for k in 0..length(calls[i].parts)
+      let bits = grains_of(calls[i].parts[k])
+      let value: number64 = 0.0
+      if length(bits) > 0 and bits[0].what == Grains.number
+        let base = w
+        if k == 1
+          base = h
+        value = bits[0].n
+        if bits[0].unit == "%"
+          value = bits[0].n / 100.0
+          if name == "translate3d"
+            value *= base
+        else if bits[0].unit == "mixed"
+          value += bits[0].part * base / 100.0
+      push(n, value)
+    let count = length(n)
+    if name == "translate3d"
+      step[4] = n[0]
+      step[5] = n[1]
+    else if name == "scale3d"
+      step[0] = n[0]
+      step[3] = n[1]
+    else if name == "rotate" and count > 0
+      let turn = n[0] * 0.0174532925199433
+      step = turn_matrix(turn)
+    else if name == "skewx" and count > 0
+      step[2] = tangent(n[0] * 0.0174532925199433)
+    else if name == "skewy" and count > 0
+      step[1] = tangent(n[0] * 0.0174532925199433)
+    else if name == "skew" and count > 1
+      step[2] = tangent(n[0] * 0.0174532925199433)
+      step[1] = tangent(n[1] * 0.0174532925199433)
+    else if name == "matrix" and count == 6
+      step = n
+    else if name == "matrix3d" and count == 16
+      step = [n[0], n[1], n[4], n[5], n[12], n[13]]
+    out = one_matrix(out, step)
+  return out
+
+fn tangent(turn: number64) -> number64
+  let m = turn_matrix(turn)
+  if m[0] == 0.0
+    return 1000000000.0
+  return clamp(m[1] / m[0], -1000000000.0, 1000000000.0)
+
+# Turned by an angle, as exact as 64 bits are. `sin` and `cos` of Noira have 32.
+fn turn_matrix(turn: number64) -> [number64]
+  let pi: number64 = 3.14159265358979312
+  let half = pi / 2.0
+  let times = floor(turn / half + 0.5)
+  let x = turn - times * half
+  let s = x
+  let c: number64 = 1.0
+  let a = x
+  let b: number64 = 1.0
+  for i in 1..11
+    let k = number64(i * 2)
+    b = 0.0 - b * x * x / (k * (k - 1.0))
+    a = 0.0 - a * x * x / (k * (k + 1.0))
+    c += b
+    s += a
+  let quarter = int(times - 4.0 * floor(times / 4.0))
+  if quarter == 1
+    return [0.0 - s, c, 0.0 - c, 0.0 - s, 0.0, 0.0]
+  if quarter == 2
+    return [0.0 - c, 0.0 - s, s, 0.0 - c, 0.0, 0.0]
+  if quarter == 3
+    return [s, 0.0 - c, c, s, 0.0, 0.0]
+  return [c, s, 0.0 - s, c, 0.0, 0.0]
+
+fn angle_of(b: number64, a: number64) -> number64
+  let t = number64(atan2(number(b), number(a)))
+  let m = turn_matrix(t)
+  return t + b * m[0] - a * m[1]
+
+fn one_matrix(a: [number64], b: [number64]) -> [number64]
+  return [a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1], a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3], a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5]]
+
+fn matrix_words(m: [number64]) -> text
+  let out: [text] = []
+  for one in m
+    push(out, motion_number(one))
+  return "matrix(" + join(out, ", ") + ")"
+
+# https://drafts.csswg.org/css-transforms/#interpolation-of-2d-matrices
+record Taken scale:[number64] turn:number64 rest:[number64] move:[number64] fine=true
+
+fn taken_apart(m: [number64]) -> Taken
+  let out = Taken(move=[m[4], m[5]])
+  let a = m[0]
+  let b = m[1]
+  let c = m[2]
+  let d = m[3]
+  if a * d - b * c == 0.0
+    out.fine = false
+    return out
+  let wide = sqrt(a * a + b * b)
+  let high = sqrt(c * c + d * d)
+  if a * d - b * c < 0.0
+    if a < d
+      wide = 0.0 - wide
+    else
+      high = 0.0 - high
+  if wide != 0.0
+    a = a / wide
+    b = b / wide
+  if high != 0.0
+    c = c / high
+    d = d / high
+  let turn = angle_of(b, a)
+  if turn != 0.0
+    let s = 0.0 - b
+    let k = a
+    let a2 = k * a + s * c
+    let b2 = k * b + s * d
+    let c2 = k * c - s * a
+    let d2 = k * d - s * b
+    a = a2
+    b = b2
+    c = c2
+    d = d2
+  out.scale = [wide, high]
+  out.turn = turn * 57.29577951308232
+  out.rest = [a, b, c, d]
+  return out
+
+fn matrix_between(a: [number64], b: [number64], x: number64, y: number64) -> [number64]
+  let one = taken_apart(a)
+  let other = taken_apart(b)
+  if not one.fine or not other.fine
+    if y < 0.5
+      return copy(a)
+    return copy(b)
+  if one.scale[0] < 0.0 and other.scale[1] < 0.0 or one.scale[1] < 0.0 and other.scale[0] < 0.0
+    one.scale[0] = 0.0 - one.scale[0]
+    one.scale[1] = 0.0 - one.scale[1]
+    if one.turn < 0.0
+      one.turn += 180.0
+    else
+      one.turn -= 180.0
+  if one.turn == 0.0
+    one.turn = 360.0
+  if other.turn == 0.0
+    other.turn = 360.0
+  if abs(one.turn - other.turn) > 180.0
+    if one.turn > other.turn
+      one.turn -= 360.0
+    else
+      other.turn -= 360.0
+  let r: [number64] = []
+  for i in 0..4
+    push(r, one.rest[i] * x + other.rest[i] * y)
+  let turn = (one.turn * x + other.turn * y) * 0.0174532925199433
+  let out = [r[0], r[1], r[2], r[3], one.move[0] * x + other.move[0] * y, one.move[1] * x + other.move[1] * y]
+  let spun = one_matrix([1.0, 0.0, 0.0, 1.0, out[4], out[5]], turn_matrix(turn))
+  spun = one_matrix(spun, [r[0], r[1], r[2], r[3], 0.0, 0.0])
+  return one_matrix(spun, [one.scale[0] * x + other.scale[0] * y, 0.0, 0.0, one.scale[1] * x + other.scale[1] * y, 0.0, 0.0])
+
+# `translate`, `scale` and `rotate`, whose missing parts mean nothing.
+fn padded(name: text, value: text, count: int) -> text
+  let parts = outer_parts(value, 32)
+  if value == "none"
+    parts = []
+  let empty = "0px"
+  if name == "scale"
+    empty = "1"
+  if name == "scale" and length(parts) == 1
+    push(parts, parts[0])
+  if name == "scale"
+    for i in 0..length(parts)
+      parts[i] = as_part(parts[i])
+  while length(parts) < count
+    push(parts, empty)
+  return join(parts, " ")
+
+# The value at `y` of the way from `a` to `b`, or "" when there is nothing between them.
+fn between(name: text, a: text, b: text, y: number64, w: number64, h: number64) -> text
+  let x = 1.0 - y
+  if a == b
+    return copy(a)
+  if name == "transform"
+    return mixed_transforms(a, b, x, y, w, h)
+  if name == "filter" or name == "backdrop-filter"
+    return mixed_filters(a, b, x, y)
+  if name == "box-shadow" or name == "text-shadow"
+    return mixed_shadows(a, b, x, y)
+  if name == "vertical-align" and (a == "baseline" or b == "baseline")
+    if a == "baseline"
+      return blended("0px", b, x, y)
+    return blended(a, "0px", x, y)
+  if name == "rotate" and (a == "none" or b == "none")
+    if a == "none"
+      return blended("0deg", b, x, y)
+    return blended(a, "0deg", x, y)
+  if name == "translate" or name == "scale"
+    let count = max(2, max(length(outer_parts(a, 32)), length(outer_parts(b, 32))))
+    return blended(padded(name, a, count), padded(name, b, count), x, y)
+  if name == "visibility" or name == "display" or name == "content-visibility"
+    let hidden = "none"
+    if name == "visibility"
+      hidden = "visible"
+      # Whatever is seen at one end is seen on the whole way.
+      if a != "visible" and b != "visible"
+        return ""
+      if y <= 0.0
+        return copy(a)
+      if y >= 1.0
+        return copy(b)
+      return "visible"
+    if name == "content-visibility"
+      hidden = "hidden"
+    if a != hidden and b != hidden
+      return ""
+    if y <= 0.0
+      return copy(a)
+    if y >= 1.0
+      return copy(b)
+    if a == hidden
+      return copy(b)
+    return copy(a)
+  if starts_with(name, "--")
+    return ""
+  if starts_with(name, "background-") or starts_with(name, "mask-")
+    let first = outer_parts(a, 44)
+    let second = outer_parts(b, 44)
+    if name == "background-image" or name == "mask-image" or length(first) == 0 or length(second) == 0
+      return mixed_or_none(name, a, b, x, y)
+    if ends_with(name, "size") or contains(name, "position")
+      # Lists of other lengths repeat until they are alike.
+      let count = length(first)
+      while count % length(second) != 0 and count < 200
+        count += length(first)
+      let out: [text] = []
+      for i in 0..count
+        let both = blended(first[i % length(first)], second[i % length(second)], x, y)
+        if both == ""
+          return ""
+        push(out, both)
+      return join(out, ", ")
+  return mixed_or_none(name, a, b, x, y)
+
+fn mixed_or_none(name: text, a: text, b: text, x: number64, y: number64) -> text
+  let out = blended(a, b, x, y)
+  if out == "" or not has_digit(out)
+    return ""
+  if name == "background-image" or name == "mask-image" or name == "content" or name == "font-family" or name == "grid-template-areas" or starts_with(name, "grid-") and starts_with(out, "span")
+    return ""
+  if name == "z-index" or name == "order" or name == "-webkit-line-clamp" or ends_with(name, "-start") and starts_with(name, "grid-") or ends_with(name, "-end") and starts_with(name, "grid-")
+    return text(int(half_up(amount_in(out, 0.0))))
+  if name == "opacity" or name == "fill-opacity" or name == "stroke-opacity" or name == "stop-opacity"
+    return motion_number(clamp(amount_in(out, 1.0), 0.0, 1.0))
+  if name == "font-weight"
+    return motion_number(clamp(amount_in(out, 400.0), 1.0, 1000.0))
+  if starts_with(out, "-") and (starts_with(name, "padding-") or ends_with(name, "-width") or ends_with(name, "-radius") or name == "width" or name == "height" or ends_with(name, "-height") or name == "font-size" or name == "flex-grow" or name == "flex-shrink" or ends_with(name, "-gap"))
+    if ends_with(out, "%")
+      return "0%"
+    if ends_with(out, "px")
+      return "0px"
+    return "0"
+  return out
+
+fn has_digit(what: text) -> bool
+  for i in 0..length(what)
+    if is_digit(what[i])
+      return true
+  return false
+
+# One value on top of another. `builds` is for `accumulate`, where they go into one.
+fn on_top(name: text, below: text, value: text, builds: bool) -> text
+  if name == "transform" or name == "filter"
+    if below == "none"
+      return copy(value)
+    if value == "none"
+      return copy(below)
+    if not builds
+      return below + " " + value
+    let first = calls_of(below)
+    let second = calls_of(value)
+    if length(first) != length(second)
+      return below + " " + value
+    let out: [text] = []
+    for i in 0..length(first)
+      let one = full_call(first[i])
+      let other = full_call(second[i])
+      if one.name != other.name or one.name == "matrix"
+        return below + " " + value
+      let both = blended(call_words_plain(one), call_words_plain(other), 1.0, 1.0)
+      if both == ""
+        return below + " " + value
+      let done = calls_of(both)
+      # Here 1 is what changes nothing.
+      if one.name == "scale3d" or contains(" brightness contrast opacity saturate ", " " + one.name + " ")
+        for k in 0..length(done[0].parts)
+          done[0].parts[k] = motion_number(number_in(done[0].parts[k]) - 1.0)
+      push(out, call_words(done[0]))
+    return join(out, " ")
+  if name == "box-shadow" or name == "text-shadow"
+    if below == "none"
+      return copy(value)
+    if value == "none"
+      return copy(below)
+    return below + ", " + value
+  if name == "visibility" or name == "display" or starts_with(name, "--")
+    return copy(value)
+  let one = copy(below)
+  let other = copy(value)
+  if name == "translate" or name == "rotate" or name == "scale"
+    if below == "none"
+      return copy(value)
+    if value == "none"
+      return copy(below)
+    if name != "rotate"
+      let count = max(2, max(length(outer_parts(below, 32)), length(outer_parts(value, 32))))
+      one = padded(name, below, count)
+      other = padded(name, value, count)
+    if name == "scale"
+      let parts = split(other, " ")
+      let before = split(one, " ")
+      for i in 0..length(parts)
+        if builds
+          parts[i] = motion_number(number_in(before[i]) + number_in(parts[i]) - 1.0)
+        else
+          parts[i] = motion_number(number_in(before[i]) * number_in(parts[i]))
+      return join(parts, " ")
+  if contains(one, "rgb")
+    let a = grains_of(one)
+    let b = grains_of(other)
+    if length(a) == 1 and length(b) == 1 and a[0].what == Grains.color and b[0].what == Grains.color
+      return color_between(a[0].color, b[0].color, 1.0, 1.0)
+  let out = mixed_or_none(name, one, other, 1.0, 1.0)
+  if out == ""
+    return copy(value)
+  return out
