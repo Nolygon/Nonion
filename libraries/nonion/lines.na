@@ -171,6 +171,71 @@ fn thing_wide(l: Looks, g: Plan, box: int, base: number) -> number
   let s = l.styles[g.boxes[box].style]
   return g.boxes[box].w + margin_of(l, s, 1, base) + margin_of(l, s, 3, base)
 
+# How many lines are made even at most, as in Chrome.
+const most_even = 6
+
+# How wide the lines can be so that there are as few as before but all of about the same length, for `text-wrap: balance`.
+# `room` when they stay as they are.
+fn even_room(l: Looks, g: Plan, bits: [Bit], room: number, indent: number, base: number) -> number
+  # The parts between two places where a line can end, and the spaces behind each.
+  let parts: [number] = []
+  let gaps: [number] = []
+  let wide = indent
+  let gap = 0.0
+  for i, bit in bits
+    let size = 0.0
+    let ends = bit.breaks
+    if bit.stuff == Stuff.word
+      let ink = copy(ink_of(l, g, g.boxes[bit.box].style))
+      size = word_wide(g, ink, bit.word)
+      if size > 0.0
+        wide += gap + size
+        gap = 0.0
+      gap += number(bit.spaces) * ink.space
+    else if bit.stuff == Stuff.open
+      let s = l.styles[g.boxes[bit.box].style]
+      wide += edge_left(l, s, base) + margin_of(l, s, 3, base)
+    else if bit.stuff == Stuff.close
+      let s = l.styles[g.boxes[bit.box].style]
+      wide += edge_right(l, s, base) + margin_of(l, s, 1, base)
+    else if bit.stuff == Stuff.thing
+      wide += gap + thing_wide(l, g, bit.box, base)
+      gap = 0.0
+    else if bit.stuff != Stuff.finish or i + 1 < length(bits)
+      return room
+    if ends or i + 1 == length(bits)
+      push(parts, wide)
+      push(gaps, gap)
+      wide = 0.0
+      gap = 0.0
+  let count = lines_in(parts, gaps, room)
+  if count < 2 or count > most_even
+    return room
+  let low = room / number(count) / 2.0
+  let high = room
+  while high - low > 0.5
+    let middle = (low + high) / 2.0
+    if lines_in(parts, gaps, middle) <= count
+      high = middle
+    else
+      low = middle
+  return high
+
+# How many lines these parts need, or very many when one of them is wider than a line.
+fn lines_in(parts: [number], gaps: [number], room: number) -> int
+  let count = 1
+  let wide = 0.0
+  let first = true
+  for i, part in parts
+    if part > room + 0.02
+      return 1000
+    if not first and wide + part > room + 0.02
+      count += 1
+      wide = 0.0
+    wide += part + gaps[i]
+    first = false
+  return count
+
 # Fills the lines of a box.
 fn lay_lines(d: Document, l: Looks, g: Plan, box: int, left: number, right: number, f: Floats, flow: Flow)
   let own = l.styles[g.boxes[box].style]
@@ -190,6 +255,9 @@ fn lay_lines(d: Document, l: Looks, g: Plan, box: int, left: number, right: numb
     if bit.stuff == Stuff.thing
       lay_alone(d, l, g, bit.box, base, base, left, top)
   let indent = length_of(l, own.values[p_text_indent], base)
+  let even = right - left
+  if word_in(own, p_text_wrap) == w_balance and wraps(word_in(own, p_white_space))
+    even = even_room(l, g, bits, even, indent, base)
   let open: [Open] = []
   let at = 0
   let count = 0
@@ -200,7 +268,7 @@ fn lay_lines(d: Document, l: Looks, g: Plan, box: int, left: number, right: numb
     let high = ink.line_up + ink.line_down
     let from = free_left(f, top, high, left)
     let to = free_right(f, top, high, right)
-    let room = to - from
+    let room = min(to - from, even)
     if count == 0
       room -= indent
     let good = -1

@@ -256,8 +256,8 @@ On Windows, put `-c core.autocrlf=false` behind the `git` words that clone, beca
 - `@container` and `@scope`
 - `subgrid`, and boxes with a place of their own that are placed by the lines of a grid
 - Movement, and boxes that are turned or made larger with `transform`. Moving them with `translate` works
-- Slow changes of color (`linear-gradient`) go straight across or down, whichever is nearer. In boxes with round corners, and for changes in circles, there is one color in the middle of all of them
-- Masks only cut a shape out of a background, which is what websites use for icons. `clip-path` only knows `inset` without round corners, and most of `filter` is left out
+- Slow changes of color work as lines and circles (`linear-gradient`, `radial-gradient` and their repeating forms). `conic-gradient` shows one color from the middle of all of them
+- Masks only cut a shape out of a background, which is what websites use for icons. `clip-path` only knows `inset` without round corners, and `filter` only knows `blur` for boxes with nothing in them
 - Fonts in the older WOFF form, and `font-stretch`, `size-adjust` and `ascent-override`. Fonts in WOFF2, .ttf and .otf files work
 - Fields for dates, times, colors and files show what the page puts in, but you can't change them yet. Their words are always in English
 - Selecting text on the page. It only works in fields

@@ -1,0 +1,105 @@
+# Changes from one color to the next as small pictures. The program makes them larger, which their soft colors allow.
+#
+# A picture has an address that says all about it, so that it goes the same way as the pictures of a page and is made only once.
+use address
+use fills
+use nonion
+
+# What the addresses begin with.
+const slow_kind = "data:image/bmp;slow"
+
+# How large such a picture is at most, and with colors that meet without a change between them, which have to stay sharp.
+const most_soft = 96
+const most_sharp = 256
+
+# How many a page can have, and how many colors one can have.
+const most_changes = 400
+const most_stops = 64
+
+# The number of the picture for a box of this size, or -1.
+fn picture_of_change(g: Plan, slow: Slow, w: number, h: number) -> int
+  let count = length(slow.stops)
+  if count > most_stops
+    return -1
+  let sharp = slow.repeats
+  for i in 1..count
+    if slow.stops[i].at - slow.stops[i - 1].at < 0.02
+      sharp = true
+  let most = number(pick_word(sharp, most_sharp, most_soft))
+  # Each value is a whole number, in thousandths where it's a part of something.
+  let parts: [text] = [text(int(clamp(ceiling(w), 1.0, most))), text(int(clamp(ceiling(h), 1.0, most)))]
+  push(parts, text(pick_word(slow.repeats, 1, 0)))
+  # How far along each dot is, as a line: x * a + y * b + c. In a circle, the two parts of its distance.
+  let line: [number] = []
+  if slow.round
+    push(parts, "1")
+    line = [w / slow.across, h / slow.down, 0.0 - slow.x / slow.across, 0.0 - slow.y / slow.down]
+  else
+    push(parts, "0")
+    let x = sin(slow.turn * 0.01745329)
+    let y = 0.0 - cos(slow.turn * 0.01745329)
+    let long = max(abs(x) * w + abs(y) * h, 0.001)
+    line = [x * w / long, y * h / long, 0.5 - (x * w + y * h) / long / 2.0, 0.0]
+  for one in line
+    push(parts, text(int(round(clamp(one, -100000.0, 100000.0) * 1000.0))))
+  for stop in slow.stops
+    push(parts, text(stop.color))
+    push(parts, text(int(round(clamp(stop.at, -100000.0, 100000.0) * 1000.0))))
+  let address = slow_kind + "," + join(parts, "_")
+  let place = get(g.picture_at, address, -1)
+  if place < 0
+    if g.changes >= most_changes
+      return -1
+    g.changes += 1
+    place = length(g.pictures)
+    g.picture_at[address] = place
+    push(g.pictures, Picture(address=address))
+  return place
+
+# The picture that such an address stands for, as a .bmp file. "" when something is wrong with it, since pages can write one too.
+fn change_in_address(what: text) -> text
+  let values: [int] = []
+  for part in split(what, "_")
+    let value = int(part) else -1
+    push(values, int(clamp(value, -100000000, 4294967295)))
+  let count = (length(values) - 8) // 2
+  if count < 1 or count > most_stops or length(values) % 2 != 0
+    return ""
+  let w = values[0]
+  let h = values[1]
+  if w < 1 or h < 1 or w > most_sharp or h > most_sharp
+    return ""
+  let stops: [Stop] = []
+  for i in 0..count
+    let color = values[8 + i * 2]
+    if color < 0
+      return ""
+    push(stops, Stop(color=color, at=number(values[9 + i * 2]) / 1000.0))
+  let line: [number] = []
+  for i in 4..8
+    push(line, number(values[i]) / 1000.0)
+  let first = stops[0].at
+  let long = stops[count - 1].at - first
+  let size = 54 + w * h * 4
+  let out: [int] = [66, 77]
+  for value in [size, 0, 54, 40, w, h, 2097153, 0, size - 54, 2835, 2835, 0, 0]
+    push_four(out, value)
+  for up in 0..h
+    let y = (number(h - 1 - up) + 0.5) / number(h)
+    for column in 0..w
+      let x = (number(column) + 0.5) / number(w)
+      let at = x * line[0] + y * line[1] + line[2]
+      if values[3] == 1
+        let a = x * line[0] + line[2]
+        let b = y * line[1] + line[3]
+        at = sqrt(a * a + b * b)
+      if values[2] == 1 and long > 0.0
+        at = first + at - first - floor((at - first) / long) * long
+      push_four(out, color_along(stops, at))
+  return from_bytes(out)
+
+fn push_four(out: [int], value: int)
+  push(out, value % 256)
+  push(out, value // 256 % 256)
+  push(out, value // 65536 % 256)
+  push(out, value // 16777216 % 256)

@@ -388,7 +388,23 @@ fn paint_fills(l: Looks, g: Plan, s: Style, left: number, top: number, w: number
       let sized = length(tokens_for(l, s, p_background_size, i)) > 0
       if not sized
         paint_slow_change(l, g, s, row.from[i], room, radius)
-      continue
+        continue
+      if l.cuts[row.from[i]].sign != Sign.function
+        continue
+      let all = Size(w=max(area.right - area.left, 1.0), h=max(area.bottom - area.top, 1.0))
+      let tile = size_said(l, tokens_for(l, s, p_background_size, i), measures_of(l, s), all, all.w, all.h)
+      tile.w = max(round(tile.w), 1.0)
+      tile.h = max(round(tile.h), 1.0)
+      let slow = read_slow(l, s, row.from[i], tile.w, tile.h)
+      if length(slow.stops) == 0 or not slow.linear and not slow.round
+        continue
+      let which = picture_of_change(g, slow, tile.w, tile.h)
+      if which < 0
+        continue
+      # It has no size of its own, so it's as large as it has to be.
+      g.pictures[which].w = tile.w
+      g.pictures[which].h = tile.h
+      address = g.pictures[which].address
     let across = tokens_for(l, s, p_background_position_x, i)
     let down = tokens_for(l, s, p_background_position_y, i)
     let alone = s.values[p_background_position_x].word >= own_text and l.rows[s.values[p_background_position_x].word - own_text].alone
@@ -454,18 +470,23 @@ fn paint_tiles(l: Looks, g: Plan, s: Style, address: text, area: Target, room: T
 # A color of a slow change, and where it is, from 0 to 1. Below 0 is a place that nobody said.
 record Stop color=0 at=-1.0
 
-record Slow stops:[Stop] turn=180.0 linear=true
+# `x` and `y` are the middle of a circle, counted from the left and the top, and `across` and `down` how far it reaches.
+record Slow stops:[Stop] turn=180.0 linear=true round=false repeats=false x=0.0 y=0.0 across=1.0 down=1.0
 
 # Reads `linear-gradient(to right, red 10%, blue)` and its like.
 fn read_slow(l: Looks, s: Style, at: int, w: number, h: number) -> Slow
   let out = Slow()
   let name = small_letters(cut_text(l, at))
   out.linear = contains(name, "linear")
+  out.round = contains(name, "radial")
+  out.repeats = contains(name, "repeating")
   let old = starts_with(name, "-webkit-")
   let m = measures_of(l, s)
   let close = l.cuts[at].close
   let start = at + 1
   let first = true
+  if out.round
+    read_circle(l, s, out, start, comma_from(l, start, close), w, h, old)
   while start < close
     let end = comma_from(l, start, close)
     let part = after_space(l, start, end)
@@ -496,9 +517,9 @@ fn read_slow(l: Looks, s: Style, at: int, w: number, h: number) -> Slow
       else if l.cuts[part].sign == Sign.ident
         words += " " + plain_word(l, part)
       else if l.cuts[part].sign == Sign.percent or l.cuts[part].sign == Sign.measure or l.cuts[part].sign == Sign.digits or l.cuts[part].sign == Sign.function
-        let long = h
-        if abs(sin(out.turn * 0.01745329)) > 0.7
-          long = w
+        let long = out.across
+        if not out.round
+          long = abs(sin(out.turn * 0.01745329)) * w + abs(cos(out.turn * 0.01745329)) * h
         push(places, length_at(l, part, m, long) / max(long, 1.0))
       part = after_space(l, after(l, part), end)
     if first and not colors
@@ -519,7 +540,10 @@ fn read_slow(l: Looks, s: Style, at: int, w: number, h: number) -> Slow
         if x != 0.0 or y != 0.0
           out.turn = pick(y > 0.0, 0.0, 180.0)
           if x != 0.0
-            out.turn = x * (90.0 - y * 45.0)
+            # Toward a corner, the color in the middle also is in the other two corners.
+            out.turn = x * 90.0
+            if y != 0.0
+              out.turn = atan2(x * h, y * w) * 57.29578
     if colors
       if length(places) == 0
         push(out.stops, Stop(color=color))
@@ -547,6 +571,68 @@ fn read_slow(l: Looks, s: Style, at: int, w: number, h: number) -> Slow
     out.stops[i].at = max(out.stops[i].at, out.stops[i - 1].at)
     i += 1
   return out
+
+# Reads what `radial-gradient` says before its colors: `circle 20px at top left` and its like.
+fn read_circle(l: Looks, s: Style, out: Slow, from: int, to: int, w: number, h: number, old: bool)
+  let m = measures_of(l, s)
+  let words = " "
+  let sizes: [int] = []
+  let place: [int] = []
+  let placed = false
+  let plain = not old
+  let part = after_space(l, from, to)
+  while part < to
+    let word = plain_word(l, part)
+    if read_color(l, part) != no_color or word == "currentcolor"
+      # There is no such part, and this is the first color.
+      plain = false
+    if word == "in"
+      break
+    if word == "at"
+      placed = true
+    else if placed
+      push(place, part)
+    else if word != ""
+      words += word + " "
+    else
+      push(sizes, part)
+    part = after_space(l, after(l, part), to)
+  if not plain
+    words = " "
+    clear(sizes)
+    clear(place)
+  out.x = w / 2.0
+  out.y = h / 2.0
+  if length(place) > 0
+    out.x = place_said(l, place, false, false, m, w)
+    out.y = place_said(l, place, true, false, m, h)
+  let near_x = min(abs(out.x), abs(w - out.x))
+  let near_y = min(abs(out.y), abs(h - out.y))
+  let far_x = max(abs(out.x), abs(w - out.x))
+  let far_y = max(abs(out.y), abs(h - out.y))
+  let near = contains(words, " closest-")
+  out.across = pick(near, near_x, far_x)
+  out.down = pick(near, near_y, far_y)
+  let corner = not contains(words, "-side ")
+  if length(sizes) > 0
+    out.across = length_at(l, sizes[0], m, w)
+    out.down = out.across
+    if length(sizes) > 1
+      out.down = length_at(l, sizes[1], m, h)
+  else if contains(words, " circle ")
+    if corner
+      out.across = sqrt(out.across * out.across + out.down * out.down)
+    else if near
+      out.across = min(out.across, out.down)
+    else
+      out.across = max(out.across, out.down)
+    out.down = out.across
+  else if corner
+    # As wide and high as the one that ends at the side, but through the corner.
+    out.across *= 1.4142136
+    out.down *= 1.4142136
+  out.across = max(out.across, 0.01)
+  out.down = max(out.down, 0.01)
 
 fn mixed(a: int, b: int, part: number) -> int
   let solid = number(a // 16777216) * (1.0 - part) + number(b // 16777216) * part
@@ -577,8 +663,8 @@ fn middle_color(stops: [Stop]) -> int
 # How many stripes a slow change has at most.
 const most_stripes = 96
 
-# A change from one color to the next, in stripes. It always goes straight across or down, whichever is nearer. Boxes with round corners
-# and changes in circles get one color, the one in the middle.
+# A change from one color to the next. Straight across or down it is made of stripes. At other angles, in circles and in boxes with
+# round corners it's a small picture. What neither can do gets one color, the one in the middle.
 fn paint_slow_change(l: Looks, g: Plan, s: Style, at: int, room: Target, radius: number)
   if l.cuts[at].sign != Sign.function
     return
@@ -589,6 +675,12 @@ fn paint_slow_change(l: Looks, g: Plan, s: Style, at: int, room: Target, radius:
   let slow = read_slow(l, s, at, w, h)
   if length(slow.stops) == 0
     return
+  let straight = slow.linear and (abs(sin(slow.turn * 0.01745329)) * min(w, h) < 0.5 or abs(cos(slow.turn * 0.01745329)) * min(w, h) < 0.5)
+  if (slow.linear or slow.round) and (radius > 0.0 or slow.repeats or not straight)
+    let which = picture_of_change(g, slow, w, h)
+    if which >= 0
+      show(g, Drawing(kind=Draw.picture, left=room.left, top=room.top, w=w, h=h, radius=radius, which=which, color=4294967295))
+      return
   if not slow.linear and slow.stops[length(slow.stops) - 1].color < 16777216
     # A light spot that ends in nothing. One color would show where it ends.
     return
