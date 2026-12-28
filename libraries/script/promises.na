@@ -1,7 +1,7 @@
 # Promises, functions that wait, and generators.
 #
 # A promise has 0 its state (0 waiting, 1 fine, 2 failed), 1 its value, 2 a list of who waits, and 3 whether anybody looks at a mistake.
-# Those who wait are four values in the list: what they are, whom it is for, and what to call when it went well and when it didn't.
+# Those who wait remember who they are for, both handlers and the scheduling state.
 
 # What waits for a promise, and what a job is.
 const for_promise = 0
@@ -10,8 +10,10 @@ const for_end = 2
 const for_then = 3
 # A function that a page wants to call, or undefined for its observers.
 const for_page = 4
+const for_lock = 5
 
-const job_size = 5
+const job_size = 6
+const reaction_size = 5
 
 fn new_promise(e: Engine) -> int
   return promise_like(e, new_object(e, built(e, Built.promise_proto), promise_class))
@@ -24,11 +26,15 @@ fn promise_like(e: Engine, p: int) -> int
   return p
 
 fn add_job(e: Engine, kind: int, target: int, handler: int, state: int, v: int)
+  add_job_with_state(e, kind, target, handler, state, v, e.schedule_state)
+
+fn add_job_with_state(e: Engine, kind: int, target: int, handler: int, state: int, v: int, scheduling: int)
   push(e.jobs, kind)
   push(e.jobs, target)
   push(e.jobs, handler)
   push(e.jobs, state)
   push(e.jobs, v)
+  push(e.jobs, scheduling)
 
 # Runs everything that waits for its turn, until nothing is left.
 fn do_jobs(e: Engine)
@@ -42,16 +48,22 @@ fn do_jobs(e: Engine)
     let handler = e.jobs[i + 2]
     let state = e.jobs[i + 3]
     let v = e.jobs[i + 4]
+    let scheduling = e.jobs[i + 5]
     e.fresh_at = mark
     keep(e, target)
     keep(e, handler)
     keep(e, v)
+    keep(e, scheduling)
     if e.job_at > 5000
       # Forgets those that are done.
       let rest = slice(e.jobs, e.job_at, length(e.jobs))
       e.jobs = rest
       e.job_at = 0
+    let old = e.schedule_state
+    keep(e, old)
+    e.schedule_state = scheduling
     do_job(e, kind, target, handler, state, v)
+    e.schedule_state = old
     if not e.stopped
       e.thrown = false
     if e.used > e.used_most
@@ -69,6 +81,9 @@ fn do_job(e: Engine, kind: int, target: int, handler: int, state: int, v: int)
     end_request(e, target, v, state == 2)
     return
   if uses(begin_page)
+    if kind == for_lock
+      finish_lock_job(e, target, v, state == 2)
+      return
     if kind == for_page
       let was = e.realm
       enter_realm(e, state)
@@ -139,19 +154,20 @@ fn settle(e: Engine, p: int, state: int, v: int)
   let at = list - object_0
   let i = 0
   while i < e.cells[at + 4]
-    add_job(e, whole_of(quick_item(e, at, i)), quick_item(e, at, i + 1), quick_item(e, at, i + 1 + state), state, v)
-    i += 4
+    add_job_with_state(e, whole_of(quick_item(e, at, i)), quick_item(e, at, i + 1), quick_item(e, at, i + 1 + state), state, v, quick_item(e, at, i + 4))
+    i += reaction_size
 
 fn wait_for(e: Engine, p: int, kind: int, target: int, good: int, bad: int)
   let state = whole_of(own_cell(e, p, 0))
   if state == 0
     if own_cell(e, p, 2) == undefined
-      set_own_cell(e, p, 2, new_list_with(e, 4))
+      set_own_cell(e, p, 2, new_list_with(e, reaction_size))
     let list = own_cell(e, p, 2)
     push_to_list(e, list, whole_0 + kind)
     push_to_list(e, list, target)
     push_to_list(e, list, good)
     push_to_list(e, list, bad)
+    push_to_list(e, list, e.schedule_state)
   else
     let handler = good
     if state == 2

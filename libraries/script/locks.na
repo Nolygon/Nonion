@@ -1,0 +1,348 @@
+# https://w3c.github.io/web-locks/
+enum LockDo locks lockRequest lockQuery lockName lockMode end_of_locks
+
+# The queue only knows request numbers, clients and resources.
+record LockEntry id=0 name="" mode="" client=""
+record LockQueue pending:[LockEntry] held:[LockEntry]
+record LockAnswer accepted=true stolen:[int]
+
+fn lock_fits(q: LockQueue, entry: LockEntry) -> bool
+  for held in q.held
+    if held.name == entry.name and (held.mode == "exclusive" or entry.mode == "exclusive")
+      return false
+  return true
+
+fn ask_lock(q: LockQueue, entry: LockEntry, only_if_free: bool, steal: bool) -> LockAnswer
+  let out = LockAnswer()
+  if only_if_free
+    if not lock_fits(q, entry)
+      return LockAnswer(accepted=false)
+    for pending in q.pending
+      if pending.name == entry.name
+        return LockAnswer(accepted=false)
+  if steal
+    let i = 0
+    while i < length(q.held)
+      if q.held[i].name == entry.name
+        let held = remove(q.held, i)
+        push(out.stolen, held.id)
+      else
+        i += 1
+    insert(q.pending, 0, copy(entry))
+  else
+    push(q.pending, copy(entry))
+  return out
+
+fn free_lock(q: LockQueue, id: int)
+  for i, one in q.pending
+    if one.id == id
+      remove(q.pending, i)
+      return
+  for i, one in q.held
+    if one.id == id
+      remove(q.held, i)
+      return
+
+fn take_waiting(q: LockQueue) -> [int]
+  let granted: [int] = []
+  let blocked: {text: bool} = {}
+  let i = 0
+  while i < length(q.pending)
+    let entry = q.pending[i]
+    if contains(blocked, entry.name) or not lock_fits(q, entry)
+      blocked[entry.name] = true
+      i += 1
+    else
+      let ready = remove(q.pending, i)
+      push(granted, ready.id)
+      push(q.held, ready)
+  return granted
+
+record LockJob
+  origin=""
+  page=0
+  id=0
+  name=""
+  mode=""
+  client=""
+  promise=-1
+  callback=-1
+  signal=-1
+  waiting=-1
+  granted=false
+  stolen=false
+  started=false
+
+enum LockAction request query cancel complete
+record LockCommand
+  action=LockAction.request
+  id=0
+  page=0
+  origin=""
+  promise=-1
+  value=-1
+  failed=false
+  only_if_free=false
+  steal=false
+
+fn locks_are_exposed(e: Engine, p: Page) -> bool
+  if length(e.around) > 0
+    if length(e.around[0].origins) < e.around[0].depth
+      return false
+    for origin in e.around[0].origins
+      if not cache_address(origin)
+        return false
+  let at = p.number
+  while is_at_work(e, at)
+    let q = e.pages[at]
+    let d = q.documents[0]
+    let address = own_address(q, d)
+    if q.is_sandboxed and not has_word(q.sandbox, "allow-same-origin")
+      address = page_address(d)
+      if address == "about:blank" or address == "about:srcdoc"
+        if q.from_address != ""
+          address = q.from_address
+        else if length(e.around) > 0 and length(e.around[0].origins) > 0
+          address = e.around[0].origins[0]
+    let parts = Address()
+    if not read_address(address, [], parts) or not cache_address(origin_text(parts))
+      return false
+    at = q.parent
+    if q.is_worker
+      at = q.owner
+  return true
+
+fn lock_do(e: Engine, p: Page, d: nonion.Document, what: LockDo, o: int, f: int) -> int
+  match what
+    LockDo.locks
+      if p.lock_manager == undefined
+        p.lock_manager = new_thing(e, p, "LockManager", 0)
+      return p.lock_manager
+    LockDo.lockName, LockDo.lockMode
+      if what == LockDo.lockName
+        return field(e, o, 0)
+      return field(e, o, 1)
+    LockDo.lockRequest, LockDo.lockQuery
+      let entry = LockEntry(mode="exclusive")
+      let signal = undefined
+      let callback = undefined
+      let only_if_free = false
+      let steal = false
+      if what == LockDo.lockRequest
+        entry.name = text_arg(e, f, 0)
+        callback = arg(e, f, 1)
+        if arg_count(e, f) >= 3 and not e.thrown
+          let options = arg(e, f, 1)
+          if check_web_options(e, options)
+            only_if_free = option_on(e, options, "ifAvailable")
+            let mode = option(e, options, "mode")
+            if mode != undefined and not e.thrown
+              let word = to_text(e, mode)
+              if not e.thrown
+                entry.mode = text_from(e, word)
+                if entry.mode != "exclusive" and entry.mode != "shared"
+                  throw_type(e, "invalid lock mode")
+            signal = read_task_abort_signal(e, p, options)
+            steal = option_on(e, options, "steal")
+          callback = arg(e, f, 2)
+        if e.thrown or not need_function(e, callback, "request")
+          return as_promise(e)
+      if not p.in_use or p.is_closed
+        return refused_promise(e, new_mistake(e, p, "InvalidStateError", "this context has ended"))
+      let origin = origin_text(own_parts(p, d))
+      if origin == "null" or has_no_website(p)
+        return refused_promise(e, new_mistake(e, p, "SecurityError", "this context has an opaque origin"))
+      if not locks_are_exposed(e, p)
+        return refused_promise(e, new_mistake(e, p, "SecurityError", "this context is not secure"))
+      if what == LockDo.lockQuery
+        let promise = new_promise(e)
+        push(e.lock_commands, LockCommand(action=LockAction.query, page=p.number, origin=origin, promise=promise))
+        return promise
+      if starts_with(entry.name, "-") or steal and (only_if_free or entry.mode != "exclusive") or signal != undefined and (steal or only_if_free)
+        return refused_promise(e, new_mistake(e, p, "NotSupportedError", "this lock name or combination of options is reserved"))
+      if signal != undefined and field(e, signal, 0) == true_value
+        return refused_promise(e, field(e, signal, 1))
+      e.lock_serial = wrapping_add(e.lock_serial, 1)
+      entry.id = e.lock_serial
+      if p.lock_client == ""
+        p.lock_client = "nonion-" + text(entry.id)
+      entry.client = copy(p.lock_client)
+      let promise = new_promise(e)
+      e.lock_jobs[entry.id] = LockJob(origin=origin, page=p.number, id=entry.id, name=copy(entry.name), mode=copy(entry.mode), client=copy(entry.client), promise=promise, callback=callback, signal=signal)
+      push(e.lock_commands, LockCommand(id=entry.id, page=p.number, origin=origin, only_if_free=only_if_free, steal=steal))
+      return promise
+    else
+      return undefined
+
+fn lock_snapshot(e: Engine, q: LockQueue?) -> int
+  let out = plain_object(e)
+  keep(e, out)
+  let held = new_list_with(e, 0)
+  keep(e, held)
+  put_named(e, out, "held", held, all_flags)
+  let pending = new_list_with(e, 0)
+  keep(e, pending)
+  put_named(e, out, "pending", pending, all_flags)
+  if q
+    for entry in q.held
+      add_lock_info(e, held, entry)
+    for entry in q.pending
+      add_lock_info(e, pending, entry)
+  return out
+
+fn add_lock_info(e: Engine, list: int, entry: LockEntry)
+  let info = plain_object(e)
+  keep(e, info)
+  put_named(e, info, "clientId", text_value(e, entry.client), all_flags)
+  put_named(e, info, "mode", text_value(e, entry.mode), all_flags)
+  put_named(e, info, "name", text_value(e, entry.name), all_flags)
+  push_to_list(e, list, info)
+
+fn offer_locks(e: Engine, origin: text)
+  let q = e.lock_queues[origin]
+  for id in take_waiting(q)
+    let job = e.lock_jobs[id]
+    job.granted = true
+    push(e.pages[job.page].tasks, Task(what=Tasks.lock, by=id))
+  if length(q.pending) == 0 and length(q.held) == 0
+    remove(e.lock_queues, origin)
+
+fn release_lock_job(e: Engine, job: LockJob)
+  let q = get(e.lock_queues, job.origin, none)
+  if q
+    free_lock(q, job.id)
+    offer_locks(e, job.origin)
+
+fn steal_lock_job(e: Engine, id: int)
+  let job = e.lock_jobs[id]
+  job.stolen = true
+  let promise = job.promise
+  let was = e.realm
+  enter_realm(e, job.page)
+  if own_cell(e, promise, 0) == whole_0
+    let reason = new_mistake(e, e.pages[e.realm], "AbortError", "the lock was stolen")
+    reject_promise(e, promise, reason)
+  enter_realm(e, was)
+
+fn abort_lock_jobs(e: Engine, signal: int, reason: int)
+  let ids: [int] = []
+  for id, job in e.lock_jobs
+    if job.signal == signal and not job.started
+      push(ids, id)
+  for id in ids
+    let job = e.lock_jobs[id]
+    let promise = job.promise
+    let page = job.page
+    push(e.lock_commands, LockCommand(action=LockAction.cancel, id=id, page=page))
+    if own_cell(e, promise, 0) == whole_0
+      let was = e.realm
+      enter_realm(e, page)
+      reject_promise(e, promise, reason)
+      enter_realm(e, was)
+
+fn call_lock_job(e: Engine, p: Page, id: int)
+  if not contains(e.lock_jobs, id)
+    return
+  let signal = e.lock_jobs[id].signal
+  if signal != undefined and field(e, signal, 0) == true_value
+    return
+  let job = remove(e.lock_jobs, id)
+  keep(e, job.callback)
+  keep(e, job.promise)
+  if not job.granted
+    let value = call(e, job.callback, undefined, [null_value])
+    if e.thrown and not e.stopped
+      e.thrown = false
+      reject_promise(e, job.promise, e.error)
+    else if not e.stopped
+      resolve_promise(e, job.promise, value)
+    return
+  job.started = true
+  job.signal = undefined
+  let lock = new_thing(e, p, "Lock", 2)
+  keep(e, lock)
+  set_field(e, lock, 0, text_value(e, job.name))
+  set_field(e, lock, 1, text_value(e, job.mode))
+  # Teardown and stealing must be able to find a lock during its callback.
+  let callback = job.callback
+  let promise = job.promise
+  job.callback = undefined
+  e.lock_jobs[id] = job
+  let waiting = ask_for(e, callback, undefined, [lock])
+  keep(e, waiting)
+  if not contains(e.lock_jobs, id) or e.stopped
+    return
+  e.lock_jobs[id].waiting = waiting
+  wait_for(e, waiting, for_lock, promise, undefined, undefined)
+
+fn finish_lock_job(e: Engine, promise: int, value: int, failed: bool)
+  for id, job in e.lock_jobs
+    if job.promise == promise
+      push(e.lock_commands, LockCommand(action=LockAction.complete, id=id, page=job.page, value=value, failed=failed))
+      return
+
+fn step_lock_commands(e: Engine)
+  let command = remove(e.lock_commands, 0)
+  let id = command.id
+  let origin = command.origin
+  let was = e.realm
+  enter_realm(e, command.page)
+  match command.action
+    LockAction.request
+      if contains(e.lock_jobs, id)
+        let job = e.lock_jobs[id]
+        let entry = LockEntry(id=id, name=copy(job.name), mode=copy(job.mode), client=copy(job.client))
+        if not contains(e.lock_queues, origin)
+          e.lock_queues[origin] = LockQueue()
+        let answer = ask_lock(e.lock_queues[origin], entry, command.only_if_free, command.steal)
+        for stolen in answer.stolen
+          steal_lock_job(e, stolen)
+        if answer.accepted
+          offer_locks(e, origin)
+        else
+          push(e.pages[command.page].tasks, Task(what=Tasks.lock, by=id))
+    LockAction.query
+      keep(e, command.promise)
+      let snapshot = lock_snapshot(e, get(e.lock_queues, origin, none))
+      resolve_promise(e, command.promise, snapshot)
+    LockAction.cancel, LockAction.complete
+      if contains(e.lock_jobs, id)
+        let job = remove(e.lock_jobs, id)
+        release_lock_job(e, job)
+        if command.action == LockAction.complete and not job.stolen
+          if command.failed
+            reject_promise(e, job.promise, command.value)
+          else
+            settle(e, job.promise, 1, command.value)
+  after_callback(e, e.pages[command.page])
+  enter_realm(e, was)
+
+fn end_locks(e: Engine, page: int)
+  let i = length(e.lock_commands) - 1
+  while i >= 0
+    if e.lock_commands[i].page == page
+      remove(e.lock_commands, i)
+    i -= 1
+  let ids: [int] = []
+  let origins: {text: bool} = {}
+  for id, job in e.lock_jobs
+    if job.page == page
+      push(ids, id)
+  for id in ids
+    let job = remove(e.lock_jobs, id)
+    let q = get(e.lock_queues, job.origin, none)
+    if q
+      free_lock(q, id)
+      origins[job.origin] = true
+  for origin, yes in origins
+    offer_locks(e, origin)
+
+fn mark_lock_jobs(e: Engine)
+  for command in e.lock_commands
+    mark_value(e, command.promise)
+    mark_value(e, command.value)
+  for id, job in e.lock_jobs
+    mark_value(e, job.callback)
+    mark_value(e, job.promise)
+    mark_value(e, job.signal)
+    mark_value(e, job.waiting)

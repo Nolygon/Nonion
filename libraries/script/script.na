@@ -113,6 +113,8 @@ use hearing
 use bases
 use indexed
 use caches
+use locks
+use scheduling
 use direct
 use secrets
 use later
@@ -295,6 +297,10 @@ record Engine
   cache_sites: [CacheSite]
   cache_jobs: [CacheJob]
   packings: {int: fetch.Repacker}
+  lock_queues: {text: LockQueue}
+  lock_jobs: {int: LockJob}
+  lock_commands: [LockCommand]
+  lock_serial=0
   deals: [Deal]
   deal_count=0
   fresh_deals=false
@@ -346,6 +352,7 @@ record Engine
   joining: [int]
   jobs: [int]
   job_at = 0
+  schedule_state = -1
   symbols: {text: int}
   random_1 = 88172645463325252
   random_2 = 362436069362436069
@@ -455,7 +462,7 @@ record Timer
   kind=0
 
 # Something that has to happen soon: an event, a line of a link, a step in the history, a file that was read, or a picture in one.
-enum Tasks promise tell_policy leave_full address frame fault channel socket hear base base_stays base_list fire send run history read toggle bitmap measured film hand selected
+enum Tasks promise tell_policy leave_full address frame fault channel socket hear base base_stays base_list fire send run history read toggle bitmap measured film hand selected lock
 
 # What the page wants of a program that can play films. All of it is for the film with the number `film`. Times are whole numbers of 100
 # nanoseconds.
@@ -646,6 +653,8 @@ record Interface
   last=0
   proto=-1
   maker=-1
+  # Whether its functions want to be called on one of its objects, and never on nothing.
+  is_strict=false
 
 record Page
   # Which realm it has. The page around it and the element there that shows it are -1 for the page of the window. Places that no page has yet
@@ -919,6 +928,11 @@ record Page
   last_timer = 0
   timer_depth = 0
   tasks: [Task]
+  lock_manager=-1
+  lock_client=""
+  scheduler_object=-1
+  scheduled: [ScheduledTask]
+  after_scheduled=false
   media: [int]
   wants: [Want]
   said: [Said]
@@ -1275,6 +1289,10 @@ fn next_time(e: Engine) -> number64
       for one in p.timers
         let left = max(one.at - now, 0.0)
         if one.number > 0 and (best < 0.0 or left < best)
+          best = left
+      for one in p.scheduled
+        let left = max(one.at - now, 0.0)
+        if best < 0.0 or left < best
           best = left
       let rest = film_rest(p)
       if rest >= 0.0 and (best < 0.0 or rest < best)

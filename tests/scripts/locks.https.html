@@ -1,0 +1,88 @@
+<!doctype html>
+<body><script>
+const locks = navigator.locks;
+const log = (...values) => console.log(...values);
+const error = promise => promise.then(() => 'accepted', e => e.name);
+const never = () => new Promise(() => {});
+
+(async () => {
+  log('manager', locks === navigator.locks, locks instanceof LockManager, locks.request.length);
+  let release;
+  let firstReady;
+  const gate = new Promise(resolve => { release = resolve; });
+  const firstStarted = new Promise(resolve => { firstReady = resolve; });
+  const first = locks.request('file', {mode: 'shared'}, lock => {
+    log('lock', lock instanceof Lock, lock.name, lock.mode);
+    firstReady();
+    return gate;
+  });
+  const second = locks.request('file', {mode: 'shared'}, () => gate);
+  const exclusive = locks.request('file', () => 'exclusive');
+  const aborter = new AbortController();
+  const cancelled = locks.request('file', {signal: aborter.signal}, () => log('unexpected'));
+  const cancellation = cancelled.catch(e => e);
+  await firstStarted;
+  const state = await locks.query();
+  log('snapshot', state.held.length, state.held[0].clientId === state.held[1].clientId,
+      state.pending.map(lock => lock.mode).join(','));
+  log('conditional', await locks.request('file', {mode: 'shared', ifAvailable: true}, lock => lock === null));
+  aborter.abort('cancelled');
+  log('aborted', await cancellation, (await locks.query()).pending.length);
+  release('released');
+  log('results', await first, await second, await exclusive);
+
+  let ready;
+  const started = new Promise(resolve => { ready = resolve; });
+  const old = error(locks.request('steal', () => { ready(); return never(); }));
+  await started;
+  const queued = locks.request('steal', lock => lock.name);
+  log('steal', await locks.request('steal', {steal: true}, () => 'new'), await old, await queued);
+  log('throw', await error(locks.request('throw', () => { throw new RangeError(); })));
+  log('empty', (await locks.query()).held.length);
+
+  log('errors', await error(locks.request('-reserved', () => 1)),
+      await error(locks.request('x', {mode: 'bad'}, () => 1)),
+      await error(locks.request('x', {steal: true, ifAvailable: true}, () => 1)),
+      await error(locks.request('x', {steal: true, mode: 'shared'}, () => 1)),
+      await error(locks.request('x', {ifAvailable: true, signal: aborter.signal}, () => 1)),
+      await error(locks.request('x', {signal: null}, () => 1)),
+      await error(LockManager.prototype.query.call(LockManager)));
+
+  const url = URL.createObjectURL(new Blob([`
+    navigator.locks.request('worker', lock => {
+      postMessage(lock instanceof Lock);
+      return new Promise(() => {});
+    });
+    navigator.locks.request('worker', () => postMessage('unexpected'));
+  `]));
+  const worker = new Worker(url);
+  const owned = await new Promise(resolve => { worker.onmessage = e => resolve(e.data); });
+  const workerState = await locks.query();
+  log('worker', owned, workerState.held[0].name, workerState.held[0].clientId !== state.held[0].clientId,
+      workerState.pending.length);
+  worker.terminate();
+  URL.revokeObjectURL(url);
+  log('worker released', await locks.request('worker', lock => lock.mode));
+
+  const frame = document.createElement('iframe');
+  document.body.appendChild(frame);
+  const frameLocks = frame.contentWindow.navigator.locks;
+  let frameReady;
+  const frameStarted = new Promise(resolve => { frameReady = resolve; });
+  frameLocks.request('frame', () => { frameReady(); return never(); });
+  await frameStarted;
+  log('frame', (await locks.query()).held[0].name);
+  frame.remove();
+  log('frame released', await locks.request('frame', lock => lock.name));
+  log('detached', await error(frameLocks.query()));
+
+  const opaque = document.createElement('iframe');
+  opaque.setAttribute('sandbox', 'allow-scripts');
+  opaque.srcdoc = '<script>navigator.locks.query().catch(e => parent.postMessage(e.name, "*"))</scr' + 'ipt>';
+  const opaqueError = new Promise(resolve => { window.onmessage = e => resolve(e.data); });
+  document.body.appendChild(opaque);
+  log('opaque', await opaqueError);
+  opaque.remove();
+  log('end');
+})();
+</script>

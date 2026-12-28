@@ -22,7 +22,7 @@ enum Member method getter flag words whole address handler style maker constant 
 # words. `-` is null, and then setting null takes the attribute away. `*` stands for any words, and `null` for them gives "" there.
 
 # The areas. Each has an enum of what it can do.
-enum Area node element watch event window field stream shape drawing canvas motion film work base hand url_pattern cache packing
+enum Area node element watch event window field stream shape drawing canvas motion film work base hand url_pattern cache packing lock scheduling
 
 # Gives the engine a page. The program keeps the styles and places in it up to date.
 fn set_up_page(e: Engine, take page: nonion.Document, take looks: nonion.Looks)
@@ -89,6 +89,8 @@ fn read_interfaces(e: Engine, p: Page)
   add_area(known, Area.url_pattern, int(UrlPatternDo.end_of_url_patterns))
   add_area(known, Area.cache, int(CacheDo.end_of_caches))
   add_area(known, Area.packing, int(PackingDo.end_of_packing))
+  add_area(known, Area.lock, int(LockDo.end_of_locks))
+  add_area(known, Area.scheduling, int(ScheduleDo.end_of_scheduling))
   let all: [Line] = []
   for line in lines(embed("interfaces.txt"))
     if line == "" or line[0] == 35
@@ -125,9 +127,12 @@ fn read_interfaces(e: Engine, p: Page)
     push(p.own_things, proto)
     one.proto = proto
     set_tag(e, proto, line.name)
+    one.is_strict = contains(["AbortController", "AbortSignal", "TaskSignal"], line.name)
     let count = 0
     if is_packing_name(line.name)
       count = 1
+    else if line.name == "TaskPriorityChangeEvent"
+      count = 2
     let maker = add_member(e, p, Entry(how=Member.maker, name=line.name, count=count), number)
     let f = new_native(e, maker)
     push(p.own_things, f)
@@ -223,6 +228,10 @@ fn area_word(area: Area, i: int) -> text
       return text(CacheDo(i))
     Area.packing
       return text(PackingDo(i))
+    Area.lock
+      return text(LockDo(i))
+    Area.scheduling
+      return text(ScheduleDo(i))
 
 # Adds one to the lists of members, and gives back the number of its function.
 fn add_member(e: Engine, p: Page, one: Entry, interface: int) -> int
@@ -556,8 +565,10 @@ fn page_call_now(e: Engine, id: int, f: int) -> int
   if how == Member.maker
     return make_thing(e, p, d, interface, f)
   let o = e.stack[f + 1]
+  let area = shift_right(p.does[i], 10)
+  let strict_brand = area == int(Area.lock) or area == int(Area.scheduling) or p.interfaces[interface].is_strict
   let is_static = false
-  if is_nullish(o)
+  if is_nullish(o) and not strict_brand
     o = e.global
   else if e.has_moved and is_object(o) and interface_of(e, o) >= 0
     follow_owner(e, o)
@@ -572,7 +583,7 @@ fn page_call_now(e: Engine, id: int, f: int) -> int
   if p.alone[i]
     is_static = true
   else if interface != p.console and not is_a(e, p, o, interface)
-    is_static = o == p.interfaces[interface].maker and shift_right(p.does[i], 10) != int(Area.cache)
+    is_static = not strict_brand and o == p.interfaces[interface].maker and area != int(Area.cache)
     if not is_static
       throw_type(e, "`" + p.shown[i] + "` only works for a " + p.interfaces[interface].name)
       if fails_later(p, i)
@@ -630,6 +641,10 @@ fn page_call_now(e: Engine, id: int, f: int) -> int
         return cache_do(e, p, d, CacheDo(bit_and(what, 1023)), o, f)
       Area.packing
         return packing_do(e, PackingDo(bit_and(what, 1023)), o)
+      Area.lock
+        return lock_do(e, p, d, LockDo(bit_and(what, 1023)), o, f)
+      Area.scheduling
+        return schedule_do(e, p, d, ScheduleDo(bit_and(what, 1023)), o, f, sets)
       Area.base
         if sets
           base_set(e, p, BaseDo(bit_and(what, 1023)), o, v)
@@ -763,9 +778,11 @@ fn fails_later(p: Page, i: int) -> bool
   if p.how[i] != int(Member.getter) and p.how[i] != int(Member.method)
     return false
   let area = shift_right(p.does[i], 10)
-  if area == int(Area.cache)
+  if area == int(Area.cache) or area == int(Area.lock)
     return p.how[i] == int(Member.method)
   let what = bit_and(p.does[i], 1023)
+  if area == int(Area.scheduling)
+    return what == int(ScheduleDo.postTask) or what == int(ScheduleDo.yieldTask)
   return area == int(Area.stream) and gives_promise(StreamDo(what)) or area == int(Area.hand) and what >= int(HandDo.clipRead) and what <= int(HandDo.clipWriteText)
 
 fn reflect_attribute(e: Engine, p: Page, d: nonion.Document, n: int, how: Member, name: text, v: int, default: int) -> int
@@ -893,12 +910,16 @@ fn mark_pages(e: Engine)
     p.alive = {}
   mark_bases(e)
   mark_cache_jobs(e)
+  mark_lock_jobs(e)
   for i in 0..length(e.pages)
     if e.pages[i].in_use
       mark_page(e, e.pages[i])
 
 fn mark_page(e: Engine, p: Page)
   let d = p.documents[0]
+  mark_value(e, p.lock_manager)
+  mark_value(e, p.scheduler_object)
+  mark_scheduled(e, p)
   for v in p.own_things
     mark_value(e, v)
   for v in p.held

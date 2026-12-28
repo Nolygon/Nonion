@@ -1,0 +1,89 @@
+<!doctype html>
+<body><script>
+const log = (...values) => console.log(...values);
+const error = promise => promise.then(() => 'accepted', e => e.name);
+function throws(fn) {
+  try { fn(); return 'accepted'; } catch (e) { return e.name; }
+}
+
+(async () => {
+  log('secure only', 'locks' in navigator, typeof LockManager);
+  const order = [];
+  const controller = new TaskController({priority: 'background'});
+  const signal = TaskSignal.any([], {priority: controller.signal});
+  const follower = TaskSignal.any([], {priority: signal});
+  const fixed = TaskSignal.any([], {priority: 'background'});
+  controller.signal.onprioritychange = e => {
+    log('change', e instanceof TaskPriorityChangeEvent, e.previousPriority,
+        e.target.priority, e.isTrusted, throws(() => controller.setPriority('background')));
+  };
+  follower.onprioritychange = e => log('follower', e.previousPriority, follower.priority);
+  const low = scheduler.postTask(() => order.push('background'), {priority: 'background'});
+  const visible = scheduler.postTask(() => order.push('visible'));
+  const dynamic = scheduler.postTask(() => order.push('dynamic'), {signal});
+  const overridden = scheduler.postTask(() => order.push('fixed'), {signal, priority: 'background'});
+  const high = scheduler.postTask(async () => {
+    order.push('blocking');
+    await Promise.resolve();
+    await scheduler.yield();
+    order.push('continuation');
+    await scheduler.yield();
+    order.push('again');
+  }, {priority: 'user-blocking'});
+  const later = scheduler.postTask(() => order.push('later blocking'), {priority: 'user-blocking'});
+  controller.setPriority('user-blocking');
+  controller.setPriority('user-blocking');
+  await Promise.all([low, visible, dynamic, overridden, high, later]);
+  log('order', order.join(','));
+  log('interfaces', scheduler instanceof Scheduler, controller instanceof AbortController,
+      signal instanceof AbortSignal, fixed.priority, new TaskController().signal.priority);
+
+  const cancelled = new AbortController();
+  const other = new TaskController();
+  const combined = TaskSignal.any([cancelled.signal], {priority: other.signal});
+  const reason = {};
+  const delayed = scheduler.postTask(() => log('unexpected'), {delay: 500, signal: combined});
+  const result = delayed.catch(e => e === reason);
+  cancelled.abort(reason);
+  log('abort', await result, combined.aborted, combined.reason === reason, other.signal.aborted);
+  log('already aborted', await scheduler.postTask(() => 0, {signal: combined}).catch(e => e === reason));
+
+  const inherited = new TaskController();
+  const value = await scheduler.postTask(async () => {
+    const continued = scheduler.yield();
+    inherited.abort('yield aborted');
+    return continued.catch(reason => reason);
+  }, {signal: inherited.signal}).catch(reason => 'refused, ' + reason);
+  log('inherited abort', value);
+  const delayedOrder = [];
+  await Promise.all([
+    scheduler.postTask(() => delayedOrder.push('delayed'), {delay: 60, priority: 'user-blocking'}),
+    scheduler.postTask(() => delayedOrder.push('ready'), {priority: 'background'})
+  ]);
+  log('delay', delayedOrder.join(','));
+  log('value', await scheduler.postTask(() => Promise.resolve(42)), await scheduler.yield());
+  const event = new TaskPriorityChangeEvent('custom', {previousPriority: 'background', bubbles: true});
+  log('event', event.type, event.previousPriority, event.bubbles,
+      throws(() => new TaskPriorityChangeEvent('custom', {})));
+  log('errors', await error(Scheduler.prototype.postTask.call(Scheduler, () => 1)),
+      await error(Scheduler.prototype.yield.call(null)),
+      await error(scheduler.postTask(() => 1, {delay: Infinity})),
+      await error(scheduler.postTask(() => 1, {delay: -1})),
+      await error(scheduler.postTask(() => 1, {priority: Symbol()})),
+      await error(scheduler.postTask(() => 1, {signal: {}})),
+      throws(() => TaskController.prototype.setPriority.call({}, 'background')),
+      throws(() => TaskSignal.any([{}])));
+
+  const url = URL.createObjectURL(new Blob([`
+    scheduler.postTask(async () => {
+      await scheduler.yield();
+      postMessage(new TaskController().signal.priority);
+    });
+  `]));
+  const worker = new Worker(url);
+  log('worker', await new Promise(resolve => { worker.onmessage = e => resolve(e.data); }));
+  worker.terminate();
+  URL.revokeObjectURL(url);
+  log('end');
+})();
+</script>

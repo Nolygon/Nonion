@@ -715,9 +715,20 @@ fn next_step(e: Engine, p: Page, d: nonion.Document) -> bool
     return true
   if begin_step(e, p, d)
     return true
+  let scheduled = next_scheduled(e, p)
+  let rank = -1
+  if scheduled >= 0
+    rank = scheduled_rank(e, p.scheduled[scheduled])
+  if rank >= 3 or rank == 2 and not p.after_scheduled
+    p.after_scheduled = rank == 2
+    run_scheduled(e, p, scheduled)
+    return true
+  p.after_scheduled = false
+  if length(e.lock_commands) > 0
+    step_lock_commands(e)
+    return true
   if length(p.tasks) > 0
-    let one = copy(p.tasks[0])
-    remove(p.tasks, 0)
+    let one = remove(p.tasks, 0)
     keep(e, one.target)
     keep(e, one.value)
     do_task(e, p, d, one)
@@ -736,6 +747,11 @@ fn next_step(e: Engine, p: Page, d: nonion.Document) -> bool
     return true
   if step_bases(e, p, d)
     after_callback(e, p)
+    return true
+  scheduled = next_scheduled(e, p)
+  if scheduled >= 0
+    p.after_scheduled = scheduled_rank(e, p.scheduled[scheduled]) == 2
+    run_scheduled(e, p, scheduled)
     return true
   return false
 
@@ -840,6 +856,8 @@ fn begin_step(e: Engine, p: Page, d: nonion.Document) -> bool
 
 fn do_task(e: Engine, p: Page, d: nonion.Document, one: Task)
   match one.what
+    Tasks.lock
+      call_lock_job(e, p, one.by)
     Tasks.promise
       resolve_promise(e, one.target, one.value)
     Tasks.tell_policy
@@ -934,7 +952,14 @@ fn do_timer(e: Engine, p: Page, d: nonion.Document) -> bool
     hear_again(e, p, d, what)
   else if kind == 2
     let idle = new_thing(e, p, "IdleDeadline", 1)
+    let old = e.schedule_state
+    keep(e, old)
+    let state = new_values(e, 5, undefined)
+    e.cells[state + 1] = whole_0 + p.number
+    e.cells[state + 3] = whole_0 + int(TaskPriority.background)
+    e.schedule_state = state + block_0
     call_back(e, p, args[0], [idle])
+    e.schedule_state = old
   else if is_string(what)
     run_plain(e, p, text_from(e, what), page_address(d))
   else if is_function(e, what)

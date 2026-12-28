@@ -180,6 +180,8 @@ Streams work too, with 1,095 of 1,303 public tests right. Most of the others nee
 
 `CompressionStream` and `DecompressionStream` pack and unpack `gzip`, `deflate` and `deflate-raw` in pages and workers. 233 of 320 public tests are right. Of the others, 74 are about Brotli, which these two can't do yet, 12 need shared memory, and one needs a helper file that wasn't there.
 
+`navigator.locks` works between the page, its frames and its workers, but not yet between tabs, because each tab runs in a process of its own. `scheduler` has `postTask` and `yield`, with priorities that can change. 235 of 275 public tests for these two and for stopping things with `AbortSignal` are right. Of the other 40, 23 are about pages that are kept after leaving them, which this engine doesn't do.
+
 `WebAssembly` works, with 38,614 of 39,268 public tests for its core right. That leaves out the tests for vectors, exceptions and garbage collection, which aren't there yet, and neither is shared memory. Nonion checks a module when it is read and turns each function into steps of its own when it is first called, so nothing becomes machine code. References, bulk memory and tail calls work.
 
 What a person marks with the mouse is what `getSelection` gives, and what a script selects is shown as marked and gets copied. `selectstart` and `selectionchange` tell of both, also in fields. Ranges know where their words are, line by line. Marking with the keys only works in fields and editors.

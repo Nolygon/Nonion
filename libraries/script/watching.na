@@ -164,21 +164,11 @@ fn watch_do(e: Engine, p: Page, d: nonion.Document, what: WatchDo, o: int, n: in
       add_timer(e, p, out, to_number(e, arg(e, f, 0)), false, [])
       return out
     WatchDo.anySignal
-      let out = new_signal(e, p)
-      let all = new_list_with(e, 2)
-      spread_into(e, all, arg(e, f, 0))
+      let signals = read_abort_sources(e, p, arg(e, f, 0))
       if e.thrown
         return undefined
-      for one in items_of(e, all)
-        if not is_named(e, p, one, "AbortSignal")
-          throw_type(e, "this needs AbortSignals")
-          return undefined
-        if field(e, one, 0) == true_value and field(e, out, 0) != true_value
-          set_field(e, out, 0, true_value)
-          set_field(e, out, 1, field(e, one, 1))
-      if field(e, out, 0) != true_value
-        for one in items_of(e, all)
-          push_to_list(e, field(e, one, 3), out)
+      let out = new_signal(e, p)
+      join_abort_signals(e, out, signals)
       return out
     else
       return undefined
@@ -190,21 +180,104 @@ fn watch_set(e: Engine, p: Page, d: nonion.Document, what: WatchDo, o: int, n: i
     else
       set_field(e, o, 3, v)
 
-# Signals: 0 whether it was stopped, 1 why, 2 who has to know: listeners that end, or things such as a load, and 3 signals that follow it.
+# Signals remember their abort state, abort steps, dependents and sources.
+const abort_signal_ref = nothing
+const priority_signal_ref = absent
 
 fn new_signal(e: Engine, p: Page) -> int
-  let out = new_thing(e, p, "AbortSignal", 4)
-  set_field(e, out, 0, false_value)
-  set_field(e, out, 2, new_list_with(e, 1))
-  set_field(e, out, 3, new_list_with(e, 1))
+  let out = new_thing(e, p, "AbortSignal", 5)
+  keep(e, out)
+  init_abort_signal(e, out)
   return out
 
+fn init_abort_signal(e: Engine, out: int)
+  set_field(e, out, 0, false_value)
+  set_field(e, out, 2, new_list_with(e, 1))
+
+fn new_signal_ref(e: Engine, target: int, kind: int) -> int
+  keep(e, target)
+  let at = new_weak_table(e, 1)
+  e.cells[at + 2] = target
+  e.cells[at + 3] = kind
+  return at + block_0
+
+fn signal_ref_target(e: Engine, ref: int) -> int
+  let key = e.cells[ref - block_0 + 2]
+  if key == nothing
+    return undefined
+  return key
+
+fn add_signal_ref(e: Engine, owner: int, slot: int, target: int, kind: int)
+  let refs = field(e, owner, slot)
+  if refs == undefined
+    refs = new_list_with(e, 1)
+    set_field(e, owner, slot, refs)
+  push_to_list(e, refs, new_signal_ref(e, target, kind))
+
+fn read_abort_sources(e: Engine, p: Page, value: int) -> [int]
+  let out: [int] = []
+  let walk = Walk()
+  if not need_object(e, value, "signals") or not begin_walk(e, value, walk)
+    return out
+  keep(e, walk.it)
+  keep(e, walk.next)
+  while true
+    let signal = next_of(e, walk)
+    if signal == absent
+      return out
+    if not is_named(e, p, signal, "AbortSignal")
+      throw_type(e, "signals must contain AbortSignals")
+      end_walk(e, walk)
+      return out
+    keep(e, signal)
+    push(out, signal)
+  return out
+
+fn join_abort_signals(e: Engine, out: int, signals: [int])
+  for signal in signals
+    if field(e, signal, 0) == true_value
+      set_field(e, out, 0, true_value)
+      set_field(e, out, 1, field(e, signal, 1))
+      return
+  let sources = new_list_with(e, 1)
+  set_field(e, out, 4, sources)
+  let seen: [int] = []
+  for signal in signals
+    let refs = field(e, signal, 4)
+    if refs == undefined
+      if not contains(seen, signal)
+        push(seen, signal)
+    else
+      for ref in items_of(e, refs)
+        let root = signal_ref_target(e, ref)
+        if root != undefined and not contains(seen, root)
+          keep(e, root)
+          push(seen, root)
+  for root in seen
+    push_to_list(e, sources, new_signal_ref(e, root, undefined))
+    add_signal_ref(e, root, 3, out, abort_signal_ref)
+
+fn signal_ref_has_listener(e: Engine, signal: int, kind: int) -> bool
+  if kind == abort_signal_ref and e.cells[field(e, signal, 2) - object_0 + 4] > 0
+    return true
+  let list = listeners_of(e, signal)
+  if list != undefined
+    let type = "abort"
+    if kind == priority_signal_ref
+      type = "prioritychange"
+    for one in items_of(e, list)
+      let at = one - block_0
+      if bit_and(whole_of(e.cells[at + 3]), lis_gone) == 0 and text_from(e, e.cells[at + 1]) == type
+        return true
+  return false
+
 fn on_abort(e: Engine, signal: int, o: int, type: int, callback: int, capture: int)
-  let one = new_values(e, 5, undefined)
+  let one = new_values(e, 6, undefined)
   e.cells[one + 1] = o
   e.cells[one + 2] = type
   e.cells[one + 3] = callback
   e.cells[one + 4] = whole_0 + capture
+  e.cells[one + 5] = whole_0 + e.realm
   push_to_list(e, field(e, signal, 2), one + block_0)
 
 fn abort_signal(e: Engine, p: Page, d: nonion.Document, signal: int, reason: int)
@@ -214,17 +287,40 @@ fn abort_signal(e: Engine, p: Page, d: nonion.Document, signal: int, reason: int
   keep(e, reason)
   set_field(e, signal, 0, true_value)
   set_field(e, signal, 1, reason)
-  let others = items_of(e, field(e, signal, 3))
+  let others: [int] = []
+  let refs = field(e, signal, 3)
+  if refs != undefined
+    for ref in items_of(e, refs)
+      let one = signal_ref_target(e, ref)
+      if one != undefined and field(e, one, 0) != true_value
+        keep(e, one)
+        set_field(e, one, 0, true_value)
+        set_field(e, one, 1, reason)
+        push(others, one)
+  set_field(e, signal, 3, undefined)
+  finish_signal_abort(e, signal, reason)
+  for one in others
+    finish_signal_abort(e, one, reason)
+
+fn finish_signal_abort(e: Engine, signal: int, reason: int)
+  let was = e.realm
+  enter_realm(e, page_of(e, signal))
+  let p = e.pages[e.realm]
+  abort_lock_jobs(e, signal, reason)
+  abort_scheduled(e, signal, reason)
   for one in items_of(e, field(e, signal, 2))
     let at = one - block_0
     if e.cells[at + 2] == undefined
-      stop_load(e, p, e.cells[at + 1], reason)
+      let page = whole_of(e.cells[at + 5])
+      if is_at_work(e, page)
+        enter_realm(e, page)
+        stop_load(e, e.pages[page], e.cells[at + 1], reason)
+        enter_realm(e, p.number)
     else
       remove_listener(e, e.cells[at + 1], atom(e, e.cells[at + 2]), e.cells[at + 3], whole_of(e.cells[at + 4]))
   set_field(e, signal, 2, new_list_with(e, 1))
-  fire(e, p, d, signal, "abort", 0)
-  for one in others
-    abort_signal(e, p, d, one, reason)
+  fire(e, p, p.documents[0], signal, "abort", 0)
+  enter_realm(e, was)
 
 # Changes of the tree. An observer has 0 what to call, 1 its records, and 2 the objects of the nodes that it watches. Such a node has a
 # list of blocks: 1 the observer, 2 bits, 3 a list of the attributes that count, and 4 whether it's only there until the next call.
