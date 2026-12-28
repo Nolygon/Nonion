@@ -27,6 +27,10 @@ record Scope
   # Its lines can be jumped over.
   is_switch = false
   names_id = 0
+  # Its place in `Engine.held`, 0 when nobody asked yet and -1 when it can't be there. See `later.na`.
+  held = 0
+  # Whether it was there already when a function that waited is read.
+  is_held = false
   strict = false
 
 enum Declared var lets constant function class param caught import own_name special
@@ -188,7 +192,7 @@ fn find_name_in(e: Engine, r: Reader, scope: int, name: int) -> int
     let one = r.scopes[s]
     if one.kind == Holds.with and name > 0 or one.kind == Holds.with and name < -10
       loose = true
-    let v = get(one.names, name, -1)
+    let v = variable_in(e, r, s, name)
     if v >= 0
       if one.function != function
         r.variables[v].is_kept = true
@@ -208,7 +212,7 @@ fn has_own_this(flags: int) -> bool
 
 # The variable for `this` and the like, in the closest function that has one. -1 in a script outside of functions, and -2 around an
 # `eval`.
-fn special_variable(r: Reader, scope: int, name: int) -> int
+fn special_variable(e: Engine, r: Reader, scope: int, name: int) -> int
   let s = scope
   let from = r.scopes[scope].function
   while s >= 0
@@ -222,7 +226,9 @@ fn special_variable(r: Reader, scope: int, name: int) -> int
         return -2
       if r.scopes[s].kind == Holds.program
         return -1
-      let v = add_variable(r, s, name, Declared.special, 0)
+      let v = variable_in(e, r, s, name)
+      if v < 0
+        v = add_variable(r, s, name, Declared.special, 0)
       if one.function != from
         r.variables[v].is_kept = true
       return v
@@ -733,7 +739,7 @@ fn scope_class(e: Engine, r: Reader, scope: int, k: int)
       scope_function(e, r, s, r.nodes[m].a)
     else
       if is_kind(r, r.nodes[m].a, Kind.private_member) and bit_and(r.nodes[m].flags, computed_flag) == 0
-        r.nodes[r.nodes[m].a].scope = find_private(r, s, r.nodes[r.nodes[m].a].value)
+        r.nodes[r.nodes[m].a].scope = find_private(e, r, s, r.nodes[r.nodes[m].a].value)
       else if bit_and(r.nodes[m].flags, computed_flag) != 0
         scope_value(e, r, s, r.nodes[m].a)
         if kind == Kind.field
@@ -753,11 +759,11 @@ const private_0 = 1000000000000000
 fn private_key(name: int) -> int
   return name - text_0 + private_0
 
-fn find_private(r: Reader, scope: int, name: int) -> int
+fn find_private(e: Engine, r: Reader, scope: int, name: int) -> int
   let key = private_key(name)
   let s = scope
   while s >= 0
-    let v = get(r.scopes[s].names, key, -1)
+    let v = variable_in(e, r, s, key)
     if v >= 0
       if r.scopes[s].function != r.scopes[scope].function
         r.variables[v].is_kept = true
@@ -846,14 +852,14 @@ fn scope_one(e: Engine, r: Reader, scope: int, k: int)
       r.nodes[k].scope = find_name_in(e, r, scope, name)
       note_early(r, scope, r.nodes[k].scope, r.nodes[k].at)
     Kind.this
-      r.nodes[k].scope = special_variable(r, scope, this_name)
+      r.nodes[k].scope = special_variable(e, r, scope, this_name)
     Kind.new_target
-      r.nodes[k].scope = special_variable(r, scope, target_name)
+      r.nodes[k].scope = special_variable(e, r, scope, target_name)
     Kind.super
-      r.nodes[k].scope = special_variable(r, scope, callee_name)
+      r.nodes[k].scope = special_variable(e, r, scope, callee_name)
       # Both are used together, so both have to be there.
-      r.nodes[k].a = special_variable(r, scope, this_name)
-      r.nodes[k].b = special_variable(r, scope, target_name)
+      r.nodes[k].a = special_variable(e, r, scope, this_name)
+      r.nodes[k].b = special_variable(e, r, scope, target_name)
     Kind.function
       scope_function(e, r, scope, a)
     Kind.class
@@ -900,10 +906,10 @@ fn scope_one(e: Engine, r: Reader, scope: int, k: int)
       scope_value(e, r, scope, b)
     Kind.private_member
       scope_value(e, r, scope, a)
-      r.nodes[k].scope = find_private(r, scope, r.nodes[k].value)
+      r.nodes[k].scope = find_private(e, r, scope, r.nodes[k].value)
     Kind.private_in
       scope_value(e, r, scope, a)
-      r.nodes[k].scope = find_private(r, scope, r.nodes[k].value)
+      r.nodes[k].scope = find_private(e, r, scope, r.nodes[k].value)
     Kind.template
       scope_values(e, r, scope, b)
     Kind.tagged
@@ -940,7 +946,7 @@ fn find_arguments(e: Engine, r: Reader, scope: int) -> int
   let s = scope
   while s >= 0
     let one = r.scopes[s]
-    let there = get(one.names, name, -1)
+    let there = variable_in(e, r, s, name)
     if there >= 0
       if r.variables[there].kind == Declared.special
         return s
@@ -959,13 +965,15 @@ fn find_arguments(e: Engine, r: Reader, scope: int) -> int
 fn place_variables(e: Engine, r: Reader)
   # In old scripts, `arguments` and the variables of a function are the same values. Those that change need a place that both can use.
   for s in r.scopes
-    if s.kind == Holds.function and get(s.names, e.built[int(Built.word_arguments)], -1) >= 0
+    if not s.is_held and s.kind == Holds.function and get(s.names, e.built[int(Built.word_arguments)], -1) >= 0
       let flags = r.functions[s.function].flags
       if bit_and(flags, uses_arguments) != 0 and bit_and(flags, is_strict_code) == 0 and bit_and(flags, has_simple_params) != 0
         for v in s.order
           if r.variables[v].kind == Declared.param and (s.arguments_leave or r.variables[v].is_set)
             r.variables[v].is_kept = true
   for s in r.scopes
+    if s.is_held
+      continue
     if s.kind == Holds.with
       s.slots = 1
       s.has_block = true

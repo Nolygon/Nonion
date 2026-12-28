@@ -67,6 +67,8 @@ record Maker
   lines: [int]
   # Where the value of a script goes, or -1.
   result = -1
+  # The function that is called where it stands, or -1.
+  called = -1
   # The jumps out of a chain with `?.`.
   chains: [int]
 
@@ -584,7 +586,11 @@ fn needs_name(r: Reader, v: int) -> bool
   return is_kind(r, v, Kind.function) and r.functions[r.nodes[v].a].name == -1 or is_kind(r, v, Kind.class) and r.nodes[v].a < 0 and r.nodes[v].value == 0
 
 fn function_to(e: Engine, r: Reader, m: Maker, f: int, to: int)
-  let code = make_code(e, r, m.scope, f)
+  let code = 0
+  if f != m.called and can_wait(e, r, m.scope, f)
+    code = wait_with(e, r, m.scope, f)
+  else
+    code = make_code(e, r, m.scope, f, -1)
   emit(m, Op.closure, to, 0, code)
 
 fn unary_to(e: Engine, r: Reader, m: Maker, k: int, to: int)
@@ -1160,6 +1166,9 @@ fn call_to(e: Engine, r: Reader, m: Maker, k: int, to: int, last: bool)
     emit(m, Op.get_name_this, base, 0, constant_place(e, r.nodes[a].value))
     is_eval = r.nodes[a].value == e.built[int(Built.word_eval)]
   else
+    # It runs right now, so it doesn't wait.
+    if is_kind(r, a, Kind.function)
+      m.called = r.nodes[a].a
     value_to(e, r, m, a, base)
     load_value(e, m, base + 1, undefined)
     is_eval = is_kind(r, a, Kind.name) and r.nodes[a].value == e.built[int(Built.word_eval)] and r.nodes[a].scope == -1
@@ -1267,7 +1276,7 @@ fn class_to(e: Engine, r: Reader, m: Maker, k: int, to: int)
     r.functions[maker].name = name
     r.functions[maker].at = r.nodes[k].at
     r.functions[maker].end = r.nodes[k].end
-    code = make_code(e, r, m.scope, maker)
+    code = make_code(e, r, m.scope, maker, -1)
   else
     code = plain_maker(e, r, k, name, parent >= 0)
   mark_line(m, r.nodes[k].at)
@@ -2297,8 +2306,8 @@ fn try_to(e: Engine, r: Reader, m: Maker, k: int)
 
 # Codes.
 
-# Turns one function into steps, and gives back its place in `Engine.codes`.
-fn make_code(e: Engine, r: Reader, outer: int, f: int) -> int
+# Turns one function into steps, and gives back its place in `Engine.codes`. `waited` is that place when it has one already, or -1.
+fn make_code(e: Engine, r: Reader, outer: int, f: int, waited: int) -> int
   let w = r.functions[f]
   let flags = w.flags
   let m = Maker(function=f, flags=flags, scope=outer)
@@ -2370,7 +2379,7 @@ fn make_code(e: Engine, r: Reader, outer: int, f: int) -> int
   let v = take_places(r, m, 1)
   load_value(e, m, v, undefined)
   return_from(e, r, m, v)
-  return finish_code(e, r, m, f, count)
+  return finish_code(e, r, m, f, count, waited)
 
 fn body_to(e: Engine, r: Reader, m: Maker, f: int, s: int, body: int)
   let inner = s
@@ -2454,12 +2463,20 @@ fn is_last_param(r: Reader, k: int) -> bool
     one = r.nodes[one].next
   return true
 
-fn finish_code(e: Engine, r: Reader, m: Maker, f: int, count: int) -> int
+fn finish_code(e: Engine, r: Reader, m: Maker, f: int, count: int, waited: int) -> int
   let w = r.functions[f]
-  let code = Code(from=length(e.steps), places=m.most + 1, params=count, counted=w.counted, flags=bit_or(w.flags, bit_and(m.flags, wants_all)), source=r.source_index, text_from=w.at, text_end=w.end)
-  code.name = undefined
-  if w.name < -10
-    code.name = w.name
+  let index = waited
+  if waited < 0
+    push(e.codes, Code(counted=w.counted, source=r.source_index, text_from=w.at, text_end=w.end, realm=e.realm))
+    index = length(e.codes) - 1
+    e.codes[index].name = undefined
+    if w.name < -10
+      e.codes[index].name = w.name
+  let code = e.codes[index]
+  code.places = m.most + 1
+  code.params = count
+  code.flags = bit_or(w.flags, bit_and(m.flags, wants_all))
+  code.from = length(e.steps)
   push_all(e.steps, m.steps)
   code.end = length(e.steps)
   code.handlers = length(e.handlers)
@@ -2470,9 +2487,7 @@ fn finish_code(e: Engine, r: Reader, m: Maker, f: int, count: int) -> int
   for x in m.lines
     push(e.lines, x)
   code.lines_end = length(e.lines)
-  code.realm = e.realm
-  push(e.codes, code)
-  return length(e.codes) - 1
+  return index
 
 # The steps of a whole script.
 fn make_program(e: Engine, r: Reader, f: int) -> int
@@ -2494,7 +2509,7 @@ fn make_program(e: Engine, r: Reader, f: int) -> int
     let v = take_places(r, m, 1)
     load_value(e, m, v, undefined)
     return_from(e, r, m, v)
-    return finish_code(e, r, m, f, 0)
+    return finish_code(e, r, m, f, 0, -1)
   m.result = take_places(r, m, 1)
   load_value(e, m, m.result, undefined)
   if not (kind == Holds.eval and r.scopes[s].strict)
@@ -2508,4 +2523,4 @@ fn make_program(e: Engine, r: Reader, f: int) -> int
   else
     using_lines(e, r, m, w.body, using == 2)
   emit(m, Op.leave, m.result, 0, 0)
-  return finish_code(e, r, m, f, 0)
+  return finish_code(e, r, m, f, 0, -1)

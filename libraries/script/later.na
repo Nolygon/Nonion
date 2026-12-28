@@ -1,0 +1,167 @@
+# Functions that become steps when somebody calls them for the first time. Large websites bring many more functions than they ever call.
+#
+# The whole script is read at first, so all of its mistakes are found and it is known what each name means. For a function that waits, the
+# engine then only keeps where its text is and which scope is around it. Its first call reads that text once more.
+#
+# Scopes that such a function can use stay in `Engine.held`, with the variables that are in blocks. All others belong to one function alone.
+
+# `from` and `to` are places in `held_names`, which are sorted there, and `owner` is the same for all scopes of one function.
+record Held
+  parent: int32 = -1
+  kind = Holds.block
+  has_block = false
+  strict = false
+  # An `eval` can add names to it.
+  is_loose = false
+  owner: int32 = 0
+  flags: int32 = 0
+  from: int32 = 0
+  to: int32 = 0
+
+# In longer ones, reading everything twice takes more time than the memory is worth, and the functions inside of them can still wait.
+# `Engine.least_waiting` is the other end: shorter ones are small as steps too.
+const longest_waiting = 30000
+
+const held_early = 32
+const held_declared = 64
+const held_place = 128
+
+# Whether a function can wait for its first call. `eval` and `with` in it need everything around them to be there.
+fn can_wait(e: Engine, r: Reader, scope: int, f: int) -> bool
+  let w = r.functions[f]
+  let size = w.end - w.at
+  if w.open < 0 or size < e.least_waiting or size > longest_waiting or r.outer_scope > 0
+    return false
+  if bit_and(w.flags, uses_eval + holds_eval + is_class_maker + is_field_code + is_static_code) != 0
+    return false
+  return hold_scope(e, r, scope) > 0
+
+# Keeps a scope and all around it. Gives back its place in `Engine.held`, or -1 when functions in it can't wait.
+fn hold_scope(e: Engine, r: Reader, s: int) -> int
+  if s < 0
+    return 0
+  let one = r.scopes[s]
+  if one.held != 0
+    return one.held
+  let parent = hold_scope(e, r, one.parent)
+  if parent < 0 or one.kind == Holds.with or one.kind == Holds.eval
+    one.held = -1
+    return -1
+  if not one.has_block and one.parent >= 0
+    one.held = parent
+    return parent
+  let w = r.functions[one.function]
+  if w.owner == 0
+    e.held_owners += 1
+    w.owner = e.held_owners
+  let out = Held(parent=parent, kind=one.kind, has_block=one.has_block, strict=one.strict, is_loose=one.is_loose, owner=w.owner, flags=w.flags, from=length(e.held_names))
+  let names: [int] = []
+  for name, v in one.names
+    if r.variables[v].is_kept
+      push(names, name)
+  sort(names)
+  for name in names
+    let v = r.variables[one.names[name]]
+    let about = int(v.kind) + v.place * held_place
+    if v.is_early
+      about += held_early
+    if v.at > 0
+      about += held_declared
+    push(e.held_names, name)
+    push(e.held_about, about)
+  out.to = length(e.held_names)
+  push(e.held, out)
+  one.held = length(e.held) - 1
+  return one.held
+
+# The variable with a name in a scope, or -1. Those of scopes that were kept only come into the reader when something asks for them.
+fn variable_in(e: Engine, r: Reader, s: int, name: int) -> int
+  let v = get(r.scopes[s].names, name, -1)
+  if v >= 0 or not r.scopes[s].is_held
+    return v
+  let one = e.held[r.scopes[s].held]
+  let low = int(one.from)
+  let high = int(one.to)
+  while low < high
+    let middle = (low + high) // 2
+    if e.held_names[middle] < name
+      low = middle + 1
+    else
+      high = middle
+  if low == one.to or e.held_names[low] != name
+    return -1
+  let about = int(e.held_about[low])
+  let out = add_variable(r, s, name, Declared(bit_and(about, held_early - 1)), 0)
+  let mine = r.variables[out]
+  mine.is_kept = true
+  mine.is_early = bit_and(about, held_early) != 0
+  mine.place = about // held_place
+  if bit_and(about, held_declared) != 0
+    mine.at = 1
+  return out
+
+# Notes a function that waits. `from` of its code stays 0 until then, `lines` is where to read it, and `scope` what is around it.
+fn wait_with(e: Engine, r: Reader, scope: int, f: int) -> int
+  let w = r.functions[f]
+  let code = Code(counted=w.counted, flags=w.flags, source=r.source_index, text_from=w.at, text_end=w.end, lines=w.open, scope=hold_scope(e, r, scope), realm=e.realm)
+  code.name = undefined
+  if w.name < -10
+    code.name = w.name
+  push(e.codes, code)
+  return length(e.codes) - 1
+
+# Makes the steps of a function that waited.
+fn build_code(e: Engine, index: int) -> bool
+  let code = e.codes[index]
+  let r = Reader()
+  r.source = e.sources[code.source].letters
+  r.source_index = code.source
+  r.strict = bit_and(code.flags, is_strict_code) != 0
+  r.reads_again = true
+  # What isn't allowed was found the first time.
+  push(r.inside, InFunction(can_super=true, can_super_call=true, can_target=true))
+  let outer = bring_scopes(e, r, code.scope)
+  r.end = code.lines
+  advance(e, r, true)
+  let f = -1
+  if bit_and(code.flags, is_arrow_function) != 0
+    let v = read_value(e, r)
+    if is_kind(r, v, Kind.function)
+      f = r.nodes[v].a
+  else
+    let name = -1
+    if bit_and(code.flags, has_name_scope) != 0
+      name = code.name
+    f = read_function(e, r, code.text_from, bit_and(code.flags, is_async_function + is_generator_function + is_method + is_getter + is_setter + has_name_scope), name, 0)
+  if f >= 0 and not failed(r)
+    scope_function(e, r, outer, f)
+  if f >= 0 and not failed(r)
+    place_variables(e, r)
+    sort(r.sets)
+    make_code(e, r, outer, f, index)
+  if f < 0
+    unexpected(r)
+  if failed(r)
+    throw_reading(e, r)
+    return false
+  return true
+
+fn bring_scopes(e: Engine, r: Reader, held: int) -> int
+  let all: [int] = []
+  let h = held
+  while h > 0
+    push(all, h)
+    h = e.held[h].parent
+  let owners: {int: int} = {}
+  let out = -1
+  for i in 0..length(all)
+    let place = all[length(all) - 1 - i]
+    let one = e.held[place]
+    if one.kind == Holds.module
+      r.is_module = true
+    if not contains(owners, one.owner)
+      push(r.functions, Written(flags=one.flags, owner=one.owner))
+      owners[one.owner] = length(r.functions) - 1
+    push(r.scopes, Scope(parent=out, kind=one.kind, function=owners[one.owner], strict=one.strict, is_loose=one.is_loose, has_block=one.has_block, held=place, is_held=true))
+    out = length(r.scopes) - 1
+  return out

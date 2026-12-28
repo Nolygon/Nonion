@@ -64,6 +64,9 @@ record Written
   # How many come before the first with a default.
   counted = 0
   scope = -1
+  # Where its first call can read it again, or -1. See `later.na`.
+  open = -1
+  owner = 0
 
 record InFunction
   is_async = false
@@ -1008,6 +1011,7 @@ fn read_function(e: Engine, r: Reader, at: int, flags: int, name: int, name_at: 
   r.await_at = -1
   r.yield_at = -1
   r.inside[0].in_params = true
+  out.open = r.start
   need(e, r, Sign.open)
   let c = Chain()
   let simple = true
@@ -1111,6 +1115,8 @@ fn check_strict_name(e: Engine, r: Reader, v: int, at: int)
 # The function for `a => b`, whose names are in the nodes from `first` on.
 fn read_arrow(e: Engine, r: Reader, at: int, first: int, is_async: bool) -> int
   let out = Written(flags=is_arrow_function, at=at)
+  if not r.no_in
+    out.open = at
   if is_async
     out.flags += is_async_function
   if r.after_line
@@ -1255,6 +1261,8 @@ fn close_private(r: Reader, mine: PrivateNames)
   for i in 0..length(mine.wanted)
     if not contains(mine.names, mine.wanted[i])
       if length(r.classes) == 0
+        if r.reads_again
+          return
         fail_at(r, mine.wanted_at[i], "no class around this has such a private name")
       else
         let outer = r.classes[length(r.classes) - 1]
@@ -1262,6 +1270,8 @@ fn close_private(r: Reader, mine: PrivateNames)
         push(outer.wanted_at, mine.wanted_at[i])
 
 fn want_private(r: Reader, name: int, at: int)
+  if r.reads_again
+    return
   if length(r.classes) == 0
     if not contains(r.outer_private, name)
       fail_at(r, at, "no class around this has such a private name")
