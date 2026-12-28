@@ -585,6 +585,7 @@ fn word_id(g: Plan, what: text, face: int) -> int
   if known >= 0
     return known
   let id = length(g.words)
+  g.has_left = g.has_left or has_left_letters(what)
   push(g.words, Word(what=what, face=face, letters=count_letters(what), spaces=count_spaces(what)))
   g.shelves[face].places[what] = id
   return id
@@ -642,6 +643,7 @@ fn fill_words(l: Looks, g: Plan, box: int, source: text, f: Filling)
   let tight = word_in(s, p_word_break) == w_break_all
   let at = 0
   let size = length(what)
+  let goes_left_somewhere = false
   while at < size
     let c = what[at]
     if c == line_feed and keeps_lines
@@ -684,7 +686,20 @@ fn fill_words(l: Looks, g: Plan, box: int, source: text, f: Filling)
       push(g.bits, Bit(box=box, word=word_id(g, slice(what, from, at), face)))
       f.after_space = false
       continue
+    # An English name inside of a Hebrew word is a word of its own, because it goes the other way.
+    let way = 0
+    let meets = false
     while at < size and not is_space(what[at])
+      if goes_left_somewhere or what[at] >= 214
+        let next = way_of_letter(letter_code(what, at))
+        goes_left_somewhere = goes_left_somewhere or next == 2
+        if next == 1 or next == 2
+          meets = way > 0 and next != way
+          way = next
+        if meets
+          break
+      else if is_letter(what[at])
+        way = 1
       at += letter_length(what, at)
       if at < size and not is_space(what[at]) and (tight or every and at - from > most_uncut or can_break(what, at))
         break
@@ -718,7 +733,7 @@ fn fill_words(l: Looks, g: Plan, box: int, source: text, f: Filling)
         if not (line and keeps_lines)
           spaces = 1
           at = end
-    push(g.bits, Bit(box=box, word=word, soft=soft, spaces=spaces, breaks=breaks and (spaces > 0 or at < size and not is_space(what[at]))))
+    push(g.bits, Bit(box=box, word=word, soft=soft, spaces=spaces, breaks=breaks and not meets and (spaces > 0 or at < size and not is_space(what[at]))))
     f.after_space = spaces > 0 and not keeps
     f.some = true
 
@@ -924,6 +939,8 @@ fn add_marker(d: Document, l: Looks, g: Plan, box: int, node: int, s: Style)
     what = "▸ "
   else
     what = counted(number_of, type) + ". "
+    if is_to_left(s) and word_in(s, p_list_style_position) != w_inside
+      what = " ." + counted(number_of, type)
   if word_in(s, p_list_style_position) == w_inside
     let words = add_box(g, Shape.words, 0, plain_style(l, d, g.boxes[box].style))
     g.boxes[words].from = -1 - length(g.texts)

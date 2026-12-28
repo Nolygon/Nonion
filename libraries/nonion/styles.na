@@ -794,6 +794,9 @@ fn make_style(l: Looks, d: Document, above: int, ranks: [int]) -> Style
   let chosen = filled(property_count, -1)
   let plain: [int] = []
   let own: {int: int} = {}
+  let to_left = goes_left(l, d, s, parent, ranks)
+  if to_left
+    l.goes_left = true
   for one in ranks
     let rule = one % 16777216
     let level = one // 281474976710656 // 4096
@@ -802,10 +805,13 @@ fn make_style(l: Looks, d: Document, above: int, ranks: [int]) -> Style
     for i in l.rules[rule].from..l.rules[rule].to
       if l.declared[i].serious != (level > level_moving)
         continue
-      let property = l.declared[i].property
+      let property = int(l.declared[i].property)
       if property < 0
         own[l.declared[i].word] = i
         continue
+      let swaps = to_left and l.declared[i].flows
+      if swaps
+        property = other_side(property)
       let which = i
       if l.declared[i].worth == Worth.revert
         which = -1
@@ -815,7 +821,10 @@ fn make_style(l: Looks, d: Document, above: int, ranks: [int]) -> Style
         chosen[property] = which
       else
         for part in parts_of(property)
-          chosen[part] = i
+          if swaps
+            chosen[other_side(part)] = i
+          else
+            chosen[part] = i
   if length(plain) > 0
     for i in p_border_top_width..p_border_bottom_left_radius + 1
       if chosen[i] != plain[i]
@@ -825,12 +834,15 @@ fn make_style(l: Looks, d: Document, above: int, ranks: [int]) -> Style
   if length(own) > 0
     add_customs(l, d, s, own)
   let found: {int: int} = {}
+  # Where `inline-start` is hangs on this, so it comes first.
   for i in 0..property_count
     if l.kinds[i].inherited
       push(s.values, copy(parent.values[i]))
     else
       push(s.values, first_value(l, i))
   # Letters come first, because lengths can be told by them.
+  if chosen[p_direction] >= 0
+    set_value(l, d, s, parent, p_direction, chosen[p_direction], found)
   if chosen[p_color_scheme] >= 0
     set_value(l, d, s, parent, p_color_scheme, chosen[p_color_scheme], found)
   s.even = parent.even
@@ -1301,6 +1313,8 @@ fn settled(l: Looks, d: Document, s: Style, property: int, declared: int, found:
   if at < 0
     return -1
   let out = -1
+  if l.declared[declared].flows and is_to_left(s)
+    property = other_side(property)
   while l.declared[at].property >= 0
     if l.declared[at].property == property
       out = at

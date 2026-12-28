@@ -359,7 +359,7 @@ On Windows, put `-c core.autocrlf=false` behind the `git` words that clone, beca
 - In SVG drawings, `baseline-shift`, cuts and masks in units of the shape itself (`objectBoundingBox`), and text from fonts with cubic curves (.otf)
 - Selecting text on the page. It only works in fields
 - Forms that send with POST have nowhere to go in `view.na`. The program gets what to send
-- Text that goes from right to left, `::first-letter`, `::first-line`, shadows of letters, and lines between columns or headings across all of them
+- `dir="auto"` and `:dir()`, `::first-letter`, `::first-line`, shadows of letters, and lines between columns or headings across all of them
 
 The first goal was a simple article that looks right, without scripts or the internet. Flexible boxes, form fields and grids are in too now, because nearly every website uses them.
 

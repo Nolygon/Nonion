@@ -869,6 +869,10 @@ fn paint_mark(l: Looks, g: Plan, box: int)
   let mark = copy(g.marks[g.boxes[box].mark])
   let ink = copy(ink_of(l, g, mark.style))
   let color = word_in(l.styles[mark.style], p_color)
+  let to_left = is_to_left(style_in(l, g, box))
+  if mark.word > 0 and to_left
+    show(g, Drawing(kind=Draw.word, which=mark.word, left=mark.left, top=mark.base, size=ink.size, color=color, w=word_wide(g, ink, mark.word)))
+    return
   if mark.word > 0
     show(g, Drawing(kind=Draw.word, which=mark.word, left=mark.left - word_wide(g, ink, mark.word), top=mark.base, size=ink.size, color=color, w=word_wide(g, ink, mark.word)))
     return
@@ -876,6 +880,8 @@ fn paint_mark(l: Looks, g: Plan, box: int)
   let part = floor(up * 2.0 / 3.0)
   let size = floor((part + 1.0) / 2.0)
   let left = round(mark.left - part - 8.0)
+  if to_left
+    left = round(mark.left + part + 8.0 - size)
   let top = round(mark.base - up + floor(3.0 * (up - part) / 2.0))
   if mark.type == w_square
     show(g, Drawing(kind=Draw.box, left=left, top=top, w=size, h=size, color=color))
@@ -957,8 +963,12 @@ fn paint_words(d: Document, l: Looks, g: Plan, lines: int, only: int)
     let s = l.styles[style]
     let ink = copy(ink_of(l, g, style))
     let next = piece.left + piece.w
-    if i + 1 < to and g.pieces[i + 1].shown == 0 and piece.shown == 0 and abs(g.pieces[i + 1].base - piece.base) < 0.01 and g.pieces[i + 1].left > next
+    if i + 1 < to and g.pieces[i + 1].shown >= 0 and abs(g.pieces[i + 1].base - piece.base) < 0.01 and g.pieces[i + 1].left > next
       next = g.pieces[i + 1].left
+    else if i > g.boxes[lines].pieces and (g.has_left or l.goes_left)
+      # From right to left, the word before this one is behind it.
+      if g.pieces[i - 1].shown >= 0 and abs(g.pieces[i - 1].base - piece.base) < 0.01 and g.pieces[i - 1].left > next
+        next = g.pieces[i - 1].left
     let ends = piece.left + piece.w
     if i_inside(g, piece, piece.box, next)
       ends = next

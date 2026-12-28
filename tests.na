@@ -677,6 +677,27 @@ fn test_oval_corners()
   expect(found[3].kind == nonion.Draw.shape and length(found[3].part) > 40)
   expect(nonion.value_text(looks, length(page.nodes) - 3, "border-top-left-radius") != "")
 
+# Text from right to left: where boxes and words stand, and which side `inline-start` is.
+fn test_right_to_left()
+  let page = nonion.parse("<!doctype html><html dir=rtl><style>body{margin:0}div{margin-inline-start:50px;padding-left:20px;width:200px;height:10px;background:red}</style><div></div><p style='margin:0'>שלום Big World! עולם</p><section dir=ltr>one שתיים שלוש four</section>", false)
+  let looks = nonion.new_looks(1000.0, 800.0)
+  nonion.dress(page, looks)
+  let plan = planned(page, looks)
+  let places: {text: number} = {}
+  let widths: {text: number} = {}
+  let box = 0.0
+  for one in nonion.paint(page, looks, plan)
+    if one.kind == nonion.Draw.word
+      places[plan.words[one.which].what] = one.left
+      widths[plan.words[one.which].what] = one.w
+    else if one.kind == nonion.Draw.box and one.w == 220.0
+      box = one.left
+  expect(box == 730.0)
+  expect(abs(places["שלום"] + widths["שלום"] - 1000.0) < 0.1)
+  # The sign belongs to the Hebrew line, so it stands at the left of both English words.
+  expect(places["שלום"] > places["World"] and places["World"] > places["!Big"] and places["!Big"] > places["עולם"])
+  expect(places["one"] == 0.0 and places["one"] < places["שלוש"] and places["שלוש"] < places["שתיים"] and places["שתיים"] < places["four"])
+
 # A property with others in it, whose words stand in different places of the sheet.
 fn test_custom_values()
   let page = nonion.parse("<!doctype html><style>p{--a: 10px;--b:var(--a) solid;--c: calc(1px + var(--a)) x;background:linear-gradient(red var(--a),blue)}</style><p>a", false)

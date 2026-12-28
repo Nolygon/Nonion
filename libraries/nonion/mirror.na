@@ -1,0 +1,403 @@
+# Text from right to left, as in Arabic and Hebrew: https://www.w3.org/TR/css-writing-modes-3/#inline-base-direction. Everything is laid out
+# from left to right. Before that, left and right change places in the styles of what goes the other way, and afterwards all of it is
+# mirrored. So lists, tables, flexible boxes and grids need nothing of their own for it.
+#
+# In one line, words of both ways can meet: https://www.unicode.org/reports/tr9/. Here a word goes one way as a whole, and `order_line` turns
+# around the words that go against their line. The program turns around the letters in a word when it draws it.
+
+# What stands in a line: a word as a place in `pieces`, or a box. `way` is 1 for letters from left to right, 2 for those from right to left,
+# 3 for digits, and 0 for signs and boxes, which go with those around them.
+record Stand piece=-1 box=0 left=0.0 right=0.0 way=0
+
+fn is_to_left(s: Style) -> bool
+  return s.values[p_direction].word == w_rtl
+
+# Whether the direction of a new style is from right to left. It has to be known before the other values, because some of them say `inline`.
+fn goes_left(l: Looks, d: Document, s: Style, parent: Style, ranks: [int]) -> bool
+  let chosen = -1
+  for one in ranks
+    let rule = l.rules[one % 16777216]
+    let level = one // 281474976710656 // 4096
+    for i in rule.from..rule.to
+      if l.declared[i].property == p_direction and l.declared[i].serious == (level > level_moving)
+        chosen = i
+  if chosen < 0 or l.declared[chosen].worth == Worth.inherit or l.declared[chosen].worth == Worth.unset
+    return is_to_left(parent)
+  return l.declared[chosen].worth == Worth.plain and l.declared[chosen].word == w_rtl
+
+fn flows_by_name(name: text) -> bool
+  return contains(name, "-inline") or ends_with(name, "-start-radius") or ends_with(name, "-end-radius")
+
+# The property for the other side: `margin-right` for `margin-left`.
+fn other_side(property: int) -> int
+  if property == p_left
+    return p_right
+  if property == p_right
+    return p_left
+  for top in [p_margin_top, p_padding_top, p_border_top_width, p_border_top_style, p_border_top_color]
+    if property == top + 1
+      return top + 3
+    if property == top + 3
+      return top + 1
+  if property >= p_border_top_left_radius and property <= p_border_bottom_left_radius
+    let which = property - p_border_top_left_radius
+    return p_border_top_left_radius + bit_xor(which, 1)
+  if property == s_border_left
+    return s_border_right
+  if property == s_border_right
+    return s_border_left
+  return property
+
+# Swaps the styles of all boxes that go to the left, or stand in one that does, and gives back what they were.
+fn begin_mirror(l: Looks, g: Plan) -> [int32]
+  let kept: [int32] = []
+  let made: {int: int} = {}
+  for box in 0..length(g.boxes)
+    let style = int(g.boxes[box].style)
+    push(kept, g.boxes[box].style)
+    if box == 0
+      continue
+    let own = is_to_left(l.styles[style])
+    let parent = int(g.boxes[box].parent)
+    if g.boxes[box].apart
+      let at = around_of(l, g, box)
+      if at > 0
+        parent = at
+    let around = own
+    if parent > 0
+      # Boxes before this one have their new styles already, which go the same way.
+      around = is_to_left(l.styles[g.boxes[parent].style])
+    if not own and not around
+      continue
+    let key = style * 4 + pick_word(own, 1, 0) + pick_word(around, 2, 0)
+    if not contains(made, key)
+      push(l.styles, mirrored_style(l.styles[style], own, around))
+      made[key] = length(l.styles) - 1
+      while length(g.style_faces) < length(l.styles)
+        push(g.style_faces, -1)
+      if style < length(g.style_faces)
+        g.style_faces[made[key]] = g.style_faces[style]
+    g.boxes[box].style = made[key]
+  return kept
+
+fn swap_values(s: Style, one: int, other: int)
+  let value = copy(s.values[one])
+  s.values[one] = copy(s.values[other])
+  s.values[other] = value
+
+fn swap_words(s: Style, property: int)
+  let word = s.values[property].word
+  let new = word
+  if word == w_left
+    new = w_right
+  else if word == w_right
+    new = w_left
+  else if word == w_webkit_left
+    new = w_webkit_right
+  else if word == w_webkit_right
+    new = w_webkit_left
+  s.values[property].word = new
+
+fn mirrored_style(old: Style, own: bool, around: bool) -> Style
+  let s = copy(old)
+  if own
+    swap_values(s, p_padding_top + 1, p_padding_top + 3)
+    swap_values(s, p_border_top_width + 1, p_border_top_width + 3)
+    swap_values(s, p_border_top_style + 1, p_border_top_style + 3)
+    swap_words(s, p_text_align)
+    swap_words(s, p_justify_content)
+    swap_words(s, p_justify_items)
+  if around
+    swap_values(s, p_margin_top + 1, p_margin_top + 3)
+    swap_values(s, p_left, p_right)
+    swap_words(s, p_float)
+    swap_words(s, p_clear)
+    swap_words(s, p_justify_self)
+  return s
+
+# How places from the layout become places on the page: `shift + x`, or `shift - x` where it is `flipped`.
+record Mirror flipped=false shift=0.0
+
+fn end_mirror(l: Looks, g: Plan, kept: [int32], count: int)
+  for box in 0..length(g.boxes)
+    g.boxes[box].style = kept[box]
+  while length(l.styles) > count
+    pop(l.styles)
+  while length(g.style_faces) > count
+    pop(g.style_faces)
+  while length(g.inks) > count
+    pop(g.inks)
+  # For what is inside of each box. A box always comes after the one around it.
+  let mirrors: [Mirror] = []
+  for box in 0..length(g.boxes)
+    push(mirrors, Mirror())
+  mirrors[0] = Mirror(flipped=is_to_left(style_in(l, g, g.root)))
+  if mirrors[0].flipped
+    mirrors[0].shift = l.width
+  mirror_parts(l, g, g.root, mirrors)
+  for piece in g.pieces
+    let m = mirrors[holder_of(g, int(piece.box))]
+    piece.left = mirrored(m, piece.left, piece.w)
+  for span in g.spans
+    let m = mirrors[holder_of(g, int(span.box))]
+    let wide = span.right - span.left
+    span.left = mirrored(m, span.left, wide)
+    span.right = span.left + wide
+    if m.flipped
+      let first = span.first
+      span.first = span.last
+      span.last = first
+  for box in 1..length(g.boxes)
+    if contains(g.dots, box)
+      let m = mirrors[holder_of(g, box)]
+      for one in g.dots[box]
+        one.left = mirrored(m, one.left, one.w)
+
+fn mirrored(m: Mirror, left: number, wide: number) -> number
+  if m.flipped
+    return m.shift - left - wide
+  return left + m.shift
+
+fn mirror_parts(l: Looks, g: Plan, box: int, mirrors: [Mirror])
+  let one = g.boxes[box]
+  let around = int(one.parent)
+  if one.apart
+    let s = style_in(l, g, box)
+    if not is_auto(s, p_left) or not is_auto(s, p_right)
+      around = around_of(l, g, box)
+  let m = copy(mirrors[around])
+  let old = one.left
+  one.left = mirrored(m, old, one.w)
+  let to_left = is_to_left(style_in(l, g, box))
+  if to_left != m.flipped and one.shape != Shape.inline and one.shape != Shape.words
+    m.flipped = to_left
+    if to_left
+      m.shift = one.left + one.w + old
+    else
+      m.shift = one.left - old
+  mirrors[box] = m
+  let mark = int(one.mark)
+  if mark > 0
+    g.marks[mark].left = mirrored(m, g.marks[mark].left, 0.0)
+  let child = int(one.first)
+  while child > 0
+    mirror_parts(l, g, child, mirrors)
+    child = int(g.boxes[child].next)
+
+# The box with the lines that something in a line belongs to.
+fn holder_of(g: Plan, box: int) -> int
+  let at = box
+  while g.boxes[at].parent > 0 and (g.boxes[at].shape == Shape.inline or g.boxes[at].shape == Shape.words)
+    at = int(g.boxes[at].parent)
+  return at
+
+fn is_left_letter(c: int) -> bool
+  return c >= 1424 and c <= 2303 or c >= 64285 and c <= 65023 or c >= 65136 and c <= 65278 or c >= 67584 and c <= 69631 or c >= 124928 and c <= 126975
+
+fn has_left_letters(what: text) -> bool
+  for i in 0..length(what)
+    if what[i] >= 214
+      if is_left_letter(letter_code(what, i))
+        return true
+  return false
+
+# See `Stand`. The first letter decides, and digits only where there is none.
+fn way_of(what: text) -> int
+  let digits = false
+  let i = 0
+  while i < length(what)
+    let way = way_of_letter(letter_code(what, i))
+    if way == 3
+      digits = true
+    else if way > 0
+      return way
+    i += max(letter_length(what, i), 1)
+  if digits
+    return 3
+  return 0
+
+fn way_of_letter(c: int) -> int
+  if c >= 48 and c <= 57 or c >= 1632 and c <= 1641 or c >= 1776 and c <= 1785
+    return 3
+  if is_left_letter(c)
+    # Signs of Arabic that aren't letters.
+    return pick_word(c == 1548 or c == 1549 or c >= 1642 and c <= 1644, 0, 2)
+  if c >= 65 and c <= 90 or c >= 97 and c <= 122 or c >= 192 and c < 8192 and c != 215 and c != 247
+    return 1
+  return pick_word(c >= 8450 and c <= 8505 or c >= 11264 and c < 65280 and not (c >= 12288 and c <= 12336), 1, 0)
+
+# Signs at the ends of words that go against their line belong to the line: the point behind an English word is at its left in Arabic. So
+# this gives such a word with those signs at the other end. `at_start` and `at_end` say where nothing comes that goes the same way.
+fn signs_moved(what: text, at_start: bool, at_end: bool) -> text
+  let signs: [text] = []
+  let ways: [int] = []
+  let i = 0
+  while i < length(what)
+    let size = clamp(letter_length(what, i), 1, length(what) - i)
+    let c = letter_code(what, i)
+    push(signs, slice(what, i, i + size))
+    push(ways, way_with_number(c))
+    i += size
+  let from = 0
+  let to = length(signs)
+  while at_start and from < to and ways[from] == 0
+    from += 1
+  while at_end and to > from and ways[to - 1] == 0
+    to -= 1
+  if from == to or from == 0 and to == length(signs)
+    return what
+  let out = ""
+  for k in to..length(signs)
+    out = other_bracket(signs[k]) + out
+  for k in from..to
+    out += signs[k]
+  let k = from - 1
+  while k >= 0
+    out += other_bracket(signs[k])
+    k -= 1
+  return out
+
+# Signs such as % belong to the number next to them.
+fn way_with_number(c: int) -> int
+  return pick_word(c == 35 or c == 36 or c == 37 or c == 163 or c == 165 or c == 176 or c >= 8352 and c <= 8399, 3, way_of_letter(c))
+
+fn other_bracket(sign: text) -> text
+  let all = ["(", ")", "[", "]", "{", "}", "<", ">", "«", "»"]
+  let at = find(all, sign)
+  if at < 0
+    return sign
+  return all[bit_xor(at, 1)]
+
+fn move_signs(g: Plan, seat: Stand, at_start: bool, at_end: bool)
+  if seat.piece < 0
+    return
+  let word = int(g.pieces[seat.piece].word)
+  let what = copy(g.words[word].what)
+  let moved = signs_moved(what, at_start, at_end)
+  if moved != what
+    show_other(g, seat, moved, g.words[word].w)
+
+# Turns around the parts of a line that go against it. In a line from right to left, all of it is mirrored later, so there those from left
+# to right are turned here.
+fn order_line(l: Looks, g: Plan, seats: [Stand], first_span: int, to_left: bool)
+  let against = pick_word(to_left, 1, 2)
+  let from = -1
+  let to = -1
+  let last = pick_word(to_left, 2, 1)
+  for i in 0..length(seats) + 1
+    let way = pick_word(to_left, 2, 1)
+    if i < length(seats)
+      way = seats[i].way
+      if way == 3
+        # Digits go with the letters before them. Behind letters from right to left they stand alone, which is the same here.
+        way = last
+      if way != 0
+        last = way
+    if way == against
+      if from < 0
+        from = i
+      to = i
+    else if way != 0 and from >= 0
+      end_run(l, g, seats, first_span, from, to)
+      from = -1
+    if to_left and i < length(seats) and way == 2
+      if seats[i].way == 3
+        move_signs(g, seats[i], true, true)
+
+fn end_run(l: Looks, g: Plan, seats: [Stand], first_span: int, from: int, to: int)
+  if from == to
+    if seats[from].way != 3
+      move_signs(g, seats[from], true, true)
+    return
+  if seats[from].piece >= 0 and seats[to].piece >= 0
+    hand_signs(l, g, seats, from, to)
+  turn_seats(g, seats, first_span, from, to)
+
+fn seat_text(g: Plan, seat: Stand) -> text
+  return copy(g.words[g.pieces[seat.piece].word].what)
+
+# With several words, the signs of the last one go to the first one, and the other way around.
+fn hand_signs(l: Looks, g: Plan, seats: [Stand], from: int, to: int)
+  let first = seat_text(g, seats[from])
+  let last = seat_text(g, seats[to])
+  let front = signs_moved(first, true, false)
+  let behind = signs_moved(last, false, true)
+  if front == first and behind == last or seats[from].way == 3 or seats[to].way == 3
+    return
+  # What each of them keeps, and what it hands on, which `signs_moved` turned around already.
+  let bare_first = first
+  let from_first = ""
+  if front != first
+    bare_first = kept_part(first, true)
+    from_first = slice(front, length(bare_first), length(front))
+  let bare_last = last
+  let from_last = ""
+  if behind != last
+    bare_last = kept_part(last, false)
+    from_last = slice(behind, 0, length(behind) - length(bare_last))
+  let ink_first = copy(ink_of(l, g, g.boxes[g.pieces[seats[from].piece].box].style))
+  let ink_last = copy(ink_of(l, g, g.boxes[g.pieces[seats[to].piece].box].style))
+  let gives = 0.0
+  if from_first != ""
+    gives = start_wide(g, ink_first, int(g.pieces[seats[from].piece].word), length(first) - length(bare_first))
+  let old_first = g.pieces[seats[from].piece].w
+  let old_last = g.pieces[seats[to].piece].w
+  let gets = 0.0
+  if from_last != ""
+    gets = max(old_last - start_wide(g, ink_last, int(g.pieces[seats[to].piece].word), length(bare_last)), 0.0)
+  show_other(g, seats[from], from_last + bare_first, (old_first - gives + gets) / max(ink_first.size, 0.1))
+  show_other(g, seats[to], bare_last + from_first, (old_last - gets + gives) / max(ink_last.size, 0.1))
+  g.pieces[seats[from].piece].w = old_first - gives + gets
+  g.pieces[seats[to].piece].w = old_last - gets + gives
+  seats[from].right += gets - gives
+  for i in from + 1..to + 1
+    seats[i].left += gets - gives
+    if i < to
+      seats[i].right += gets - gives
+    if seats[i].piece >= 0
+      g.pieces[seats[i].piece].left += gets - gives
+    else
+      move_box(g, seats[i].box, gets - gives, 0.0)
+
+# A word without the signs at its start, or without those at its end.
+fn kept_part(what: text, at_start: bool) -> text
+  let i = 0
+  let from = length(what)
+  let to = 0
+  while i < length(what)
+    let size = clamp(letter_length(what, i), 1, length(what) - i)
+    if way_with_number(letter_code(what, i)) != 0
+      from = min(from, i)
+      to = i + size
+    i += size
+  if at_start
+    return slice(what, from, length(what))
+  return slice(what, 0, to)
+
+# Shows other letters in the place of a word. `wide` is how wide they are with a size of 1.
+fn show_other(g: Plan, seat: Stand, what: text, wide: number)
+  let word = int(g.pieces[seat.piece].word)
+  let other = word_id(g, what, int(g.words[word].face))
+  if g.words[other].w < 0.0
+    g.words[other].w = wide
+  g.pieces[seat.piece].shown = pick_word(other == word, 0, other)
+
+fn turn_seats(g: Plan, seats: [Stand], first_span: int, from: int, to: int)
+  let left = seats[from].left
+  let right = seats[to].right
+  for i in from..to + 1
+    let across = left + right - seats[i].right - seats[i].left
+    if seats[i].piece >= 0
+      g.pieces[seats[i].piece].left += across
+    else
+      move_box(g, seats[i].box, across, 0.0)
+  for i in first_span..length(g.spans)
+    let span = g.spans[i]
+    if span.left < left - 0.01 or span.right > right + 0.01
+      continue
+    let start = left + right - span.right
+    span.right = left + right - span.left
+    span.left = start
+    let first = span.first
+    span.first = span.last
+    span.last = first

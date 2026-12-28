@@ -789,6 +789,10 @@ fn finish_line(d: Document, l: Looks, g: Plan, bits: [Bit], box: int, line: Line
     else if align == w_right or align == w_end or align == w_webkit_right
       left += room
   let x = left
+  # What is on it, when some of it can go from right to left.
+  let orders = g.has_left or l.goes_left
+  let seats: [Stand] = []
+  let first_span = length(g.spans)
   # Spaces at the end of a line take no room.
   let last_word = line.to - 1
   while last_word >= line.from and (bits[last_word].stuff == Stuff.word and bits[last_word].word == 0 or bits[last_word].stuff == Stuff.finish or bits[last_word].stuff == Stuff.float or bits[last_word].stuff == Stuff.gone or bits[last_word].stuff == Stuff.apart or bits[last_word].stuff == Stuff.close or bits[last_word].stuff == Stuff.open)
@@ -805,6 +809,8 @@ fn finish_line(d: Document, l: Looks, g: Plan, bits: [Bit], box: int, line: Line
       if word > 0
         let wide = word_wide(g, i2, word)
         push(g.pieces, Placed(box=one, word=word, left=x, base=y, w=wide))
+        if orders
+          push(seats, Stand(piece=length(g.pieces) - 1, left=x, right=x + wide, way=way_of(g.words[word].what)))
         x += wide
       if i >= last_word
         let space = word_in(l.styles[g.boxes[one].style], p_white_space)
@@ -840,6 +846,8 @@ fn finish_line(d: Document, l: Looks, g: Plan, bits: [Bit], box: int, line: Line
       let s = l.styles[g.boxes[one].style]
       let to_top = y - thing_up(l, g, one, base) + margin_of(l, s, 0, base)
       move_box(g, one, x + margin_of(l, s, 3, base) - g.boxes[one].left, to_top - g.boxes[one].top)
+      if orders
+        push(seats, Stand(box=one, left=x, right=x + thing_wide(l, g, one, base)))
       x += thing_wide(l, g, one, base)
     else if stuff == Stuff.apart
       g.boxes[one].left = x
@@ -857,6 +865,8 @@ fn finish_line(d: Document, l: Looks, g: Plan, bits: [Bit], box: int, line: Line
         push(g.spans, Span(box=one, left=x, right=x, top=y - i2.up, bottom=y + i2.down, first=true, last=true))
   for one in open
     g.spans[one.span].right = x
+  if orders
+    order_line(l, g, seats, first_span, is_to_left(own))
   if g.boxes[box].first_base == no_base
     g.boxes[box].first_base = stands
   g.boxes[box].base = stands
