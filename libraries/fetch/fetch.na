@@ -1048,7 +1048,10 @@ fn ask(l: Load, w: Wire, h: House)
     push(out, "User-Agent: " + agent() + "\r\n")
     if asks.plain
       push(out, "Accept-Encoding: identity\r\n")
+    else if l.secure
+      push(out, "Accept-Encoding: gzip, deflate, br\r\n")
     else
+      # Like other browsers: old boxes in between can damage what they don't know.
       push(out, "Accept-Encoding: gzip, deflate\r\n")
     let origin = origin_of(l.address)
     let from = origin_of(asks.from)
@@ -1456,10 +1459,14 @@ fn finish(l: Load)
     return
   if packs == "x-gzip"
     packs = "gzip"
-  if packs != "gzip" and packs != "deflate"
+  if packs != "gzip" and packs != "deflate" and packs != "br"
     fail_load(l, l.host + " packs its answer in a way that isn't known here")
     return
-  let out = unpacked(all, packs)
+  let out = Unpacked(b=bytes(0))
+  if packs == "br"
+    out = unbrotlied(all)
+  else
+    out = unpacked(all, packs)
   if not out.ok
     fail_load(l, l.host + " sent something that is damaged")
     return
@@ -1563,6 +1570,23 @@ fn feed(r: Repacker, take what: bytes, ends: bool)
     if bu
       r.size = unbrotli_piece(bu, input, r.room)
   r.input = input
+
+# All of an answer that is packed with Brotli.
+fn unbrotlied(b: bytes) -> Unpacked
+  let u = new_brotli_unpacker()
+  let input = DeflateInput(data=copy(b))
+  let room = bytes(65536)
+  let parts: [bytes] = []
+  let size = 0
+  while true
+    let count = unbrotli_piece(u, input, room)
+    size += count
+    if count == 0 or size > most_unpacked
+      break
+    push(parts, part_of(room, 0, count))
+  if u.stage != BrotliStage.done or size > most_unpacked
+    return Unpacked(b=bytes(0))
+  return Unpacked(b=joined(parts), ok=true)
 
 # Looks at all of it before anybody gets the first part.
 fn is_broken_later(ahead: Unsqueezer, input: DeflateInput) -> bool

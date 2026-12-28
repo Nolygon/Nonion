@@ -114,7 +114,7 @@ What it doesn't do yet:
 
 - Without `keep_withdrawn` it only knows Mozilla's short list of certificates that were taken back before their time. Dates that Mozilla and Windows set for an authority do count, and so do the certificates that Windows refuses
 - No keys that are safe from quantum computers
-- No HTTP/2 or HTTP/3, no Brotli, and no proxies
+- No HTTP/2 or HTTP/3, and no proxies
 - Names under which everybody can have a website, such as `co.uk` and `github.io`, come from the [Public Suffix List](https://publicsuffix.org) of December 2026. A newer list needs a newer Nonion
 
 | Tests | Right | Where we differ on purpose |
