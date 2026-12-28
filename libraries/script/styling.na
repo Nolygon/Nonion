@@ -101,7 +101,7 @@ fn style_source(words: [text]) -> text
 fn write_style(e: Engine, p: Page, d: nonion.Document, o: int, words: [text])
   if Host(field_int(e, o, 0)) == Host.rule_style
     set_field(e, o, 2, text_value(e, style_source(words)))
-    rule_changed(e, p, d, o)
+    rule_changed(e, p, d, field(e, o, 1))
     return
   let n = node_in(e, field(e, o, 1))
   if length(words) == 0 and not nonion.has_attribute(d, n, "style")
@@ -362,7 +362,7 @@ fn settled_value(value: text) -> text
       push(out, 48)
     push(out, b)
   let what = from_bytes(out)
-  if value[0] == 35
+  if starts_with(value, "#")
     return nonion.color_text_of(what)
   return what
 
@@ -549,10 +549,98 @@ fn computed(e: Engine, p: Page, d: nonion.Document, n: int, name: text) -> text
     if name == "border"
       from = "border-top"
     return computed(e, p, d, n, from + "-width") + " " + computed(e, p, d, n, from + "-style") + " " + computed(e, p, d, n, from + "-color")
+  if contains(short_names, " " + name + " ")
+    return computed_short(e, p, d, n, name)
   let out = nonion.current_value(d, p.looks[0], n, name)
+  if name == "font-family"
+    let families = split(out, ",")
+    for i, one in families
+      families[i] = trim(one)
+      if contains(trim(one), " ")
+        families[i] = "\"" + trim(one) + "\""
+    return join(families, ", ")
   if out == ""
     return get(p.style_defaults, name, "")
   return out
+
+const short_names = " background background-position font flex flex-flow outline list-style text-decoration grid-area grid-row grid-column grid grid-template border-block border-inline all mask "
+
+# One name for several properties, the way Chrome writes their values.
+fn computed_short(e: Engine, p: Page, d: nonion.Document, n: int, name: text) -> text
+  if name == "background-position"
+    return words_of_styles(e, p, d, n, "background-position-x background-position-y")
+  if name == "background"
+    let out = words_of_styles(e, p, d, n, "background-color background-image background-repeat background-attachment background-position")
+    out += " / " + computed(e, p, d, n, "background-size")
+    for one in ["background-origin", "background-clip"]
+      let word = computed(e, p, d, n, one)
+      if word == ""
+        word = "border-box"
+        if one == "background-origin"
+          word = "padding-box"
+      out += " " + word
+    return out
+  if name == "font"
+    let out: [text] = []
+    let style = computed(e, p, d, n, "font-style")
+    if style != "normal"
+      push(out, style)
+    let weight = computed(e, p, d, n, "font-weight")
+    if weight != "400" and weight != "normal"
+      push(out, weight)
+    let size = computed(e, p, d, n, "font-size")
+    let line = computed(e, p, d, n, "line-height")
+    if line != "normal" and line != ""
+      size += " / " + line
+    push(out, size, computed(e, p, d, n, "font-family"))
+    return join(out, " ")
+  if name == "flex"
+    return words_of_styles(e, p, d, n, "flex-grow flex-shrink flex-basis")
+  if name == "flex-flow"
+    return words_of_styles(e, p, d, n, "flex-direction flex-wrap")
+  if name == "outline"
+    return words_of_styles(e, p, d, n, "outline-width outline-style outline-color")
+  if name == "list-style"
+    return words_of_styles(e, p, d, n, "list-style-position list-style-image list-style-type")
+  if name == "border-block"
+    return computed(e, p, d, n, "border-top")
+  if name == "border-inline"
+    return computed(e, p, d, n, "border-left")
+  if name == "text-decoration"
+    let out: [text] = []
+    for one in ["text-decoration-line", "text-decoration-style", "text-decoration-color"]
+      let word = computed(e, p, d, n, one)
+      if word == "none"
+        return word
+      if word != "" and word != "solid" and not (ends_with(one, "color") and word == computed(e, p, d, n, "color"))
+        push(out, word)
+    return join(out, " ")
+  if starts_with(name, "grid-") and name != "grid-template"
+    let lines = ["grid-row-start", "grid-column-start", "grid-row-end", "grid-column-end"]
+    if name == "grid-row"
+      lines = ["grid-row-start", "grid-row-end"]
+    else if name == "grid-column"
+      lines = ["grid-column-start", "grid-column-end"]
+    let words: [text] = []
+    for one in lines
+      let word = computed(e, p, d, n, one)
+      if word == ""
+        word = "auto"
+      push(words, word)
+    while length(words) > 1 and words[length(words) - 1] == "auto"
+      pop(words)
+    return join(words, " / ")
+  if name == "all"
+    return ""
+  return "none"
+
+fn words_of_styles(e: Engine, p: Page, d: nonion.Document, n: int, names: text) -> text
+  let out: [text] = []
+  for one in split(names, " ")
+    let word = computed(e, p, d, n, one)
+    if word != ""
+      push(out, word)
+  return join(out, " ")
 
 # What a style says that Nonion doesn't know yet, such as `transition-duration`. Scripts read them nevertheless.
 fn read_defaults(p: Page)
