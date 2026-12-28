@@ -342,9 +342,24 @@ fn last_step(l: Looks, selector: int) -> int
     let check = l.parts[i].check
     if is_link(check)
       break
+    if asks_around(l, l.parts[i])
+      return any_target
     if check != Check.any and check != Check.always
       return by_selector - selector
   return any_target
+
+# Whether the step depends on other elements in a way that `fits_steps` can't tell afterwards: one that fitted before may not fit any more.
+fn asks_around(l: Looks, part: Part) -> bool
+  if part.check == Check.nth or part.check == Check.nth_last
+    return part.other >= 0
+  if part.check != Check.is and part.check != Check.unless
+    return false
+  for at in l.sets[part.other].from..l.sets[part.other].to
+    let one = l.selectors[l.members[at]]
+    for i in one.from..one.to
+      if is_link(l.parts[i].check) or asks_around(l, l.parts[i])
+        return true
+  return false
 
 # Whether an element fits the last step of one of these selectors.
 fn fits_steps(l: Looks, d: Document, node: int, steps: [int]) -> bool
@@ -477,7 +492,8 @@ fn spread_name(l: Looks, d: Document, node: int, name: int, alone: [int], spread
   if reach == 0
     return
   push(alone, node)
-  if reach == reach_self
+  # Names that only stand in `:host()` or `::slotted()` have no targets.
+  if reach == reach_self or not contains(l.targets, name)
     return
   let top = node
   if reach == reach_beside and node != l.root
@@ -613,6 +629,8 @@ fn changed_names(l: Looks, d: Document, node: int, name: int, names: [int]) -> b
   for one in names
     if get(l.reach, one, 0) == reach_all
       return false
+    # Its children can be styled before `find_wanted` comes by.
+    l.names_above[node] = bit_or(l.names_above[node], name_bit(one))
   return true
 
 # Whether what the elements inside get from these two styles is the same.
@@ -621,6 +639,9 @@ fn gives_same(l: Looks, one: int, other: int) -> bool
     return true
   let a = l.styles[one]
   let b = l.styles[other]
+  # Without a box of its own, what is inside belongs to the box around it, which may be another kind now.
+  if a.values[p_display].word == w_contents or b.values[p_display].word == w_contents
+    return false
   if a.handed != b.handed or a.size_word != b.size_word or a.even != b.even or a.fixed != b.fixed or a.was_block != b.was_block or a.room_w != b.room_w or a.room_h != b.room_h
     return false
   weigh_properties(l)
@@ -744,8 +765,23 @@ fn mark_sheets_from(l: Looks, d: Document, cut: int, one_part: int, selector: in
   let seen: {int: bool} = {}
   for i in selector..length(l.selectors)
     clear(seen)
-    note_reach(l, i, reach_self, Way.same, targets_of(l, i), seen, not is_for_math(l, d, i))
+    let start = reach_self
+    if reaches_shadow(l, i)
+      start = reach_all
+      let above = false
+      for at in l.selectors[i].from..l.selectors[i].to
+        above = above or is_link(l.parts[at].check)
+        if above and l.parts[at].check == Check.state
+          l.far_states[state_key(l.parts[at].name)] = true
+    note_reach(l, i, start, Way.same, targets_of(l, i), seen, not is_for_math(l, d, i))
   l.marks = [length(l.cuts), length(l.homes), length(l.declared), length(l.rules), length(l.customs), length(l.bends), length(l.tracks), length(l.areas), length(l.edges), length(l.contents), length(l.rows), length(l.texts), length(l.sets), length(l.selectors), length(l.parts), length(l.members), length(l.used), length(l.source), length(l.made), length(l.lists)]
+
+# Whether it styles something in a shadow from outside, or in a slot from inside. No walk through one tree finds those.
+fn reaches_shadow(l: Looks, selector: int) -> bool
+  for i in l.selectors[selector].from..l.selectors[selector].to
+    if l.parts[i].check == Check.part or l.parts[i].check == Check.slotted
+      return true
+  return false
 
 fn rewind(l: Looks)
   while length(l.cuts) > l.marks[0]
@@ -1046,6 +1082,8 @@ fn style_node(l: Looks, d: Document, node: int, lists: Ranks)
       l.tree = get(l.node_trees, above, 0)
     if l.tree > 0
       l.node_trees[node] = l.tree
+    else
+      drop_int(l.node_trees, node)
   if id >= 0 and id < known and l.by_id[id] >= 0
     try_list(l, d, l.by_id[id], node, above_bits, lists)
   for i in l.class_from[node]..l.class_from[node] + l.class_count[node]
@@ -1144,6 +1182,7 @@ fn remember_state(l: Looks, d: Document)
   l.room_version = d.room_version
   if length(d.hosts) > 0 or length(l.slots_were) > 0
     l.slots_were = copy(d.slot_of)
+    l.trees_were = copy(l.tree_of)
   l.state = [d.over, d.held, d.focused, d.aimed, d.full]
 
 # Whether an element is in the page and had a style already.
@@ -1219,13 +1258,18 @@ fn restyle(l: Looks, d: Document) -> bool
           turned = [l.state[4], d.full]
       else if l.state[2] != d.focused
         turned = [l.state[2], d.focused]
+      if (state == st_focus or state == st_focus_visible) and length(d.shadows) > 0
+        # A host counts as focused with what is in it.
+        for node in turned_over(l.near, d.near)
+          if contains(d.shadows, node)
+            push(turned, node)
       if length(turned) > 0 and contains(l.in_has, state_key(state))
         again = true
       for node in turned
         if not is_styled(l, d, node)
           continue
-        if is_at_host(d, node)
-          push(tops, node)
+        if is_at_host(d, node) or contains(l.far_states, state_key(state))
+          push(tops, up_from(l, d, node))
         else
           spread_name(l, d, node, state_key(state), alone, spreads)
   for edit in d.changed
@@ -1303,6 +1347,10 @@ fn restyle(l: Looks, d: Document) -> bool
       push(tops, up_from(l, d, node))
   if length(d.hosts) > 0
     moved_slots(l, d, tops)
+    # The same shadow with other sheets.
+    for shadow, tree in l.tree_of
+      if get(l.trees_were, shadow, tree) != tree and contains(d.hosts, shadow) and is_styled(l, d, d.hosts[shadow])
+        push(tops, d.hosts[shadow])
   if noted != d.edits - l.done
     return give_up(l, "something that nobody noted")
   let count = length(d.nodes)
