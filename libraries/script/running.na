@@ -10,7 +10,9 @@ const left_await = 2
 const left_start = 3
 const left_raw = 4
 
+# The stack begins small and grows up to this.
 const stack_size = 400000
+const first_stack = 16000
 const deepest = 700
 
 # Flags of a function that its call has to look at.
@@ -449,12 +451,22 @@ fn run_steps(e: Engine, entry: int, start: int)
   e.depth -= 1
   e.base = outer
 
+# Whether the stack goes up to `top`, with some room above that for what is built in. Everybody who has the list sees it grow.
+fn has_stack(e: Engine, top: int) -> bool
+  let there = length(e.stack)
+  if top + 2000 <= there
+    return true
+  if top + 2000 > stack_size
+    throw_range(e, "too many calls are inside each other")
+    return false
+  push_all(e.stack, filled(min(stack_size, max(there * 2, top + 4000)) - there, 0))
+  return true
+
 # Makes everything ready for a function whose own place, `this`, `new.target` and values are there already.
 fn open_frame(e: Engine, code: Code, f: int, count: int, back: int, pc: int) -> bool
   let stack = e.stack
   let top = f + code.places
-  if top + 2000 > stack_size
-    throw_range(e, "too many calls are inside each other")
+  if top + 2000 > length(stack) and not has_stack(e, top)
     return false
   let at = stack[f] - object_0
   stack[f + 2] = e.cells[at + 5]
@@ -598,8 +610,7 @@ fn bound_values(e: Engine, v: int, f: int, count: int) -> [int]
 fn put_call(e: Engine, f: int, this: int, target: int, args: [int]) -> int
   let at = e.top
   let count = length(args)
-  if at + count + 2000 > stack_size
-    throw_range(e, "too many calls are inside each other")
+  if not has_stack(e, at + count)
     return -1
   e.stack[at] = f
   e.stack[at + 1] = this
@@ -830,8 +841,7 @@ fn resume_frame(e: Engine, saved: int, v: int, mode: int)
     return
   let pc = e.cells[at + 2]
   let b = e.top
-  if b + code.places + 2000 > stack_size
-    throw_range(e, "too many calls are inside each other")
+  if not has_stack(e, b + code.places)
     return
   for i in 0..code.places
     e.stack[b + i] = e.cells[at + 3 + i]

@@ -101,7 +101,8 @@ record SeenSize w:number64 h:number64 is_new=false
 
 # The values that an element had the last time, as a place in `value_sets`, and whether anybody could see it.
 record Still set=-1 shown=false
-record ValueSet values:[text]
+# Each value is a place in `still_words`, because most sets have most values in common.
+record ValueSet values:[int32]
 
 record Happened motion=0 at:number64 type="" elapsed:number64 key=0 name=""
 
@@ -1817,7 +1818,15 @@ fn value_set(p: Page, l: nonion.Looks, style: int) -> int
     return there
   if length(p.motion_names) == 0
     p.motion_names = nonion.moving_names(l)
-  push(p.value_sets, ValueSet(values=nonion.still_values(l, style)))
+  let one = ValueSet()
+  for word in nonion.still_values(l, style)
+    let at = get(p.still_ids, word, -1)
+    if at < 0
+      at = length(p.still_words)
+      push(p.still_words, word)
+      p.still_ids[word] = at
+    push(one.values, at)
+  push(p.value_sets, one)
   p.set_of[style] = length(p.value_sets) - 1
   return length(p.value_sets) - 1
 
@@ -1833,6 +1842,17 @@ fn drop_sets(p: Page)
       push(left, copy(p.value_sets[one.set]))
     one.set = new_at[one.set]
   p.value_sets = left
+  let words = take p.still_words
+  p.still_words = []
+  p.still_ids = {}
+  for one in p.value_sets
+    for i, at in one.values
+      let to = get(p.still_ids, words[at], -1)
+      if to < 0
+        to = length(p.still_words)
+        push(p.still_words, copy(words[at]))
+        p.still_ids[words[at]] = to
+      one.values[i] = to
   p.set_of = {}
   p.sets_apart = {}
 
@@ -1975,8 +1995,8 @@ fn turn_values(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks, key: int
     let i = get(which, name, -1)
     if i < 0 or not contains(running, name) and is_moved_by(e, p, d, l, key, name)
       continue
-    let a = p.value_sets[was].values[k]
-    let b = p.value_sets[set].values[k]
+    let a = copy(p.still_words[p.value_sets[was].values[k]])
+    let b = copy(p.still_words[p.value_sets[set].values[k]])
     turn_value(e, p, d, l, key, style, name, i, a, b, get(running, name, 0))
 
 fn turn_value(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks, key: int, style: int, name: text, i: int, was: text, will: text, running: int)
