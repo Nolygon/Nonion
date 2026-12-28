@@ -54,6 +54,7 @@ record CacheJob
   changed=false
   sweep=false
   failed=false
+  refusals=0
   added_id=""
   list_ask=0
   expect_list_version=0
@@ -693,7 +694,12 @@ fn cache_came(e: Engine, name: text, what: text, holds: int) -> bool
       else
         push(e.pages[0].wants, Want(what=Wants.base_close, address=name))
         job.list_open = false
-        job.stage = CacheStage.ready
+        # Another process may just have it. The program also answers like this when a website has too many files open.
+        job.refusals += 1
+        if job.refusals < 20
+          job.stage = CacheStage.ready
+        else
+          job.arrived = true
       return true
     if (job.stage == CacheStage.reading_bodies or job.stage == CacheStage.writing_bodies or job.stage == CacheStage.deleting_bodies) and not job.arrived
       let all_done = true
@@ -974,6 +980,9 @@ fn run_cache_job(e: Engine, p: Page, job: CacheJob) -> bool
   return finish_cache_write(e, site, job)
 
 fn step_cache_job(e: Engine, p: Page, job: CacheJob) -> bool
+  if job.stage == CacheStage.opening_list and not job.list_open
+    cache_full(e, p)
+    return true
   if job.stage == CacheStage.ready or job.stage == CacheStage.opening_list
     return run_cache_job(e, p, job)
   if job.stage == CacheStage.reading_bodies
