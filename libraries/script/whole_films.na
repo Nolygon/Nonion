@@ -13,6 +13,25 @@ const loads_first = 3 * media.second
 
 const most_tries = 4
 
+# A stretch isn't shorter than this, and from a slow server it isn't longer than what comes in so many milliseconds.
+const least_stretch = 262144
+const stretch_time: number64 = 1500.0
+
+# How much has to be there before a film begins or goes on. When loads take long, it's more, so that it doesn't stop again at once.
+fn needed_ahead(f: Film, says_end: bool) -> int
+  if length(f.files) == 0 or f.ready >= 3 or says_end
+    return enough
+  let most = 8 * media.second
+  if f.paused
+    # Before it plays, no more than this is loaded.
+    most = loads_first * 2 // 3
+  return clamp(int(f.load_time * 1.5) * 10000, media.second // 2, most)
+
+fn next_stretch(f: Film) -> int
+  if f.load_time <= 0.0
+    return usual_stretch
+  return clamp(int(number64(f.load_size) / f.load_time * stretch_time), least_stretch, usual_stretch)
+
 fn has_source(f: Film) -> bool
   return f.source != undefined or length(f.files) > 0
 
@@ -25,6 +44,8 @@ fn next_choice(e: Engine, p: Page, d: nonion.Document, f: Film)
     let one = copy(f.choices[0])
     remove(f.choices, 0)
     f.choice = one.node
+    f.final_address = ""
+    f.load_time = 0.0
     let to = full_address(p, d, one.address)
     f.address = to
     let there = f.offered
@@ -59,12 +80,12 @@ fn end_film_load(p: Page, f: Film)
 
 # The file can't be played. Before anything is known of it, the next one gets its turn.
 fn lose_file(e: Engine, p: Page, d: nonion.Document, f: Film, code: int, why: text)
+  if why != ""
+    say(p, "warn", "a film can't be played: " + why)
   if f.ready > 0
     end_film_load(p, f)
     fail_film(e, p, f, code)
     return
-  if why != ""
-    say(p, "warn", "a film can't be played: " + why)
   choice_failed(e, p, f)
   next_choice(e, p, d, f)
 
@@ -104,7 +125,7 @@ fn load_more(e: Engine, p: Page, d: nonion.Document, f: Film, now: int) -> bool
       f.network = 1
       tell_film(e, p, f, "suspend")
     return false
-  let size = usual_stretch
+  let size = next_stretch(f)
   if w.size < 0
     size = first_stretch
   size = max(size, w.wanted_size)
@@ -126,7 +147,11 @@ fn load_more(e: Engine, p: Page, d: nonion.Document, f: Film, now: int) -> bool
     mode = "cors"
     if lower_ascii(nonion.attribute(d, f.node, "crossorigin")) != "use-credentials"
       credentials = "same-origin"
-  f.loading = begin_load(e, p, d, Transfer(what=Transfers.film, target=undefined, value=undefined, words=text(f.number)), "GET", f.address, ["range", f"bytes={at}-{end}"], "", mode, credentials, "follow")
+  let to = f.address
+  if f.final_address != "" and mode == "no-cors"
+    to = f.final_address
+  f.asked_time = page_time(p)
+  f.loading = begin_load(e, p, d, Transfer(what=Transfers.film, target=undefined, value=undefined, words=text(f.number)), "GET", to, ["range", f"bytes={at}-{end}"], "", mode, credentials, "follow")
   return true
 
 # Where the stretch begins and how long the whole file is, out of `bytes 0-99/1234`. -1 for what it doesn't say.
@@ -159,13 +184,19 @@ fn film_arrived(e: Engine, p: Page, d: nonion.Document, t: Transfer, one: Arriva
         fine = false
     if not fine
       f.tries += 1
-      if one.status >= 400 and one.status < 500 or f.tries >= most_tries
-        lose_file(e, p, d, f, 2, "")
+      let went_on = f.final_address != ""
+      f.final_address = ""
+      if one.status >= 400 and one.status < 500 and not went_on or f.tries >= most_tries
+        lose_file(e, p, d, f, 2, f"a part of it didn't come, and the last answer was {one.status}")
       else
         f.retry_at = page_time(p) + 500.0 * number64(f.tries)
       return
     if size >= 0
       w.size = size
+    f.load_time = max(page_time(p) - f.asked_time, 1.0)
+    f.load_size = length(one.body)
+    if one.address != "" and not starts_with(one.address, "blob:") and not starts_with(one.address, "data:")
+      f.final_address = one.address
     let data = bytes(length(one.body))
     for i in 0..length(data)
       put_byte(data, i, one.body[i])

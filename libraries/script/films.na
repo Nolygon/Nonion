@@ -78,6 +78,11 @@ record Film
   asked_changes=-1
   tries=0
   retry_at: number64 = 0.0
+  # Where the last load ended up, so that the next one doesn't go the same way round, when it began, and how long it took for how much.
+  final_address=""
+  asked_time: number64 = 0.0
+  load_time: number64 = 0.0
+  load_size=0
 
 record Choice node=0 address=""
 
@@ -699,7 +704,7 @@ fn step_film(e: Engine, p: Page, d: nonion.Document, f: Film) -> bool
     did = true
   if end >= 0
     ready = 2
-    if end - now >= enough or f.long >= 0 and end >= f.long - enough or says_end
+    if end - now >= needed_ahead(f, says_end) or f.long >= 0 and end >= f.long - enough or says_end
       ready = 3
       if end - now >= 3 * media.second or says_end
         ready = 4
@@ -826,7 +831,13 @@ fn hear_film(e: Engine, p: Page, number: int, turn: int, state: FilmState, at: i
     if f.paused or f.seeking
       return
     set_film_time(p, f, at)
+    let moved = f.moves
     f.moves = state == FilmState.plays
+    if moved and not f.moves and f.ready >= 3 and length(f.files) > 0
+      # The program ran out of it a little before the end of what is there.
+      f.ready = 2
+      tell_film(e, p, f, "timeupdate")
+      tell_film(e, p, f, "waiting")
     return
 
 # Milliseconds until a film needs the page again, or -1.
