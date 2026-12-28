@@ -1,0 +1,1 @@
+const importedValue = 'from cache';

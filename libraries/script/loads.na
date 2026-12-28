@@ -857,9 +857,10 @@ fn local_answer(e: Engine, p: Page, to: text, out: Arrival) -> bool
 
 # Hands a load to the program. What stands in the address itself or in a Blob needs no program.
 fn begin_load(e: Engine, p: Page, d: nonion.Document, take one: Transfer, method: text, to: text, headers: [text], body: text, mode: text, credentials: text, redirects: text) -> int
-  p.last_load += 1
-  let number = p.last_load
-  one.number = number
+  if one.hops == 0
+    p.last_load += 1
+    one.number = p.last_load
+  let number = one.number
   one.address = to
   one.mode = mode
   let kind = policy_kind(one.what)
@@ -880,6 +881,7 @@ fn begin_load(e: Engine, p: Page, d: nonion.Document, take one: Transfer, method
   let fine = read_address(to, [], there) and (there.scheme == "http" or there.scheme == "https" or there.scheme == own_parts(p, d).scheme)
   let here = own_parts(p, d)
   let other = origin_text(there) != origin_text(here) or origin_text(here) == "null"
+  other = other or one.is_other
   one.is_other = other
   if not fine or other and mode == "same-origin"
     push(p.arrivals, Arrival(number=number, failed=true, is_final=true))
@@ -908,6 +910,8 @@ fn begin_load(e: Engine, p: Page, d: nonion.Document, take one: Transfer, method
   else
     push(p.wants, want)
   push(p.transfers, one)
+  if p.controller != null_value
+    intercept_service(e, p, number, credentials)
   return number
 
 fn one_word(what: Transfers) -> text
@@ -1039,13 +1043,16 @@ fn arrive(e: Engine, p: Page, d: nonion.Document, take one: Arrival)
       # Our own website led to another one, which gets no cookies then.
       t.is_other = true
       t.with_cookies = false
-    if t.mode == "cors" and t.is_other and not allows_other(p, d, t, one)
+    if not one.served and t.mode == "cors" and t.is_other and not allows_other(p, d, t, one)
       one.failed = true
       one.is_final = true
       drop_transfer(p, one.number)
       say(p, "error", "the server doesn't let this page read " + one.address)
+  let opaque = t.mode == "no-cors" and t.is_other
+  if one.served
+    opaque = one.kind == "opaque" or one.kind == "opaqueredirect"
   if not one.failed and length(t.asked) > 0 and best_sum(t.asked[0].sums) >= 0 and one.stage == Stages.whole
-    if t.mode == "no-cors" and t.is_other or not fits_sums(t.asked[0].sums, one.body)
+    if opaque or not fits_sums(t.asked[0].sums, one.body)
       one.failed = true
       one.is_final = true
       say(p, "error", "the hash in `integrity` doesn't fit " + one.address)
@@ -1056,7 +1063,6 @@ fn arrive(e: Engine, p: Page, d: nonion.Document, take one: Arrival)
         e.thrown = false
         reject_promise(e, t.target, e.error)
         return
-      let opaque = t.mode == "no-cors" and t.is_other
       let body = null_value
       if not opaque and one.status != 204 and one.status != 205 and one.status != 304
         body = byte_letters(e, one.body)
@@ -1075,15 +1081,17 @@ fn arrive(e: Engine, p: Page, d: nonion.Document, take one: Arrival)
       if opaque
         set_field(e, out, 0, whole_0)
         set_field(e, out, 5, text_value(e, "opaque"))
+        if one.kind == "opaqueredirect"
+          set_field(e, out, 5, text_value(e, "opaqueredirect"))
         set_field(e, out, 6, letters_of_nothing(e))
       else
         set_field(e, out, 1, text_value(e, before_hash(one.address)))
-        set_field(e, out, 7, truth(before_hash(one.address) != before_hash(t.address)))
-        if t.is_other
+        set_field(e, out, 7, truth(t.hops > 0 or one.redirected or not one.served and before_hash(one.address) != before_hash(t.address)))
+        if one.kind == "cors" or not one.served and t.is_other
           set_field(e, out, 5, text_value(e, "cors"))
         else
           set_field(e, out, 5, text_value(e, "basic"))
-        take_headers(e, p, field(e, field(e, out, 2), 0), one, t.is_other)
+        take_headers(e, p, field(e, field(e, out, 2), 0), one, t.is_other and not one.served)
       resolve_promise(e, t.target, out)
     Transfers.events
       events_arrived(e, p, d, t.target, one)
@@ -1756,7 +1764,7 @@ fn ask_arrived(e: Engine, p: Page, d: nonion.Document, t: Transfer, one: Arrival
   set_field(e, o, 5, whole_0 + one.status)
   set_field(e, o, 6, text_value(e, one.words))
   set_field(e, o, 14, text_value(e, before_hash(one.address)))
-  take_headers(e, p, field(e, o, 7), one, t.is_other)
+  take_headers(e, p, field(e, o, 7), one, t.is_other and not one.served)
   if waits
     set_field(e, o, 8, byte_letters(e, one.body))
     ask_state(e, p, d, o, 4)

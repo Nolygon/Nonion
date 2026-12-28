@@ -1,0 +1,32 @@
+<!doctype html>
+<body><script>
+// A page that finds a service worker from before, first a good one and then one that never starts.
+const sw = navigator.serviceWorker;
+if (location.search === '?inner') {
+  const early = sw.controller !== null;
+  (async () => {
+    const r = await fetch('kept-answer');
+    const all = await sw.getRegistrations();
+    parent.postMessage([early, r.status === 200 && await r.text(), all.length], '*');
+  })();
+} else (async () => {
+  const frame = () => new Promise(done => {
+    const f = document.createElement('iframe');
+    window.onmessage = e => { f.remove(); done(e.data); };
+    f.src = '?inner';
+    document.body.append(f);
+  });
+  const reg = await sw.register('serving-kept.js', {type: 'module'});
+  await sw.ready;
+  await new Promise(done => setTimeout(done, 200));
+  console.log('state', reg.active.state, sw.controller);
+  console.log('kept', ...(await frame()));
+  await caches.open('hang');
+  const start = performance.now();
+  const hung = await frame();
+  console.log('hung', hung[0], hung[1] === false, hung[2], performance.now() - start < 4000);
+  await caches.delete('hang');
+  console.log('gone', await reg.unregister());
+  console.log('after', ...(await frame()));
+})().catch(e => console.log('unexpected', e.name, e.message));
+</script>

@@ -23,7 +23,7 @@ fn is_for_worker(name: text) -> bool
   return name == "URLPattern" or name == "Cache" or name == "CacheStorage" or find(for_workers, " " + name + " ") >= 0 or starts_with(name, "Performance") or starts_with(name, "Readable") or starts_with(name, "Writable") or ends_with(name, "Stream") or ends_with(name, "StreamDefaultController") or ends_with(name, "QueuingStrategy")
 
 # A worker that is to begin once its script is there.
-record NewWorker object=0 owner=0 address="" words="" is_module=false name="" policies:[text]
+record NewWorker serving=false object=0 owner=0 address="" words="" is_module=false name="" policies:[text]
 
 # Whether something runs in this place of `e.pages`, a page or a worker. `has_page` is only about pages.
 fn is_at_work(e: Engine, i: int) -> bool
@@ -189,7 +189,11 @@ fn start_worker(e: Engine, one: NewWorker) -> bool
   set_field(e, one.object, 0, whole_0 + q.worker)
   new_realm_at(e, j)
   enter_realm(e, j)
+  if one.serving
+    q.service = one.object
   fill_page(e, q)
+  if one.serving
+    set_up_service(e, p, q, one)
   q.is_module_worker = one.is_module
   know_policies(e, q)
   if starts_with(one.address, "blob:") or starts_with(one.address, "data:")
@@ -202,7 +206,8 @@ fn start_worker(e: Engine, one: NewWorker) -> bool
     q.module_states[key] = module_there
     push(q.queue, Waiting(address=one.address, how=How.any_time, is_module=true, has_file=true, is_there=true))
   else
-    load_imports(e, q, one.words)
+    if q.service_phase != "restoring"
+      load_imports(e, q, one.words)
     q.first_words = one.words
     q.has_begun = false
   enter_realm(e, one.owner)
@@ -218,6 +223,8 @@ fn start_worker(e: Engine, one: NewWorker) -> bool
 fn run_worker_script(e: Engine, p: Page, words: text, address: text)
   e.thrown = false
   run_source(e, words, address)
+  if p.service != undefined
+    service_evaluated(e, p, e.thrown or e.stopped)
   if e.thrown and not e.stopped
     e.thrown = false
     if e.is_unread and is_at_work(e, p.owner)
@@ -318,14 +325,34 @@ fn hand_over(e: Engine, p: Page, to: int, target: int, v: int, moved: int)
     keep(e, data)
     ports = ports_in(e)
     keep(e, ports)
-  if not e.thrown
-    let event = new_event(e, q, "MessageEvent", "message", bit_trusted)
+  if e.thrown and (q.service != undefined or p.service != undefined and target == q.service_container)
+    e.thrown = false
+    let destination = target
+    if destination == undefined
+      destination = e.global
+    fire_later(e, q, destination, "messageerror")
+  else if not e.thrown
+    let kind = "MessageEvent"
+    if q.service != undefined and target == undefined
+      kind = "ExtendableMessageEvent"
+    let event = new_event(e, q, kind, "message", bit_trusted)
+    if kind == "ExtendableMessageEvent"
+      if p.number == q.number
+        set_event_more(e, event, EventDo.eventSource, q.service)
+      else
+        set_event_more(e, event, EventDo.eventSource, q.service_client)
+      set_event_more(e, event, EventDo.eventOrigin, text_value(e, origin_text(own_parts(p, p.documents[0]))))
+    else if p.service != undefined and target == q.service_container
+      set_event_more(e, event, EventDo.eventSource, p.worker_object)
+      set_event_more(e, event, EventDo.eventOrigin, text_value(e, origin_text(own_parts(p, p.documents[0]))))
     set_event_more(e, event, EventDo.eventData, data)
     set_event_more(e, event, EventDo.ports, ports)
     let o = target
     if o == undefined
       o = e.global
-    if is_named(e, q, o, "MessagePort") and field(e, o, 1) != true_value
+    if o == q.service_container and not q.service_listening and not q.is_ready
+      push(q.service_messages, event)
+    else if is_named(e, q, o, "MessagePort") and field(e, o, 1) != true_value
       if field(e, o, 3) != true_value
         push_to_list(e, field(e, o, 2), event)
     else
@@ -526,7 +553,12 @@ fn import_scripts(e: Engine, p: Page, d: nonion.Document, f: int)
     push(names, address_text(to))
   for name in names
     let there = Imported()
-    if contains(p.imported, name)
+    if p.service != undefined and contains(p.service_imports, name)
+      there = copy(p.service_imports[name])
+    else if p.service != undefined and p.service_phase != "evaluating" and p.service_phase != "installing"
+      throw_dom(e, p, "NetworkError", "this script wasn't installed")
+      return
+    else if contains(p.imported, name)
       there = copy(p.imported[name])
       remove(p.imported, name)
     else
@@ -539,6 +571,8 @@ fn import_scripts(e: Engine, p: Page, d: nonion.Document, f: int)
     if not there.fine
       throw_dom(e, p, "NetworkError", "a script can't be loaded: " + name)
       return
+    if p.service != undefined
+      p.service_imports[name] = copy(there)
     if there.is_other
       p.closed_scripts[name] = true
     run_source(e, there.words, name)
@@ -561,7 +595,7 @@ fn load_imports(e: Engine, p: Page, words: text)
     if end <= 0 or not address_from(slice(part, 1, end + 1), base_of(p, p.documents[0]), to)
       continue
     let name = address_text(to)
-    if contains(p.importing, name) or to.scheme != "http" and to.scheme != "https"
+    if p.service != undefined and contains(p.imported, name) or contains(p.importing, name) or to.scheme != "http" and to.scheme != "https"
       continue
     p.importing[name] = true
     begin_load(e, p, p.documents[0], Transfer(what=Transfers.imported, target=undefined, value=undefined, words=name), "GET", name, [], "", "no-cors", "include", "follow")
@@ -570,7 +604,10 @@ fn import_arrived(e: Engine, p: Page, t: Transfer, one: Arrival)
   if contains(p.importing, t.words)
     remove(p.importing, t.words)
   let there = Imported(is_other=t.is_other)
-  if not one.failed and one.status >= 200 and one.status < 300 and is_script_type(t.words, one)
+  if not one.failed and one.status >= 200 and one.status < 300 and is_script_type(t.words, one) and (p.service == undefined or service_mime(one))
+    if p.service != undefined
+      there.raw = one.body
+      there.mime = arrival_header(one, "content-type")
     there.fine = true
     there.words = script_letters(one)
   p.imported[t.words] = there

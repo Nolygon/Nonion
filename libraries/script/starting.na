@@ -134,6 +134,8 @@ fn run_script_now(e: Engine, p: Page, d: nonion.Document, one: Waiting)
       if m < 0 and state == module_there
         m = read_module(e, p.module_words[" " + one.address], one.address)
       if m < 0
+        if p.service != undefined
+          service_evaluated(e, p, true)
         if e.thrown
           e.thrown = false
           report(e, p, e.error)
@@ -585,6 +587,10 @@ fn answer_modules(e: Engine, p: Page, d: nonion.Document) -> bool
     if ask.realm != e.realm
       i += 1
       continue
+    if p.service != undefined and ask.module < 0
+      give_nothing(e, i, "import() isn't allowed in a service worker")
+      any = true
+      continue
     let type = ask.type
     let to = module_address(p, d, ask.name, ask.from)
     if to == ""
@@ -618,6 +624,9 @@ fn answer_modules(e: Engine, p: Page, d: nonion.Document) -> bool
 
 # A part of the page came back: a script or a module.
 fn part_arrived(e: Engine, p: Page, d: nonion.Document, t: Transfer, one: Arrival)
+  if t.service_script
+    service_arrived(e, p, t, one)
+    return
   if t.what == Transfers.worker
     worker_arrived(e, p, d, t, one)
     return
@@ -629,6 +638,10 @@ fn part_arrived(e: Engine, p: Page, d: nonion.Document, t: Transfer, one: Arriva
     return
   let fine = not one.failed and one.status >= 200 and one.status < 300
   if t.what == Transfers.module
+    if p.service != undefined and fine
+      fine = service_mime(one)
+      if fine
+        p.service_imports[t.address] = Imported(raw=one.body, mime=arrival_header(one, "content-type"), fine=true)
     if fine and not fits_all(get(p.module_sums, t.words, ""), one.body)
       p.module_states[t.words] = module_lost
       say(p, "error", "the hash in `integrity` doesn't fit " + t.address)
@@ -690,8 +703,7 @@ fn script_letters(one: Arrival) -> text
 
 fn next_step(e: Engine, p: Page, d: nonion.Document) -> bool
   if length(p.arrivals) > 0
-    let one = copy(p.arrivals[0])
-    remove(p.arrivals, 0)
+    let one = remove(p.arrivals, 0)
     arrive(e, p, d, one)
     after_callback(e, p)
     return true
@@ -703,6 +715,11 @@ fn next_step(e: Engine, p: Page, d: nonion.Document) -> bool
     p.first_words = ""
     run_worker_script(e, p, words, page_address(d))
     return true
+  if e.serves and step_serving(e, p)
+    after_callback(e, p)
+    return true
+  if p.service_starting
+    return false
   if length(p.messages) > 0
     let one = copy(p.messages[0])
     remove(p.messages, 0)
@@ -766,6 +783,8 @@ fn look_at_modules(e: Engine, p: Page, d: nonion.Document) -> bool
     let fires = one.fires
     let promise = one.promise
     remove(p.running, i)
+    if p.service_phase == "evaluating" or p.service_phase == "restoring"
+      service_evaluated(e, p, state == whole_0 + 2)
     keep(e, o)
     if state == whole_0 + 2
       report(e, p, own_cell(e, promise, 1))

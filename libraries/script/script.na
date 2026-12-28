@@ -108,6 +108,7 @@ use players
 use text_tracks
 use feeds
 use workers
+use serving
 use sockets
 use hearing
 use bases
@@ -302,7 +303,10 @@ record Engine
   sockets: [Socket]
   # What `indexedDB` has, and whether the program keeps it. Without that, it's gone with the engine.
   keeps_bases=false
+  # Whether pages have service workers. The program sets it before the first page.
+  serves=false
   bases: [Database]
+  service_sites: [ServiceSite]
   cache_sites: [CacheSite]
   cache_jobs: [CacheJob]
   packings: {int: fetch.Repacker}
@@ -596,6 +600,8 @@ enum Transfers fetch ask script module nothing worker imported passed film event
 
 # A load that is on its way.
 record Transfer
+  service_script=false
+  hops=0
   what=Transfers.nothing
   number=0
   target=-1
@@ -615,10 +621,10 @@ record Transfer
 record Question what=Wants.load own=0 page=0 number=0 address="" method="GET" headers:[text] body="" words="" sends_cookies=false redirects="follow"
 
 # What came for `importScripts`.
-record Imported fine=false is_other=false words=""
+record Imported raw="" mime="" fine=false is_other=false words=""
 
 # What came back from one.
-record Arrival number=0 failed=false status=0 words="" address="" headers:[text] body="" stage=Stages.whole is_final=false
+record Arrival kind="" served=false redirected=false number=0 failed=false status=0 words="" address="" headers:[text] body="" stage=Stages.whole is_final=false
 
 # An answer comes as a whole, or it begins with its headers, brings bytes any number of times, and ends. `is_final` is for a load that would
 # fail again if somebody asked once more.
@@ -696,6 +702,28 @@ record Page
   # scripts for `importScripts` that are there or on their way.
   is_worker = false
   is_module_worker = false
+  service_origin = ""
+  service_restored = false
+  service_starting = false
+  service_until: number64 = 0.0
+  service_listening = false
+  service_messages: [int]
+  service_container = undefined
+  controller = null_value
+  service_ready = undefined
+  registrations: [int]
+  service_jobs: [ServiceJob]
+  interceptions: [Interception]
+  client_id = ""
+  service = undefined
+  service_phase = ""
+  service_event = undefined
+  service_wait: [int]
+  service_skip = false
+  service_imports: {text: Imported}
+  service_bytes = ""
+  service_client = undefined
+  service_clients = undefined
   worker = 0
   owner = -1
   worker_object = 0
@@ -1197,6 +1225,8 @@ fn run_page(e: Engine, most: number64) -> bool
       let d = p.documents[0]
       e.fresh_at = 0
       begin_clock(e)
+      if p.service != undefined and (e.until == 0.0 or e.most_time > 30000.0)
+        e.until = time_now() + 30000.0
       if next_step(e, p, d)
         any = true
       settle_page(e, p, d)
@@ -1297,6 +1327,15 @@ fn next_time(e: Engine) -> number64
     if is_at_work(e, i)
       let p = e.pages[i]
       let now = page_time(p)
+      if length(p.service_jobs) > 0 and p.service_jobs[0].restore
+        let left = max(p.service_until - now, 0.0)
+        if best < 0.0 or left < best
+          best = left
+      for load in p.interceptions
+        if load.event == undefined
+          let left = max(load.until - now, 0.0)
+          if best < 0.0 or left < best
+            best = left
       for one in p.timers
         let left = max(one.at - now, 0.0)
         if one.number > 0 and (best < 0.0 or left < best)
@@ -1513,6 +1552,8 @@ fn lost_load(e: Engine, number: int)
 # The file of a database, or "" for a new one. `holds` is 2 when nobody else has it open, and 0 otherwise. The program waits with this
 # answer while another process is alone with the database. `Keeper` in the library `fetch` does all of the program's side.
 fn base_came(e: Engine, name: text, what: text, holds: int)
+  if e.serves and service_came(e, name, what, holds)
+    return
   if cache_came(e, name, what, holds)
     return
   file_came(e, name, what, holds)
@@ -1532,6 +1573,8 @@ fn base_told(e: Engine, name: text, words: text)
   base_word_came(e, name, words)
 
 fn bases_are(e: Engine, number: int, names: [text], versions: [int])
+  if e.serves and service_listed(e, number, names, versions)
+    return
   if cache_listed(e, number, names, versions)
     return
   bases_listed(e, number, names, versions)

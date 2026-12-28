@@ -1,0 +1,87 @@
+<!doctype html>
+<body><script>
+const sw = navigator.serviceWorker;
+const log = (...values) => console.log(...values);
+const error = promise => promise.then(() => 'accepted', e => e.name);
+function until(worker, state) {
+  return new Promise(resolve => {
+    if (worker.state === state) resolve();
+    else worker.addEventListener('statechange', () => {
+      if (worker.state === state) resolve();
+    });
+  });
+}
+(async () => {
+  log('scope', await error(sw.register('serving.js', {scope: 'a%2Fb'})),
+      await error(sw.register('a%5cb.js')),
+      await error(sw.register('https://elsewhere.test/a.js')),
+      await error(sw.register('work/w.js', {scope: '/'})));
+  log('missing', await error(sw.register()));
+  log('mime', await error(sw.register('work/f.txt')));
+  const bad = await sw.register('serving-fail.js', {scope: './failed/'});
+  const failed = bad.installing;
+  await until(failed, 'redundant');
+  log('failed', failed.state, bad.active === null, await sw.getRegistration('./failed/') === undefined);
+  const ready = sw.ready;
+  const changes = [];
+  sw.oncontrollerchange = () => changes.push(sw.controller.scriptURL.split('/').pop());
+  const reg = await sw.register('serving.js', {updateViaCache: 'none'});
+  const worker = reg.installing;
+  const states = [worker.state];
+  worker.onstatechange = () => states.push(worker.state);
+  log('register', reg.scope === new URL('./', location.href).href, reg.updateViaCache, sw.controller === null);
+  log('ready', await ready === reg, await sw.getRegistration() === reg, (await sw.getRegistrations()).length);
+  await until(worker, 'activated');
+  log('states', states.join(' '));
+  log('claim', sw.controller === worker, reg.active === worker);
+  await reg.navigationPreload.setHeaderValue('test');
+  const preload = await reg.navigationPreload.getState();
+  log('preload', preload.enabled, preload.headerValue);
+  const reply = new Promise(resolve => sw.onmessage = e => resolve([e.data, e.source === worker]));
+  sw.startMessages();
+  worker.postMessage('ping');
+  log('reply', ...(await reply));
+  const source = new Promise(resolve => sw.onmessage = e => resolve(e.data));
+  worker.postMessage('self');
+  const result = await source;
+  log('strict skipWaiting', result[0]);
+  log('source', result[1]);
+  for (const mode of ['cors', 'no-cors']) {
+    const r = await fetch('https://elsewhere.test/foreign', {mode});
+    log(mode, r.type, r.status, r.url === 'https://elsewhere.test/foreign', r.headers.get('X-Custom'), await r.text());
+  }
+  const followed = await fetch('go');
+  log('follow', followed.redirected, await followed.text());
+  log('error', await error(fetch('go', {redirect: 'error'})));
+  const manual = await fetch('go', {redirect: 'manual'});
+  log('manual', manual.type, manual.status, manual.headers.has('location'), manual.body === null);
+  log('cache', await (await fetch('cached')).text());
+  const response = await fetch('made');
+  log('made', response.status, Array.from(new Uint8Array(await response.arrayBuffer())).join(','));
+  log('network', (await (await fetch('serving-import.js')).text()).includes('importedValue'));
+  log('errors', await error(fetch('broken')), await error(fetch('used')), await error(fetch('locked')));
+  const xhr = new XMLHttpRequest();
+  xhr.open('GET', 'cached');
+  const loaded = new Promise(resolve => xhr.onload = resolve);
+  xhr.send();
+  await loaded;
+  log('xhr', xhr.status, xhr.responseText);
+  let found = 0;
+  reg.onupdatefound = () => found++;
+  await reg.update();
+  log('same', found, reg.active === worker, reg.installing === null);
+  // The fixture server has fixed bytes per path. Replace the script for the same scope.
+  const updated = await sw.register('serving-next.js', {type: 'module'});
+  const next = updated.installing;
+  await until(next, 'activated');
+  log('updated', updated === reg, found, worker.state, sw.controller === next, changes.join(','));
+  log('remove', await reg.unregister(), await reg.unregister(), (await sw.getRegistrations()).length);
+  const slow = await sw.register('serving.js', {scope: './slow/'});
+  let registered = false, removed = false;
+  error(sw.register('serving-next.js', {scope: './slow/', type: 'module'})).then(() => registered = true);
+  error(slow.unregister()).then(() => removed = true);
+  const count = (await sw.getRegistrations()).length;
+  const other = await sw.register('serving-next.js', {scope: './other/', type: 'module'});
+  log('queues', count, await other.unregister(), registered, removed);
+})().catch(e => log('unexpected', e.name, e.message));
+</script>

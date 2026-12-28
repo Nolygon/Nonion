@@ -1,0 +1,1268 @@
+# Service workers. They answer the loads that scripts make in their pages. Pages themselves, pictures, style sheets and frames are loaded by the
+# program and don't go through them yet. That's why the program has to turn them on, with `Engine.serves`.
+
+# How long the start of a page waits for one that was kept, in milliseconds.
+const most_restoring = 2000.0
+
+const service_names = "ServiceWorkerContainer ServiceWorkerRegistration NavigationPreloadManager ServiceWorker"
+const service_only = "ServiceWorkerGlobalScope Clients Client WindowClient ExtendableEvent InstallEvent ExtendableMessageEvent FetchEvent"
+
+enum ServeDo
+  swContainer swRegister swGet swAll swReady swController swStart
+  swInstalling swWaiting swActive swScope swCache swPreload swUpdate swRemove
+  swEnable swDisable swHeader swSettings swURL swState swPost
+  swRegistration swSelf swClients swSkip swClient swMatch swClaim swOpen
+  swId swAddress swType swReply swWait swRespond end_of_serving
+
+fn show_interface(e: Engine, p: Page, name: text) -> bool
+  if e.serves and has_word(service_only, name)
+    return p.service != undefined
+  if e.serves and has_word(service_names, name)
+    return not p.is_worker or p.service != undefined and name != "ServiceWorkerContainer"
+  if p.service != undefined and (name == "Worker" or name == "DedicatedWorkerGlobalScope" or starts_with(name, "XMLHttpRequest"))
+    return false
+  return p.is_worker and is_for_worker(name) or not p.is_worker and not is_worker_part(name)
+
+# Jobs run in order within each scope. A worker has its own wrappers in its own realm.
+record ServiceJob
+  promise=undefined
+  registration=undefined
+  result=undefined
+  worker=undefined
+  scope=""
+  url=""
+  cache="imports"
+  restore=false
+  module=false
+  stage=""
+  bytes=""
+  policy=""
+  checking:[text]
+  imports:{text: Imported}
+
+record Interception
+  worker=undefined
+  number=0
+  until:number64
+  credentials=""
+  network:[Want]
+  event=undefined
+  reading=undefined
+  stream=undefined
+  location=""
+  answer:[Arrival]
+
+fn mark_serving(e: Engine, p: Page)
+  for v in [p.service_container, p.controller, p.service_ready, p.service_event, p.service, p.service_client, p.service_clients]
+    mark_value(e, v)
+  for v in p.registrations
+    mark_value(e, v)
+  for v in p.service_messages
+    mark_value(e, v)
+  for v in p.service_wait
+    mark_value(e, v)
+  for job in p.service_jobs
+    mark_value(e, job.promise)
+    mark_value(e, job.registration)
+    mark_value(e, job.result)
+    mark_value(e, job.worker)
+  for load in p.interceptions
+    mark_value(e, load.worker)
+    mark_value(e, load.event)
+    mark_value(e, load.reading)
+    mark_value(e, load.stream)
+
+# Registration fields are installing, waiting, active, scope, updateViaCache and navigationPreload.
+fn service_registration(e: Engine, p: Page, scope: text, cache: text) -> int
+  let r = new_thing(e, p, "ServiceWorkerRegistration", 6)
+  keep(e, r)
+  for i in 0..3
+    set_field(e, r, i, null_value)
+  set_field(e, r, 3, text_value(e, scope))
+  set_field(e, r, 4, text_value(e, cache))
+  let preload = new_thing(e, p, "NavigationPreloadManager", 1)
+  set_field(e, preload, 0, text_value(e, "true"))
+  set_field(e, r, 5, preload)
+  return r
+
+# The first three slots match Worker for worker_page and post_to_worker.
+fn service_object(e: Engine, p: Page, r: int, url: text, module: bool) -> int
+  let w = new_thing(e, p, "ServiceWorker", 7)
+  keep(e, w)
+  set_field(e, w, 0, whole_0 - 1)
+  set_field(e, w, 1, new_list_with(e, 2))
+  set_field(e, w, 2, false_value)
+  set_field(e, w, 3, text_value(e, url))
+  set_field(e, w, 4, text_value(e, "parsed"))
+  set_field(e, w, 5, r)
+  set_field(e, w, 6, truth(module))
+  return w
+
+fn service_match(e: Engine, p: Page, url: text) -> int
+  let found = undefined
+  let size = 0
+  for r in p.registrations
+    let scope = text_from(e, field(e, r, 3))
+    if length(scope) > size and starts_with(url, scope)
+      found = r
+      size = length(scope)
+  return found
+
+fn service_url(e: Engine, p: Page, words: text, base: text, check_path: bool) -> text
+  let to = Address()
+  if not address_from(words, base, to) or to.scheme != "http" and to.scheme != "https"
+    throw_type(e, "a service worker needs an HTTP or HTTPS address")
+    return ""
+  let path = lower_ascii(path_text(to))
+  if check_path and (contains(path, "%2f") or contains(path, "%5c"))
+    throw_type(e, "a service worker address can't have an encoded slash")
+    return ""
+  if origin_text(to) != origin_text(own_parts(p, p.documents[0]))
+    throw_dom(e, p, "SecurityError", "this address belongs to another website")
+    return ""
+  return before_hash(address_text(to))
+
+fn service_option(e: Engine, how: int, name: text, fallback: text) -> text
+  if e.thrown
+    return fallback
+  let v = option(e, how, name)
+  if v == undefined or e.thrown
+    return fallback
+  return text_from(e, to_text(e, v))
+
+fn register_service(e: Engine, p: Page, d: nonion.Document, f: int) -> int
+  let words = text_arg(e, f, 0)
+  let how = arg(e, f, 1)
+  if e.thrown or not check_web_options(e, how)
+    return as_promise(e)
+  let scope = option(e, how, "scope")
+  let given = ""
+  if scope != undefined and not e.thrown
+    given = text_from(e, to_text(e, scope))
+  let kind = service_option(e, how, "type", "classic")
+  let cache = service_option(e, how, "updateViaCache", "imports")
+  if e.thrown
+    return as_promise(e)
+  if not contains(["imports", "all", "none"], cache) or not contains(["classic", "module"], kind)
+    throw_type(e, "unknown service worker options")
+    return as_promise(e)
+  let job = ServiceJob(cache=cache, module=kind == "module")
+  job.url = service_url(e, p, words, base_of(p, d), true)
+  if e.thrown
+    return as_promise(e)
+  if scope == undefined
+    job.scope = service_url(e, p, "./", job.url, true)
+  else
+    job.scope = service_url(e, p, given, base_of(p, d), true)
+  if e.thrown
+    return as_promise(e)
+  if not is_at_work(e, p.number)
+    throw_dom(e, p, "InvalidStateError", "this page has ended")
+    return as_promise(e)
+  let promise = new_promise(e)
+  job.promise = promise
+  push(p.service_jobs, job)
+  return promise
+
+fn serve_do(e: Engine, p: Page, d: nonion.Document, what: ServeDo, o: int, f: int) -> int
+  if not is_at_work(e, p.number)
+    if what == ServeDo.swRegister or what == ServeDo.swGet or what == ServeDo.swAll or what == ServeDo.swReady
+      throw_dom(e, p, "InvalidStateError", "this page has ended")
+      return as_promise(e)
+    if what == ServeDo.swPost or what == ServeDo.swContainer
+      return undefined
+  match what
+    ServeDo.swContainer
+      if not e.serves or not may_cache(e, p) or origin_text(own_parts(p, d)) == "null"
+        return undefined
+      open_services(e, p)
+      return p.service_container
+    ServeDo.swRegister
+      return register_service(e, p, d, f)
+    ServeDo.swGet
+      let url = page_address(d)
+      if arg(e, f, 0) != undefined
+        let words = text_arg(e, f, 0)
+        if not e.thrown
+          url = service_url(e, p, words, base_of(p, d), false)
+      if e.thrown
+        return as_promise(e)
+      return ask_services(e, p, url)
+    ServeDo.swAll
+      return ask_services(e, p, "")
+    ServeDo.swReady
+      if p.service_ready == undefined
+        p.service_ready = new_promise(e)
+        service_ready_now(e, p)
+      return p.service_ready
+    ServeDo.swController
+      return p.controller
+    ServeDo.swStart
+      start_service_messages(e, p)
+      return undefined
+    ServeDo.swInstalling, ServeDo.swWaiting, ServeDo.swActive, ServeDo.swScope, ServeDo.swCache, ServeDo.swPreload
+      return field(e, o, int(what) - int(ServeDo.swInstalling))
+    ServeDo.swURL
+      return field(e, o, 3)
+    ServeDo.swState
+      return field(e, o, 4)
+    ServeDo.swEnable, ServeDo.swDisable
+      return fine_promise(e, undefined)
+    ServeDo.swHeader
+      let value = text_arg(e, f, 0)
+      if not e.thrown and (contains(value, "\r") or contains(value, "\n") or contains(value, from_bytes([0])))
+        throw_type(e, "invalid header value")
+      if not e.thrown
+        set_field(e, o, 0, text_value(e, value))
+      return fine_promise(e, undefined)
+    ServeDo.swSettings
+      let state = plain_object(e)
+      keep(e, state)
+      put_named(e, state, "enabled", false_value, all_flags)
+      put_named(e, state, "headerValue", field(e, o, 0), all_flags)
+      return fine_promise(e, state)
+    ServeDo.swUpdate, ServeDo.swRemove
+      return change_service(e, p, o, what == ServeDo.swRemove)
+    ServeDo.swPost
+      if field(e, o, 2) == true_value
+        throw_dom(e, p, "InvalidStateError", "this worker has ended")
+      else
+        post_to_worker(e, p, o, f)
+    ServeDo.swRegistration
+      return field(e, p.service, 5)
+    ServeDo.swSelf
+      return p.service
+    ServeDo.swClients
+      return p.service_clients
+    ServeDo.swSkip
+      p.service_skip = true
+      return fine_promise(e, undefined)
+    ServeDo.swOpen
+      throw_dom(e, p, "InvalidAccessError", "this worker can't open a window")
+      return as_promise(e)
+    ServeDo.swClient, ServeDo.swMatch, ServeDo.swClaim, ServeDo.swReply
+      return service_client_call(e, p, what, f)
+    ServeDo.swId
+      return field(e, o, 0)
+    ServeDo.swAddress
+      return field(e, o, 1)
+    ServeDo.swType
+      return text_value(e, "window")
+    ServeDo.swWait, ServeDo.swRespond
+      extend_service(e, p, o, arg(e, f, 0), what == ServeDo.swRespond)
+    else
+      return undefined
+  return undefined
+
+fn change_service(e: Engine, p: Page, r: int, erase: bool) -> int
+  let owner = p.number
+  let result = r
+  if p.service != undefined
+    owner = p.owner
+    r = field(e, p.worker_object, 5)
+  if not is_at_work(e, owner) or not contains(e.pages[owner].registrations, r)
+    if erase
+      return fine_promise(e, false_value)
+    throw_dom(e, p, "InvalidStateError", "this registration is gone")
+    return as_promise(e)
+  let out = new_promise(e)
+  let job = ServiceJob(registration=r, result=result, promise=out, scope=text_from(e, field(e, r, 3)), cache=text_from(e, field(e, r, 4)))
+  if erase
+    job.stage = "remove"
+  else
+    let w = newest_service(e, r)
+    if w == null_value or p.service_phase == "evaluating" or p.service_phase == "installing"
+      throw_dom(e, p, "InvalidStateError", "this worker can't update now")
+      return as_promise(e)
+    job.url = text_from(e, field(e, w, 3))
+    job.module = field(e, w, 6) == true_value
+  push(e.pages[owner].service_jobs, job)
+  return out
+
+fn newest_service(e: Engine, r: int) -> int
+  for slot in 0..3
+    if field(e, r, slot) != null_value
+      return field(e, r, slot)
+  return null_value
+
+fn service_ready_now(e: Engine, p: Page)
+  if not p.service_restored or length(p.service_jobs) > 0 and p.service_jobs[0].restore
+    return
+  if p.service_ready == undefined or own_cell(e, p.service_ready, 0) != whole_0
+    return
+  let r = service_match(e, p, page_address(p.documents[0]))
+  if r != undefined and field(e, r, 2) != null_value
+    resolve_promise(e, p.service_ready, r)
+
+fn start_service_messages(e: Engine, p: Page)
+  p.service_listening = true
+  for event in p.service_messages
+    send_later(e, p, p.service_container, event)
+  clear(p.service_messages)
+
+fn service_control(e: Engine, p: Page, w: int)
+  if p.controller != w
+    let old = p.controller
+    p.controller = w
+    if old != null_value and not contains(p.registrations, field(e, old, 5))
+      set_field(e, field(e, old, 5), 2, null_value)
+      end_service(e, p, old)
+    fire_later(e, p, p.service_container, "controllerchange")
+
+fn service_client_call(e: Engine, p: Page, what: ServeDo, f: int) -> int
+  let id = ""
+  let include = false
+  let kind = "window"
+  let moved = undefined
+  if what == ServeDo.swClient
+    id = text_arg(e, f, 0)
+  else if what == ServeDo.swMatch
+    let how = arg(e, f, 0)
+    if not check_web_options(e, how)
+      return as_promise(e)
+    include = option_on(e, how, "includeUncontrolled")
+    kind = service_option(e, how, "type", "window")
+    if not e.thrown and not contains(["window", "worker", "sharedworker", "all"], kind)
+      throw_type(e, "unknown client type")
+  else if what == ServeDo.swReply
+    moved = moved_with(e, f)
+  if e.thrown or not is_at_work(e, p.owner)
+    if what == ServeDo.swReply
+      return undefined
+    return fine_promise(e, undefined)
+  let q = e.pages[p.owner]
+  if what == ServeDo.swReply
+    hand_over(e, p, p.owner, q.service_container, arg(e, f, 0), moved)
+    return undefined
+  if what == ServeDo.swClaim
+    if p.service_phase != "activating" and p.service_phase != "activated"
+      throw_dom(e, p, "InvalidStateError", "only an active worker can claim clients")
+      return as_promise(e)
+    if service_match(e, q, page_address(q.documents[0])) == field(e, p.worker_object, 5)
+      service_control(e, q, p.worker_object)
+    return fine_promise(e, undefined)
+  if what == ServeDo.swClient
+    if id == q.client_id
+      return fine_promise(e, p.service_client)
+    return fine_promise(e, undefined)
+  let list = new_list_with(e, 0)
+  if (include or q.controller == p.worker_object) and (kind == "window" or kind == "all")
+    push_to_list(e, list, p.service_client)
+  return fine_promise(e, list)
+
+fn service_mime(one: Arrival) -> bool
+  let kind = trim(lower_ascii(split(arrival_header(one, "content-type"), ";")[0]))
+  return has_word("application/ecmascript application/javascript application/x-ecmascript application/x-javascript text/ecmascript text/javascript text/javascript1.0 text/javascript1.1 text/javascript1.2 text/javascript1.3 text/javascript1.4 text/javascript1.5 text/jscript text/livescript text/x-ecmascript text/x-javascript", kind)
+
+fn service_allowed(job: ServiceJob, one: Arrival) -> bool
+  let limit = "./"
+  for i in 0..length(one.headers) // 2
+    if lower_ascii(one.headers[i * 2]) == "service-worker-allowed"
+      limit = arrival_header(one, "service-worker-allowed")
+  let to = Address()
+  let scope = Address()
+  return address_from(limit, job.url, to) and read_address(job.scope, [], scope) and origin_text(to) == origin_text(scope) and starts_with(path_text(scope), path_text(to))
+
+fn load_service(e: Engine, p: Page, job: ServiceJob, url: text, main: bool)
+  let headers: [text] = []
+  let mode = "no-cors"
+  let transfer = Transfers.imported
+  let credentials = "same-origin"
+  let redirects = "follow"
+  if main
+    transfer = Transfers.worker
+    redirects = "error"
+    push(headers, "Service-Worker", "script")
+    mode = "same-origin"
+  else if job.module
+    transfer = Transfers.module
+    mode = "cors"
+  else
+    credentials = "include"
+  if job.cache == "none" or main and job.cache != "all"
+    push(headers, "cache-control", "no-cache")
+  job.stage = "loading"
+  begin_load(e, p, p.documents[0], Transfer(what=transfer, target=job.promise, value=undefined, service_script=true), "GET", url, headers, "", mode, credentials, redirects)
+
+fn service_arrived(e: Engine, p: Page, t: Transfer, one: Arrival)
+  let at = 0
+  while at < length(p.service_jobs) and p.service_jobs[at].promise != t.target
+    at += 1
+  if at == length(p.service_jobs)
+    return
+  let job = p.service_jobs[at]
+  if one.failed or one.status < 200 or one.status >= 300 or t.address == job.url and before_hash(one.address) != before_hash(t.address)
+    job.stage = "failed"
+    return
+  if not service_mime(one) or t.what == Transfers.imported and not is_script_type(t.address, one)
+    job.stage = "denied"
+    return
+  if t.address == job.url
+    if not service_allowed(job, one)
+      job.stage = "denied"
+      return
+    job.policy = arrival_header(one, "content-security-policy")
+    job.bytes = one.body
+    job.stage = "start"
+    let w = newest_service(e, job.registration)
+    if w == null_value or field(e, w, 6) != truth(job.module) or text_from(e, field(e, w, 3)) != job.url
+      return
+    let i = worker_page(e, w)
+    if i < 0 or e.pages[i].service_bytes != one.body
+      return
+    for name, _part in e.pages[i].service_imports
+      if name != job.url
+        push(job.checking, name)
+    job.worker = w
+  else
+    job.imports[t.address] = Imported(fine=true, raw=one.body, mime=arrival_header(one, "content-type"), words=script_letters(one), is_other=t.is_other)
+    let i = worker_page(e, job.worker)
+    if i < 0 or e.pages[i].service_imports[t.address].raw != one.body
+      job.stage = "start"
+      return
+  if length(job.checking) == 0
+    job.stage = "same"
+  else
+    let name = remove(job.checking, 0)
+    load_service(e, p, job, name, false)
+
+fn end_service(e: Engine, p: Page, w: int)
+  if w == null_value
+    return
+  set_field(e, w, 2, true_value)
+  set_field(e, w, 4, text_value(e, "redundant"))
+  fire_later(e, p, w, "statechange")
+  let i = worker_page(e, w)
+  if i >= 0
+    end_worker(e, i)
+
+fn finish_service_job(e: Engine, job: ServiceJob, value: int, error: text)
+  if job.restore
+    return
+  keep(e, job.promise)
+  keep(e, value)
+  let was = e.realm
+  if job.result != undefined
+    enter_realm(e, page_of(e, job.result))
+  if error == ""
+    resolve_promise(e, job.promise, value)
+  else
+    if error == "TypeError"
+      throw_type(e, "the service worker script failed")
+    else if error == "SecurityError"
+      throw_dom(e, e.pages[e.realm], error, "the script type or scope isn't allowed")
+    else
+      throw_dom(e, e.pages[e.realm], error, "the page or registration is gone")
+    e.thrown = false
+    reject_promise(e, job.promise, e.error)
+  enter_realm(e, was)
+
+fn step_service_job(e: Engine, p: Page, index: int) -> bool
+  let job = p.service_jobs[index]
+  if job.stage == "query"
+    let query = remove(p.service_jobs, index)
+    keep(e, query.promise)
+    if query.url == ""
+      let all = new_list_with(e, 0)
+      push_all_to(e, all, p.registrations)
+      resolve_promise(e, query.promise, all)
+    else
+      resolve_promise(e, query.promise, service_match(e, p, query.url))
+    return true
+  if job.stage == "loading" or job.stage == "running"
+    return false
+  if job.stage == "remove" and job.registration != undefined and field(e, job.registration, 0) != null_value
+    return false
+  if job.stage == ""
+    if job.registration != undefined and not contains(p.registrations, job.registration)
+      let gone = remove(p.service_jobs, index)
+      finish_service_job(e, gone, undefined, "InvalidStateError")
+      return true
+    for r in p.registrations
+      if text_from(e, field(e, r, 3)) == job.scope
+        job.registration = r
+    if job.registration != undefined and field(e, job.registration, 0) != null_value
+      if job.result == undefined
+        job.registration = undefined
+      return false
+    if job.registration == undefined
+      job.registration = service_registration(e, p, job.scope, job.cache)
+    load_service(e, p, job, job.url, true)
+    return true
+  let r = job.registration
+  if job.stage == "start"
+    let count = length(e.new_workers)
+    for page in e.pages
+      if page.in_use and page.is_worker
+        count += 1
+    if count >= most_workers
+      job.stage = "failed"
+  if job.stage == "start"
+    let w = service_object(e, p, r, job.url, job.module)
+    job.worker = w
+    job.stage = "running"
+    push(p.workers, w)
+    push(e.new_workers, NewWorker(object=w, owner=p.number, address=job.url, words=script_letters(Arrival(body=job.bytes)), is_module=job.module, policies=[job.policy], serving=true))
+    return true
+  let done = remove(p.service_jobs, index)
+  keep(e, done.promise)
+  keep(e, done.result)
+  keep(e, r)
+  if done.stage == "remove"
+    let at = find(p.registrations, r)
+    if at >= 0
+      remove(p.registrations, at)
+      save_service(e, p, r, -1)
+      for slot in 0..3
+        let w = field(e, r, slot)
+        if w != null_value and w != p.controller
+          end_service(e, p, w)
+          set_field(e, r, slot, null_value)
+      sync_services(e, r, false)
+    finish_service_job(e, done, truth(at >= 0), "")
+  else if done.stage == "denied"
+    finish_service_job(e, done, undefined, "SecurityError")
+  else if done.stage == "failed"
+    finish_service_job(e, done, undefined, "TypeError")
+  else
+    set_field(e, r, 4, text_value(e, done.cache))
+    if done.restore
+      let i = worker_page(e, done.worker)
+      if i >= 0
+        push(p.registrations, r)
+        e.pages[i].service_phase = "activated"
+        set_field(e, r, 2, done.worker)
+        set_field(e, done.worker, 4, text_value(e, "activated"))
+      return true
+    if done.stage == "same"
+      let i = worker_page(e, done.worker)
+      if i >= 0
+        sync_services(e, r, false)
+        if field(e, r, 2) == done.worker
+          save_service(e, p, r, i)
+    if done.stage == "install"
+      if not contains(p.registrations, r)
+        push(p.registrations, r)
+      set_field(e, r, 0, done.worker)
+      set_field(e, done.worker, 4, text_value(e, "installing"))
+      sync_services(e, r, true)
+      fire_later(e, p, r, "updatefound")
+      let i = worker_page(e, done.worker)
+      if i >= 0
+        e.pages[i].service_phase = "install"
+    if done.result != undefined
+      finish_service_job(e, done, done.result, "")
+    else
+      finish_service_job(e, done, r, "")
+  return true
+
+fn set_up_service(e: Engine, p: Page, q: Page, one: NewWorker)
+  let at = 0
+  while at < length(p.service_jobs) and p.service_jobs[at].worker != one.object
+    at += 1
+  if at == length(p.service_jobs)
+    q.is_closed = true
+    return
+  let job = p.service_jobs[at]
+  let r = service_registration(e, q, job.scope, job.cache)
+  q.service = service_object(e, q, r, one.address, one.is_module)
+  set_field(e, q.service, 0, whole_0 + q.worker)
+  q.service_phase = "evaluating"
+  q.service_bytes = job.bytes
+  if job.restore
+    q.service_phase = "restoring"
+    set_field(e, r, 2, q.service)
+    set_field(e, q.service, 4, text_value(e, "activated"))
+  if job.restore or one.is_module
+    q.service_imports = copy(job.imports)
+  if one.is_module
+    for name, part in job.imports
+      q.module_words[" " + name] = clean_text(part.raw)
+      q.module_states[" " + name] = module_there
+  else if not job.restore
+    q.imported = copy(job.imports)
+  if not job.restore
+    sync_registration(e, q, false)
+  q.service_clients = new_thing(e, q, "Clients", 0)
+  q.service_client = new_thing(e, q, "WindowClient", 2)
+  set_field(e, q.service_client, 0, text_value(e, p.client_id))
+  set_field(e, q.service_client, 1, text_value(e, page_address(p.documents[0])))
+
+fn service_evaluated(e: Engine, q: Page, failed: bool)
+  if not is_at_work(e, q.owner)
+    return
+  let p = e.pages[q.owner]
+  for job in p.service_jobs
+    if job.worker == q.worker_object and job.stage == "running"
+      if failed
+        job.stage = "failed"
+        q.is_closed = true
+      else
+        job.stage = "install"
+        q.service_phase = "parsed"
+      return
+
+# Each realm keeps its own ServiceWorker objects, including when a worker changes slots.
+fn sync_registration(e: Engine, q: Page, found: bool)
+  let r = field(e, q.worker_object, 5)
+  let local = field(e, q.service, 5)
+  let old: [int] = []
+  for i in 0..3
+    keep(e, field(e, local, i))
+    push(old, field(e, local, i))
+  set_field(e, local, 4, field(e, r, 4))
+  for i in 0..3
+    let w = field(e, r, i)
+    let here = null_value
+    if w == q.worker_object
+      here = q.service
+    else if w != null_value
+      for other in old
+        if other != null_value and field(e, other, 0) == field(e, w, 0)
+          here = other
+      if here == null_value
+        here = service_object(e, q, local, text_from(e, field(e, w, 3)), field(e, w, 6) == true_value)
+        set_field(e, here, 0, field(e, w, 0))
+      set_field(e, here, 4, field(e, w, 4))
+    set_field(e, local, i, here)
+  for other in old
+    if other != null_value and other != q.service and worker_page(e, other) < 0
+      set_field(e, other, 2, true_value)
+      set_field(e, other, 4, text_value(e, "redundant"))
+  if found
+    fire_later(e, q, local, "updatefound")
+
+fn sync_services(e: Engine, r: int, found: bool)
+  let was = e.realm
+  for page in e.pages
+    if page.in_use and page.service != undefined and field(e, page.worker_object, 5) == r
+      enter_realm(e, page.number)
+      sync_registration(e, page, found)
+  enter_realm(e, was)
+
+fn service_state(e: Engine, q: Page, state: text, slot: int)
+  let w = q.worker_object
+  let r = field(e, w, 5)
+  q.service_phase = state
+  let word = text_value(e, state)
+  for i in 0..3
+    if field(e, r, i) == w
+      set_field(e, r, i, null_value)
+  if slot >= 0
+    set_field(e, r, slot, w)
+  set_field(e, w, 4, word)
+  set_field(e, q.service, 4, word)
+  sync_services(e, r, false)
+  if state != "installing"
+    fire_later(e, e.pages[q.owner], w, "statechange")
+  fire_later(e, q, q.service, "statechange")
+
+# Pending promises stay on their event. The event itself stays rooted until they settle.
+fn service_pending(e: Engine, event: int) -> int
+  let list = event_more(e, event, EventDo.servicePromises)
+  let result = 1
+  if list != absent
+    for promise in items_of(e, list)
+      let state = own_cell(e, promise, 0)
+      if state == whole_0
+        return 0
+      if state == whole_0 + 2
+        result = -1
+  return result
+
+fn extend_service(e: Engine, p: Page, event: int, v: int, responds: bool)
+  let bits = event_bits(e, event)
+  let busy = bit_and(bits, bit_busy) != 0
+  if bit_and(bits, bit_trusted) == 0 or not busy and (responds or service_pending(e, event) != 0) or responds and event_more(e, event, EventDo.serviceResponse) != absent
+    throw_dom(e, p, "InvalidStateError", "this event no longer takes an answer")
+    return
+  let list = event_more(e, event, EventDo.servicePromises)
+  if list == absent
+    list = new_list_with(e, 0)
+    set_event_more(e, event, EventDo.servicePromises, list)
+    push(p.service_wait, event)
+  let promise = new_promise(e)
+  push_to_list(e, list, promise)
+  if responds
+    set_event_more(e, event, EventDo.serviceResponse, promise)
+    add_event_bit(e, event, bit_stopped + bit_stopped_now)
+  watch_cache_promise(e, promise)
+  resolve_promise(e, promise, v)
+
+fn step_lifetime(e: Engine, q: Page) -> bool
+  if not is_at_work(e, q.owner)
+    return false
+  let p = e.pages[q.owner]
+  let w = q.worker_object
+  let r = field(e, w, 5)
+  if q.service_phase == "activated" or q.service_phase == "evaluating" or q.service_phase == "restoring" or q.service_phase == "parsed"
+    return false
+  for task in p.tasks
+    if task.what == Tasks.fire and (task.target == w and task.words == "statechange" or task.target == r and task.words == "updatefound")
+      return false
+  if q.service_phase == "install"
+    service_state(e, q, "installing", 0)
+    q.service_event = new_event(e, q, "InstallEvent", "install", bit_trusted)
+    let before = e.heard_mistakes
+    send_event(e, q, q.documents[0], q.service_event, e.global)
+    if q.in_use and (before != e.heard_mistakes or e.stopped)
+      q.service_phase = "failed"
+    return true
+  if q.service_event != undefined
+    let state = service_pending(e, q.service_event)
+    if state == 0
+      return false
+    q.service_event = undefined
+    if q.service_phase == "activating"
+      service_state(e, q, "activated", 2)
+      if contains(p.registrations, r)
+        save_service(e, p, r, q.number)
+      return true
+    if state < 0 or q.service_phase == "failed"
+      service_state(e, q, "redundant", -1)
+      set_field(e, w, 2, true_value)
+      if newest_service(e, r) == null_value
+        let at = find(p.registrations, r)
+        if at >= 0
+          remove(p.registrations, at)
+      q.is_closed = true
+      return true
+    end_service(e, p, field(e, r, 1))
+    service_state(e, q, "installed", 1)
+    return true
+  if q.service_phase != "installed"
+    return false
+  let old = field(e, r, 2)
+  if old != null_value and p.controller == old and not q.service_skip
+    return false
+  end_service(e, p, old)
+  service_state(e, q, "activating", 2)
+  if old != null_value and p.controller == old
+    service_control(e, p, w)
+  enter_realm(e, p.number)
+  service_ready_now(e, p)
+  enter_realm(e, q.number)
+  if not q.in_use
+    return true
+  q.service_event = new_event(e, q, "ExtendableEvent", "activate", bit_trusted)
+  send_event(e, q, q.documents[0], q.service_event, e.global)
+  return true
+
+fn step_serving(e: Engine, p: Page) -> bool
+  if p.service != undefined
+    let i = 0
+    while i < length(p.service_wait)
+      if service_pending(e, p.service_wait[i]) == 0
+        i += 1
+      else
+        remove(p.service_wait, i)
+    return step_lifetime(e, p)
+  if p.number == 0
+    for site in e.service_sites
+      if site.retry
+        site.retry = false
+        push(p.wants, Want(what=Wants.base_open, address=service_file(site.origin)))
+        return true
+  if p.is_ready and length(p.service_messages) > 0
+    start_service_messages(e, p)
+    return true
+  if p.service_origin == ""
+    return false
+  if not p.service_restored
+    if not restore_services(e, p)
+      return false
+    return true
+  if length(p.interceptions) > 0 and step_interception(e, p)
+    return true
+  if length(p.service_jobs) > 0 and p.service_jobs[0].restore
+    if p.service_jobs[0].stage == "running" and page_time(p) >= p.service_until
+      # Its script never got to its end. The website can register it again.
+      p.service_jobs[0].stage = "failed"
+      p.service_until = page_time(p) + most_restoring
+      let i = worker_page(e, p.service_jobs[0].worker)
+      if i >= 0
+        end_worker(e, i)
+    let worked = step_service_job(e, p, 0)
+    if worked and not p.service_starting
+      service_ready_now(e, p)
+    return worked
+  if p.service_starting
+    let r = service_match(e, p, page_address(p.documents[0]))
+    if r != undefined
+      p.controller = field(e, r, 2)
+    p.service_starting = false
+    service_ready_now(e, p)
+    return true
+  if length(p.service_jobs) == 0
+    return false
+  let scopes: {text: bool} = {}
+  for i in 0..length(p.service_jobs)
+    let job = p.service_jobs[i]
+    if job.stage != "query"
+      if contains(scopes, job.scope)
+        continue
+      scopes[job.scope] = true
+    if step_service_job(e, p, i)
+      return true
+  return false
+
+fn service_listens(e: Engine, i: int) -> bool
+  let listeners = listeners_of(e, window_of(e, i))
+  if listeners == undefined
+    return false
+  for entry in items_of(e, listeners)
+    let at = entry - block_0
+    if bit_and(whole_of(e.cells[at + 3]), lis_gone) == 0 and text_from(e, e.cells[at + 1]) == "fetch"
+      return true
+  return false
+
+# Hold the original network action, including an OPTIONS preflight, until dispatch.
+fn intercept_service(e: Engine, p: Page, number: int, credentials: text)
+  let t = p.transfers[length(p.transfers) - 1]
+  # shortcut: synchronous XHR stays on load_now until it can pump worker turns.
+  if t.service_script or t.what == Transfers.ask and field(e, t.target, 16) == true_value
+    return
+  let i = worker_page(e, p.controller)
+  if i < 0 or not service_listens(e, i)
+    return
+  let want = remove(p.wants, length(p.wants) - 1)
+  push(p.interceptions, Interception(worker=p.controller, number=number, credentials=credentials, until=page_time(p) + 30000.0, network=[want]))
+
+fn service_fetch(e: Engine, p: Page, q: Page, load: Interception, want: Want, mode: text)
+  let pair = CachePair(url=want.address, sent=copy(want.headers), options=[mode, load.credentials, want.redirects, "default", "", "about:client"])
+  let t = p.transfers[transfer_at(p, load.number)]
+  if t.what == Transfers.fetch
+    for i in 0..3
+      pair.options[i + 3] = text_from(e, field(e, t.value, i + 11))
+  let request = cached_request(e, q, pair)
+  keep(e, request)
+  set_field(e, request, 0, text_value(e, want.method))
+  if t.what == Transfers.fetch and t.hops == 0
+    set_field(e, request, 3, field(e, t.value, 3))
+  else if want.body != ""
+    set_field(e, request, 3, byte_letters(e, want.body))
+  let event = new_event(e, q, "FetchEvent", "fetch", bit_trusted + bit_cancelable)
+  load.event = event
+  let handled = new_promise(e)
+  watch_cache_promise(e, handled)
+  set_event_more(e, event, EventDo.eventRequest, request)
+  set_event_more(e, event, EventDo.eventClientId, text_value(e, p.client_id))
+  set_event_more(e, event, EventDo.eventHandled, handled)
+  set_event_more(e, event, EventDo.eventPreloadResponse, fine_promise(e, undefined))
+  let deadline = e.until
+  let limit = time_now() + max(0.0, load.until - page_time(p))
+  if deadline == 0.0 or deadline > limit
+    e.until = limit
+  send_event(e, q, q.documents[0], event, e.global)
+  e.until = deadline
+  if event_more(e, event, EventDo.serviceResponse) == absent
+    load.event = undefined
+    if bit_and(event_bits(e, event), bit_prevented) != 0
+      throw_type(e, "the fetch was cancelled")
+      e.thrown = false
+      reject_promise(e, handled, e.error)
+      push(load.answer, Arrival(failed=true, number=load.number))
+    else
+      resolve_promise(e, handled, undefined)
+
+fn service_answer(e: Engine, q: Page, load: Interception, mode: text, redirect: text, url: text)
+  let one = Arrival(number=load.number, failed=true, served=true)
+  push(load.answer, one)
+  let promise = event_more(e, load.event, EventDo.serviceResponse)
+  if not is_object(promise) or own_cell(e, promise, 0) != whole_0 + 1
+    return
+  let response = own_cell(e, promise, 1)
+  if not is_named(e, q, response, "Response") or is_used(e, response)
+    return
+  let stream = field(e, response, body_field)
+  if stream != undefined and field(e, stream, 2) != undefined
+    return
+  let kind = text_from(e, field(e, response, 5))
+  let redirected = field(e, response, 7) == true_value
+  if kind == "error" or kind == "opaque" and mode != "no-cors" or kind == "opaqueredirect" and redirect != "manual" or kind == "cors" and mode == "same-origin" or redirected and redirect != "follow"
+    return
+  let status = field_int(e, response, 0)
+  if status == 0 and kind != "opaque" and kind != "opaqueredirect"
+    return
+  let answer = load.answer[0]
+  answer.failed = false
+  answer.kind = kind
+  answer.status = status
+  answer.address = text_from(e, field(e, response, 1))
+  if answer.address == ""
+    answer.address = url
+  answer.words = text_from(e, field(e, response, 6))
+  if kind == "opaque" or kind == "opaqueredirect"
+    answer.status = 0
+    return
+  answer.redirected = redirected
+  answer.headers = cache_headers(e, response)
+  if contains([301, 302, 303, 307, 308], status)
+    if redirect == "error"
+      answer.failed = true
+      return
+    if redirect == "manual"
+      answer.status = 0
+      answer.kind = "opaqueredirect"
+      clear(answer.headers)
+      return
+    for i in 0..length(answer.headers) // 2
+      if lower_ascii(answer.headers[i * 2]) == "location"
+        let to = Address()
+        if not address_from(arrival_header(answer, "location"), answer.address, to) or to.scheme != "http" and to.scheme != "https" or to.user != "" or to.password != ""
+          answer.failed = true
+        else
+          load.location = address_text(to)
+        return
+  let bytes = field(e, response, 3)
+  if bytes != null_value
+    set_field(e, response, 4, true_value)
+    answer.body = bytes_out(e, bytes)
+    if stream != undefined
+      end_at_once(e, q, stream)
+  else if stream != undefined
+    load.stream = stream
+    load.reading = read_all_bytes(e, q, stream)
+    watch_cache_promise(e, load.reading)
+
+fn follow_service(e: Engine, p: Page, i: int, load: Interception)
+  let t = remove(p.transfers, i)
+  keep(e, t.target)
+  keep(e, t.value)
+  let want = remove(load.network, 0)
+  if t.asks_first
+    want = remove(t.later, 0)
+    t.asks_first = false
+  let status = load.answer[0].status
+  let get_only = (status == 301 or status == 302) and want.method == "POST" or status == 303 and want.method != "HEAD"
+  let from = Address()
+  let to = Address()
+  let changed = not read_address(t.address, [], from) or not read_address(load.location, [], to) or origin_text(from) != origin_text(to)
+  let headers: [text] = []
+  for k in 0..length(want.headers) // 2
+    let name = lower_ascii(want.headers[k * 2])
+    if name == "origin" or changed and name == "authorization"
+      continue
+    if get_only and contains(["content-encoding", "content-language", "content-location", "content-type"], name)
+      continue
+    push(headers, name, want.headers[k * 2 + 1])
+  if get_only
+    want.method = "GET"
+    want.body = ""
+  if length(t.asked) > 0
+    t.asked[0].address = load.location
+    t.asked[0].moved = true
+  t.hops += 1
+  let mode = copy(t.mode)
+  begin_load(e, p, p.documents[0], t, want.method, load.location, headers, want.body, mode, load.credentials, want.redirects)
+
+fn step_interception(e: Engine, p: Page) -> bool
+  for at in 0..length(p.interceptions)
+    let pending = p.interceptions[at]
+    let i = transfer_at(p, pending.number)
+    let j = worker_page(e, pending.worker)
+    if i < 0
+      let gone = remove(p.interceptions, at)
+      if j >= 0 and gone.stream != undefined
+        keep(e, gone.stream)
+        enter_realm(e, j)
+        watch_cache_promise(e, cancel_readable(e, gone.stream, undefined))
+        after_callback(e, e.pages[j])
+        enter_realm(e, p.number)
+      return true
+    if pending.event == undefined
+      if j < 0 or page_time(p) >= pending.until
+        let expired = remove(p.interceptions, at)
+        push(p.wants, remove(expired.network, 0))
+        return true
+      if e.pages[j].service_phase != "activated"
+        continue
+    else
+      let promise = pending.reading
+      if promise == undefined
+        promise = event_more(e, pending.event, EventDo.serviceResponse)
+      if j >= 0 and is_object(promise) and own_cell(e, promise, 0) == whole_0
+        continue
+    let load = remove(p.interceptions, at)
+    keep(e, load.worker)
+    keep(e, load.event)
+    keep(e, load.reading)
+    if j < 0
+      p.transfers[i].asks_first = false
+      push(p.arrivals, Arrival(number=load.number, failed=true))
+      return true
+    let q = e.pages[j]
+    enter_realm(e, j)
+    if load.event == undefined
+      if p.transfers[i].asks_first
+        let want = copy(p.transfers[i].later[0])
+        service_fetch(e, p, q, load, want, p.transfers[i].mode)
+      else
+        service_fetch(e, p, q, load, load.network[0], p.transfers[i].mode)
+    else if load.reading == undefined
+      let redirect = load.network[0].redirects
+      if p.transfers[i].asks_first
+        redirect = p.transfers[i].later[0].redirects
+      service_answer(e, q, load, p.transfers[i].mode, redirect, p.transfers[i].address)
+    else
+      if own_cell(e, load.reading, 0) == whole_0 + 1
+        load.answer[0].body = bytes_out(e, own_cell(e, load.reading, 1))
+      else
+        load.answer[0].failed = true
+      load.reading = undefined
+    let done = length(load.answer) > 0 and load.reading == undefined
+    if done and load.event != undefined
+      let handled = event_more(e, load.event, EventDo.eventHandled)
+      if load.answer[0].failed
+        throw_type(e, "the worker gave no usable response")
+        e.thrown = false
+        reject_promise(e, handled, e.error)
+      else
+        resolve_promise(e, handled, undefined)
+    keep(e, load.reading)
+    keep(e, load.stream)
+    keep(e, load.event)
+    after_callback(e, q)
+    enter_realm(e, p.number)
+    i = transfer_at(p, load.number)
+    if not p.in_use or i < 0
+      if p.in_use and load.reading != undefined
+        push(p.interceptions, load)
+      return true
+    if done
+      if load.location != ""
+        if p.transfers[i].hops < 20
+          follow_service(e, p, i, load)
+          return true
+        load.answer[0].failed = true
+      p.transfers[i].asks_first = false
+      push(p.arrivals, remove(load.answer, 0))
+    else if load.event == undefined
+      push(p.wants, remove(load.network, 0))
+    else
+      push(p.interceptions, load)
+    return true
+  return false
+
+# One snapshot per origin. A write reopens exclusively and merges only changed scopes.
+record ServiceSite
+  origin=""
+  loaded=false
+  busy=false
+  retry=false
+  ask=0
+  writing=0
+  pending:{text: text}
+  saved:{text: text}
+  changes:{text: text}
+
+fn service_file(origin: text) -> text
+  return from_bytes([255]) + "workers " + origin
+
+fn service_site(e: Engine, origin: text) -> ServiceSite
+  for site in e.service_sites
+    if site.origin == origin
+      return site
+  push(e.service_sites, ServiceSite(origin=origin))
+  return e.service_sites[length(e.service_sites) - 1]
+
+fn open_services(e: Engine, p: Page)
+  if p.service_container != undefined
+    return
+  p.service_container = new_thing(e, p, "ServiceWorkerContainer", 0)
+  p.client_id = random_id(e)
+  if e.thrown
+    e.thrown = false
+  p.service_origin = origin_text(own_parts(p, p.documents[0]))
+  let site = service_site(e, p.service_origin)
+  if not e.keeps_bases
+    site.loaded = true
+  if not site.loaded and not site.busy
+    site.busy = true
+    push(e.pages[0].wants, Want(what=Wants.base_open, address=service_file(site.origin)))
+
+fn ask_services(e: Engine, p: Page, url: text) -> int
+  if not is_at_work(e, p.number)
+    throw_dom(e, p, "InvalidStateError", "this page has ended")
+    return as_promise(e)
+  let out = new_promise(e)
+  push(p.service_jobs, ServiceJob(stage="query", promise=out, url=url))
+  return out
+
+fn save_service(e: Engine, p: Page, r: int, worker: int)
+  let site = service_site(e, p.service_origin)
+  let scope = text_from(e, field(e, r, 3))
+  let value = ""
+  if worker >= 0
+    let q = e.pages[worker]
+    let out = Packer()
+    pack_text(out, page_address(q.documents[0]))
+    pack_text(out, text_from(e, field(e, r, 4)))
+    let kind = "classic"
+    if q.is_module_worker
+      kind = "module"
+    pack_text(out, kind)
+    pack_text(out, q.service_bytes)
+    pack_text(out, q.documents[0].policies[0])
+    for name, part in q.service_imports
+      pack_text(out, name)
+      pack_text(out, part.raw)
+      pack_text(out, part.mime)
+    if cache_size(out) > most_of_base
+      say(p, "error", "the service worker is too large to save")
+      return
+    value = join(out.parts, "")
+  site.changes[scope] = value
+  if not site.busy
+    if e.keeps_bases
+      site.busy = true
+      push(e.pages[0].wants, Want(what=Wants.base_open, address=service_file(site.origin)))
+    else
+      merge_services(site.saved, site.changes)
+      site.changes = {}
+
+fn merge_services(saved: {text: text}, changes: {text: text})
+  for scope, value in changes
+    if value == ""
+      if contains(saved, scope)
+        remove(saved, scope)
+    else
+      saved[scope] = value
+
+fn read_service(job: ServiceJob, origin: text, value: text) -> bool
+  let r = Unpacker(what=value)
+  job.url = unpack_text(r)
+  job.cache = unpack_text(r)
+  let kind = unpack_text(r)
+  job.module = kind == "module"
+  job.bytes = unpack_text(r)
+  job.policy = unpack_text(r)
+  if r.broke or not contains(["imports", "all", "none"], job.cache) or not job.module and kind != "classic"
+    return false
+  for name in [job.scope, job.url]
+    let to = Address()
+    if not read_address(name, [], to) or to.scheme != "http" and to.scheme != "https" or origin_text(to) != origin or before_hash(address_text(to)) != name
+      return false
+    let path = lower_ascii(path_text(to))
+    if contains(path, "%2f") or contains(path, "%5c")
+      return false
+  while not r.broke and r.at < length(value)
+    let name = unpack_text(r)
+    let part = Imported(fine=true)
+    part.raw = unpack_text(r)
+    part.mime = unpack_text(r)
+    job.imports[name] = part
+  return not r.broke
+
+fn service_came(e: Engine, name: text, file: text, holds: int) -> bool
+  if not starts_with(name, service_file(""))
+    return false
+  for site in e.service_sites
+    if service_file(site.origin) != name or not site.busy or site.ask != 0
+      continue
+    if holds != 2
+      push(e.pages[0].wants, Want(what=Wants.base_close, address=name))
+      site.retry = true
+      return true
+    let r = Unpacker(what=file)
+    let saved: {text: text} = {}
+    let version = 0
+    if length(file) > most_of_base
+      r.broke = true
+    else if file != ""
+      if unpack_text(r) != "workers1" or unpack_text(r) != site.origin
+        r.broke = true
+      version = unpack_int(r)
+      if version <= 0 or version > 9007199254740991
+        r.broke = true
+      while not r.broke and r.at < length(file)
+        let scope = unpack_text(r)
+        let value = unpack_text(r)
+        if contains(saved, scope) or not read_service(ServiceJob(scope=scope), site.origin, value)
+          r.broke = true
+        saved[scope] = value
+    site.loaded = true
+    if r.broke
+      saved = {}
+      version = 0
+    site.saved = saved
+    if r.broke or length(site.changes) > 0
+      site.pending = copy(site.saved)
+      merge_services(site.pending, site.changes)
+      site.changes = {}
+      let out = Packer()
+      site.writing = 0
+      if length(site.pending) > 0
+        site.writing = version + 1
+        if site.writing > 9007199254740991
+          site.writing = 1
+        pack_text(out, "workers1")
+        pack_text(out, site.origin)
+        push(out.parts, f"{site.writing};")
+        for scope, value in site.pending
+          pack_text(out, scope)
+          pack_text(out, value)
+      if cache_size(out) <= most_of_base
+        push(e.pages[0].wants, Want(what=Wants.base_set, address=name, body=join(out.parts, ""), by=site.writing))
+        e.base_asks += 1
+        site.ask = e.base_asks
+        push(e.pages[0].wants, Want(what=Wants.base_list, number=site.ask))
+        return true
+      site.pending = {}
+      say(e.pages[0], "error", "the service worker file is too large")
+    site.busy = false
+    break
+  push(e.pages[0].wants, Want(what=Wants.base_close, address=name))
+  return true
+
+fn service_listed(e: Engine, number: int, names: [text], versions: [int]) -> bool
+  for site in e.service_sites
+    if site.ask != 0 and site.ask == number
+      let name = service_file(site.origin)
+      let i = find(names, name)
+      let version = 0
+      if i >= 0 and i < length(versions)
+        version = versions[i]
+      if version == site.writing
+        site.saved = copy(site.pending)
+      else
+        say(e.pages[0], "error", "the service worker file wasn't saved")
+      site.pending = {}
+      site.writing = 0
+      push(e.pages[0].wants, Want(what=Wants.base_close, address=name))
+      site.ask = 0
+      site.busy = length(site.changes) > 0
+      if site.busy
+        push(e.pages[0].wants, Want(what=Wants.base_open, address=name))
+      return true
+  for p in e.pages
+    if is_at_work(e, p.number) and not p.is_worker and p.service_container == undefined and may_cache(e, p)
+      let origin = origin_text(own_parts(p, p.documents[0]))
+      if contains(names, service_file(origin))
+        let was = e.realm
+        enter_realm(e, p.number)
+        open_services(e, p)
+        enter_realm(e, was)
+  return false
+
+fn restore_services(e: Engine, p: Page) -> bool
+  let site = service_site(e, p.service_origin)
+  if not site.loaded
+    return false
+  p.service_restored = true
+  p.service_until = page_time(p) + most_restoring
+  let jobs: [ServiceJob] = []
+  for scope, value in site.saved
+    let job = ServiceJob(restore=true, stage="start", scope=scope)
+    if not read_service(job, site.origin, value)
+      continue
+    for name, part in job.imports
+      if not job.module
+        part.words = script_letters(Arrival(body=part.raw, headers=["content-type", part.mime]))
+      part.is_other = is_elsewhere(p, p.documents[0], name)
+    job.registration = service_registration(e, p, scope, job.cache)
+    push(jobs, job)
+  for job in p.service_jobs
+    push(jobs, copy(job))
+  p.service_jobs = jobs
+  return true
