@@ -60,3 +60,27 @@ fn letter_in(file: text, weight: number, which: int) -> text
     push(out, f"a letter {one.parts[i * 8 + 1]} at {one.parts[i * 8 + 2]} {one.parts[i * 8 + 3]}")
   let wide = get2(font_part(parts, "hmtx"), which * 4)
   return f"{wide}: " + join(out, ", ")
+
+# Texts that were replaced go in a quiet moment, and everything still shows what it did.
+fn test_old_texts_go()
+  let d = parse("<p title='a &amp; b'>one &lt; two</p><i>x</i>", false)
+  let long = join(filled(1000, "many words "), "")
+  let last = add_node(d, Kind.words, 0, Space.html)
+  for i in 0..50
+    d.nodes[last].from = make_text(d, long + text(i))
+    d.nodes[last].size = length(long) + length(text(i))
+  let before = page_texts(d)
+  expect(contains(before, "a & b") and contains(before, "one < two") and ends_with(before, " 49"))
+  expect(length(d.made) > 500000)
+  tidy_texts(d)
+  expect(length(d.made) < 12000)
+  expect(page_texts(d) == before)
+
+fn page_texts(d: Document) -> text
+  let out = ""
+  for node in d.nodes
+    if node.kind == Kind.words
+      out += stretch(d, node.from, node.size) + "|"
+    else if node.attributes > 0
+      out += attribute_value(d, node.attributes) + "|"
+  return slice(out, 0, max(length(out) - 1, 0))

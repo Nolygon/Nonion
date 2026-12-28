@@ -629,3 +629,84 @@ fn parse_inside(d: Document, p: Parser, name: text, space: Space)
   open_root(p, d, 0)
   reset_mode(p, d)
   build(p, d)
+
+# Texts that scripts replaced stay in `made`, because places only ever go up there. This keeps those that something still shows, moved
+# together. It is for a quiet moment after the whole page was read, and does nothing until there is twice as much as the last time.
+fn tidy_texts(d: Document)
+  if length(d.made) < d.made_most or not is_read(d)
+    return
+  # First where each text begins and ends, with the replacement for letters that aren't allowed. Copies of a node share theirs.
+  let ends: {int: int} = {0: 3}
+  let reached = filled(length(d.attributes), false)
+  for i in 1..length(d.nodes)
+    let node = d.nodes[i]
+    if bit_and(node.flags, flag_free) != 0
+      continue
+    if node.from < 0
+      note_text(ends, node.from, node.size)
+    if node.kind == Kind.element
+      let a = int(node.attributes)
+      while a > 0 and not reached[a]
+        reached[a] = true
+        note_text(ends, d.attributes[a].from, d.attributes[a].size)
+        a = int(d.attributes[a].next)
+  for piece in d.pieces
+    note_text(ends, piece.from, piece.size)
+  let starts: [int] = []
+  for start, _end in ends
+    push(starts, start)
+  sort(starts)
+  # Then stretches that touch or lie on each other become one. `goes` says how far each of them moves.
+  let from: [int] = []
+  let goes: [int] = []
+  let parts: [text] = []
+  let size = 0
+  let i = 0
+  while i < length(starts)
+    let begin = starts[i]
+    let end = ends[begin]
+    i += 1
+    while i < length(starts) and starts[i] <= end
+      end = max(end, ends[starts[i]])
+      i += 1
+    push(from, begin)
+    push(goes, begin - size)
+    push(parts, slice(d.made, begin, end))
+    size += end - begin
+  d.made_most = max(least_made, size * 2)
+  if size * 4 > length(d.made) * 3
+    return
+  for k in 1..length(d.nodes)
+    let node = d.nodes[k]
+    if bit_and(node.flags, flag_free) != 0
+      node.from = 0
+      node.size = 0
+    else if node.from < 0
+      node.from = moved_text(from, goes, node.from)
+  for k in 1..length(d.attributes)
+    if not reached[k]
+      d.attributes[k].from = 0
+      d.attributes[k].size = 0
+    else if d.attributes[k].from < 0
+      d.attributes[k].from = moved_text(from, goes, d.attributes[k].from)
+  for piece in d.pieces
+    if piece.from < 0
+      piece.from = moved_text(from, goes, piece.from)
+  d.made = join(parts, "")
+
+fn note_text(ends: {int: int}, from: int, size: int)
+  if from < 0
+    let at = -1 - from
+    ends[at] = max(get(ends, at, 0), at + size)
+
+fn moved_text(from: [int], goes: [int], place: int) -> int
+  let at = -1 - place
+  let low = 0
+  let high = length(from)
+  while low < high
+    let middle = (low + high) // 2
+    if from[middle] <= at
+      low = middle + 1
+    else
+      high = middle
+  return place + goes[low - 1]
