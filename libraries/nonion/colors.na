@@ -46,6 +46,8 @@ fn read_color(l: Looks, at: int) -> int
     if l.dark
       return read_color(l, second)
     return read_color(l, first)
+  if name == "color-mix"
+    return mixed_color(l, at)
   let space = ""
   if name == "color"
     if first >= to or l.cuts[first].sign != Sign.ident
@@ -282,3 +284,70 @@ fn space_color(space: text, a: number64, b: number64, c: number64, solid: number
     return xyz_color(0.4865709486482162 * red + 0.2656676931690930 * green + 0.1982172852343625 * blue, 0.2289745640697488 * red + 0.6917385218365064 * green + 0.079286914093745 * blue, 0.0451133818589026 * green + 1.043944368900976 * blue, solid)
   else
     return no_color
+
+# `color-mix(in oklab, red 30%, blue)`. Every way of mixing but the plain one works as `oklab`, which looks much the same.
+fn mixed_color(l: Looks, at: int) -> int
+  let close = l.cuts[at].close
+  let end = comma_from(l, at + 1, close)
+  let word = after_space(l, at + 1, end)
+  if not is_word(l, word, end, "in")
+    return no_color
+  word = after_space(l, word + 1, end)
+  let plain = is_word(l, word, end, "srgb")
+  let colors: [int] = []
+  let parts: [number] = []
+  while end < close
+    let start = end + 1
+    end = comma_from(l, start, close)
+    let color = no_color
+    let part = -1.0
+    let i = after_space(l, start, end)
+    while i < end
+      if l.cuts[i].sign == Sign.percent
+        part = number(l.cuts[i].value) / 100.0
+      else if l.cuts[i].sign == Sign.function and small_letters(cut_text(l, i)) == "calc"
+        part = add_up(l, i, after(l, i), Measures()).part / 100.0
+      else
+        color = read_color(l, i)
+      i = after_space(l, after(l, i), end)
+    if color == no_color
+      return no_color
+    push(colors, color)
+    push(parts, part)
+  if length(colors) != 2
+    return no_color
+  if parts[0] < 0.0 and parts[1] < 0.0
+    parts = [0.5, 0.5]
+  else if parts[0] < 0.0
+    parts[0] = 1.0 - parts[1]
+  else if parts[1] < 0.0
+    parts[1] = 1.0 - parts[0]
+  let sum = parts[0] + parts[1]
+  if sum <= 0.0
+    return no_color
+  let faint = min(sum, 1.0)
+  let a = number(colors[0] // 16777216) / 255.0 * parts[0] / sum
+  let b = number(colors[1] // 16777216) / 255.0 * parts[1] / sum
+  let solid = a + b
+  if solid <= 0.0
+    return 0
+  let one = number64(a / solid)
+  let two = number64(b / solid)
+  if plain
+    let red = one * number64(colors[0] // 65536 % 256) + two * number64(colors[1] // 65536 % 256)
+    let green = one * number64(colors[0] // 256 % 256) + two * number64(colors[1] // 256 % 256)
+    let blue = one * number64(colors[0] % 256) + two * number64(colors[1] % 256)
+    return pack_color(red / 255.0, green / 255.0, blue / 255.0, number64(solid * faint))
+  let x = new_lab(colors[0])
+  let y = new_lab(colors[1])
+  return lab_color(true, one * x[0] + two * y[0], one * x[1] + two * y[1], one * x[2] + two * y[2], number64(solid * faint))
+
+# The numbers of `oklab` for a color.
+fn new_lab(color: int) -> [number64]
+  let red = unbend_light(number64(color // 65536 % 256) / 255.0)
+  let green = unbend_light(number64(color // 256 % 256) / 255.0)
+  let blue = unbend_light(number64(color % 256) / 255.0)
+  let x = power(0.4122214708 * red + 0.5363325363 * green + 0.0514459929 * blue, 1.0 / 3.0)
+  let y = power(0.2119034982 * red + 0.6806995451 * green + 0.1073969566 * blue, 1.0 / 3.0)
+  let z = power(0.0883024619 * red + 0.2817188376 * green + 0.6299787005 * blue, 1.0 / 3.0)
+  return [0.2104542553 * x + 0.793617785 * y - 0.0040720468 * z, 1.9779984951 * x - 2.428592205 * y + 0.4505937099 * z, 0.0259040371 * x + 0.7827717662 * y - 0.808675766 * z]

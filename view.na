@@ -13,6 +13,8 @@ record Fonts
   loaded:{text: noice.Shapes}
   # What `read_sizes` found, by the file.
   sizes:{text: nonion.Face}
+  # The pictures of all pages.
+  paintings:{text: noice.Painting}
 
 record Page
   # The file, with its whole address.
@@ -426,13 +428,34 @@ fn placed(window: noice.Window, fonts: Fonts, page: Page, document: nonion.Docum
     if word.what != ""
       word.w = noice.width_of(letters(window, fonts, page.faces[word.face]), word.what) / 16.0
   for picture in plan.pictures
-    # From here on, the picture has the name of its file.
-    picture.address = local_file(nonion.resolve(page.address, picture.address))
-    let size = noice.picture_size(picture.address) else [-1, -1]
-    picture.w = number(size[0])
-    picture.h = number(size[1])
+    let painting = painted(window, fonts, page, picture)
+    picture.w = number(painting.w)
+    picture.h = number(painting.h)
+    if painting.w == 0
+      picture.w = -2.0
   nonion.lay_out(document, looks, plan)
   return plan
+
+# A picture with its dots on the graphics card, which stays there for all pages that have it.
+fn painted(window: noice.Window, fonts: Fonts, page: Page, picture: nonion.Picture) -> noice.Painting
+  let address = picture.address
+  if address != "" and not starts_with(address, "data:")
+    address = nonion.resolve(page.address, address)
+  let key = f"{picture.shape} {address}"
+  if not contains(fonts.paintings, key)
+    let data = ""
+    if starts_with(address, "data:")
+      data = nonion.data_of(address)
+    else
+      data = read_file(local_file(address)) else ""
+    let painting = noice.read_painting(data, 67108864) else noice.Painting()
+    if picture.shape
+      for i in 0..painting.w * painting.h * 4
+        if i % 4 != 3
+          put_byte(painting.dots, i, 255)
+    noice.add_painting(window, painting)
+    fonts.paintings[key] = painting
+  return fonts.paintings[key]
 
 # A few words in a box, below the element that they are about or at the bottom of the window.
 fn say(ui: noice.Ui, viewer: Viewer, plan: nonion.Plan, offset: number, w: number, h: number)
@@ -489,10 +512,12 @@ fn draw(window: noice.Window, ui: noice.Ui, fonts: Fonts, viewer: Viewer, page: 
             noice.write(ui, font, letter, x, top - one.size, scale, color)
             x += noice.width_of(font, letter) * scale + one.between
             at = end
-      nonion.Draw.picture
-        let picture = noice.photo(window, ui, plan.pictures[one.which].address)
+      nonion.Draw.picture, nonion.Draw.tinted
+        let picture = painted(window, fonts, page, plan.pictures[one.which]).picture
         if picture > 0
-          noice.picture(ui, picture, one.left, top, one.w, one.h)
+          noice.round_picture(ui, picture, [0.0, 0.0, 1.0, 1.0], one.left, top, one.w, one.h, one.radius, color)
+      nonion.Draw.shadow
+        noice.shadow(ui, one.left, top, one.w, one.h, one.radius, one.thick, color)
       nonion.Draw.arrow
         if one.which == 1
           noice.polygon(ui, [one.left, top, one.left + one.w, top, one.left + one.w / 2.0, top + one.h], color)

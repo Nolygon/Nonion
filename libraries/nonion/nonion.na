@@ -30,6 +30,9 @@ use lines
 use layout
 use flex
 use grid
+use fills
+use vectors
+use shifts
 use forms
 use tables
 use paint
@@ -270,6 +273,11 @@ record Looks
   line_names:{text: int}
   line_texts:[text]
   customs:[Customs]
+  # What `@property` says about custom ones.
+  known:{int: Known}
+  # What the page says for each picture in the background, and where in `source` each sheet begins, with its address.
+  rows:[Layers]
+  homes:[Home]
   bends:[Bend]
 
 # One kind of letters that a page wants. The program finds a font for it and says how far its letters reach up and down from the line
@@ -295,8 +303,20 @@ record Word
   spaces:int32
   w=-1.0
 
-# A picture that a page has. The program says how large it is, in px, and leaves -1 when it can't show it.
-record Picture address="" w=-1.0 h=-1.0
+# A picture that a page has. The program says how large it is, in px, and leaves -1 as long as it's on its way. -2 means that it won't
+# come, and then its text shows.
+# With `shape`, only how solid it is counts, and the program makes all of its colors white.
+record Picture address="" w=-1.0 h=-1.0 shape=false
+
+# Pictures in the background, one for each part between two commas: the tokens that a property has for it, or none. `alone` is for a
+# property that is only about one direction.
+record Layers from:[int] to:[int] alone=false
+
+# A counter of a sheet, which counts for all that is in `around`.
+record Count name="" value=0 around=0
+
+# Where a sheet begins, and its address, which is empty for what is in the page itself.
+record Home from=0 address=""
 
 record Shelf places:{text: int}
 record Mark type:int32 word:int32 style:int32 left=0.0 base=0.0
@@ -363,6 +383,8 @@ record Box
   control:int32
   legend:int32
   drop=0.0
+  # For a picture: the word that stands there when it can't be shown.
+  label:int32
   # Whether it's in `waiting`.
   waits=false
   # A block between the lines of an inline box.
@@ -395,12 +417,14 @@ record Span
 #   frame     the line of a box, `thick` px wide and inside of it
 #   word      `words[which]` with letters of `size` px. It begins at `left`, and its letters stand on `top`. `between` is more room
 #             behind each letter
-#   picture   `pictures[which]`
+#   picture   `pictures[which]`, with round corners when it has a `radius`
+#   tinted    the same filled with `color`, as solid as the picture is at each place
+#   shadow    the soft shadow of a box that is drawn after it. `thick` says how far its edge reaches out
 #   arrow     a small triangle that points down when `which` is 1, and to the right otherwise
 #   tick      the sign in a box that is ticked, with lines `thick` px wide, and `chevron` the one that points down in a menu
 #   cut       from here on, only what is inside of this box shows, until the `uncut` that belongs to it
 #   cursor    the line in a text box where typed letters go. It usually blinks
-enum Draw box frame word picture arrow tick chevron cut uncut cursor
+enum Draw box frame word picture arrow tick chevron cut uncut cursor tinted shadow
 
 # `color` is an int with 8 bits each for how solid it is, red, green and blue, from the top.
 record Drawing
@@ -450,7 +474,11 @@ record Plan
   face_at:{text: int}
   style_faces:[int32]
   picture_at:{text: int}
+  # The styles whose pictures are in `pictures` already.
+  filled:{int: bool}
   counters:{int: int}
+  # The counters that sheets count with, the newest last.
+  counts:[Count]
   quotes=0
   waiting:[Late]
   items:[Item]
@@ -463,6 +491,8 @@ record Plan
   # The lines of an open menu.
   choices:[Target]
   joined_cells:[int]
+  # The shadows on the inside of the box that is drawn right now.
+  late:[Drawing]
   strength=1.0
   canvas=0
 
@@ -708,6 +738,10 @@ fn is_checked(page: Document, node: int) -> bool
 # The whole address of `what`, for a page at `base`.
 fn resolve(base: text, what: text) -> text
   return whole_address(base, what)
+
+# What is in an address that begins with `data:`, as the bytes that it stands for.
+fn data_of(address: text) -> text
+  return data_in_address(address)
 
 # The address that others on the page count from, which is its own one unless it has a `<base>`.
 fn base(page: Document) -> text

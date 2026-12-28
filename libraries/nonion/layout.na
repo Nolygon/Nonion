@@ -79,6 +79,7 @@ fn lay_page(d: Document, l: Looks, g: Plan)
   let bottom = g.boxes[root].top + g.boxes[root].h + max(margin_of(l, s, 2, l.width), 0.0)
   lay_waiting(d, l, g, 0, 0.0, 0.0, l.width, l.height)
   move_relative(d, l, g, root)
+  move_shifted(l, g)
   g.height = bottom
   for box in g.boxes
     if box.shape != Shape.words and box.shape != Shape.inline
@@ -259,6 +260,8 @@ fn lay_block(d: Document, l: Looks, g: Plan, box: int, base: number, high: numbe
   g.boxes[box].top = top
   g.boxes[box].w = w
   let said = said_size(l, s, p_height, high, edges)
+  if said < 0.0 and s.values[p_aspect_ratio].size > 0.0
+    said = high_by_shape(s, w, sum_edges_across(l, s, base), edges)
   let forced = g.boxes[box].forced
   let loose = g.boxes[box].loose and forced >= 0.0
   # What is in it can have a height from outside too.
@@ -720,6 +723,25 @@ fn measure_lines(d: Document, l: Looks, g: Plan, box: int)
 
 record Size w=0.0 h=0.0
 
+# How large a picture is by itself, or what the page says of one that isn't there yet. `room` is how wide it can be, or below 0.
+fn own_size(d: Document, node: int, picture: Picture, room: number) -> Size
+  let name = d.nodes[node].name
+  if name == n_img
+    if picture.w > 0.0 and picture.h > 0.0
+      return Size(w=picture.w, h=picture.h)
+    let w = number(attribute(d, node, "width")) else 0.0
+    let h = number(attribute(d, node, "height")) else 0.0
+    if w > 0.0 and h > 0.0
+      return Size(w=w, h=h)
+    return Size()
+  if name == n_svg
+    let box = drawing_box(d, node)
+    if box.w > 0.0 and box.h > 0.0
+      let w = pick(room > 0.0, room, 300.0)
+      return Size(w=w, h=w * box.h / box.w)
+  # Everything else is this large until somebody says otherwise.
+  return Size(w=300.0, h=150.0)
+
 fn picture_size(d: Document, l: Looks, g: Plan, box: int, base: number, high: number) -> Size
   let s = style_in(l, g, box)
   let node = g.boxes[box].node
@@ -728,22 +750,27 @@ fn picture_size(d: Document, l: Looks, g: Plan, box: int, base: number, high: nu
   let down = sum_edges_down(l, s, max(base, 0.0))
   let w = said_size(l, s, p_width, base, across)
   let h = said_size(l, s, p_height, high, down)
-  let own_w = picture.w
-  let own_h = picture.h
-  let name = d.nodes[node].name
-  if name != n_img
-    # Everything else is this large until somebody says otherwise.
-    own_w = 300.0
-    own_h = 150.0
+  let own = own_size(d, node, picture, base - across)
+  let own_w = own.w
+  let own_h = own.h
   let ratio = 0.0
   if own_w > 0.0 and own_h > 0.0
     ratio = own_w / own_h
-  else if name == n_img
-    # What the page says of a picture that isn't there yet.
-    let said_w = number(attribute(d, node, "width")) else 0.0
-    let said_h = number(attribute(d, node, "height")) else 0.0
-    if said_w > 0.0 and said_h > 0.0
-      ratio = said_w / said_h
+  if s.values[p_aspect_ratio].size > 0.0 and (s.values[p_aspect_ratio].word != w_auto or ratio == 0.0)
+    ratio = s.values[p_aspect_ratio].size
+  if d.nodes[node].name == n_img and picture.w <= 0.0
+    # It isn't there yet, so only its shape counts.
+    own_w = 0.0
+    own_h = 0.0
+    let label = g.boxes[box].label
+    if picture.w == -2.0 and label > 0 and w < 0.0 and h < 0.0
+      # Its text is there instead.
+      let ink = copy(ink_of(l, g, g.boxes[box].style))
+      own_w = word_wide(g, ink, label)
+      if base >= 0.0
+        own_w = min(own_w, max(base - across, 0.0))
+      own_h = ink.line_up
+      ratio = 0.0
   let free_w = w < 0.0
   let free_h = h < 0.0
   if free_w and free_h
@@ -824,7 +851,7 @@ fn around_of(l: Looks, g: Plan, box: int) -> int
   let fixed = word_in(style_in(l, g, box), p_position) == w_fixed
   let at = g.boxes[box].parent
   while at > 0
-    if not fixed and word_in(style_in(l, g, at), p_position) != w_static
+    if not fixed and (word_in(style_in(l, g, at), p_position) != w_static or is_shifted(style_in(l, g, at)))
       return at
     at = g.boxes[at].parent
   return 0
@@ -917,7 +944,7 @@ fn lay_apart(d: Document, l: Looks, g: Plan, box: int, left: number, top: number
       along = w_start
     let over = stand_of(l, g, box, own)
     if is_grid(own)
-      if word_in(own, p_position) != w_static
+      if (word_in(own, p_position) != w_static or is_shifted(own))
         # Its own area then goes to the lines around the grid.
         let own_wide = g.boxes[around].w
         usual_left -= length_of(l, own.values[p_padding_left], own_wide)

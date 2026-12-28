@@ -1,0 +1,257 @@
+# Boxes that are drawn at another place than they have (`transform`), their shadows, and what sheets count.
+
+# Values whose parts are only looked at where they are needed.
+fn read_loosely(l: Looks, property: int, from: int, to: int) -> bool
+  if is_word(l, from, to, "none") and to == from + 1
+    return say(l, property, Worth.plain, w_none, 0.0)
+  let row = Layers()
+  let start = from
+  while true
+    let end = comma_from(l, start, to)
+    let first = after_space(l, start, end)
+    let last = before_space(l, first, end)
+    if first >= last
+      return false
+    push(row.from, first)
+    push(row.to, last)
+    if end >= to
+      break
+    start = end + 1
+  if property != p_box_shadow and length(row.from) > 1
+    return false
+  let sign = l.cuts[from].sign
+  if (property == p_transform or property == p_filter) and sign != Sign.function
+    return false
+  if (property == p_counter_reset or property == p_counter_increment or property == p_counter_set) and sign != Sign.ident
+    return false
+  return say_row(l, property, row)
+
+# `aspect-ratio: 16 / 9`, with `auto` in front when a picture's own shape comes first.
+fn read_shape(l: Looks, from: int, to: int) -> bool
+  let sizes: [number] = []
+  let natural = false
+  let at = from
+  while at < to
+    if is_word(l, at, to, "auto") and not natural
+      natural = true
+    else if l.cuts[at].sign == Sign.digits and l.cuts[at].value >= 0.0
+      push(sizes, number(l.cuts[at].value))
+    else if l.cuts[at].sign == Sign.function
+      let sum = add_up(l, at, after(l, at), Measures())
+      if sum.kind != Worth.digits
+        return false
+      push(sizes, sum.size)
+    else if not is_mark(l, at, to, slash)
+      return false
+    at = after_space(l, after(l, at), to)
+  if length(sizes) > 2 or length(sizes) == 0 and not natural
+    return false
+  let shape = 0.0
+  if length(sizes) == 1
+    shape = sizes[0]
+  if length(sizes) == 2 and sizes[1] > 0.0
+    shape = sizes[0] / sizes[1]
+  push(l.declared, Declared(property=p_aspect_ratio, worth=Worth.digits, word=pick_word(natural, w_auto, 0), value=shape))
+  return true
+
+# How high a box of this width is by its `aspect-ratio`.
+fn high_by_shape(s: Style, w: number, across: number, down: number) -> number
+  let shape = s.values[p_aspect_ratio].size
+  if word_in(s, p_box_sizing) == w_border_box
+    return max(w / shape, down)
+  return max(w - across, 0.0) / shape + down
+
+fn is_shifted(s: Style) -> bool
+  return s.values[p_transform].word >= own_text or s.values[p_translate].word >= own_text
+
+# Moves the boxes that say so. Nothing else gets out of their way, and turning or growing them isn't done.
+fn move_shifted(l: Looks, g: Plan)
+  for box in 1..length(g.boxes)
+    if g.boxes[box].shape == Shape.words or g.boxes[box].shape == Shape.inline or not is_shifted(l.styles[g.boxes[box].style])
+      continue
+    let s = l.styles[g.boxes[box].style]
+    let m = measures_of(l, s)
+    let w = g.boxes[box].w
+    let h = g.boxes[box].h
+    let x = 0.0
+    let y = 0.0
+    let parts = tokens_for(l, s, p_translate, 0)
+    if length(parts) > 0
+      x = length_at(l, parts[0], m, w)
+    if length(parts) > 1
+      y = length_at(l, parts[1], m, h)
+    for at in tokens_for(l, s, p_transform, 0)
+      if l.cuts[at].sign != Sign.function
+        continue
+      let name = small_letters(cut_text(l, at))
+      let sizes: [int] = []
+      let part = after_space(l, at + 1, l.cuts[at].close)
+      while part < l.cuts[at].close
+        if l.cuts[part].sign != Sign.comma
+          push(sizes, part)
+        part = after_space(l, after(l, part), l.cuts[at].close)
+      let count = length(sizes)
+      if name == "translate" or name == "translate3d"
+        if count > 0
+          x += length_at(l, sizes[0], m, w)
+        if count > 1
+          y += length_at(l, sizes[1], m, h)
+      else if name == "translatex" and count == 1
+        x += length_at(l, sizes[0], m, w)
+      else if name == "translatey" and count == 1
+        y += length_at(l, sizes[0], m, h)
+      else if name == "matrix" and count == 6
+        x += number(l.cuts[sizes[4]].value)
+        y += number(l.cuts[sizes[5]].value)
+    if x != 0.0 or y != 0.0
+      move_box(g, box, x, y)
+
+# Shadows, from the last to the first, which is on top.
+fn paint_shadows(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, h: number, radius: number, back: int)
+  let count = length(l.rows[s.values[p_box_shadow].word - own_text].from)
+  let m = measures_of(l, s)
+  for k in 0..count
+    let sizes: [number] = []
+    let inset = false
+    let color = word_in(s, p_color)
+    for at in tokens_for(l, s, p_box_shadow, count - 1 - k)
+      let own = read_color(l, at)
+      if own != no_color
+        color = own
+      else if plain_word(l, at) == "inset"
+        inset = true
+      else if plain_word(l, at) == ""
+        push(sizes, length_at(l, at, m, 0.0))
+    if length(sizes) < 2 or color < 16777216
+      continue
+    let x = sizes[0]
+    let y = sizes[1]
+    let blur = 0.0
+    let spread = 0.0
+    if length(sizes) > 2
+      blur = max(sizes[2], 0.0)
+    if length(sizes) > 3
+      spread = sizes[3]
+    if inset
+      # Only lines along the edges, which is what most of them are for.
+      if blur > 2.0
+        continue
+      if x == 0.0 and y == 0.0
+        if spread > 0.0
+          push(g.late, Drawing(kind=Draw.frame, left=left, top=top, w=w, h=h, radius=radius, thick=spread, color=color))
+      else if x == 0.0
+        let high = min(abs(y), h)
+        push(g.late, Drawing(kind=Draw.box, left=left, top=pick(y > 0.0, top, top + h - high), w=w, h=high, color=color))
+      else if y == 0.0
+        let wide = min(abs(x), w)
+        push(g.late, Drawing(kind=Draw.box, left=pick(x > 0.0, left, left + w - wide), top=top, w=wide, h=h, color=color))
+      continue
+    let wide = w + spread * 2.0
+    let high = h + spread * 2.0
+    if wide <= 0.0 or high <= 0.0
+      continue
+    let round_by = pick(radius > 0.0, max(radius + spread, 0.0), 0.0)
+    if back // 16777216 < 255
+      # The shadow isn't behind the box itself, which would show it here.
+      if blur <= 2.0 and x == 0.0 and y == 0.0 and spread > 0.0
+        show(g, Drawing(kind=Draw.frame, left=left - spread, top=top - spread, w=wide, h=high, radius=round_by, thick=spread, color=color))
+      else if blur <= 2.0
+        paint_around(g, left - spread + x, top - spread + y, wide, high, left, top, w, h, color)
+      continue
+    let kind = Draw.shadow
+    if blur == 0.0
+      kind = Draw.box
+    show(g, Drawing(kind=kind, left=left - spread + x, top=top - spread + y, w=wide, h=high, radius=round_by, thick=blur, color=color))
+
+# The parts of a shadow that aren't behind its box.
+fn paint_around(g: Plan, x: number, y: number, wide: number, high: number, left: number, top: number, w: number, h: number, color: int)
+  let right = x + wide
+  let bottom = y + high
+  if y < top
+    show(g, Drawing(kind=Draw.box, left=x, top=y, w=wide, h=min(bottom, top) - y, color=color))
+  if bottom > top + h
+    let from = max(y, top + h)
+    show(g, Drawing(kind=Draw.box, left=x, top=from, w=wide, h=bottom - from, color=color))
+  let up = max(y, top)
+  let low = min(bottom, top + h)
+  if low > up and x < left
+    show(g, Drawing(kind=Draw.box, left=x, top=up, w=min(right, left) - x, h=low - up, color=color))
+  if low > up and right > left + w
+    let from = max(x, left + w)
+    show(g, Drawing(kind=Draw.box, left=from, top=up, w=right - from, h=low - up, color=color))
+
+# Whether a box is so blurred that nobody can see where it ends.
+fn is_blurred(l: Looks, s: Style) -> bool
+  for at in tokens_for(l, s, p_filter, 0)
+    if l.cuts[at].sign == Sign.function and small_letters(cut_text(l, at)) == "blur"
+      let part = after_space(l, at + 1, l.cuts[at].close)
+      if part < l.cuts[at].close
+        return length_at(l, part, measures_of(l, s), 0.0) >= 12.0
+  return false
+
+# Counters: https://www.w3.org/TR/css-lists-3/#auto-numbering
+
+fn count_up(l: Looks, g: Plan, s: Style, node: int, around: int)
+  for property in [p_counter_reset, p_counter_increment, p_counter_set]
+    if s.values[property].word < own_text
+      continue
+    let tokens = tokens_for(l, s, property, 0)
+    let i = 0
+    while i < length(tokens)
+      let name = cut_text(l, tokens[i])
+      let by = pick_word(property == p_counter_increment, 1, 0)
+      if i + 1 < length(tokens) and l.cuts[tokens[i + 1]].sign == Sign.digits
+        i += 1
+        by = int(clamp(number(l.cuts[tokens[i]].value), -1000000000.0, 1000000000.0))
+      i += 1
+      let place = last_count(g, name)
+      if property == p_counter_reset
+        if place >= 0
+          if g.counts[place].around == around
+            g.counts[place].value = by
+            continue
+        push(g.counts, Count(name=name, value=by, around=around))
+        continue
+      if place < 0
+        push(g.counts, Count(name=name, around=around))
+        place = length(g.counts) - 1
+      if property == p_counter_set
+        g.counts[place].value = by
+      else
+        g.counts[place].value = clamp(g.counts[place].value + by, -2147483648, 2147483647)
+
+fn last_count(g: Plan, name: text) -> int
+  let i = length(g.counts) - 1
+  while i >= 0 and g.counts[i].name != name
+    i -= 1
+  return i
+
+# What `counter(name)` and `counters(name, ".")` show.
+fn counters_said(l: Looks, g: Plan, at: int) -> text
+  let kind = small_letters(cut_text(l, at))
+  if kind != "counter" and kind != "counters"
+    return ""
+  let close = l.cuts[at].close
+  let name = ""
+  let between = ""
+  let type = w_decimal
+  let part = after_space(l, at + 1, close)
+  while part < close
+    if l.cuts[part].sign == Sign.ident and name == ""
+      name = cut_text(l, part)
+    else if l.cuts[part].sign == Sign.ident
+      type = get(l.words, small_letters(cut_text(l, part)), w_decimal)
+    else if l.cuts[part].sign == Sign.words
+      between = cut_text(l, part)
+    part = after_space(l, after(l, part), close)
+  if type == w_none
+    return ""
+  let all: [text] = []
+  for one in g.counts
+    if one.name == name
+      push(all, counted(one.value, type))
+  if length(all) == 0
+    return counted(0, type)
+  if kind == "counter"
+    return all[length(all) - 1]
+  return join(all, between)

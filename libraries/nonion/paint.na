@@ -56,12 +56,12 @@ fn is_placed(l: Looks, g: Plan, box: int) -> bool
   if shape == Shape.words or g.boxes[box].count == 0 and g.boxes[box].node == 0
     return false
   let s = style_in(l, g, box)
-  return word_in(s, p_position) != w_static or s.values[p_opacity].size < 1.0 or g.boxes[box].item > 0 and s.values[p_z_index].word != w_auto
+  return word_in(s, p_position) != w_static or is_shifted(s) or s.values[p_opacity].size < 1.0 or g.boxes[box].item > 0 and s.values[p_z_index].word != w_auto
 
 # Whether everything in a box is drawn together, so that nothing from outside comes between.
 fn is_closed(l: Looks, g: Plan, box: int) -> bool
   let s = style_in(l, g, box)
-  return s.values[p_z_index].word != w_auto or word_in(s, p_position) == w_fixed or s.values[p_opacity].size < 1.0
+  return s.values[p_z_index].word != w_auto or is_shifted(s) or word_in(s, p_position) == w_fixed or s.values[p_opacity].size < 1.0
 
 record Layer box:int32 z:int32
 
@@ -77,7 +77,7 @@ fn paint_page(d: Document, l: Looks, g: Plan)
   # The background of the page covers the whole window. It's the one of `body` when `html` has none.
   let back = color_in(style_in(l, g, g.root), p_background_color)
   g.canvas = g.root
-  if back < 16777216
+  if back < 16777216 and style_in(l, g, g.root).values[p_background_image].word < own_text
     let child = g.boxes[g.root].first
     while child > 0
       if g.boxes[child].node > 0 and g.boxes[child].count > 0 and d.nodes[g.boxes[child].node].name == n_body
@@ -88,6 +88,9 @@ fn paint_page(d: Document, l: Looks, g: Plan)
   # Paper is white.
   show(g, Drawing(kind=Draw.box, w=max(g.width, l.width), h=max(g.height, l.height), color=4294967295))
   show(g, Drawing(kind=Draw.box, w=max(g.width, l.width), h=max(g.height, l.height), color=back))
+  let canvas = style_in(l, g, g.canvas)
+  if canvas.values[p_background_image].word >= own_text
+    paint_fills(l, g, canvas, 0.0, 0.0, max(g.width, l.width), max(g.height, l.height), 0.0, [0.0, 0.0, 0.0, 0.0])
   paint_closed(d, l, g, g.root)
   paint_menu(d, l, g)
 
@@ -179,7 +182,7 @@ fn paint_flow(d: Document, l: Looks, g: Plan, box: int, back: bool)
   if cut
     cut_to(l, g, box)
   if g.boxes[box].shape == Shape.picture
-    paint_picture(l, g, box)
+    paint_picture(d, l, g, box)
   paint_backs(d, l, g, box)
   if g.boxes[box].joined
     paint_joined(l, g)
@@ -239,7 +242,7 @@ fn paint_lines(d: Document, l: Looks, g: Plan, box: int)
         paint_flow(d, l, g, child, true)
       else if not cuts_off(l, g, child)
         if shape == Shape.picture
-          paint_picture(l, g, child)
+          paint_picture(d, l, g, child)
         paint_lines(d, l, g, child)
     child = g.boxes[child].next
 
@@ -274,7 +277,7 @@ fn paint_spans(d: Document, l: Looks, g: Plan, lines: int, only: int)
       mark_target(d, l, g, span.box, false, span.left, span.top, span.right, span.bottom)
       if word_in(s, p_outline_style) != w_none
         add_ring(g, span.box, span.left, span.top, span.right, span.bottom)
-    if color_in(s, p_background_color) < 16777216 and line_wide(s, 0) == 0.0 and line_wide(s, 1) == 0.0 and line_wide(s, 2) == 0.0 and line_wide(s, 3) == 0.0
+    if color_in(s, p_background_color) < 16777216 and s.values[p_background_image].word < own_text and s.values[p_box_shadow].word < own_text and line_wide(s, 0) == 0.0 and line_wide(s, 1) == 0.0 and line_wide(s, 2) == 0.0 and line_wide(s, 3) == 0.0
       continue
     if span.right > span.left and is_seen(l, g, span.box) and belongs(l, g, span.box, lines, only)
       paint_box(l, g, s, span.left, span.top, span.right - span.left, span.bottom - span.top, span.first, span.last, false)
@@ -386,6 +389,13 @@ fn paint_box(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, 
       radius = max(radius, corner_size(l, s, i, w))
     radius = min(radius, min(wide, high) / 2.0)
   let back = color_in(s, p_background_color)
+  let masked = has_picture(l, s, p_mask_image)
+  if s.values[p_filter].word >= own_text
+    if is_blurred(l, s)
+      # A spot of light without edges. It's better to leave it out than to show edges.
+      return
+  if s.values[p_box_shadow].word >= own_text and not masked
+    paint_shadows(l, g, s, x, y, wide, high, radius, back)
   let colors: [int] = []
   let same = true
   for side in 0..4
@@ -393,14 +403,20 @@ fn paint_box(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, 
     if colors[side] != colors[0] or sizes[side] != sizes[0] or s.values[p_border_top_style + side].word != s.values[p_border_top_style].word
       same = false
   let line = word_in(s, p_border_top_style)
+  if masked
+    paint_masked(l, g, s, x, y, wide, high, back)
+  else if radius > 0.0 and not bare
+    show(g, Drawing(kind=Draw.box, left=x, top=y, w=wide, h=high, radius=radius, color=back))
+  else if not bare
+    show(g, Drawing(kind=Draw.box, left=x, top=y, w=wide, h=high, color=back))
+  if s.values[p_background_image].word >= own_text and not masked and not bare
+    paint_fills(l, g, s, x, y, wide, high, radius, sizes)
+  while length(g.late) > 0
+    show(g, pop(g.late))
   if radius > 0.0
-    if not bare
-      show(g, Drawing(kind=Draw.box, left=x, top=y, w=wide, h=high, radius=radius, color=back))
     if same and sizes[0] > 0.0
       show(g, Drawing(kind=Draw.frame, left=x, top=y, w=wide, h=high, radius=radius, thick=sizes[0], color=colors[0]))
       return
-  else if not bare
-    show(g, Drawing(kind=Draw.box, left=x, top=y, w=wide, h=high, color=back))
   if same and sizes[0] > 0.0 and line == w_solid and colors[0] >= 0
     # In one piece, so that corners aren't drawn twice.
     show(g, Drawing(kind=Draw.frame, left=x, top=y, w=wide, h=high, thick=sizes[0], color=colors[0]))
@@ -493,7 +509,7 @@ fn lit(color: int, light: bool) -> int
     part = min(value + 0.33, 1.0) / value
   return solid + int(number(red) * part + 0.5) * 65536 + int(number(green) * part + 0.5) * 256 + int(number(blue) * part + 0.5)
 
-fn paint_picture(l: Looks, g: Plan, box: int)
+fn paint_picture(d: Document, l: Looks, g: Plan, box: int)
   if not is_seen(l, g, box)
     return
   let s = style_in(l, g, box)
@@ -503,7 +519,57 @@ fn paint_picture(l: Looks, g: Plan, box: int)
   let right = round(b.left + b.w - edge_right(l, s, b.w))
   let bottom = round(b.top + b.h - edge_bottom(l, s, b.w))
   if right > left and bottom > top
-    show(g, Drawing(kind=Draw.picture, left=left, top=top, w=right - left, h=bottom - top, which=b.from))
+    show_picture(d, l, g, s, b, left, top, right - left, bottom - top)
+
+# A picture in the room for it, which can have another shape.
+fn show_picture(d: Document, l: Looks, g: Plan, s: Style, b: Box, left: number, top: number, w: number, h: number)
+  let picture = g.pictures[b.from]
+  if picture.w == -2.0 and b.label > 0
+    # Its text, as far as there is room.
+    let ink = copy(ink_of(l, g, b.style))
+    let low = max(h - ink.line_up - ink.line_down, 0.0)
+    show(g, Drawing(kind=Draw.cut, left=left, top=top, w=w, h=max(h, ink.line_up + ink.line_down)))
+    if low > 4.0
+      show(g, Drawing(kind=Draw.frame, left=left, top=top, w=w, h=h, thick=1.0, color=4290822336))
+    show(g, Drawing(kind=Draw.word, which=b.label, left=left + pick(low > 4.0, 4.0, 0.0), top=top + ink.line_up + pick(low > 4.0, 2.0, 0.0), size=ink.size, color=word_in(s, p_color), w=word_wide(g, ink, b.label)))
+    show(g, Drawing(kind=Draw.uncut))
+    return
+  if picture.w <= 0.0 or picture.h <= 0.0
+    return
+  let fit = word_in(s, p_object_fit)
+  if d.nodes[b.node].name == n_svg
+    fit = w_contain
+    let said = attribute(d, int(b.node), "preserveAspectRatio")
+    if contains(said, "none")
+      fit = w_fill
+    else if contains(said, "slice")
+      fit = w_cover
+  let by = 1.0
+  if fit == w_cover
+    by = max(w / picture.w, h / picture.h)
+  else if fit != w_none
+    by = min(w / picture.w, h / picture.h)
+    if fit == w_scale_down
+      by = min(by, 1.0)
+  let kind = Draw.picture
+  let color = 4294967295
+  if picture.shape
+    kind = Draw.tinted
+    color = word_in(s, p_color)
+    if s.values[p_fill].word != w_auto and s.values[p_fill].word != w_none
+      color = color_in(s, p_fill)
+  let wide = round(picture.w * by)
+  let high = round(picture.h * by)
+  if fit == w_fill or abs(wide - w) <= 1.0 and abs(high - h) <= 1.0
+    let radius = min(corner_size(l, s, 0, b.w), min(w, h) / 2.0)
+    show(g, Drawing(kind=kind, color=color, left=left, top=top, w=w, h=h, which=b.from, radius=radius))
+    return
+  let cuts = wide > w or high > h
+  if cuts
+    show(g, Drawing(kind=Draw.cut, left=left, top=top, w=w, h=h))
+  show(g, Drawing(kind=kind, color=color, left=left + round((w - wide) / 2.0), top=top + round((h - high) / 2.0), w=wide, h=high, which=b.from))
+  if cuts
+    show(g, Drawing(kind=Draw.uncut))
 
 fn paint_mark(l: Looks, g: Plan, box: int)
   if not is_seen(l, g, box)
@@ -604,7 +670,7 @@ fn paint_words(d: Document, l: Looks, g: Plan, lines: int, only: int)
       ends = next
     mark_target(d, l, g, piece.box, true, piece.left, piece.base - ink.up, ends, piece.base + ink.down)
     paint_marks(d, l, g, lines, piece, next, ink, false)
-    show(g, Drawing(kind=Draw.word, which=piece.word, left=piece.left, top=piece.base, size=ink.size, between=ink.between, color=word_in(s, p_color), w=piece.w))
+    show(g, Drawing(kind=Draw.word, which=piece.word, left=piece.left, top=piece.base, size=ink.size, between=ink.between, color=letter_color(l, s), w=piece.w))
     paint_marks(d, l, g, lines, piece, next, ink, true)
 
 # The lines under, over and through words, which come from every box around them.
@@ -635,7 +701,7 @@ fn paint_marks(d: Document, l: Looks, g: Plan, lines: int, piece: Placed, next: 
           show(g, Drawing(kind=Draw.box, left=piece.left, top=round(piece.base - own.up), w=right - piece.left, h=thick, color=color))
         if through and kinds // 4 % 2 == 1
           show(g, Drawing(kind=Draw.box, left=piece.left, top=round(piece.base - own.up / 3.0 - thick / 2.0), w=right - piece.left, h=thick, color=color))
-    if g.boxes[at].alone and g.boxes[at].shape != Shape.table and g.boxes[at].shape != Shape.cell
+    if (g.boxes[at].alone and g.boxes[at].shape != Shape.inline or is_out(g, at)) and g.boxes[at].shape != Shape.table and g.boxes[at].shape != Shape.cell
       return
     at = g.boxes[at].parent
 

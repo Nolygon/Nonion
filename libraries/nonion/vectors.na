@@ -1,0 +1,161 @@
+# Drawings that stand in the page itself, as `<svg>`. Each becomes a picture with an address that has all of it, so the program reads it
+# like any other one. What the sheets say about its colors goes into it, and so do the parts of others that it uses.
+
+record Drawn
+  out:[text]
+  ids:[text]
+  inside:{text: bool}
+
+# The room of a drawing by its `viewBox`, or 0 when it has none.
+fn drawing_box(d: Document, node: int) -> Size
+  let parts = split(replace(attribute(d, node, "viewBox"), ",", " "))
+  if length(parts) != 4
+    return Size()
+  let w = number(parts[2]) else 0.0
+  let h = number(parts[3]) else 0.0
+  if w > 0.0 and h > 0.0
+    return Size(w=w, h=h)
+  return Size()
+
+# The address of a drawing that only names a part of another file, or "".
+fn drawing_elsewhere(d: Document, node: int) -> text
+  let child = d.nodes[node].first
+  while child > 0
+    if d.nodes[child].kind == Kind.element and d.names[d.nodes[child].name] != "title"
+      if d.names[d.nodes[child].name] != "use"
+        return ""
+      let address = attribute(d, child, "href")
+      if address == ""
+        return ""
+      if starts_with(address, "#")
+        return ""
+      return address
+    child = d.nodes[child].next
+  return ""
+
+fn drawing_address(d: Document, l: Looks, node: int) -> text
+  let drawn = Drawn()
+  let box = drawing_box(d, node)
+  let s = l.styles[l.style_of[node]]
+  # As many dots as it gets on the screen, as far as the styles say so.
+  let w = s.values[p_width].size
+  let h = s.values[p_height].size
+  if box.w > 0.0
+    if w <= 0.0 and h > 0.0
+      w = h * box.w / box.h
+    if w <= 0.0
+      w = clamp(box.w, 64.0, 512.0)
+    h = w * box.h / box.w
+  if w <= 0.0 or h <= 0.0
+    w = 300.0
+    h = 150.0
+  let by = ceiling(max(l.dots, 1.0))
+  if max(w, h) * by > 2048.0
+    by = 2048.0 / max(w, h)
+  push(drawn.out, f"<svg width=\"{w * by}\" height=\"{h * by}\" color=\"{sheet_color(word_in(s, p_color))}\"")
+  if box.w == 0.0
+    push(drawn.out, f" viewBox=\"0 0 {w} {h}\"")
+  write_part(d, l, drawn, node, 0)
+  # What others have and this one uses.
+  let i = 0
+  while i < length(drawn.ids) and i < 200
+    let id = drawn.ids[i]
+    i += 1
+    if contains(drawn.inside, id)
+      continue
+    let other = find_id(d, id)
+    if other > 0 and d.nodes[other].space == Space.svg
+      push(drawn.out, "<defs")
+      push(drawn.out, ">")
+      write_element(d, l, drawn, other, 0)
+      push(drawn.out, "</defs>")
+  push(drawn.out, "</svg>")
+  return "data:image/svg+xml," + replace(join(drawn.out, ""), "%", "%25")
+
+fn sheet_color(color: int) -> text
+  return f"rgba({color // 65536 % 256},{color // 256 % 256},{color % 256},{number(color // 16777216) / 255.0})"
+
+fn write_element(d: Document, l: Looks, drawn: Drawn, node: int, depth: int)
+  push(drawn.out, "<" + d.names[d.nodes[node].name])
+  write_part(d, l, drawn, node, depth)
+  push(drawn.out, "</" + d.names[d.nodes[node].name] + ">")
+
+# The attributes of an element, from behind its name on, and what is in it.
+fn write_part(d: Document, l: Looks, drawn: Drawn, node: int, depth: int)
+  let at = d.nodes[node].attributes
+  while at > 0
+    let name = d.names[d.attributes[at].name]
+    let value = value_of(d, at)
+    if name == "id"
+      drawn.inside[value] = true
+    if name == "mask" and starts_with(value, "url(#")
+      push(drawn.out, f" opacity=\"{mask_strength(d, find_id(d, trim(replace(slice(value, 5, length(value)), ")", ""))))}\"")
+      at = d.attributes[at].next
+      continue
+    if name == "href" and starts_with(value, "#")
+      push(drawn.ids, slice(value, 1, length(value)))
+    let from = find(value, "url(#")
+    if from >= 0
+      let rest = slice(value, from + 5, length(value))
+      let end = find(rest, ")")
+      if end > 0
+        push(drawn.ids, slice(rest, 0, end))
+    if name != "class" and name != "style" and not starts_with(name, "data-") and not (depth == 0 and d.nodes[node].name == n_svg and (name == "width" or name == "height" or name == "color"))
+      push(drawn.out, " " + name + "=\"" + replace(replace(replace(value, "&", "&amp;"), "\"", "&quot;"), "<", "&lt;") + "\"")
+    at = d.attributes[at].next
+  let s = l.styles[l.style_of[node]]
+  let above = l.styles[s.above]
+  let rules = ""
+  for property in [p_fill, p_stroke, p_stroke_width]
+    let own = s.values[property]
+    let outer = above.values[property]
+    if own.word == w_auto or depth > 0 and own.word == outer.word and own.size == outer.size
+      continue
+    if property == p_stroke_width
+      rules += f"stroke-width:{own.size};"
+    else
+      rules += pick_text(property == p_fill, "fill:", "stroke:")
+      if own.word == w_none
+        rules += "none;"
+      else
+        rules += sheet_color(color_in(s, property)) + ";"
+  if word_in(s, p_display) == w_none
+    rules += "display:none;"
+  if s.values[p_opacity].size < 1.0 and depth > 0
+    rules += f"opacity:{s.values[p_opacity].size};"
+  if depth > 0 and word_in(s, p_color) != word_in(above, p_color)
+    rules += "color:" + sheet_color(word_in(s, p_color)) + ";"
+  if rules != ""
+    push(drawn.out, " style=\"" + rules + "\"")
+  push(drawn.out, ">")
+  if depth > 60
+    return
+  let child = d.nodes[node].first
+  while child > 0
+    if d.nodes[child].kind == Kind.element and d.nodes[child].space == Space.svg and d.names[d.nodes[child].name] != "style" and d.names[d.nodes[child].name] != "script"
+      write_element(d, l, drawn, child, depth + 1)
+    child = d.nodes[child].next
+
+# About how much a mask lets through. The drawing is as weak as that everywhere, because masks themselves aren't drawn.
+fn mask_strength(d: Document, mask: int) -> number
+  if mask <= 0
+    return 1.0
+  let child = next_node(d, mask, mask)
+  while child > 0
+    let fill = ""
+    if d.nodes[child].kind == Kind.element
+      fill = attribute(d, child, "fill")
+    if starts_with(fill, "url(#")
+      let sum = 0.0
+      let count = 0.0
+      let stop = d.nodes[find_id(d, trim(replace(slice(fill, 5, length(fill)), ")", "")))].first
+      while stop > 0
+        if d.nodes[stop].kind == Kind.element and d.names[d.nodes[stop].name] == "stop"
+          let said = attribute(d, stop, "stop-opacity")
+          sum += number(said) else 1.0
+          count += 1.0
+        stop = d.nodes[stop].next
+      if count > 0.0
+        return clamp(sum / count, 0.0, 1.0)
+    child = next_node(d, child, mask)
+  return 1.0

@@ -199,6 +199,8 @@ fn read_at_rule(l: Looks, d: Document, start: int, to: int, place: Around) -> in
     wanted = false
   else if name == "container"
     wanted = false
+  else if name == "property"
+    read_known(l, d, from, open, end)
   else if name == "starting-style"
     wanted = false
   else
@@ -209,6 +211,33 @@ fn read_at_rule(l: Looks, d: Document, start: int, to: int, place: Around) -> in
     else
       read_rules(l, d, inside, end, inner)
   return out
+
+# `@property`, which says what a custom property is at first.
+fn read_known(l: Looks, d: Document, from: int, open: int, end: int)
+  let word = after_space(l, from, open)
+  if word >= open or not starts_custom(l, word)
+    return
+  let one = Known()
+  let at = open + 1
+  while at < end
+    let stop = at
+    while stop < end and l.cuts[stop].sign != Sign.semicolon
+      stop = after(l, stop)
+    stop = min(stop, end)
+    let name = after_space(l, at, stop)
+    if name < stop and l.cuts[name].sign == Sign.ident
+      let what = small_letters(cut_text(l, name))
+      let value = after_space(l, name + 1, stop)
+      if value < stop and l.cuts[value].sign == Sign.colon
+        value = after_space(l, value + 1, stop)
+        if what == "inherits"
+          one.inherited = not is_word(l, value, stop, "false")
+        else if what == "initial-value"
+          one.begins = true
+          one.from = value
+          one.to = max(before_space(l, value, stop), value)
+    at = stop + 1
+  l.known[name_id(d, cut_text(l, word))] = one
 
 fn layer_path(place: Around, name: text) -> text
   if place.layer_name == ""
@@ -248,6 +277,7 @@ fn read_import(l: Looks, d: Document, from: int, to: int, place: Around)
     address = cut_text(l, word)
   else
     return
+  address = address_in_sheet(l, at, address)
   let inner = Around(level=place.level, layer=place.layer, depth=place.depth, layer_name=place.layer_name)
   next = after_space(l, next, to)
   if next < to and (l.cuts[next].sign == Sign.ident or l.cuts[next].sign == Sign.function) and small_letters(cut_text(l, next)) == "layer"
@@ -280,6 +310,7 @@ fn read_file_of(l: Looks, d: Document, address: text, place: Around)
     return
   push(l.reading, copy(address))
   let first = cut_css(l, l.files[address])
+  l.homes[length(l.homes) - 1].address = copy(address)
   read_rules(l, d, first, length(l.cuts) - 1, place)
   pop(l.reading)
 

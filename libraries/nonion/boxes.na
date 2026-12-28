@@ -66,6 +66,7 @@ fn grow_plan(d: Document, l: Looks) -> Plan
     if style >= length(g.style_faces) or g.style_faces[style] < 0
       word_id(g, " ", face_of(l, g, style))
   for i in 1..length(g.boxes)
+    need_pictures(l, g, g.boxes[i].style)
     if g.boxes[i].shape == Shape.table and word_in(style_in(l, g, i), p_border_collapse) == w_collapse
       join_edges(l, g, i)
   return g
@@ -89,6 +90,7 @@ fn grow_box(d: Document, l: Looks, g: Plan, node: int, parent: int) -> int
   let display = word_in(s, p_display)
   if display == w_none
     return 0
+  count_up(l, g, s, node, d.nodes[node].parent)
   let shape = Shape.block
   let replaced = is_replaced(d, node)
   let field = field_of(d, node)
@@ -120,7 +122,7 @@ fn grow_box(d: Document, l: Looks, g: Plan, node: int, parent: int) -> int
   let flows = word_in(s, p_overflow_x) == w_visible or word_in(s, p_overflow_x) == w_clip
   g.boxes[box].alone = replaced or g.boxes[box].apart or g.boxes[box].floats or not flows or display != w_block and display != w_list_item or word_in(s, p_align_content) != w_normal
   if shape == Shape.picture
-    add_picture(d, g, box, node)
+    add_picture(d, l, g, box, node)
     return box
   if field != Field.nothing and shape == Shape.block
     grow_field(d, l, g, box, node, field)
@@ -165,14 +167,30 @@ fn count_said(d: Document, node: int, name: text, other: int) -> int
     end += 1
   return int(slice(what, 0, end)) else other
 
-fn add_picture(d: Document, g: Plan, box: int, node: int)
+fn add_picture(d: Document, l: Looks, g: Plan, box: int, node: int)
   let address = ""
   if d.nodes[node].name == n_img
     address = attribute(d, node, "src")
+  else if d.nodes[node].name == n_svg
+    address = drawing_address(d, l, node)
+  let shape = false
+  if d.nodes[node].name == n_svg
+    # A part of a file with many drawings, which only have a shape and take the color of the letters.
+    let other = drawing_elsewhere(d, node)
+    if other != ""
+      address = other
+      shape = true
+  if d.nodes[node].name == n_img
+    let label = trim(join(split(attribute(d, node, "alt")), " "))
+    if label != ""
+      g.boxes[box].label = word_id(g, label, face_of(l, g, l.style_of[node]))
   let place = get(g.picture_at, address, -1)
   if place < 0
     place = length(g.pictures)
-    push(g.pictures, Picture(address=address))
+    push(g.pictures, Picture(address=address, shape=shape))
+    if address == ""
+      g.pictures[place].w = -2.0
+      g.pictures[place].h = -2.0
     g.picture_at[address] = place
   g.boxes[box].from = place
 
@@ -203,6 +221,9 @@ fn grow_children(d: Document, l: Looks, g: Plan, box: int, node: int)
             join_box(g, box, next)
     child = d.nodes[child].next
   grow_pseudo(d, l, g, box, node, get(l.behind, node, -1))
+  # Counters end with the element that they began in.
+  while length(g.counts) > 0 and g.counts[length(g.counts) - 1].around == node
+    pop(g.counts)
 
 # The box of `::before` or `::after`.
 fn grow_pseudo(d: Document, l: Looks, g: Plan, parent: int, node: int, style: int)
@@ -212,6 +233,7 @@ fn grow_pseudo(d: Document, l: Looks, g: Plan, parent: int, node: int, style: in
   let content = word_in(s, p_content)
   if content < own_text or word_in(s, p_display) == w_none
     return
+  count_up(l, g, s, node, node)
   let shape = Shape.block
   if word_in(s, p_display) == w_inline
     shape = Shape.inline
@@ -256,6 +278,8 @@ fn content_text(d: Document, l: Looks, g: Plan, node: int, content: Content) -> 
       let word = after_space(l, at + 1, l.cuts[at].close)
       if l.cuts[word].sign == Sign.ident
         out += attribute(d, node, small_letters(cut_text(l, word)))
+    else if sign == Sign.function
+      out += counters_said(l, g, at)
     at = after_space(l, after(l, at), content.to)
   return out
 

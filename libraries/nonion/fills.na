@@ -1,0 +1,650 @@
+# Pictures and slow changes of color in the background, and pictures that cut a shape out of it (`mask`):
+# https://www.w3.org/TR/css-backgrounds-3/ and https://www.w3.org/TR/css-masking-1/
+
+# What one part of a value can be.
+enum Bit_of picture color place size repeat box slash other wrong
+
+const repeat_words = " repeat repeat-x repeat-y no-repeat space round "
+const place_words = " left right top bottom center "
+const box_words = " border-box padding-box content-box text fill-box stroke-box view-box "
+const slow_words = " linear-gradient radial-gradient conic-gradient repeating-linear-gradient repeating-radial-gradient repeating-conic-gradient -webkit-linear-gradient -webkit-radial-gradient -webkit-repeating-linear-gradient -webkit-gradient "
+
+fn bit_at(l: Looks, at: int, to: int) -> Bit_of
+  let sign = l.cuts[at].sign
+  if sign == Sign.url
+    return Bit_of.picture
+  if sign == Sign.percent or sign == Sign.measure or sign == Sign.digits and l.cuts[at].value == 0.0
+    return Bit_of.place
+  if is_mark(l, at, to, slash)
+    return Bit_of.slash
+  if sign != Sign.ident and sign != Sign.function
+    if sign == Sign.hash and read_color(l, at) != no_color
+      return Bit_of.color
+    return Bit_of.wrong
+  let name = " " + small_letters(cut_text(l, at)) + " "
+  if sign == Sign.function
+    if name == " url " or name == " image-set " or name == " -webkit-image-set " or name == " cross-fade " or name == " element " or contains(slow_words, name)
+      return Bit_of.picture
+    if color_function(trim(name))
+      if read_color(l, at) == no_color
+        return Bit_of.wrong
+      return Bit_of.color
+    let sum = add_up(l, at, after(l, at), Measures())
+    if sum.kind == Worth.nothing or sum.kind == Worth.digits
+      return Bit_of.wrong
+    return Bit_of.place
+  if name == " none "
+    return Bit_of.picture
+  if contains(repeat_words, name)
+    return Bit_of.repeat
+  if contains(place_words, name)
+    return Bit_of.place
+  if contains(box_words, name)
+    return Bit_of.box
+  if name == " auto " or name == " cover " or name == " contain "
+    return Bit_of.size
+  if name == " scroll " or name == " fixed " or name == " local " or name == " add " or name == " subtract " or name == " intersect " or name == " exclude " or name == " alpha " or name == " luminance " or name == " match-source " or name == " no-clip "
+    return Bit_of.other
+  if name == " currentcolor " or read_color(l, at) != no_color
+    return Bit_of.color
+  return Bit_of.wrong
+
+fn say_row(l: Looks, property: int, take row: Layers) -> bool
+  push(l.rows, row)
+  return say(l, property, Worth.plain, own_text + length(l.rows) - 1, 0.0)
+
+# A property of its own, such as `background-size: 20px, auto 50%`.
+fn read_layers(l: Looks, property: int, from: int, to: int, alone: bool) -> bool
+  let row = Layers(alone=alone)
+  let pictures = false
+  let start = from
+  while true
+    let end = comma_from(l, start, to)
+    let first = after_space(l, start, end)
+    let last = before_space(l, first, end)
+    if first >= last
+      return false
+    let count = 0
+    let at = first
+    while at < last
+      let what = bit_at(l, at, last)
+      count += 1
+      let fits = false
+      if property == p_background_image or property == p_mask_image
+        fits = what == Bit_of.picture and count == 1
+        pictures = pictures or l.cuts[at].sign != Sign.ident
+      else if property == p_background_size or property == p_mask_size
+        fits = (what == Bit_of.size or what == Bit_of.place and l.cuts[at].sign != Sign.ident) and count <= 2
+      else if property == p_background_repeat or property == p_mask_repeat
+        fits = what == Bit_of.repeat and count <= 2
+      else if property == p_background_origin or property == p_background_clip
+        fits = what == Bit_of.box and count == 1
+      else
+        fits = what == Bit_of.place and count <= pick_word(alone, 2, 4)
+      if not fits
+        return false
+      at = after_space(l, after(l, at), last)
+    push(row.from, first)
+    push(row.to, last)
+    if end >= to
+      break
+    start = end + 1
+  if (property == p_background_image or property == p_mask_image) and not pictures
+    return say(l, property, Worth.plain, w_none, 0.0)
+  return say_row(l, property, row)
+
+# `background` and `mask`, which say everything at once.
+fn read_fill(l: Looks, property: int, from: int, to: int) -> bool
+  let back = property == s_background
+  let color = false
+  let pictures = false
+  let rows: [Layers] = []
+  for i in 0..6
+    push(rows, Layers())
+  let start = from
+  while true
+    let end = comma_from(l, start, to)
+    let at = after_space(l, start, end)
+    if at >= end or color
+      # Only the last part can have a color.
+      return false
+    for row in rows
+      push(row.from, 0)
+      push(row.to, 0)
+    let sized = false
+    while at < end
+      let next = after(l, at)
+      let what = bit_at(l, at, end)
+      let which = -1
+      if what == Bit_of.picture
+        which = 0
+        pictures = pictures or l.cuts[at].sign != Sign.ident
+      else if what == Bit_of.slash
+        if sized or rows[1].to[length(rows[1].to) - 1] == 0
+          return false
+        sized = true
+      else if what == Bit_of.size
+        if not sized
+          return false
+        which = 2
+      else if what == Bit_of.place
+        which = pick_word(sized, 2, 1)
+      else if what == Bit_of.repeat
+        which = 3
+      else if what == Bit_of.box
+        which = 4
+        if last_from(rows[4]) > 0
+          which = 5
+      else if what == Bit_of.color
+        if color or not back or not read_single(l, p_background_color, at)
+          return false
+        color = true
+      else if what == Bit_of.wrong
+        return false
+      if which >= 0
+        let row = rows[which]
+        let last = length(row.from) - 1
+        if row.to[last] == 0
+          row.from[last] = at
+        else if which == 0 or which >= 4
+          return false
+        row.to[last] = next
+      at = after_space(l, next, end)
+    # One box is for both, where the picture begins and where it ends.
+    let last = length(rows[4].from) - 1
+    if rows[5].to[last] == 0
+      rows[5].from[last] = rows[4].from[last]
+      rows[5].to[last] = rows[4].to[last]
+    if end >= to
+      break
+    start = end + 1
+  let parts = [p_background_image, p_background_position_x, p_background_size, p_background_repeat, p_background_origin, p_background_clip]
+  if back and not color
+    push(l.declared, Declared(property=p_background_color, worth=Worth.initial))
+  if not back
+    parts = [p_mask_image, p_mask_position, p_mask_size, p_mask_repeat]
+  for i, part in parts
+    let said = false
+    for end in rows[i].to
+      said = said or end > 0
+    if not said or i == 0 and not pictures
+      push(l.declared, Declared(property=part, worth=Worth.initial))
+      if part == p_background_position_x
+        push(l.declared, Declared(property=p_background_position_y, worth=Worth.initial))
+    else
+      say_row(l, part, copy(rows[i]))
+      if part == p_background_position_x
+        say(l, p_background_position_y, Worth.plain, own_text + length(l.rows) - 1, 0.0)
+  return true
+
+fn last_from(row: Layers) -> int
+  return row.from[length(row.from) - 1]
+
+# The address that a sheet names, counted from where the sheet itself is.
+fn address_in_sheet(l: Looks, at: int, what: text) -> text
+  let start = l.cuts[at].start
+  let low = 0
+  let high = length(l.homes)
+  while high - low > 1
+    let middle = (low + high) // 2
+    if l.homes[middle].from <= start
+      low = middle
+    else
+      high = middle
+  if high == 0 or l.homes[low].address == ""
+    return copy(what)
+  let sheet = l.homes[low].address
+  if scheme_end(what) > 0 or starts_with(what, "/")
+    if scheme_end(what) <= 0 and scheme_end(sheet) > 0
+      return whole_address(sheet, what)
+    return copy(what)
+  if scheme_end(sheet) > 0
+    return whole_address(sheet, what)
+  # The sheet is itself named from where the page is.
+  let end = find_letter(sheet, 63)
+  if end < 0
+    end = length(sheet)
+  while end > 0 and sheet[end - 1] != 47
+    end -= 1
+  return slice(sheet, 0, end) + what
+
+# The address of the picture that a token names, or "" when it's another kind.
+fn picture_named(l: Looks, at: int) -> text
+  let sign = l.cuts[at].sign
+  if sign == Sign.url
+    return address_in_sheet(l, at, cut_text(l, at))
+  if sign != Sign.function
+    return ""
+  let name = small_letters(cut_text(l, at))
+  if name != "url" and name != "image-set" and name != "-webkit-image-set"
+    return ""
+  # The first one of several is the plain one.
+  for i in at + 1..l.cuts[at].close
+    if l.cuts[i].sign == Sign.words or l.cuts[i].sign == Sign.url
+      return address_in_sheet(l, i, cut_text(l, i))
+  return ""
+
+fn has_picture(l: Looks, s: Style, property: int) -> bool
+  let word = s.values[property].word
+  if word < own_text
+    return false
+  for at in l.rows[word - own_text].from
+    if at > 0 and picture_named(l, at) != ""
+      return true
+  return false
+
+# Adds the pictures of a style to those that the plan needs.
+fn need_pictures(l: Looks, g: Plan, style: int)
+  if contains(g.filled, style)
+    return
+  g.filled[style] = true
+  for property in [p_background_image, p_mask_image]
+    let word = l.styles[style].values[property].word
+    if word < own_text
+      continue
+    for at in l.rows[word - own_text].from
+      if at > 0
+        let address = picture_named(l, at)
+        let key = address
+        if property == p_mask_image
+          key = "shape " + address
+        if address != "" and not contains(g.picture_at, key)
+          g.picture_at[key] = length(g.pictures)
+          push(g.pictures, Picture(address=address, shape=property == p_mask_image))
+
+# The tokens that a property has for one picture. With fewer parts than pictures, they begin again.
+fn tokens_for(l: Looks, s: Style, property: int, which: int) -> [int]
+  let out: [int] = []
+  let word = s.values[property].word
+  if word < own_text
+    return out
+  let row = l.rows[word - own_text]
+  let place = which % length(row.from)
+  let at = row.from[place]
+  while at < row.to[place]
+    push(out, at)
+    at = after_space(l, after(l, at), row.to[place])
+  return out
+
+fn plain_word(l: Looks, at: int) -> text
+  if l.cuts[at].sign != Sign.ident
+    return ""
+  return small_letters(cut_text(l, at))
+
+fn length_at(l: Looks, at: int, m: Measures, base: number) -> number
+  let measures = copy(m)
+  measures.base = base
+  let sum = add_up(l, at, after(l, at), measures)
+  return sum.size + sum.part * base / 100.0
+
+# Where a picture begins in the room that it leaves free, from the left or from the top.
+fn place_said(l: Looks, tokens: [int], down: bool, alone: bool, m: Measures, free: number) -> number
+  let count = length(tokens)
+  let near = "left"
+  let far_word = "right"
+  if down
+    near = "top"
+    far_word = "bottom"
+  if count == 0
+    return 0.0
+  if count == 1 or count == 2 and not alone
+    let which = 0
+    if count == 2
+      let first = plain_word(l, tokens[0])
+      let second = plain_word(l, tokens[1])
+      let turned = first == "top" or first == "bottom" or second == "left" or second == "right"
+      which = pick_word(down != turned, 1, 0)
+    let word = plain_word(l, tokens[which])
+    if word == near
+      return 0.0
+    if word == far_word
+      return free
+    if word != "" or count == 1 and down and not alone
+      return free / 2.0
+    return length_at(l, tokens[which], m, free)
+  # A side, with how far from it: `right 10px top 5px`.
+  let i = 0
+  while i < count
+    let word = plain_word(l, tokens[i])
+    if word == near or word == far_word
+      let by = 0.0
+      if i + 1 < count and plain_word(l, tokens[i + 1]) == ""
+        by = length_at(l, tokens[i + 1], m, free)
+      return pick(word == near, by, free - by)
+    i += 1
+  return free / 2.0
+
+# How large a picture is drawn. -1 stands for `auto`.
+fn size_said(l: Looks, tokens: [int], m: Measures, own: Size, w: number, h: number) -> Size
+  let out = Size(w=-1.0, h=-1.0)
+  if length(tokens) > 0
+    let word = plain_word(l, tokens[0])
+    if word == "cover" or word == "contain"
+      let across = w / own.w
+      let up = h / own.h
+      let by = min(across, up)
+      if word == "cover"
+        by = max(across, up)
+      return Size(w=own.w * by, h=own.h * by)
+    if word != "auto"
+      out.w = max(length_at(l, tokens[0], m, w), 0.0)
+    if length(tokens) > 1 and plain_word(l, tokens[1]) != "auto"
+      out.h = max(length_at(l, tokens[1], m, h), 0.0)
+  if out.w < 0.0 and out.h < 0.0
+    return copy(own)
+  if out.w < 0.0
+    out.w = own.w * out.h / own.h
+  if out.h < 0.0
+    out.h = own.h * out.w / own.w
+  return out
+
+fn says_word(l: Looks, tokens: [int], word: text) -> bool
+  return length(tokens) > 0 and plain_word(l, tokens[0]) == word
+
+# How often one picture is drawn at most.
+const most_tiles = 3000
+
+# The pictures of a box in place of its background, in the color of it.
+fn paint_masked(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, h: number, color: int)
+  if color < 16777216
+    return
+  let row = l.rows[s.values[p_mask_image].word - own_text]
+  for i in 0..length(row.from)
+    if row.from[i] > 0
+      let address = picture_named(l, row.from[i])
+      if address != ""
+        let area = Target(left=left, top=top, right=left + w, bottom=top + h)
+        paint_tiles(l, g, s, "shape " + address, area, area, tokens_for(l, s, p_mask_size, i), tokens_for(l, s, p_mask_position, i), tokens_for(l, s, p_mask_position, i), false, tokens_for(l, s, p_mask_repeat, i), color, false, 0.0)
+        # One shape after another would show more than all of them together, so only the first counts.
+        return
+
+fn paint_fills(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, h: number, radius: number, sizes: [number])
+  let row = l.rows[s.values[p_background_image].word - own_text]
+  let i = length(row.from)
+  # The first one is on top.
+  while i > 0
+    i -= 1
+    if row.from[i] == 0
+      continue
+    let clip = tokens_for(l, s, p_background_clip, i)
+    if says_word(l, clip, "text")
+      continue
+    let whole = Target(left=left, top=top, right=left + w, bottom=top + h)
+    let inner = Target(left=left + sizes[3], top=top + sizes[0], right=left + w - sizes[1], bottom=top + h - sizes[2])
+    let content = Target(left=inner.left + length_of(l, s.values[p_padding_left], w), top=inner.top + length_of(l, s.values[p_padding_top], w), right=inner.right - length_of(l, s.values[p_padding_right], w), bottom=inner.bottom - length_of(l, s.values[p_padding_bottom], w))
+    let area = copy(inner)
+    let origin = tokens_for(l, s, p_background_origin, i)
+    if says_word(l, origin, "border-box")
+      area = copy(whole)
+    if says_word(l, origin, "content-box")
+      area = copy(content)
+    let room = copy(whole)
+    if says_word(l, clip, "padding-box")
+      room = copy(inner)
+    if says_word(l, clip, "content-box")
+      room = copy(content)
+    let address = picture_named(l, row.from[i])
+    if address == ""
+      let sized = length(tokens_for(l, s, p_background_size, i)) > 0
+      if not sized
+        paint_slow_change(l, g, s, row.from[i], room, radius)
+      continue
+    let across = tokens_for(l, s, p_background_position_x, i)
+    let down = tokens_for(l, s, p_background_position_y, i)
+    let alone = s.values[p_background_position_x].word >= own_text and l.rows[s.values[p_background_position_x].word - own_text].alone
+    let alone_down = s.values[p_background_position_y].word >= own_text and l.rows[s.values[p_background_position_y].word - own_text].alone
+    paint_tiles(l, g, s, address, area, room, tokens_for(l, s, p_background_size, i), across, down, alone, tokens_for(l, s, p_background_repeat, i), -1, alone_down, radius)
+
+fn paint_tiles(l: Looks, g: Plan, s: Style, address: text, area: Target, room: Target, size: [int], across: [int], down: [int], alone: bool, again: [int], color: int, alone_down: bool, radius: number)
+  let which = get(g.picture_at, address, -1)
+  if which < 0 or room.right <= room.left or room.bottom <= room.top
+    return
+  let own = Size(w=g.pictures[which].w, h=g.pictures[which].h)
+  let w = area.right - area.left
+  let h = area.bottom - area.top
+  if own.w <= 0.0 or own.h <= 0.0 or w <= 0.0 or h <= 0.0
+    return
+  let m = measures_of(l, s)
+  let one = size_said(l, size, m, own, w, h)
+  one.w = max(round(one.w), 1.0)
+  one.h = max(round(one.h), 1.0)
+  let x = area.left + round(place_said(l, across, false, alone, m, w - one.w))
+  let y = area.top + round(place_said(l, down, true, alone_down, m, h - one.h))
+  let repeats_across = true
+  let repeats_down = true
+  if length(again) > 0
+    let word = plain_word(l, again[0])
+    repeats_across = word != "no-repeat" and word != "repeat-y"
+    repeats_down = word != "no-repeat" and word != "repeat-x"
+    if length(again) > 1
+      repeats_down = plain_word(l, again[1]) != "no-repeat"
+  let to_x = x + one.w
+  let to_y = y + one.h
+  if repeats_across
+    x -= ceiling((x - room.left) / one.w) * one.w
+    to_x = room.right
+    if own.w == 1.0
+      # Many narrow ones side by side look like a single wide one.
+      x = room.left
+      one.w = to_x - x
+  if repeats_down
+    y -= ceiling((y - room.top) / one.h) * one.h
+    to_y = room.bottom
+    if own.h == 1.0
+      y = room.top
+      one.h = to_y - y
+  if to_x <= room.left or to_y <= room.top or x >= room.right or y >= room.bottom
+    return
+  let cuts = x < room.left or y < room.top or to_x > room.right or to_y > room.bottom or ceiling((to_x - x) / one.w) * one.w > to_x - x or ceiling((to_y - y) / one.h) * one.h > to_y - y
+  if cuts
+    show(g, Drawing(kind=Draw.cut, left=room.left, top=room.top, w=room.right - room.left, h=room.bottom - room.top))
+  let kind = Draw.picture
+  if color >= 0
+    kind = Draw.tinted
+  let count = 0
+  let at_y = y
+  while at_y < to_y and count < most_tiles
+    let at_x = x
+    while at_x < to_x and count < most_tiles
+      if at_x < room.right and at_x + one.w > room.left and at_y < room.bottom and at_y + one.h > room.top
+        # Round corners only fit when it fills the box.
+        show(g, Drawing(kind=kind, left=at_x, top=at_y, w=one.w, h=one.h, which=which, color=pick_word(color >= 0, color, 4294967295), radius=pick(one.w == w and one.h == h, radius, 0.0)))
+        count += 1
+      at_x += one.w
+    at_y += one.h
+  if cuts
+    show(g, Drawing(kind=Draw.uncut))
+
+# A color of a slow change, and where it is, from 0 to 1. Below 0 is a place that nobody said.
+record Stop color=0 at=-1.0
+
+record Slow stops:[Stop] turn=180.0 linear=true
+
+# Reads `linear-gradient(to right, red 10%, blue)` and its like.
+fn read_slow(l: Looks, s: Style, at: int, w: number, h: number) -> Slow
+  let out = Slow()
+  let name = small_letters(cut_text(l, at))
+  out.linear = contains(name, "linear")
+  let old = starts_with(name, "-webkit-")
+  let m = measures_of(l, s)
+  let close = l.cuts[at].close
+  let start = at + 1
+  let first = true
+  while start < close
+    let end = comma_from(l, start, close)
+    let part = after_space(l, start, end)
+    let color = no_color
+    let colors = false
+    let places: [number] = []
+    let words = ""
+    while part < end
+      let own = read_color(l, part)
+      if l.cuts[part].sign == Sign.ident and plain_word(l, part) == "currentcolor"
+        own = s.values[p_color].word
+      if own != no_color
+        color = own
+        colors = true
+      else if l.cuts[part].sign == Sign.measure and contains(" deg turn rad grad ", " " + small_letters(cut_text(l, part)) + " ")
+        let unit = small_letters(cut_text(l, part))
+        let value = number(l.cuts[part].value)
+        if unit == "turn"
+          value *= 360.0
+        else if unit == "rad"
+          value *= 57.29578
+        else if unit == "grad"
+          value *= 0.9
+        if first
+          out.turn = value
+          if old
+            out.turn = 90.0 - value
+      else if l.cuts[part].sign == Sign.ident
+        words += " " + plain_word(l, part)
+      else if l.cuts[part].sign == Sign.percent or l.cuts[part].sign == Sign.measure or l.cuts[part].sign == Sign.digits or l.cuts[part].sign == Sign.function
+        let long = h
+        if abs(sin(out.turn * 0.01745329)) > 0.7
+          long = w
+        push(places, length_at(l, part, m, long) / max(long, 1.0))
+      part = after_space(l, after(l, part), end)
+    if first and not colors
+      if words != ""
+        let x = 0.0
+        let y = 0.0
+        if contains(words, "right")
+          x = 1.0
+        if contains(words, "left")
+          x = -1.0
+        if contains(words, "top")
+          y = 1.0
+        if contains(words, "bottom")
+          y = -1.0
+        if old
+          x = 0.0 - x
+          y = 0.0 - y
+        if x != 0.0 or y != 0.0
+          out.turn = pick(y > 0.0, 0.0, 180.0)
+          if x != 0.0
+            out.turn = x * (90.0 - y * 45.0)
+    if colors
+      if length(places) == 0
+        push(out.stops, Stop(color=color))
+      for place in places
+        push(out.stops, Stop(color=color, at=place))
+    first = false
+    start = end + 1
+  # Colors without a place stand evenly between those that have one.
+  let count = length(out.stops)
+  if count > 0
+    if out.stops[0].at < 0.0
+      out.stops[0].at = 0.0
+    if out.stops[count - 1].at < 0.0
+      out.stops[count - 1].at = 1.0
+  let i = 1
+  while i < count
+    if out.stops[i].at < 0.0
+      let next = i
+      while out.stops[next].at < 0.0
+        next += 1
+      let from = out.stops[i - 1].at
+      let step = (out.stops[next].at - from) / number(next - i + 1)
+      for k in i..next
+        out.stops[k].at = from + step * number(k - i + 1)
+    out.stops[i].at = max(out.stops[i].at, out.stops[i - 1].at)
+    i += 1
+  return out
+
+fn mixed(a: int, b: int, part: number) -> int
+  let solid = number(a // 16777216) * (1.0 - part) + number(b // 16777216) * part
+  if solid <= 0.0
+    return 0
+  let out = int(solid + 0.5)
+  # A color that can't be seen doesn't change the other one.
+  let own = number(b // 16777216) * part / solid
+  for step in [65536, 256, 1]
+    out = out * 256 + int(number(a // step % 256) * (1.0 - own) + number(b // step % 256) * own + 0.5)
+  return out
+
+fn color_along(stops: [Stop], at: number) -> int
+  if at <= stops[0].at
+    return stops[0].color
+  for i in 1..length(stops)
+    if at < stops[i].at
+      return mixed(stops[i - 1].color, stops[i].color, (at - stops[i - 1].at) / (stops[i].at - stops[i - 1].at))
+  return stops[length(stops) - 1].color
+
+# The color of all of it together.
+fn middle_color(stops: [Stop]) -> int
+  let out = color_along(stops, 0.0)
+  for i in 1..9
+    out = mixed(out, color_along(stops, number(i) / 8.0), 1.0 / number(i + 1))
+  return out
+
+# How many stripes a slow change has at most.
+const most_stripes = 96
+
+# A change from one color to the next, in stripes. It always goes straight across or down, whichever is nearer. Boxes with round corners
+# and changes in circles get one color, the one in the middle.
+fn paint_slow_change(l: Looks, g: Plan, s: Style, at: int, room: Target, radius: number)
+  if l.cuts[at].sign != Sign.function
+    return
+  let w = room.right - room.left
+  let h = room.bottom - room.top
+  if w <= 0.0 or h <= 0.0
+    return
+  let slow = read_slow(l, s, at, w, h)
+  if length(slow.stops) == 0
+    return
+  if not slow.linear and slow.stops[length(slow.stops) - 1].color < 16777216
+    # A light spot that ends in nothing. One color would show where it ends.
+    return
+  if not slow.linear or radius > 0.0
+    show(g, Drawing(kind=Draw.box, left=room.left, top=room.top, w=w, h=h, radius=radius, color=middle_color(slow.stops)))
+    return
+  let turn = slow.turn * 0.01745329
+  let x = sin(turn)
+  let y = 0.0 - cos(turn)
+  let across = abs(x) * w > abs(y) * h
+  let long = pick(across, w, h)
+  let backwards = pick(across, x, y) < 0.0
+  let edges: [number] = [0.0]
+  let count = max(int(min(long / 2.0, number(most_stripes))), 1)
+  for i in 1..count + 1
+    push(edges, round(long * number(i) / number(count)))
+  # Where two colors meet without a change between them.
+  for stop in slow.stops
+    if stop.at > 0.0 and stop.at < 1.0
+      push(edges, round(long * pick(backwards, 1.0 - stop.at, stop.at)))
+  sort(edges)
+  let from = 0.0
+  let last = -1
+  for i in 1..length(edges)
+    let to = edges[i]
+    if to <= edges[i - 1]
+      continue
+    let middle = (edges[i - 1] + to) / 2.0 / long
+    let color = color_along(slow.stops, pick(backwards, 1.0 - middle, middle))
+    if color != last and last >= 0
+      stripe(g, room, across, from, edges[i - 1], last)
+      from = edges[i - 1]
+    last = color
+  stripe(g, room, across, from, long, last)
+
+fn stripe(g: Plan, room: Target, across: bool, from: number, to: number, color: int)
+  if across
+    show(g, Drawing(kind=Draw.box, left=room.left + from, top=room.top, w=to - from, h=room.bottom - room.top, color=color))
+  else
+    show(g, Drawing(kind=Draw.box, left=room.left, top=room.top + from, w=room.right - room.left, h=to - from, color=color))
+
+# The color of letters. Those that show the background through them, with `background-clip: text`, get one color of it.
+fn letter_color(l: Looks, s: Style) -> int
+  let color = word_in(s, p_color)
+  if color >= 16777216 or s.values[p_background_clip].word < own_text or s.values[p_background_image].word < own_text
+    return color
+  if not says_word(l, tokens_for(l, s, p_background_clip, 0), "text")
+    return color
+  let at = l.rows[s.values[p_background_image].word - own_text].from[0]
+  if at == 0 or l.cuts[at].sign != Sign.function or picture_named(l, at) != ""
+    return color
+  let slow = read_slow(l, s, at, 100.0, 20.0)
+  if length(slow.stops) == 0
+    return color
+  return middle_color(slow.stops)

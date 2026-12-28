@@ -49,6 +49,7 @@ Copy the folder `libraries/nonion` into the folder `libraries` of your program.
 | `aim(page, name)` | Finds the element that the end of an address names |
 | `title(page)`, `icon(page)`, `base(page)` | The title, the address of the icon, and the address that links count from |
 | `resolve(base, what)` | The whole address for a link |
+| `data_of(address)` | The bytes in an address that begins with `data:` |
 
 All nodes are in the list `page.nodes`. Each one has `kind`, `parent`, `first`, `last`, `previous` and `next`, and the last five are places in that list. Node 0 is the page itself, and 0 in one of these fields means that there is no such node.
 
@@ -56,7 +57,7 @@ All nodes are in the list `page.nodes`. Each one has `kind`, `parent`, `first`, 
 
 After the mouse or a key did something, `page.stale` says what to do again: 0 for nothing, 1 for `paint`, 2 for everything from `make_plan` on, and 3 for everything from `dress` on. Set it back to 0 afterwards. `page.wishes` has what the page wants of the program: to open an address, to send a form, to scroll somewhere, or to show a warning at a field. `page.copied` is what goes onto the clipboard.
 
-It doesn't draw or read fonts either. After `make_plan`, the program says how large the letters of each font in `plan.faces` are and how wide they are on average, how wide each word in `plan.words` is and how large each picture in `plan.pictures` is. Then come `lay_out` and `paint`. `view.na` does all of it.
+It doesn't draw or read fonts either. After `make_plan`, the program says how large the letters of each font in `plan.faces` are and how wide they are on average, how wide each word in `plan.words` is and how large each picture in `plan.pictures` is. Then come `lay_out` and `paint`. A picture that can't be loaded gets the width -2, so that its text shows instead. SVG icons in the page come as pictures whose address begins with `data:`. When a picture has `shape`, all of its dots have to be white, because `Draw.tinted` draws it in a color of the page. `view.na` does all of it.
 
 ## Opening websites
 
@@ -132,7 +133,7 @@ nonion --do steps.txt page.html
 
 `--do` uses a page as a person would, with steps such as `click 40 12`, `type Hello` and `key Tab`, and prints what is in its fields. `main.na` lists all steps.
 
-The window needs Noice, and Noice needs Noira 0.3.157. Put the folder `libraries/noice` from [its repository](https://github.com/kynthesis/Noice) next to `libraries/nonion`:
+The window needs Noice 0.1.143 or newer, and Noice needs Noira 0.3.157. Put the folder `libraries/noice` from [its repository](https://github.com/kynthesis/Noice) next to `libraries/nonion`:
 
 ```
 noira build view.na --out view
@@ -249,13 +250,17 @@ On Windows, put `-c core.autocrlf=false` behind the `git` words that clone, beca
 - Pages that arrive bit by bit. The parser wants the whole source at once
 - `template` elements that make a shadow tree (`shadowrootmode`) or change another part of the page (`for`)
 - Elements more than 512 deep go next to each other instead of into each other, as in Chrome and Safari
-- `color-mix()`, `@container`, `@scope` and `@property`
+- `@container` and `@scope`
 - `subgrid`, and boxes with a place of their own that are placed by the lines of a grid
-- Properties for shadows, movement and pictures in the background. They are left out, as in a browser that doesn't know them
+- Movement, and boxes that are turned or made larger with `transform`. Moving them with `translate` works
+- Slow changes of color (`linear-gradient`) go straight across or down, whichever is nearer. In boxes with round corners, and for changes in circles, there is one color in the middle of all of them
+- Pictures that are cut to fit a box with round corners keep sharp ones
+- Masks only cut a shape out of a background, which is what websites use for icons. `clip-path` and most of `filter` are left out
+- Fonts that a website brings along. Its words use a font of the computer
 - Fields for dates, times, colors and files show what the page puts in, but you can't change them yet. Their words are always in English
 - Selecting text on the page. It only works in fields
 - Forms that send with POST have nowhere to go in `view.na`. The program gets what to send
-- Text that goes from right to left, `::first-letter`, `::first-line`, shadows and columns
+- Text that goes from right to left, `::first-letter`, `::first-line`, shadows of letters and columns
 - `ex` and `ch` are always half of the size of the letters
 
 The first goal was a simple article that looks right, without scripts or the internet. Flexible boxes, form fields and grids are in too now, because nearly every website uses them.

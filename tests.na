@@ -361,6 +361,8 @@ fn test_drawing()
   let looks = nonion.new_looks(1000.0, 800.0)
   nonion.dress(page, looks)
   let plan = planned(page, looks)
+  plan.pictures[0].w = 4.0
+  plan.pictures[0].h = 4.0
   let kinds: [text] = []
   for one in nonion.paint(page, looks, plan)
     match one.kind
@@ -374,6 +376,65 @@ fn test_drawing()
         push(kinds, "other")
   # The page, the word behind everything, the red box, the line under the other word, the word and the picture.
   expect(kinds == ["box 0 0 1000 800", "a", "box 0 0 50 20", "box 0 34 16 1", "b", "c.png"])
+
+# What a page draws besides words and plain boxes: tests/fills.html shows more of it.
+fn test_fills()
+  expect(drawn("<i style='background:url(a.png) no-repeat right/10px'>") == "picture a.png 90 5 10 10")
+  expect(drawn("<i style='background:url(a.png) 0 0/50px 50px repeat-x'>") == "cut 0 0 100 20, picture a.png 0 0 50 50, picture a.png 50 0 50 50, uncut")
+  expect(drawn("<i style='background:red;mask:url(\"a.png\") center/20px no-repeat'>") == "tinted a.png 40 0 20 20 #ffff0000")
+  # Without the shape there is nothing to see, and no box in its color either.
+  expect(drawn("<i style='background:red;mask-image:url(gone.png)'>") == "")
+  expect(drawn("<i style='background:linear-gradient(to right,red 50%,blue 50%)'>") == "box 0 0 50 20 #ffff0000, box 50 0 50 20 #ff0000ff")
+  expect(drawn("<i style='box-shadow:0 2px 6px 1px #0008;background:red'>") == "shadow -1 1 102 22 #88000000, box 0 0 100 20 #ffff0000")
+  expect(drawn("<i style='box-shadow:0 1px red'>") == "box 0 20 100 1 #ffff0000")
+  expect(drawn("<i style='background:red;transform:translate(-50%,10px)'>") == "box -50 10 100 20 #ffff0000")
+  expect(drawn("<i style='background:color-mix(in srgb,red 25%,blue)'>") == "box 0 0 100 20 #ff4000bf")
+  expect(drawn("<style>@property --a{syntax:'*';inherits:false;initial-value:red}</style><i style='background:var(--a)'>") == "box 0 0 100 20 #ffff0000")
+  # A picture in a sheet is counted from the sheet.
+  expect(drawn("<link rel=stylesheet href='https://a.com/css/b.css'><i class=c>") == "picture https://a.com/d.png 0 0 20 20")
+
+# What a page draws, in one line, when all pictures but gone.png are 20 px wide.
+fn drawn(source: text) -> text
+  let page = nonion.parse("<!doctype html><style>body{margin:0}i{display:block;width:100px;height:20px}</style>" + source, false)
+  let looks = nonion.new_looks(1000.0, 800.0)
+  looks.files["https://a.com/css/b.css"] = ".c{background:url(../d.png) no-repeat}"
+  nonion.dress(page, looks)
+  let plan = nonion.make_plan(page, looks)
+  for picture in plan.pictures
+    if picture.address != "gone.png"
+      picture.w = 20.0
+      picture.h = 20.0
+  nonion.lay_out(page, looks, plan)
+  let out: [text] = []
+  let all = nonion.paint(page, looks, plan)
+  for i in 1..length(all)
+    let one = all[i]
+    let place = f"{one.left} {one.top} {one.w} {one.h}"
+    match one.kind
+      nonion.Draw.picture
+        push(out, f"picture {plan.pictures[one.which].address} {place}")
+      nonion.Draw.tinted
+        push(out, f"tinted {plan.pictures[one.which].address} {place} {hex_of(one.color)}")
+      nonion.Draw.box
+        push(out, f"box {place} {hex_of(one.color)}")
+      nonion.Draw.shadow
+        push(out, f"shadow {place} {hex_of(one.color)}")
+      nonion.Draw.cut
+        push(out, f"cut {place}")
+      nonion.Draw.uncut
+        push(out, "uncut")
+      else
+        push(out, "other")
+  return join(out, ", ")
+
+fn hex_of(color: int) -> text
+  let digits = "0123456789abcdef"
+  let out = ""
+  let left = color
+  for i in 0..8
+    out = slice(digits, left % 16, left % 16 + 1) + out
+    left = left // 16
+  return "#" + out
 
 # A form that a person fills in: every step does the same in Chrome.
 fn test_using_a_form()

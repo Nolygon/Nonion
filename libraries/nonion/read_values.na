@@ -58,7 +58,7 @@ fn load_properties(l: Looks)
     else if is_digit(first[0])
       one.size = number(first) else 0.0
     else if one.color
-      one.first = l.colors[first]
+      one.first = get(l.colors, first, w_auto)
     else
       one.first = get(l.words, first, 0)
     l.properties[one.name] = place
@@ -168,7 +168,11 @@ fn parts_of(property: int) -> [int]
   else if property == s_outline
     return [p_outline_width, p_outline_style, p_outline_color]
   else if property == s_background
-    return [p_background_color]
+    return [p_background_color, p_background_image, p_background_position_x, p_background_position_y, p_background_size, p_background_repeat, p_background_origin, p_background_clip]
+  else if property == s_background_position
+    return [p_background_position_x, p_background_position_y]
+  else if property == s_mask
+    return [p_mask_image, p_mask_position, p_mask_size, p_mask_repeat]
   else if property == s_font
     return [p_font_style, p_font_weight, p_font_size, p_line_height, p_font_family]
   else if property == s_list_style
@@ -245,7 +249,15 @@ fn say(l: Looks, property: int, worth: Worth, word: int, value: number) -> bool
   return true
 
 fn read_one(l: Looks, property: int, from: int, to: int) -> bool
-  if property == p_font_family
+  if property >= p_transform and property <= p_counter_set
+    return read_loosely(l, property, from, to)
+  else if property == p_aspect_ratio
+    return read_shape(l, from, to)
+  else if property >= p_background_image and property <= p_mask_repeat
+    return read_layers(l, property, from, to, property == p_background_position_x or property == p_background_position_y)
+  else if (property == p_fill or property == p_stroke) and l.cuts[from].sign == Sign.ident and is_word(l, from, to, "none")
+    return say(l, property, Worth.plain, w_none, 0.0)
+  else if property == p_font_family
     return read_families(l, from, to)
   else if property == p_text_decoration_line
     let lines = 0
@@ -438,8 +450,10 @@ fn read_several(l: Looks, property: int, parts: [int], from: int, to: int) -> bo
   let count = length(parts)
   if property == s_all
     return false
-  else if property == s_background
-    return read_background(l, from, to)
+  else if property == s_background or property == s_mask
+    return read_fill(l, property, from, to)
+  else if property == s_background_position
+    return read_layers(l, p_background_position_x, from, to, false) and read_layers(l, p_background_position_y, from, to, false)
   else if property == s_font
     return read_font_line(l, parts, to)
   else if property == s_list_style
@@ -714,29 +728,6 @@ fn read_font_line(l: Looks, parts: [int], to: int) -> bool
     push(l.declared, Declared(property=p_font_weight, worth=Worth.initial))
   if not line
     push(l.declared, Declared(property=p_line_height, worth=Worth.initial))
-  return true
-
-const background_words = " none repeat repeat-x repeat-y no-repeat space round scroll fixed local top bottom left right center cover contain auto border-box padding-box content-box text "
-
-# Only the color counts so far. The rest has to make sense, so that a page that offers something simpler first gets that.
-fn read_background(l: Looks, from: int, to: int) -> bool
-  let at = from
-  let color = false
-  while at < to
-    let sign = l.cuts[at].sign
-    if sign == Sign.comma
-      if color
-        return false
-    else if sign == Sign.ident and contains(background_words, " " + small_letters(cut_text(l, at)) + " ") or sign == Sign.url or sign == Sign.percent or sign == Sign.measure or sign == Sign.digits or is_mark(l, at, to, slash)
-      # A picture and where it stands.
-      color = color
-    else if not color and read_single(l, p_background_color, at)
-      color = true
-    else if sign != Sign.function or color_function(small_letters(cut_text(l, at)))
-      return false
-    at = after_space(l, after(l, at), to)
-  if not color
-    push(l.declared, Declared(property=p_background_color, worth=Worth.initial))
   return true
 
 fn color_function(name: text) -> bool

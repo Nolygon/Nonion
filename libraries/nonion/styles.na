@@ -20,6 +20,8 @@ record Style
   above:int32
   # The custom properties that count here, as a place in `customs`.
   customs:int32
+  # The same for the elements inside, which don't get all of them.
+  handed:int32
   # The word that the size of the letters comes from, as long as nothing else says it, and whether the letters are the usual ones
   # that are all equally wide. Those are smaller.
   size_word:int32
@@ -37,6 +39,8 @@ record Bend from:int32 to:int32 em=0.0 rem=0.0 line=0.0 root_line=0.0 positive=f
 
 # The tokens of custom properties, by the number of their names.
 record Custom from:int32 to:int32
+# One that `@property` told about: what it is at first, and whether the elements inside get it too.
+record Known from:int32 to:int32 begins=false inherited=true
 record Customs items:{int: Custom}
 
 fn new_looks_of(width: number, height: number) -> Looks
@@ -290,7 +294,7 @@ fn style_all(l: Looks, d: Document)
         if old != ""
           add_own(l, d, old, level_old, ranks)
       if d.nodes[node].attributes > 0
-        if d.nodes[node].space == Space.html
+        if d.nodes[node].space == Space.html or d.nodes[node].name == n_svg
           let old = old_attributes(d, node)
           if old != ""
             add_own(l, d, old, level_old, ranks)
@@ -355,7 +359,7 @@ fn shared_style(l: Looks, d: Document, above: int, ranks: [int]) -> int
 
 fn make_style(l: Looks, d: Document, above: int, ranks: [int]) -> Style
   let parent = l.styles[above]
-  let s = Style(above=above, keys=copy(ranks), customs=parent.customs)
+  let s = Style(above=above, keys=copy(ranks), customs=parent.handed, handed=parent.handed)
   # The declaration that wins for each property, and what would win without the page's own sheets.
   let chosen = filled(property_count, -1)
   let plain: [int] = []
@@ -386,7 +390,7 @@ fn make_style(l: Looks, d: Document, above: int, ranks: [int]) -> Style
     for i in p_border_top_width..p_border_bottom_left_radius + 1
       if chosen[i] != plain[i]
         s.dressed = true
-    if chosen[p_background_color] != plain[p_background_color]
+    if chosen[p_background_color] != plain[p_background_color] or chosen[p_background_image] != plain[p_background_image]
       s.dressed = true
   if length(own) > 0
     add_customs(l, d, s, own)
@@ -540,6 +544,8 @@ fn set_value(l: Looks, d: Document, s: Style, parent: Style, property: int, decl
       push(l.tracks, read_tracks(l, l.declared[which].from, l.declared[which].to, m, true, false))
     Worth.digits
       out.size = l.declared[which].value
+      if property == p_aspect_ratio
+        out.word = l.declared[which].word
       if property == p_line_height
         out.word = plain_number
       if property == p_opacity
@@ -723,6 +729,18 @@ fn add_customs(l: Looks, d: Document, s: Style, own: {int: int})
     settle_custom(l, d, all, above, own, name, open, 0)
   push(l.customs, all)
   s.customs = length(l.customs) - 1
+  s.handed = s.customs
+  let kept: [int] = []
+  for name, _declared in own
+    if contains(l.known, name)
+      if not l.known[name].inherited
+        push(kept, name)
+  if length(kept) > 0
+    let rest = copy(l.customs[s.customs])
+    for name in kept
+      drop_custom(rest, name)
+    push(l.customs, rest)
+    s.handed = length(l.customs) - 1
 
 fn drop_custom(all: Customs, name: int)
   if contains(all.items, name)
@@ -772,6 +790,12 @@ fn settle_custom(l: Looks, d: Document, all: Customs, above: Customs, own: {int:
       drop_custom(all, name)
   open[name] = 2
 
+# Whether a custom property has a value although nobody set it.
+fn begins_known(l: Looks, name: int) -> bool
+  if not contains(l.known, name)
+    return false
+  return l.known[name].begins
+
 # Copies tokens to the end of the list, with the values of the custom properties in their places.
 fn put_values(l: Looks, d: Document, all: Customs, from: int, to: int, first: int, depth: int) -> bool
   if depth > 50
@@ -791,6 +815,10 @@ fn put_values(l: Looks, d: Document, all: Customs, from: int, to: int, first: in
       let name = name_id(d, cut_text(l, word))
       if contains(all.items, name)
         let value = all.items[name]
+        for i in value.from..value.to
+          push(l.cuts, copy(l.cuts[i]))
+      else if begins_known(l, name)
+        let value = l.known[name]
         for i in value.from..value.to
           push(l.cuts, copy(l.cuts[i]))
       else
