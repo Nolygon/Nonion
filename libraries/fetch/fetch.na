@@ -32,7 +32,8 @@ use x25519
 # The rest is for what scripts ask for. `headers` has names and values in turn. They are sent as they are, so whoever calls this has to
 # leave out those that a page may not set, such as `Host`. `cookies` is "all", "first" for only the origin that `address` has, or "none",
 # and also says whose cookies are kept. `redirects` is "follow", "error", "manual" for getting the answer that would lead on, or "same" for
-# only following within the same origin. `names_origin` says in every request to another origin who asks. `most` is how many bytes may come, or
+# only following within the same origin. With "ask", an answer that leads to another origin waits: `leads_to` of the load says where to, until
+# the program calls `lead_on` or `end_with`. `names_origin` says in every request to another origin who asks. `most` is how many bytes may come, or
 # 0 for any number, and with `only_https` nothing leads on to a website without encryption.
 # An answer that doesn't end needs a line of its own, which `apart` gives it, and `plain` asks for one that isn't packed, for `take_so_far`.
 record Request address="" from="" opens=true method="GET" type="" body="" accepts="*/*" public=false headers:[text] cookies="all" redirects="follow" names_origin=false most=0 only_https=false is_line=false protocols:[text] apart=false plain=false
@@ -40,7 +41,7 @@ record Request address="" from="" opens=true method="GET" type="" body="" accept
 # Bytes from something that can also fail, and then gives none.
 record Bytes b:bytes
 
-enum Stage waiting naming connecting securing answering talking finished
+enum Stage waiting naming connecting securing answering talking finished asking
 
 # A message on a line.
 record Word what="" is_bytes=false
@@ -54,6 +55,8 @@ record Load
   # Why nothing came, in plain words, or "". `distrusts` is true when nothing proved that this is the right website.
   problem=""
   distrusts=false
+  # Where the website wants to send us, when `redirects` is "ask" and nobody has said yet whether that's fine.
+  leads_to=""
   # 200 when all is well, 404 when the website doesn't have it, and so on. 0 without an answer.
   status=0
   # What the website wrote behind that number, such as "Not Found".
@@ -263,6 +266,13 @@ fn stop(w: Web, id: int)
 # Random bytes from the system, fit for keys. None when it has none.
 fn chance(count: int) -> bytes
   return random_bytes(count)
+
+# Goes on to where `leads_to` says.
+fn lead_on(w: Web, id: int)
+  let l = look(w, id)
+  if l
+    if not l.done and l.stage == Stage.asking
+      finish(l)
 
 # Ends something with this problem. It counts as done then.
 fn end_with(w: Web, id: int, problem: text)
@@ -1358,6 +1368,13 @@ fn finish(l: Load)
   if l.asks
     how = copy(l.asks.redirects)
   if where != "" and contains([301, 302, 303, 307, 308], l.status) and how != "manual"
+    if how == "ask" and l.stage != Stage.asking
+      let to = nonion.resolve(l.address, where)
+      if origin_of(to) != origin_of(l.address)
+        l.leads_to = to
+        l.stage = Stage.asking
+        return
+    l.leads_to = ""
     if how == "error"
       fail_load(l, l.host + " sends us somewhere else")
       return
