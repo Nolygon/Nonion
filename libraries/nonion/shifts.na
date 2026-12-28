@@ -392,17 +392,37 @@ fn paint_shadows(l: Looks, g: Plan, s: Style, left: number, top: number, w: numb
     let round_by: [number] = []
     for one in corners
       push(round_by, pick(one > 0.0, max(one + spread, 0.0), 0.0))
-    if back // 16777216 < 255
+    if back // 16777216 < 255 and not (g.hides and blur > 2.0)
       # The shadow isn't behind the box itself, which would show it here.
       if blur <= 2.0 and x == 0.0 and y == 0.0 and spread > 0.0
         show_round(g, Drawing(kind=Draw.frame, left=left - spread, top=top - spread, w=wide, h=high, thick=spread, color=color), round_by)
       else if blur <= 2.0
         paint_around(g, left - spread + x, top - spread + y, wide, high, left, top, w, h, color)
+      else
+        let shadow = Drawing(kind=Draw.shadow, left=left - spread + x, top=top - spread + y, w=wide, h=high, thick=blur, color=color)
+        let reach = blur * 1.5
+        let up = shadow.top - reach
+        let low = shadow.top + high + reach
+        let first = shadow.left - reach
+        let last = shadow.left + wide + reach
+        # Above and below the box, and at its left and right.
+        show_cut(g, shadow, round_by, first, up, last, min(top, low))
+        show_cut(g, shadow, round_by, first, max(top + h, up), last, low)
+        show_cut(g, shadow, round_by, first, max(top, up), min(left, last), min(top + h, low))
+        show_cut(g, shadow, round_by, max(left + w, first), max(top, up), last, min(top + h, low))
       continue
     let kind = Draw.shadow
     if blur == 0.0
       kind = Draw.box
     show_round(g, Drawing(kind=kind, left=left - spread + x, top=top - spread + y, w=wide, h=high, thick=blur, color=color), round_by)
+
+# A part of a shadow.
+fn show_cut(g: Plan, shadow: Drawing, corners: [number], left: number, top: number, right: number, bottom: number)
+  if right <= left or bottom <= top
+    return
+  show(g, Drawing(kind=Draw.cut, left=left, top=top, w=right - left, h=bottom - top))
+  show_round(g, copy(shadow), corners)
+  show(g, Drawing(kind=Draw.uncut))
 
 # The parts of a shadow that aren't behind its box.
 fn paint_around(g: Plan, x: number, y: number, wide: number, high: number, left: number, top: number, w: number, h: number, color: int)

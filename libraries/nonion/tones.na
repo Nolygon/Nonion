@@ -134,7 +134,7 @@ fn blur_picture(g: Plan, thing: Drawing)
     g.changes += 1
     place = length(g.pictures)
     g.picture_at[key] = place
-    push(g.pictures, Picture(address=copy(g.pictures[from].address), w=g.pictures[from].w, h=g.pictures[from].h, blur=share))
+    push(g.pictures, Picture(address=copy(g.pictures[from].address), w=g.pictures[from].w, h=g.pictures[from].h, blur=share, tones=copy(g.pictures[from].tones)))
   thing.which = place
   if not parted
     let around = share * wide * 3.0
@@ -143,6 +143,101 @@ fn blur_picture(g: Plan, thing: Drawing)
     thing.w += around * 2.0
     thing.h += around * 2.0
     put_corners(thing, [])
+
+# How many things in a box get shadows of their own.
+const most_dropped = 200
+
+# `filter: drop-shadow()`: everything that was drawn from `start` on gets shadows, which lie behind all of it.
+fn drop_shadows(l: Looks, g: Plan, s: Style, start: int)
+  let m = measures_of(l, s)
+  for at in tokens_for(l, s, p_filter, 0)
+    if l.cuts[at].sign != Sign.function or small_letters(cut_text(l, at)) != "drop-shadow"
+      continue
+    let sizes: [number] = []
+    let color = word_in(s, p_color)
+    let part = after_space(l, at + 1, l.cuts[at].close)
+    while part < l.cuts[at].close
+      let own = read_color(l, part)
+      if own != no_color
+        color = own
+      else
+        push(sizes, length_at(l, part, m, 0.0))
+      part = after_space(l, after(l, part), l.cuts[at].close)
+    if length(sizes) < 2 or color < 16777216 or length(g.drawings) - start > most_dropped
+      continue
+    push(sizes, 0.0)
+    let x = sizes[0]
+    let y = sizes[1]
+    # Twice as soft as `box-shadow` with the same size.
+    let blur = max(sizes[2], 0.0) * 2.0
+    if length(g.change) == 6
+      x = sizes[0] * g.change[0] + sizes[1] * g.change[2]
+      y = sizes[0] * g.change[1] + sizes[1] * g.change[3]
+      blur *= min(hypot(g.change[0], g.change[1]), hypot(g.change[2], g.change[3]))
+    color = weaker(color, g.strength)
+    let above: [Drawing] = []
+    while length(g.drawings) > start
+      push(above, pop(g.drawings))
+    let solid = Drawing()
+    for i in 0..length(above)
+      let one = copy(above[length(above) - 1 - i])
+      let covered = solid.w > 0.0 and one.left >= solid.left and one.top >= solid.top and one.left + one.w <= solid.left + solid.w and one.top + one.h <= solid.top + solid.h and one.kind != Draw.cut
+      if one.kind == Draw.pin or one.kind == Draw.unpin or one.kind == Draw.uncut
+        push(g.drawings, one)
+        continue
+      if one.kind == Draw.word
+        covered = covered or solid.w > 0.0 and one.left >= solid.left and one.top >= solid.top and one.top <= solid.top + solid.h
+      if covered
+        # Its shadow lies under the one of the box around it.
+        continue
+      if one.kind == Draw.box and one.color >= 4278190080 and one.w * one.h > solid.w * solid.h
+        solid = copy(one)
+      one.left += x
+      one.top += y
+      if one.kind == Draw.cut
+        one.left -= blur
+        one.top -= blur
+        one.w += blur * 2.0
+        one.h += blur * 2.0
+        push(g.drawings, one)
+        continue
+      if one.kind == Draw.picture or one.kind == Draw.tinted
+        if g.pictures[one.which].surface > 0 or g.pictures[one.which].shape
+          continue
+        let tones = take g.tones
+        g.tones = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        one.which = toned_picture(g, one.which)
+        g.tones = tones
+        one.kind = Draw.tinted
+        one.color = color
+        if blur > 0.0
+          let blur_before = g.blur
+          let change = take g.change
+          g.change = []
+          g.blur = blur / 2.0
+          blur_picture(g, one)
+          g.blur = blur_before
+          g.change = change
+        push(g.drawings, one)
+        continue
+      if one.kind == Draw.box and blur > 0.0
+        let round_by = one.radius
+        push(g.drawings, Drawing(kind=Draw.shadow, left=one.left, top=one.top, w=one.w, h=one.h, radius=round_by, thick=blur, color=weaker(color, number(one.color // 16777216) / 255.0)))
+        continue
+      if one.kind == Draw.box or one.kind == Draw.shape or one.kind == Draw.arc or one.kind == Draw.frame or one.kind == Draw.word
+        one.color = weaker(color, number(one.color // 16777216) / 255.0)
+        if blur <= 1.0
+          push(g.drawings, one)
+          continue
+        # Weak copies around its place look soft.
+        one.color = weaker(one.color, 0.125)
+        for k in 0..8
+          let weak = copy(one)
+          weak.left += cos(number(k) * 0.7853982) * blur * 0.4
+          weak.top += sin(number(k) * 0.7853982) * blur * 0.4
+          push(g.drawings, weak)
+    while length(above) > 0
+      push(g.drawings, pop(above))
 
 fn blur_room(blur: number, w: int) -> int
   return max(int(abs(blur) * number(w) * 3.0 + 0.5), 1)
