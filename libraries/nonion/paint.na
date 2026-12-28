@@ -60,8 +60,11 @@ fn mark_target(d: Document, l: Looks, g: Plan, box: int, words: bool, left: numb
     one.right = area.left + area.w
     one.bottom = area.top + area.h
   if length(g.frames) > 0
-    let outer = copy(g.frames[length(g.frames) - 1])
-    one = common_part(one, outer)
+    let last = length(g.frames) - 1
+    one.left = max(one.left, g.frames[last].left)
+    one.top = max(one.top, g.frames[last].top)
+    one.right = min(one.right, g.frames[last].right)
+    one.bottom = min(one.bottom, g.frames[last].bottom)
     if one.right <= one.left or one.bottom <= one.top
       return
   push(g.targets, one)
@@ -82,12 +85,25 @@ fn is_placed(l: Looks, g: Plan, box: int) -> bool
   if shape == Shape.words or g.boxes[box].count == 0 and g.boxes[box].node == 0
     return false
   let s = style_in(l, g, box)
-  return word_in(s, p_position) != w_static or is_shifted(s) or is_clipped(s) or s.values[p_opacity].size < 1.0 or word_in(s, p_isolation) == w_isolate or s.values[p_filter].word >= own_text or g.boxes[box].item > 0 and s.values[p_z_index].word != w_auto
+  return bit_and(drawn_as(s), 2) != 0 or g.boxes[box].item > 0 and s.values[p_z_index].word != w_auto
+
+# How a style asks to be drawn: 1 with what is around it, 2 after that, 4 in one piece, and 6 for both. Each drawing asks this many times
+# for each box, and a style never changes, so it's only worked out once.
+fn drawn_as(s: Style) -> int
+  if s.drawn_as == 0
+    let out = 1
+    let alone = is_shifted(s) or is_clipped(s) or s.values[p_opacity].size < 1.0 or word_in(s, p_isolation) == w_isolate or s.values[p_filter].word >= own_text
+    let position = word_in(s, p_position)
+    if alone or position != w_static
+      out = 2
+    if alone or s.values[p_z_index].word != w_auto or position == w_fixed or position == w_sticky
+      out = bit_and(out, 2) + 4
+    s.drawn_as = out
+  return s.drawn_as
 
 # Whether everything in a box is drawn together, so that nothing from outside comes between.
 fn is_closed(l: Looks, g: Plan, box: int) -> bool
-  let s = style_in(l, g, box)
-  return s.values[p_z_index].word != w_auto or is_shifted(s) or word_in(s, p_position) == w_fixed or word_in(s, p_position) == w_sticky or s.values[p_opacity].size < 1.0 or word_in(s, p_isolation) == w_isolate or s.values[p_filter].word >= own_text or is_clipped(s)
+  return drawn_as(style_in(l, g, box)) >= 4
 
 record Layer box:int32 z:int32
 
