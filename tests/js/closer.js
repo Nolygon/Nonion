@@ -14,6 +14,7 @@ for (let i = 0; i < 120000; i++) {
     for (let k = 0; k < 30; k++) big['k' + i + '_' + k] = k;
   }
 }
+let gone = new WeakRef(lost[0]);
 let walk = map.entries(); walk.next();
 lost = null;
 let turn = 0;
@@ -26,6 +27,7 @@ function look() {
     check(o.i == i && o.secret == i && o['n' + i % 50][1] == 'text ' + i, 'object ' + i);
     check(map.get(o).i == i && set.has(o) && weak.get(o).i == i, 'maps ' + i);
   }
+  check(gone.deref() === undefined, 'gone');
   check(walk.next().value[0] === kept[turn], 'walk');
   for (let k = 0; k < more.length; k++) {
     let m = more[k], i = k * 400;
