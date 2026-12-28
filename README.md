@@ -1,14 +1,14 @@
-<p align="center"><img src="https://raw.githubusercontent.com/Noiraverse/Nonion/main/assets/logo/nonion_logo.png" alt="Nonion logo: a cream cat sitting inside a grey onion, cut open to show its layers" width="320"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/kynthesis/Nonion/main/assets/logo/nonion_logo.png" alt="Nonion logo: a cream cat sitting inside a grey onion, cut open to show its layers" width="320"></p>
 
 # Nonion
 
-An open-source web engine, made for AI first and written in [Noira](https://github.com/Noiraverse/Noira).
+An open-source web engine, made for AI first and written in [Noira](https://github.com/kynthesis/Noira).
 
 **Status:** early. Nonion shows simple pages with text, tables, pictures, flexible boxes and grids in a window. You can follow links between saved pages, and fill in and send forms. It can get pages from the internet, over connections that it encrypts itself. It has no scripts, so most websites don't look right. Names can still change.
 
-<p align="center"><img src="https://raw.githubusercontent.com/Noiraverse/Nonion/main/assets/article.png" alt="An article about onions in a Nonion window, with a picture at the side, lists, a table and a piece of code" width="560"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/kynthesis/Nonion/main/assets/article.png" alt="An article about onions in a Nonion window, with a picture at the side, lists, a table and a piece of code" width="560"></p>
 
-`view.na` shows a page like this one in a [Noice](https://github.com/Noiraverse/Noice) window. The page is in `tests/pages`. Alt with the arrows left and right goes back and forward, and a page is still as you left it, with what you typed.
+`view.na` shows a page like this one in a [Noice](https://github.com/kynthesis/Noice) window. The page is in `tests/pages`. Alt with the arrows left and right goes back and forward, and a page is still as you left it, with what you typed.
 
 ## What it looks like
 
@@ -120,7 +120,7 @@ What it doesn't do yet:
 
 ## Try it
 
-Nonion needs Noira 0.3.131 or newer. The latest release of Noira is older than that, so [build Noira yourself](https://github.com/Noiraverse/Noira#install) for now.
+Nonion needs Noira 0.3.131 or newer. The latest release of Noira is older than that, so [build Noira yourself](https://github.com/kynthesis/Noira#install) for now.
 
 ```
 noira build main.na --out nonion
@@ -132,7 +132,7 @@ nonion --do steps.txt page.html
 
 `--do` uses a page as a person would, with steps such as `click 40 12`, `type Hello` and `key Tab`, and prints what is in its fields. `main.na` lists all steps.
 
-The window needs Noice, and Noice needs Noira 0.3.157. Put the folder `libraries/noice` from [its repository](https://github.com/Noiraverse/Noice) next to `libraries/nonion`:
+The window needs Noice, and Noice needs Noira 0.3.157. Put the folder `libraries/noice` from [its repository](https://github.com/kynthesis/Noice) next to `libraries/nonion`:
 
 ```
 noira build view.na --out view
@@ -266,6 +266,6 @@ If you want to see Nonion happen, you can [sponsor its development on GitHub](ht
 
 ## License
 
-[Apache 2.0](https://github.com/Noiraverse/Nonion/blob/main/LICENSE). Some tables come from the HTML standard, and [NOTICES.txt](https://github.com/Noiraverse/Nonion/blob/main/libraries/nonion/NOTICES.txt) has its license. The list of authorities in `libraries/fetch/roots.pem` comes from Mozilla and has [a license of its own](https://github.com/Noiraverse/Nonion/blob/main/libraries/fetch/NOTICES.txt).
+[Apache 2.0](https://github.com/kynthesis/Nonion/blob/main/LICENSE). Some tables come from the HTML standard, and [NOTICES.txt](https://github.com/kynthesis/Nonion/blob/main/libraries/nonion/NOTICES.txt) has its license. The list of authorities in `libraries/fetch/roots.pem` comes from Mozilla and has [a license of its own](https://github.com/kynthesis/Nonion/blob/main/libraries/fetch/NOTICES.txt).
 
-A changed version needs a name of its own, and [NAMES.md](https://github.com/Noiraverse/Nonion/blob/main/NAMES.md) says how you can use ours.
+A changed version needs a name of its own, and [NAMES.md](https://github.com/kynthesis/Nonion/blob/main/NAMES.md) says how you can use ours.
