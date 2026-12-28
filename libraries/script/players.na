@@ -22,13 +22,15 @@ fn show_player(e: Engine, p: Page, d: nonion.Document, f: Film) -> bool
   if p.held_player == f.node and p.held_time >= 0
     one.at = p.held_time
   one.shown = one.is_sound or not one.plays or p.held_player == f.node or p.mouse_over == f.node and page_time(p) - p.moved_at < buttons_stay or f.ready < 3 and has_source(f)
+  one.can_full = not one.is_sound and may_be_full(e, p)
+  one.is_full = d.full == f.node
   if f.long > 0
     let end = media.end_of_range(film_ranges(e, p, f), now)
     one.loaded = number(number64(max(end, 0)) / number64(f.long))
   let old = nonion.Player(shown=true)
   if contains(d.players, f.node)
     old = copy(d.players[f.node])
-  let same = one.plays == old.plays and one.quiet == old.quiet and one.shown == old.shown and one.volume == old.volume and one.long == old.long and one.is_sound == old.is_sound
+  let same = one.plays == old.plays and one.quiet == old.quiet and one.shown == old.shown and one.volume == old.volume and one.long == old.long and one.is_sound == old.is_sound and one.can_full == old.can_full and one.is_full == old.is_full
   if same and (not one.shown or one.at // 1000 == old.at // 1000 and dots_along(one.at, one.long) == dots_along(old.at, old.long) and abs(one.loaded - old.loaded) < 0.005)
     return false
   d.players[f.node] = one
@@ -74,6 +76,8 @@ fn press_player(e: Engine, p: Page, d: nonion.Document, n: int, x: number, y: nu
         set_film_sound(e, p, f, false, 0.5)
       else
         set_film_sound(e, p, f, not f.muted, f.volume)
+    nonion.PlayerPart.full
+      switch_full(e, p, d, n)
     nonion.PlayerPart.line, nonion.PlayerPart.volume
       p.held_part = part
       drag_player(e, p, d, x, y)
@@ -109,14 +113,22 @@ fn release_player(e: Engine, p: Page, d: nonion.Document)
     seek_film(e, p, f, to * 10000)
   show_player(e, p, d, f)
 
-# A click on the film itself, after the page had nothing against it.
-fn click_player(e: Engine, p: Page, d: nonion.Document, n: int, x: number, y: number)
+# A click on the film itself, after the page had nothing against it. The second one in a row takes back what the first one did.
+fn click_player(e: Engine, p: Page, d: nonion.Document, n: int, x: number, y: number, clicks: int)
   if e.stopped or not nonion.is_there(d, n) or not is_element(d, n) or not nonion.has_player(d, n)
     return
   if part_under(p, d, n, x, y) == nonion.PlayerPart.picture
     let f = film_of(e, p, d, n)
     switch_film(e, p, d, f)
+    if clicks == 2 and not is_html(d, n, "audio") and may_be_full(e, p)
+      switch_full(e, p, d, n)
     show_player(e, p, d, f)
+
+fn switch_full(e: Engine, p: Page, d: nonion.Document, n: int)
+  if d.full == n
+    end_full(e, p, true)
+  else
+    want_full(e, p, d, n, undefined, false)
 
 fn switch_film(e: Engine, p: Page, d: nonion.Document, f: Film)
   if not f.paused and not f.ended

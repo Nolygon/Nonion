@@ -1,5 +1,5 @@
-# The buttons of a `<video>` or `<audio>` with `controls`: a row at the bottom with a button that plays, the time, a line to jump on, and
-# the sound. Scripts of the page don't see them. `Document.players` says what they show.
+# The buttons of a `<video>` or `<audio>` with `controls`: a row at the bottom with a button that plays, the time, a line to jump on, the
+# sound, and one for the whole screen. Scripts of the page don't see them. `Document.players` says what they show.
 
 const row_high = 40.0
 const sound_high = 54.0
@@ -9,7 +9,7 @@ const time_size = 13.0
 const digit_wide = 7.5
 
 # Where the parts of a row are, from the left and the top of the element. What has no room begins and ends at 0.
-record Buttons top=0.0 middle=0.0 play=0.0 play_end=0.0 time=0.0 line=0.0 line_end=0.0 sound=0.0 sound_end=0.0 volume=0.0 volume_end=0.0
+record Buttons top=0.0 middle=0.0 play=0.0 play_end=0.0 time=0.0 line=0.0 line_end=0.0 sound=0.0 sound_end=0.0 volume=0.0 volume_end=0.0 full=0.0 full_end=0.0
 
 fn has_buttons(d: Document, node: int) -> bool
   if node <= 0 or d.nodes[node].kind != Kind.element or d.nodes[node].space != Space.html or d.nodes[node].name <= n_none
@@ -57,6 +57,10 @@ fn place_buttons(one: Player, w: number, h: number) -> Buttons
   left += 38.0
   if right - left < 32.0
     return out
+  if one.can_full and not one.is_sound and right - left >= 70.0
+    out.full = right - 32.0
+    out.full_end = right
+    right -= 34.0
   out.sound = right - 32.0
   out.sound_end = right
   right -= 38.0
@@ -87,6 +91,8 @@ fn player_part(one: Player, w: number, h: number, x: number, y: number) -> Playe
     return PlayerPart.volume
   if b.sound_end > 0.0 and x >= b.sound and x < b.sound_end
     return PlayerPart.sound
+  if b.full_end > 0.0 and x >= b.full and x < b.full_end
+    return PlayerPart.full
   return PlayerPart.row
 
 # How far along the line for jumping or that of the volume a place is, from 0 to 1.
@@ -171,7 +177,19 @@ fn paint_buttons(d: Document, l: Looks, g: Plan, box: int, x: number, y: number,
       show(g, Drawing(kind=Draw.arc, left=at + 5.0, top=middle - 5.0, w=10.0, h=10.0, thick=1.5, color=ink, part=[-0.14, 0.14]))
       if one.volume > 0.5
         show(g, Drawing(kind=Draw.arc, left=at + 1.0, top=middle - 9.0, w=18.0, h=18.0, thick=1.5, color=ink, part=[-0.14, 0.14]))
+  if b.full_end > 0.0
+    paint_corners(l, g, on_dot(l, x + b.full + 9.0), on_dot(l, middle - 7.0), one.is_full, ink)
   show(g, Drawing(kind=Draw.uncut))
+
+# Four corners of a frame of 14 px. They point to the middle when the film has the whole screen.
+fn paint_corners(l: Looks, g: Plan, x: number, y: number, inwards: bool, color: int)
+  for down in [false, true]
+    for right in [false, true]
+      # Where the long sides of this corner begin, and the edge where they meet.
+      let left = x + pick(right, 9.0, 0.0)
+      let top = y + pick(down, 9.0, 0.0)
+      show(g, Drawing(kind=Draw.box, left=left, top=top + pick(down != inwards, 3.0, 0.0), w=5.0, h=2.0, color=color))
+      show(g, Drawing(kind=Draw.box, left=left + pick(right != inwards, 3.0, 0.0), top=top, w=2.0, h=5.0, color=color))
 
 fn paint_line(l: Looks, g: Plan, x: number, middle: number, long: number, share: number, color: int)
   if share > 0.0
