@@ -138,6 +138,8 @@ fn mouse_goes_down(d: Document, l: Looks, g: Plan, x: number, y: number, clicks:
   d.presses = clicks
   let hit = find_target(g, x, y)
   d.on_words = hit >= 0 and g.targets[hit].words
+  if d.held_back
+    return
   # The keys go to what is under the mouse, or to what is around that.
   let at = node
   while at > 0 and not can_focus(d, at)
@@ -229,6 +231,14 @@ fn is_node_in(d: Document, node: int, outer: int) -> bool
 # What a click does. The first element from the inside that knows what to do does it.
 fn click_on(d: Document, l: Looks, g: Plan, from: int, x: number, y: number, ctrl: bool, moved: bool)
   let node = from
+  if d.asks_first
+    # Nothing happens after a link or a label was dragged.
+    while moved and node > 0
+      if d.nodes[node].name == n_a and has_attribute(d, node, "href") or d.on_words and d.nodes[node].name == label_name(d)
+        return
+      node = int(d.nodes[node].parent)
+    d.clicked = from
+    return
   while node > 0
     if d.nodes[node].kind == Kind.element and d.nodes[node].space == Space.html
       let name = d.nodes[node].name
@@ -274,6 +284,9 @@ fn is_first_summary(d: Document, node: int) -> bool
 
 # A click on a button or on an `input`.
 fn press_field(d: Document, g: Plan, node: int, x: number, y: number)
+  if d.asks_first
+    d.clicked = node
+    return
   let type = type_in(d, node)
   if d.nodes[node].name == n_button
     type = small_letters(attribute(d, node, "type"))
@@ -1168,7 +1181,10 @@ fn key_goes_down(d: Document, l: Looks, g: Plan, key: text, ctrl: bool, shift: b
     if length(all) > 1
       let next = all[(at + step) % length(all)]
       focus_on(d, next, true)
-      tick_radio(d, next)
+      if d.asks_first
+        d.clicked = next
+      else
+        tick_radio(d, next)
     return true
   let name = d.nodes[node].name
   let presses = name == n_button or type == "submit" or type == "reset" or type == "button" or type == "image"
@@ -1214,7 +1230,10 @@ fn send_by_enter(d: Document, g: Plan, node: int)
   # Only fields that take letters send it without a button.
   let type = type_in(d, node)
   if count <= 1 and (takes_letters(type) or takes_dates(type))
-    send_form(d, form, 0, 0.0, 0.0)
+    if d.asks_first
+      d.to_send = form
+    else
+      send_form(d, form, 0, 0.0, 0.0)
 
 # The wheel over something that scrolls by itself. False when nothing there does, so that the page can.
 fn wheel_turns(d: Document, l: Looks, g: Plan, x: number, y: number, across: number, down: number) -> bool

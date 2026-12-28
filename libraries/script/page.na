@@ -23,6 +23,7 @@ enum Area node element watch event window field
 fn set_up_page(e: Engine, take page: nonion.Document, take looks: nonion.Looks)
   let p = Page()
   page.scripted = true
+  page.asks_first = true
   push(p.finder, nonion.Finder())
   push(p.finder_looks, nonion.new_looks(looks.width, looks.height))
   push(p.documents, page)
@@ -426,6 +427,9 @@ fn is_custom_name(name: text) -> bool
 
 # Calls.
 
+# Those of the window that become a plain property when a script gives them a value: https://webidl.spec.whatwg.org/#Replaceable
+const own_when_set = " self parent frames length opener screen performance origin innerWidth innerHeight outerWidth outerHeight devicePixelRatio scrollX scrollY pageXOffset pageYOffset screenX screenY screenLeft screenTop event visualViewport "
+
 fn page_call(e: Engine, id: int, f: int) -> int
   let p = e.pages[0]
   let d = p.documents[0]
@@ -479,6 +483,9 @@ fn page_call(e: Engine, id: int, f: int) -> int
         return event_do(e, p, d, EventDo(bit_and(what, 1023)), o, n, f)
       Area.window
         if sets
+          if o == e.global and contains(own_when_set, " " + p.shown[i] + " ")
+            put_named(e, o, p.shown[i], v, all_flags)
+            return undefined
           window_set(e, p, d, WindowDo(bit_and(what, 1023)), o, n, v)
           return undefined
         return window_do(e, p, d, WindowDo(bit_and(what, 1023)), o, n, f)
@@ -633,6 +640,8 @@ fn mark_page(e: Engine)
   for v in p.held
     mark_value(e, v)
   for key, v in p.names
+    mark_value(e, v)
+  for key, v in p.tag_texts
     mark_value(e, v)
   for n in 0..length(p.objects)
     if p.objects[n] != 0 and (n == 0 or top_of_tree(p, d, n) == 0)

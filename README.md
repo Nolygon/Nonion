@@ -4,7 +4,7 @@
 
 An open-source web engine, made for AI first and written in [Noira](https://github.com/kynthesis/Noira).
 
-**Status:** early. Nonion shows simple pages with text, tables, pictures, flexible boxes and grids in a window. You can follow links between saved pages, and fill in and send forms. It can get pages from the internet, over connections that it encrypts itself. It has an engine for JavaScript of its own, but pages can't use it yet, so most websites don't look right. Names can still change.
+**Status:** early. Nonion shows simple pages with text, tables, pictures, flexible boxes and grids in a window. You can follow links between saved pages, and fill in and send forms. It can get pages from the internet, over connections that it encrypts itself. It has an engine for JavaScript of its own, and pages can run their scripts since version 0.0.30, but its window doesn't do that yet, so most websites don't look right. Names can still change.
 
 <p align="center"><img src="https://raw.githubusercontent.com/kynthesis/Nonion/main/assets/article.png" alt="An article about onions in a Nonion window, with a picture at the side, lists, a table and a piece of code" width="560"></p>
 
@@ -138,11 +138,30 @@ fn main()
   script.run_jobs(engine)
 ```
 
-`js.na` runs the files that you give it in the same way. A script can only reach what the program hands to it, and an engine cleans up its memory by itself. It doesn't know pages yet: there is no `document` and no `setTimeout`. That comes next.
+`js.na` runs the files that you give it in the same way. A script can only reach what the program hands to it, and an engine cleans up its memory by itself. `engine.most_time` stops a script after so many milliseconds.
 
 The engine turns a script into steps and goes through them one by one. It has no compiler to machine code.
 
 One file, `libraries/script/waiting.js`, is JavaScript and not Noira. It has a few built-in functions that wait for promises, such as `Array.fromAsync`. The engine runs that file itself, because `await` says it best.
+
+### Scripts in a page
+
+A page with scripts is read in steps, because a script stops the reading until it ran. The program goes on with it for as long as there is something to do:
+
+```
+let page = nonion.begin_reading(source)
+page.address = "https://example.com/"
+let engine = script.new_engine()
+script.begin_page(engine, page, nonion.new_looks(800.0, 600.0))
+while script.run_page(engine, 30.0)
+  show_what_is_there(engine.pages[0])
+```
+
+Afterwards, `engine.pages[0]` has the page in `documents[0]`, what its scripts wrote to the console in `said`, and what they want from the program in `wants`: a file from the internet, another address, a cookie, a message on the screen. The program decides what a page gets, and answers with functions such as `got_load`. It also hands over the mouse and the keys, with functions such as `press_mouse` and `press_key`, so that the page hears of them first. The comments in `script.na` name them all, and `tests_pages.na` is a small program that does it.
+
+jQuery, React, Vue and D3 work on our test pages. Of the browsers' own tests in [web-platform-tests](https://github.com/web-platform-tests/wpt) for the tree and for addresses, 55,310 of 65,290 are right so far. Many of the rest need pages inside of other pages, which don't work yet. Also missing are WebSocket, workers, IndexedDB, `canvas`, sound and video.
+
+### How well it does
 
 [test262](https://github.com/tc39/test262) is the public collection of tests for JavaScript. We leave out proposals that browsers don't have yet, and tests that need several global objects or threads. Of the 82,644 runs that are left, 266 go wrong. `tests/js/known.txt` lists them.
 

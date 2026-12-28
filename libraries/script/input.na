@@ -1,0 +1,542 @@
+# What a person does with the mouse and the keys. The page hears of it first: https://w3c.github.io/uievents/ and
+# https://w3c.github.io/pointerevents/. What Nonion does by itself comes after that, when no script objects.
+
+# Each of these is a step of its own, like a timer.
+fn begin_input(e: Engine)
+  e.fresh_at = 0
+  begin_clock(e)
+
+fn end_input(e: Engine, p: Page)
+  let d = p.documents[0]
+  after_callback(e, p)
+  settle_page(e, p, d)
+
+# The mouse.
+
+# The element at a place in the window.
+fn under_mouse(p: Page, d: nonion.Document, x: number, y: number) -> int
+  if length(p.plans) == 0
+    return 0
+  let n = nonion.current_element(d, p.looks[0], p.plans[0], x, y + d.top)
+  if n <= 0 or not nonion.is_there(d, n) or not is_connected(p, d, n)
+    return root_element(d, 0)
+  return n
+
+fn mouse_event(e: Engine, p: Page, d: nonion.Document, interface: text, type: text, keys: Keys, button: int, clicks: int, bits: int) -> int
+  let out = new_event(e, p, interface, type, bits + bit_composed + bit_trusted)
+  set_event_more(e, out, EventDo.view, e.global)
+  for one in [EventDo.clientX, EventDo.screenX]
+    set_event_more(e, out, one, number_value(number64(p.mouse_x)))
+  for one in [EventDo.clientY, EventDo.screenY]
+    set_event_more(e, out, one, number_value(number64(p.mouse_y)))
+  set_event_more(e, out, EventDo.eventButton, whole_0 + button)
+  set_event_more(e, out, EventDo.buttons, whole_0 + p.mouse_buttons)
+  set_event_more(e, out, EventDo.eventDetail, whole_0 + clicks)
+  add_keys(e, out, keys)
+  if interface == "PointerEvent"
+    set_event_more(e, out, EventDo.pointerId, whole_0 + 1)
+    set_event_more(e, out, EventDo.pointerType, text_value(e, "mouse"))
+    set_event_more(e, out, EventDo.isPrimary, true_value)
+    if p.mouse_buttons != 0
+      set_event_more(e, out, EventDo.pressure, number_value(0.5))
+  return out
+
+fn add_keys(e: Engine, event: int, keys: Keys)
+  if keys.ctrl
+    set_event_more(e, event, EventDo.ctrlKey, true_value)
+  if keys.shift
+    set_event_more(e, event, EventDo.shiftKey, true_value)
+  if keys.alt
+    set_event_more(e, event, EventDo.altKey, true_value)
+  if keys.meta
+    set_event_more(e, event, EventDo.metaKey, true_value)
+
+# Sends the event of the pointer and that of the mouse. False when a script objected to the first or the second.
+fn tell_mouse(e: Engine, p: Page, d: nonion.Document, n: int, name: text, keys: Keys, button: int, clicks: int) -> bool
+  let fine = true
+  for kind in ["pointer", "mouse"]
+    if e.stopped or n <= 0 or not nonion.is_there(d, n) or not is_heard(e, p, kind + name)
+      continue
+    let interface = "MouseEvent"
+    let count = clicks
+    if kind == "pointer"
+      interface = "PointerEvent"
+      count = 0
+    if not send_event(e, p, d, mouse_event(e, p, d, interface, kind + name, keys, button, count, bit_bubbles + bit_cancelable), object_of(e, p, n))
+      fine = false
+    after_callback(e, p)
+  return fine
+
+# Tells the elements that the mouse went from one to another.
+fn mouse_crosses(e: Engine, p: Page, d: nonion.Document, new: int, keys: Keys)
+  let old = p.mouse_over
+  if old == new
+    return
+  p.mouse_over = new
+  if old > 0 and not nonion.is_there(d, old)
+    old = 0
+  let left = up_from(d, old)
+  let entered = up_from(d, new)
+  for kind in ["pointer", "mouse"]
+    cross(e, p, d, kind, "out", old, new, keys, bit_bubbles + bit_cancelable)
+    for one in left
+      if not contains(entered, one)
+        cross(e, p, d, kind, "leave", one, new, keys, 0)
+    cross(e, p, d, kind, "over", new, old, keys, bit_bubbles + bit_cancelable)
+    let i = length(entered) - 1
+    while i >= 0
+      if not contains(left, entered[i])
+        cross(e, p, d, kind, "enter", entered[i], old, keys, 0)
+      i -= 1
+
+fn up_from(d: nonion.Document, n: int) -> [int]
+  let out: [int] = []
+  let at = n
+  while at > 0
+    if is_element(d, at)
+      push(out, at)
+    at = d.nodes[at].parent
+  return out
+
+fn cross(e: Engine, p: Page, d: nonion.Document, kind: text, name: text, n: int, other: int, keys: Keys, bits: int)
+  if n <= 0 or e.stopped or not nonion.is_there(d, n) or not is_heard(e, p, kind + name)
+    return
+  let interface = "MouseEvent"
+  if kind == "pointer"
+    interface = "PointerEvent"
+  let event = mouse_event(e, p, d, interface, kind + name, keys, 0, 0, bits)
+  if other > 0 and nonion.is_there(d, other)
+    set_event_more(e, event, EventDo.relatedTarget, object_of(e, p, other))
+  send_event(e, p, d, event, object_of(e, p, n))
+  after_callback(e, p)
+
+fn mouse_went(e: Engine, x: number, y: number, keys: Keys)
+  let p = e.pages[0]
+  let d = p.documents[0]
+  begin_input(e)
+  let moved = x != p.mouse_x or y != p.mouse_y
+  p.mouse_x = x
+  p.mouse_y = y
+  if d.opened == 0
+    let n = under_mouse(p, d, x, y)
+    mouse_crosses(e, p, d, n, keys)
+    if moved
+      tell_mouse(e, p, d, n, "move", keys, 0, 0)
+  if length(p.plans) > 0
+    let was = value_before(p, d, d.held)
+    nonion.move_mouse(d, p.looks[0], p.plans[0], x, y + d.top)
+    tell_change(e, p, d, d.held, was, "", false)
+  end_input(e, p)
+
+fn mouse_left(e: Engine)
+  let p = e.pages[0]
+  let d = p.documents[0]
+  begin_input(e)
+  mouse_crosses(e, p, d, 0, Keys())
+  nonion.leave_mouse(d, p.looks[0])
+  end_input(e, p)
+
+fn button_down(e: Engine, x: number, y: number, button: int, clicks: int, keys: Keys) -> bool
+  let p = e.pages[0]
+  let d = p.documents[0]
+  if length(p.plans) == 0
+    return true
+  begin_input(e)
+  p.mouse_x = x
+  p.mouse_y = y
+  p.mouse_buttons = bit_or(p.mouse_buttons, [1, 4, 2][clamp(button, 0, 2)])
+  let fine = true
+  let menu = d.opened
+  let n = under_mouse(p, d, x, y)
+  if menu == 0
+    mouse_crosses(e, p, d, n, keys)
+    fine = tell_mouse(e, p, d, n, "down", keys, button, clicks)
+  p.mouse_down_at = n
+  if button == 0
+    let old = d.focused
+    let at = menu
+    if at == 0
+      at = n
+    let was = value_before(p, d, at)
+    d.held_back = not fine
+    nonion.press_mouse(d, p.looks[0], p.plans[0], x, y + d.top, clicks, keys.shift, keys.ctrl)
+    d.held_back = false
+    keys_went(e, p, d, old)
+    tell_change(e, p, d, at, was, "", true)
+  end_input(e, p)
+  return fine
+
+fn button_up(e: Engine, x: number, y: number, button: int, clicks: int, keys: Keys) -> bool
+  let p = e.pages[0]
+  let d = p.documents[0]
+  if length(p.plans) == 0
+    return true
+  begin_input(e)
+  p.mouse_x = x
+  p.mouse_y = y
+  let bit = [1, 4, 2][clamp(button, 0, 2)]
+  p.mouse_buttons = bit_and(p.mouse_buttons, 7 - bit)
+  let n = under_mouse(p, d, x, y)
+  let fine = true
+  tell_mouse(e, p, d, n, "up", keys, button, clicks)
+  # The click is for what is around both places.
+  let both = n
+  while both > 0 and (not is_element(d, both) or not is_inside(d, p.mouse_down_at, both))
+    both = d.nodes[both].parent
+  if button == 0
+    let old = d.focused
+    let held = d.held
+    d.clicked = 0
+    nonion.release_mouse(d, p.looks[0], p.plans[0], x, y + d.top, keys.ctrl)
+    if p.typed_in == held and held > 0 and nonion.field_type(d, held) == "range"
+      leave_field(e, p, d, held)
+    let clicked = d.clicked
+    d.clicked = 0
+    keys_went(e, p, d, old)
+    if clicked > 0 and nonion.is_there(d, clicked) and is_element(d, clicked)
+      let event = mouse_event(e, p, d, "PointerEvent", "click", keys, 0, clicks, bit_bubbles + bit_cancelable)
+      send_click(e, p, d, event, clicked)
+      after_callback(e, p)
+      if clicks == 2 and nonion.is_there(d, clicked) and is_heard(e, p, "dblclick")
+        send_event(e, p, d, mouse_event(e, p, d, "MouseEvent", "dblclick", keys, 0, clicks, bit_bubbles + bit_cancelable), object_of(e, p, clicked))
+  else if both > 0 and nonion.is_there(d, both)
+    let event = mouse_event(e, p, d, "PointerEvent", "auxclick", keys, button, clicks, bit_bubbles + bit_cancelable)
+    if button == 2
+      event = mouse_event(e, p, d, "PointerEvent", "contextmenu", keys, 2, 0, bit_bubbles + bit_cancelable)
+    fine = send_event(e, p, d, event, object_of(e, p, both))
+    if fine and button == 1
+      # The middle button opens a link in a window of its own.
+      let at = both
+      while at > 0 and not (is_html(d, at, "a") and nonion.has_attribute(d, at, "href"))
+        at = d.nodes[at].parent
+      if at > 0
+        follow(e, p, d, at, event)
+  end_input(e, p)
+  return fine
+
+fn wheel_went(e: Engine, x: number, y: number, across: number, down: number, keys: Keys) -> bool
+  let p = e.pages[0]
+  let d = p.documents[0]
+  if length(p.plans) == 0
+    return false
+  begin_input(e)
+  p.mouse_x = x
+  p.mouse_y = y
+  let used = false
+  let n = under_mouse(p, d, x, y)
+  if d.opened == 0 and is_heard(e, p, "wheel")
+    let event = mouse_event(e, p, d, "WheelEvent", "wheel", keys, 0, 0, bit_bubbles + bit_cancelable)
+    set_event_more(e, event, EventDo.deltaX, number_value(number64(across)))
+    set_event_more(e, event, EventDo.deltaY, number_value(number64(down)))
+    used = not send_event(e, p, d, event, object_of(e, p, n))
+  if not used
+    let old_down = copy(d.down)
+    let old_aside = copy(d.aside)
+    used = nonion.turn_wheel(d, p.looks[0], p.plans[0], x, y + d.top, across, down)
+    for at, v in d.down
+      if at > 0 and v != get(old_down, at, 0.0)
+        note_scroll(p, at)
+    for at, v in d.aside
+      if at > 0 and v != get(old_aside, at, 0.0)
+        note_scroll(p, at)
+  end_input(e, p)
+  return used
+
+# The keys.
+
+# Somebody else has the keys now, after Nonion moved them.
+fn keys_went(e: Engine, p: Page, d: nonion.Document, old: int)
+  let new = d.focused
+  if new == old
+    return
+  if old > 0 and nonion.is_there(d, old)
+    leave_field(e, p, d, old)
+    tell_focus(e, p, d, old, new)
+  else
+    tell_focus(e, p, d, 0, new)
+  after_callback(e, p)
+
+# What `key` and `code` are in a script, and the old number of a key.
+fn key_word(key: text, letter: text) -> text
+  if letter != "" and letter != "\n" and letter != "\t"
+    return letter
+  for pair in split("Return:Enter Left:ArrowLeft Right:ArrowRight Up:ArrowUp Down:ArrowDown Control:Control Ctrl:Control Super:Meta Menu:ContextMenu Caps:CapsLock")
+    let parts = split(pair, ":")
+    if parts[0] == key
+      return parts[1]
+  if key == "Space"
+    return " "
+  if length(key) == 1
+    return lower_ascii(key)
+  return key
+
+fn key_place(key: text) -> text
+  if length(key) == 1
+    let c = key[0]
+    if c >= 65 and c <= 90
+      return "Key" + key
+    if c >= 48 and c <= 57
+      return "Digit" + key
+    for i, one in ["Minus", "Equal", "BracketLeft", "BracketRight", "Backslash", "Semicolon", "Quote", "Backquote", "Comma", "Period", "Slash"]
+      if c == "-=[]\\;'`,./"[i]
+        return one
+    return ""
+  if key == "Space"
+    return "Space"
+  if key == "Ctrl" or key == "Control" or key == "Shift" or key == "Alt"
+    return key_word(key, "") + "Left"
+  return key_word(key, "")
+
+fn key_number(key: text) -> int
+  if length(key) == 1
+    let c = key[0]
+    if c >= 65 and c <= 90 or c >= 48 and c <= 57
+      return c
+    for i, one in [189, 187, 219, 221, 220, 186, 222, 192, 188, 190, 191]
+      if c == "-=[]\\;'`,./"[i]
+        return one
+    return 0
+  for pair in split("Backspace:8 Tab:9 Return:13 Shift:16 Ctrl:17 Control:17 Alt:18 Pause:19 Caps:20 Escape:27 Space:32 PageUp:33 PageDown:34 End:35 Home:36 Left:37 Up:38 Right:39 Down:40 Insert:45 Delete:46 Super:91 Menu:93")
+    let parts = split(pair, ":")
+    if parts[0] == key
+      let n = int(parts[1]) else 0
+      return n
+  if key[0] == 70
+    let n = int(slice(key, 1, length(key))) else 0
+    if n > 0
+      return 111 + n
+  return 0
+
+# Whoever has the keys, or `body`.
+fn key_target(d: nonion.Document) -> int
+  if d.focused > 0 and nonion.is_there(d, d.focused)
+    return d.focused
+  let body = body_of(d, 0)
+  if body > 0
+    return body
+  return root_element(d, 0)
+
+fn tell_key(e: Engine, p: Page, d: nonion.Document, type: text, key: text, letter: text, keys: Keys, repeats: bool) -> bool
+  let n = key_target(d)
+  if n <= 0 or not is_heard(e, p, type)
+    return true
+  let event = new_event(e, p, "KeyboardEvent", type, bit_bubbles + bit_cancelable + bit_composed + bit_trusted)
+  set_event_more(e, event, EventDo.view, e.global)
+  set_event_more(e, event, EventDo.eventKey, text_value(e, key_word(key, letter)))
+  set_event_more(e, event, EventDo.eventCode, text_value(e, key_place(key)))
+  let number = key_number(key)
+  if type == "keypress"
+    number = 13
+    if letter != ""
+      number = code_points(letter)[0]
+    set_event_more(e, event, EventDo.charCode, whole_0 + number)
+  set_event_more(e, event, EventDo.keyCode, whole_0 + number)
+  if repeats
+    set_event_more(e, event, EventDo.repeat, true_value)
+  add_keys(e, event, keys)
+  let fine = send_event(e, p, d, event, object_of(e, p, n))
+  after_callback(e, p)
+  return fine
+
+fn key_down(e: Engine, key: text, letter: text, keys: Keys, repeats: bool) -> bool
+  let p = e.pages[0]
+  let d = p.documents[0]
+  if length(p.plans) == 0
+    return false
+  begin_input(e)
+  let used = not tell_key(e, p, d, "keydown", key, letter, keys, repeats)
+  let writes = letter != "" and not keys.ctrl and not keys.meta or key == "Return"
+  if not used and writes and is_heard(e, p, "keypress")
+    used = not tell_key(e, p, d, "keypress", key, letter, keys, repeats)
+  if not used and (key == "Space" and not writes_in_field(d) or letter == "" or keys.ctrl or key == "Return" or key == "Tab")
+    let n = d.focused
+    let kind = kind_of_change(key, keys)
+    let is_field = n > 0 and nonion.is_there(d, n)
+    if kind != "" and is_field and writes_in_field(d) and not tell_before(e, p, d, n, kind, "")
+      used = true
+    else
+      let was = value_before(p, d, n)
+      d.clicked = 0
+      d.to_send = 0
+      if key == "Return" and is_field and p.typed_in == n and not is_html(d, n, "textarea")
+        leave_field(e, p, d, n)
+      used = nonion.press_key(d, p.looks[0], p.plans[0], key, keys.ctrl, keys.shift, keys.alt)
+      let clicked = d.clicked
+      let form = d.to_send
+      d.clicked = 0
+      d.to_send = 0
+      if is_field and nonion.is_there(d, n)
+        tell_change(e, p, d, n, was, kind, is_html(d, n, "select") or nonion.field_type(d, n) == "range")
+      keys_went(e, p, d, n)
+      if clicked > 0 and nonion.is_there(d, clicked)
+        send_click(e, p, d, mouse_event(e, p, d, "PointerEvent", "click", keys, 0, 0, bit_bubbles + bit_cancelable), clicked)
+      else if form > 0 and nonion.is_there(d, form)
+        submit_form(e, p, d, form, 0)
+  end_input(e, p)
+  return used
+
+fn key_up(e: Engine, key: text, letter: text, keys: Keys)
+  let p = e.pages[0]
+  begin_input(e)
+  tell_key(e, p, p.documents[0], "keyup", key, letter, keys, false)
+  end_input(e, p)
+
+fn writes_in_field(d: nonion.Document) -> bool
+  let n = d.focused
+  if n <= 0 or not nonion.is_there(d, n) or nonion.is_off(d, n) or nonion.has_attribute(d, n, "readonly")
+    return false
+  if is_html(d, n, "textarea")
+    return true
+  return is_html(d, n, "input") and contains(["text", "search", "url", "tel", "email", "password", "number", "date", "time", "month", "week", "datetime-local"], nonion.field_type(d, n))
+
+# The word of https://w3c.github.io/input-events/ for what a key does in a text.
+fn kind_of_change(key: text, keys: Keys) -> text
+  if key == "Backspace"
+    if keys.ctrl
+      return "deleteWordBackward"
+    return "deleteContentBackward"
+  if key == "Delete"
+    if keys.ctrl
+      return "deleteWordForward"
+    return "deleteContentForward"
+  if key == "Return"
+    return "insertLineBreak"
+  if keys.ctrl and key == "X"
+    return "deleteByCut"
+  if keys.ctrl and (key == "Y" or key == "Z" and keys.shift)
+    return "historyRedo"
+  if keys.ctrl and key == "Z"
+    return "historyUndo"
+  return ""
+
+fn letters_typed(e: Engine, what: text, is_pasted: bool)
+  let p = e.pages[0]
+  let d = p.documents[0]
+  if length(p.looks) == 0 or d.focused <= 0
+    return
+  begin_input(e)
+  let n = d.focused
+  let kind = "insertText"
+  if is_pasted
+    kind = "insertFromPaste"
+  if not writes_in_field(d) or tell_before(e, p, d, n, kind, what)
+    if d.focused == n and nonion.is_there(d, n)
+      let was = value_before(p, d, n)
+      nonion.type_text(d, p.looks[0], what)
+      tell_typed(e, p, d, n, was, kind, what, is_html(d, n, "select"))
+  end_input(e, p)
+
+# `beforeinput`: false when a script doesn't want the change.
+fn tell_before(e: Engine, p: Page, d: nonion.Document, n: int, kind: text, what: text) -> bool
+  if not is_heard(e, p, "beforeinput")
+    return true
+  let event = input_event(e, p, "beforeinput", kind, what, bit_bubbles + bit_cancelable)
+  let fine = send_event(e, p, d, event, object_of(e, p, n))
+  after_callback(e, p)
+  return fine
+
+fn input_event(e: Engine, p: Page, type: text, kind: text, what: text, bits: int) -> int
+  let out = new_event(e, p, "InputEvent", type, bits + bit_composed + bit_trusted)
+  set_event_more(e, out, EventDo.view, e.global)
+  set_event_more(e, out, EventDo.eventInputType, text_value(e, kind))
+  if what != ""
+    set_event_more(e, out, EventDo.eventData, text_value(e, what))
+  return out
+
+# The value of a field, to see later if somebody changed it.
+fn value_before(p: Page, d: nonion.Document, n: int) -> text
+  if n <= 0 or not nonion.is_there(d, n) or not is_element(d, n)
+    return ""
+  if is_html(d, n, "select")
+    let out = ""
+    for one in nonion.options_in(d, n)
+      if nonion.is_chosen(d, one)
+        out += f"{one} "
+    return out
+  if is_html(d, n, "input") or is_html(d, n, "textarea")
+    return nonion.field_value(d, n)
+  return ""
+
+# Tells of a change, and that it's final when `is_done`. Else `change` comes when the keys leave the field.
+fn tell_change(e: Engine, p: Page, d: nonion.Document, n: int, was: text, kind: text, is_done: bool)
+  tell_typed(e, p, d, n, was, kind, "", is_done)
+
+fn tell_typed(e: Engine, p: Page, d: nonion.Document, n: int, was: text, kind: text, what: text, is_done: bool)
+  if n <= 0 or not nonion.is_there(d, n) or value_before(p, d, n) == was
+    return
+  # A list with options of its own is changed for the page too, not only on the screen.
+  if is_html(d, n, "select") or nonion.field_type(d, n) == "range"
+    fire(e, p, d, object_of(e, p, n), "input", bit_bubbles + bit_composed)
+  else
+    if is_heard(e, p, "input")
+      send_event(e, p, d, input_event(e, p, "input", kind, what, bit_bubbles), object_of(e, p, n))
+  after_callback(e, p)
+  if is_done
+    fire(e, p, d, object_of(e, p, n), "change", bit_bubbles)
+    after_callback(e, p)
+  else
+    p.typed_in = n
+
+# The window.
+
+fn keys_moved(e: Engine, on: bool)
+  let p = e.pages[0]
+  let d = p.documents[0]
+  if p.has_window_keys == on
+    return
+  begin_input(e)
+  p.has_window_keys = on
+  let n = d.focused
+  if on
+    fire(e, p, d, e.global, "focus", 0)
+    if n > 0 and nonion.is_there(d, n)
+      tell_focus(e, p, d, 0, n)
+  else
+    if n > 0 and nonion.is_there(d, n)
+      leave_field(e, p, d, n)
+      focus_event(e, p, d, n, 0, "blur", 0)
+      focus_event(e, p, d, n, 0, "focusout", bit_bubbles)
+    fire(e, p, d, e.global, "blur", 0)
+  end_input(e, p)
+
+fn sight_changed(e: Engine, on: bool)
+  let p = e.pages[0]
+  if p.is_hidden != on
+    return
+  begin_input(e)
+  p.is_hidden = not on
+  fire(e, p, p.documents[0], object_of(e, p, 0), "visibilitychange", bit_bubbles)
+  end_input(e, p)
+
+fn asks_to_leave(e: Engine) -> bool
+  let p = e.pages[0]
+  begin_input(e)
+  let event = new_event(e, p, "BeforeUnloadEvent", "beforeunload", bit_cancelable + bit_trusted)
+  let fine = send_event(e, p, p.documents[0], event, e.global)
+  end_input(e, p)
+  return fine
+
+fn says_goodbye(e: Engine)
+  let p = e.pages[0]
+  let d = p.documents[0]
+  begin_input(e)
+  let event = new_event(e, p, "PageTransitionEvent", "pagehide", bit_trusted)
+  send_event(e, p, d, event, e.global)
+  if not p.is_hidden
+    p.is_hidden = true
+    fire(e, p, d, object_of(e, p, 0), "visibilitychange", bit_bubbles)
+  fire(e, p, d, e.global, "unload", 0)
+  end_input(e, p)
+
+# `matchMedia`: tells those whose answer is another one now.
+fn look_at_media(e: Engine, p: Page, d: nonion.Document)
+  for o in copy(p.media)
+    let query = text_from(e, field(e, o, 0))
+    let fits = truth(nonion.fits_media(d, p.looks[0], query))
+    if field(e, o, 1) != fits
+      set_field(e, o, 1, fits)
+      let event = new_event(e, p, "MediaQueryListEvent", "change", bit_trusted)
+      set_event_more(e, event, EventDo.eventMedia, field(e, o, 0))
+      set_event_more(e, event, EventDo.eventMatches, fits)
+      send_event(e, p, d, event, o)
+      after_callback(e, p)

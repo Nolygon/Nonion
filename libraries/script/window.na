@@ -71,6 +71,8 @@ fn window_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: 
     return console_do(e, p, what, f)
   if i >= int(WindowDo.storeCount) and i <= int(WindowDo.storeClear)
     return store_do(e, p, what, o, f)
+  if what == WindowDo.windowLocation and n > 0
+    return null_value
   if i >= int(WindowDo.placeHref) and i <= int(WindowDo.placeHash)
     return text_value(e, piece_of(page_parts(d), Piece(i - int(WindowDo.placeHref))))
   if i >= int(WindowDo.now) and i <= int(WindowDo.performanceNavigation)
@@ -195,6 +197,9 @@ fn window_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: 
       let query = text_arg(e, f, 0)
       if e.thrown
         return undefined
+      for one in p.media
+        if text_from(e, field(e, one, 0)) == trim(query)
+          return one
       let out = new_thing(e, p, "MediaQueryList", 2)
       set_field(e, out, 0, text_value(e, trim(query)))
       set_field(e, out, 1, truth(nonion.fits_media(d, p.looks[0], query)))
@@ -505,6 +510,17 @@ fn find_all_handlers(e: Engine, p: Page, d: nonion.Document)
       find_handlers(e, p, d, at)
     at = nonion.following(d, at, 0)
 
+# The same for a part that a script made, by copying it or from its source.
+fn wake_handlers(e: Engine, p: Page, d: nonion.Document, top: int)
+  let at = top
+  while at > 0
+    if d.nodes[at].kind == nonion.Kind.element
+      if d.nodes[at].attributes > 0
+        find_handlers(e, p, d, at)
+      if d.nodes[at].from > 0 and is_html(d, at, "template")
+        wake_handlers(e, p, d, d.nodes[at].from)
+    at = nonion.following(d, at, top)
+
 # `window.main` for `<div id=main>`.
 fn window_named(e: Engine, p: Page, d: nonion.Document, name: text) -> int
   if name == ""
@@ -566,6 +582,8 @@ fn send_later(e: Engine, p: Page, o: int, event: int)
 
 # What the page keeps for later and for itself.
 fn mark_window(e: Engine, p: Page)
+  for one in p.media
+    mark_value(e, one)
   for one in p.timers
     if one.number > 0
       mark_value(e, one.what)

@@ -64,6 +64,7 @@ use cssom
 use xmls
 use making
 use starting
+use input
 
 # One function of a script, after `steps.na` turned it into steps. `from` is where those begin in `Engine.steps`.
 record Code
@@ -169,9 +170,12 @@ record Engine
   depth = 0
   thrown = false
   error = -1
-  # Set by the program when a script should stop, such as after a long time.
+  # Whether the script has to stop. No script can catch that.
   stopped = false
-  steps_left = -1
+  # How long one step of a page or `run_script` may take in milliseconds, or 0 without a limit, and when that is over.
+  most_time: number64 = 0.0
+  until: number64 = 0.0
+  ticks = 50000
   # Whether `Atomics.wait` may stand still.
   can_wait = true
 
@@ -397,6 +401,8 @@ record Page
   # What stays while it waits for something, such as timers.
   held: [int]
   names: {int: int}
+  # The names of elements in large letters.
+  tag_texts: {int: int}
   # The trees that something can still reach, during a clean-up.
   alive: {int: bool}
   # For nodes in no document or in another one than the page: the document they belong to. For fragments: the element that they are the
@@ -446,6 +452,13 @@ record Page
   captured = 0
   scrolled: [int]
   last_top = 0.0
+  # Where the mouse is, in the window, and over which element. `first_click` is the one before, for a double click.
+  mouse_x = 0.0
+  mouse_y = 0.0
+  mouse_over = 0
+  mouse_buttons = 0
+  mouse_down_at = 0
+  is_resized = false
 
   # Addresses.
   base = ""
@@ -522,7 +535,13 @@ fn new_engine() -> Engine
   return make_engine()
 
 # Runs a script and gives back the value of its last line. When `has_failed` says so afterwards, `shown_mistake` tells what went wrong.
+fn begin_clock(e: Engine)
+  e.until = 0.0
+  if e.most_time > 0.0
+    e.until = time_now() + e.most_time
+
 fn run_script(e: Engine, source: text, name: text) -> int
+  begin_clock(e)
   e.thrown = false
   return run_source(e, source, name)
 
@@ -547,6 +566,7 @@ fn shown_mistake(e: Engine) -> text
 
 # What waits for its turn, such as whatever comes after a promise.
 fn run_jobs(e: Engine)
+  begin_clock(e)
   e.thrown = false
   do_jobs(e)
 
@@ -641,6 +661,7 @@ fn run_page(e: Engine, most: number64) -> bool
   let began = time_now()
   while true
     e.fresh_at = 0
+    begin_clock(e)
     if not next_step(e, p, d)
       settle_page(e, p, d)
       return false
@@ -667,8 +688,73 @@ fn wants_frame(e: Engine) -> bool
 # Calls what waits for the next picture. The program does it right before it draws, and brings the styles up to date afterwards.
 fn begin_frame(e: Engine)
   let p = e.pages[0]
+  begin_clock(e)
   do_frames(e, p, p.documents[0])
   settle_page(e, p, p.documents[0])
+
+# Input. The program calls these in the place of the functions of Nonion with the same names, so that the page hears of everything first.
+# `x` and `y` are in the window, without what was scrolled. `keys` says which of the keys for changing are down.
+
+record Keys ctrl=false shift=false alt=false meta=false
+
+fn move_mouse(e: Engine, x: number, y: number, keys: Keys)
+  mouse_went(e, x, y, keys)
+
+fn leave_mouse(e: Engine)
+  mouse_left(e)
+
+# A button goes down: 0 is the left one, 1 the middle one, and 2 the right one. `clicks` is 1, or more when it was the second or third
+# time in a row. False when a script doesn't want that anything else happens.
+fn press_mouse(e: Engine, x: number, y: number, button: int, clicks: int, keys: Keys) -> bool
+  return button_down(e, x, y, button, clicks, keys)
+
+# A button comes up. For the right one, false means that the page has a menu of its own.
+fn release_mouse(e: Engine, x: number, y: number, button: int, clicks: int, keys: Keys) -> bool
+  return button_up(e, x, y, button, clicks, keys)
+
+# The wheel, in px. False when the program has to scroll the page itself.
+fn turn_wheel(e: Engine, x: number, y: number, across: number, down: number, keys: Keys) -> bool
+  return wheel_went(e, x, y, across, down, keys)
+
+# A key goes down, letters too: "A", "Return", "Left", as in Nonion. `letter` is what it writes, or "". True when the page used it, or
+# doesn't want that anything happens. Else the program sends the letters to `type_text`, or does with the key what it likes.
+fn press_key(e: Engine, key: text, letter: text, keys: Keys, repeats: bool) -> bool
+  return key_down(e, key, letter, keys, repeats)
+
+fn release_key(e: Engine, key: text, letter: text, keys: Keys)
+  key_up(e, key, letter, keys)
+
+# Letters that were typed, or pasted when `is_pasted`.
+fn type_text(e: Engine, what: text, is_pasted: bool)
+  letters_typed(e, what, is_pasted)
+
+# Whether the window has the keys, and whether anybody can see it.
+fn focus_page(e: Engine, on: bool)
+  keys_moved(e, on)
+
+fn show_page(e: Engine, on: bool)
+  sight_changed(e, on)
+
+# After the window got another size or other colors, and `looks` has them. The page hears of it with the next frame.
+fn resize_page(e: Engine)
+  e.pages[0].is_resized = true
+
+# Goes to a place in `entries`, after somebody pressed a button of the program.
+fn go_in_history(e: Engine, to: int)
+  let p = e.pages[0]
+  if to != p.entry_at
+    push(p.tasks, Task(what=Tasks.history, target=undefined, by=to - p.entry_at))
+
+# The text for `%20` and the like.
+fn plain_words(what: text) -> text
+  return percent_bytes(what)
+
+# Before another page takes the place of this one. `may_leave` is false when a script wants that the program asks first.
+fn may_leave(e: Engine) -> bool
+  return asks_to_leave(e)
+
+fn leave_page(e: Engine)
+  says_goodbye(e)
 
 fn got_load(e: Engine, number: int, status: int, words: text, address: text, headers: [text], body: text)
   push(e.pages[0].arrivals, Arrival(number=number, status=status, words=words, address=address, headers=copy(headers), body=body))

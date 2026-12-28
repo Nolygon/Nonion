@@ -16,6 +16,18 @@ const deepest = 700
 # Flags of a function that its call has to look at.
 const special_call = 70
 
+# How many jumps and calls there are between two looks at the clock.
+const most_ticks = 50000
+
+# Stops the script when it takes longer than the program lets it.
+fn look_at_clock(e: Engine) -> int
+  if e.until > 0.0 and time_now() > e.until
+    e.stopped = true
+    e.thrown = true
+    e.error = undefined
+  e.ticks = most_ticks
+  return most_ticks
+
 fn run_steps(e: Engine, entry: int, start: int)
   let outer = e.base
   if e.depth > deepest
@@ -33,7 +45,15 @@ fn run_steps(e: Engine, entry: int, start: int)
   let b = entry
   let pc = start
   let mark = e.fresh_at
+  let left = most_ticks
+  # A call from something built in counts for more, because it begins to count anew.
+  e.ticks -= 50
+  if e.ticks <= 0
+    left = 0
   while true
+    if left <= 0
+      e.pc = pc
+      left = look_at_clock(e)
     if e.thrown
       pc = catch_place(e, b, pc, entry)
       if pc < 0
@@ -180,7 +200,11 @@ fn run_steps(e: Engine, entry: int, start: int)
             continue
         Op.jump
           pc += shift_right(w, 32)
-          continue
+          # All loops come by here.
+          left -= 1
+          if left > 0
+            continue
+          break
         Op.jump_true
           let x = stack[a]
           if x == true_value or x != false_value and to_bool(e, x)
@@ -332,7 +356,9 @@ fn run_steps(e: Engine, entry: int, start: int)
                 if open_frame(e, code, a, count, b, pc)
                   b = a
                   pc = code.from
-                  continue
+                  left -= 1
+                  if left > 0
+                    continue
                 break
           e.base = b
           e.pc = pc
