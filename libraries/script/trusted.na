@@ -1,0 +1,341 @@
+# Trusted Types API: https://w3c.github.io/trusted-types/dist/spec/
+# Keeps raw strings out of DOM XSS sinks when `require-trusted-types-for 'script'` is on,
+# and restricts which policies may be made when `trusted-types` is on.
+
+enum TrustedDo
+  trustedTypes createPolicy isHTML isScript isScriptURL emptyHTML emptyScript getAttributeType getPropertyType defaultPolicy
+  policyName policyHTML policyScript policyScriptURL trustedText
+  end_of_trusted
+
+fn trusted_factory_one(e: Engine, p: Page) -> int
+  if p.trusted_factory == undefined
+    p.trusted_factory = new_thing(e, p, "TrustedTypePolicyFactory", 1)
+  return p.trusted_factory
+
+fn new_trusted_object(e: Engine, p: Page, kind: text, s: int) -> int
+  keep(e, s)
+  let out = new_thing(e, p, kind, 1)
+  set_field(e, out, 0, s)
+  return out
+
+fn is_trusted_kind(e: Engine, v: int, kind: text) -> bool
+  let i = interface_of(e, v)
+  if i < 0
+    return false
+  let owner = page_of(e, v)
+  if owner < 0 or owner >= length(e.pages)
+    return false
+  return e.pages[owner].interfaces[i].name == kind
+
+fn trusted_kind_slot(kind: text) -> int
+  if kind == "TrustedHTML"
+    return 1
+  if kind == "TrustedScript"
+    return 2
+  return 3
+
+fn trusted_do(e: Engine, p: Page, d: nonion.Document, what: TrustedDo, o: int, f: int) -> int
+  match what
+    TrustedDo.trustedTypes
+      return trusted_factory_one(e, p)
+    TrustedDo.createPolicy
+      return make_trusted_policy(e, p, f)
+    TrustedDo.isHTML
+      return truth(is_trusted_kind(e, arg(e, f, 0), "TrustedHTML"))
+    TrustedDo.isScript
+      return truth(is_trusted_kind(e, arg(e, f, 0), "TrustedScript"))
+    TrustedDo.isScriptURL
+      return truth(is_trusted_kind(e, arg(e, f, 0), "TrustedScriptURL"))
+    TrustedDo.emptyHTML
+      if p.trusted_empty_html == undefined
+        p.trusted_empty_html = new_trusted_object(e, p, "TrustedHTML", letters_of_nothing(e))
+      return p.trusted_empty_html
+    TrustedDo.emptyScript
+      if p.trusted_empty_script == undefined
+        p.trusted_empty_script = new_trusted_object(e, p, "TrustedScript", letters_of_nothing(e))
+      return p.trusted_empty_script
+    TrustedDo.defaultPolicy
+      if p.trusted_default_policy == undefined
+        return null_value
+      return p.trusted_default_policy
+    TrustedDo.getAttributeType
+      return trusted_get_attribute_type(e, f)
+    TrustedDo.getPropertyType
+      return trusted_get_property_type(e, f)
+    TrustedDo.policyName
+      return field(e, o, 0)
+    TrustedDo.policyHTML
+      return call_policy_create(e, p, o, 1, "TrustedHTML", f)
+    TrustedDo.policyScript
+      return call_policy_create(e, p, o, 2, "TrustedScript", f)
+    TrustedDo.policyScriptURL
+      return call_policy_create(e, p, o, 3, "TrustedScriptURL", f)
+    TrustedDo.trustedText
+      return field(e, o, 0)
+    else
+      return undefined
+
+fn policy_callback_option(e: Engine, how: int, name: text) -> int
+  let cb = option(e, how, name)
+  if e.thrown or cb == undefined
+    return undefined
+  if not is_function(e, cb)
+    throw_type(e, "`" + name + "` must be a function")
+    return undefined
+  keep(e, cb)
+  return cb
+
+fn make_trusted_policy(e: Engine, p: Page, f: int) -> int
+  let name_val = to_text(e, arg(e, f, 0))
+  if e.thrown
+    return undefined
+  keep(e, name_val)
+  let name = text_from(e, name_val)
+  let how = arg(e, f, 1)
+  let cb_html = undefined
+  let cb_script = undefined
+  let cb_url = undefined
+  if not is_nullish(how)
+    if not is_object(how)
+      throw_type(e, "policy options must be an object")
+      return undefined
+    cb_html = policy_callback_option(e, how, "createHTML")
+    if e.thrown
+      return undefined
+    cb_script = policy_callback_option(e, how, "createScript")
+    if e.thrown
+      return undefined
+    cb_url = policy_callback_option(e, how, "createScriptURL")
+    if e.thrown
+      return undefined
+  know_policies(e, p)
+  if p.guards_trusted_policies and blocks_trusted_policy(e, p, name)
+    throw_type(e, "Policy with name \"" + name + "\" disallowed.")
+    return undefined
+  if name == "default" and p.trusted_default_policy != undefined
+    throw_type(e, "Policy with name \"default\" already exists.")
+    return undefined
+  let out = new_thing(e, p, "TrustedTypePolicy", 4)
+  keep(e, out)
+  set_field(e, out, 0, name_val)
+  set_field(e, out, 1, cb_html)
+  set_field(e, out, 2, cb_script)
+  set_field(e, out, 3, cb_url)
+  push(p.trusted_policy_names, copy(name))
+  if name == "default"
+    p.trusted_default_policy = out
+  return out
+
+fn call_policy_create(e: Engine, p: Page, o: int, slot: int, kind: text, f: int) -> int
+  let input = to_text(e, arg(e, f, 0))
+  if e.thrown
+    return undefined
+  keep(e, input)
+  let cb = field(e, o, slot)
+  if cb == undefined
+    let policy_name = text_from(e, field(e, o, 0))
+    throw_type(e, "Policy " + policy_name + " does not have a callback for " + kind)
+    return undefined
+  keep(e, cb)
+  let args: [int] = [input]
+  for i in 1..arg_count(e, f)
+    let a = arg(e, f, i)
+    keep(e, a)
+    push(args, a)
+  let res = call(e, cb, undefined, args)
+  if e.thrown or e.stopped
+    return undefined
+  let out_str = letters_of_nothing(e)
+  if not is_nullish(res)
+    out_str = to_text(e, res)
+    if e.thrown
+      return undefined
+  return new_trusted_object(e, p, kind, out_str)
+
+const tt_event_handlers = " abort auxclick beforeinput beforematch beforetoggle blur cancel canplay canplaythrough change click close command contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata fullscreenchange fullscreenerror webkitfullscreenchange webkitfullscreenerror input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select slotchange stalled submit suspend timeupdate toggle volumechange waiting wheel animationstart animationend animationiteration animationcancel transitionrun transitionstart transitionend transitioncancel pointerover pointerenter pointerdown pointermove pointerup pointercancel pointerout pointerleave gotpointercapture lostpointercapture selectstart selectionchange webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend afterprint beforeprint beforeunload hashchange languagechange message messageerror offline online pagehide pageshow popstate rejectionhandled storage unhandledrejection unload "
+
+fn is_event_handler_attr(name: text) -> bool
+  if length(name) <= 2 or name[0] != 111 or name[1] != 110
+    return false
+  return contains(tt_event_handlers, " " + slice(name, 2, length(name)) + " ")
+
+fn trusted_attribute_kind(tag: text, attr: text, elem_ns: text, attr_ns: text) -> text
+  if attr_ns == ""
+    if (elem_ns == html_space or elem_ns == svg_space or elem_ns == math_space) and is_event_handler_attr(attr)
+      return "TrustedScript"
+    if elem_ns == html_space
+      if tag == "iframe" and attr == "srcdoc"
+        return "TrustedHTML"
+      if tag == "script" and attr == "src"
+        return "TrustedScriptURL"
+    else if elem_ns == svg_space
+      if tag == "script" and attr == "href"
+        return "TrustedScriptURL"
+  else if attr_ns == xlink_space
+    if elem_ns == svg_space and tag == "script" and attr == "href"
+      return "TrustedScriptURL"
+  return ""
+
+fn trusted_get_attribute_type(e: Engine, f: int) -> int
+  let tag = lower_ascii(text_arg(e, f, 0))
+  if e.thrown
+    return undefined
+  let attr = lower_ascii(text_arg(e, f, 1))
+  if e.thrown
+    return undefined
+  let elem_ns = html_space
+  if not is_nullish(arg(e, f, 2))
+    let raw = text_arg(e, f, 2)
+    if e.thrown
+      return undefined
+    if raw != ""
+      elem_ns = raw
+  let attr_ns = ""
+  if not is_nullish(arg(e, f, 3))
+    let raw = text_arg(e, f, 3)
+    if e.thrown
+      return undefined
+    attr_ns = raw
+  let kind = trusted_attribute_kind(tag, attr, elem_ns, attr_ns)
+  if kind == ""
+    return null_value
+  return text_value(e, kind)
+
+fn trusted_get_property_type(e: Engine, f: int) -> int
+  let tag = lower_ascii(text_arg(e, f, 0))
+  if e.thrown
+    return undefined
+  let prop = text_arg(e, f, 1)
+  if e.thrown
+    return undefined
+  let elem_ns = html_space
+  if not is_nullish(arg(e, f, 2))
+    let raw = text_arg(e, f, 2)
+    if e.thrown
+      return undefined
+    if raw != ""
+      elem_ns = raw
+  if prop == "innerHTML" or prop == "outerHTML"
+    return text_value(e, "TrustedHTML")
+  if elem_ns == html_space
+    if tag == "iframe" and prop == "srcdoc"
+      return text_value(e, "TrustedHTML")
+    if tag == "script" and prop == "src"
+      return text_value(e, "TrustedScriptURL")
+    if tag == "script" and (prop == "text" or prop == "textContent" or prop == "innerText")
+      return text_value(e, "TrustedScript")
+  else if elem_ns == svg_space
+    if tag == "script" and prop == "href"
+      return text_value(e, "TrustedScriptURL")
+  return null_value
+
+# Converts `v` for a Trusted Types sink (`expected` is "TrustedHTML", "TrustedScript", or "TrustedScriptURL").
+# Fast path: returns plain string conversion immediately when the page has no `require-trusted-types-for 'script'` policy.
+fn trusted_string(e: Engine, p: Page, v: int, expected: text, sink: text, null_is_empty: bool) -> text
+  if is_trusted_kind(e, v, expected)
+    return text_from(e, field(e, v, 0))
+  let s_val = letters_of_nothing(e)
+  if not (null_is_empty and v == null_value)
+    s_val = to_text(e, v)
+    if e.thrown
+      return ""
+  keep(e, s_val)
+  let input = text_from(e, s_val)
+  know_policies(e, p)
+  if not p.requires_trusted
+    return input
+  let def = p.trusted_default_policy
+  if def != undefined
+    let cb = field(e, def, trusted_kind_slot(expected))
+    if cb != undefined
+      keep(e, cb)
+      let res = call(e, cb, undefined, [s_val, text_value(e, expected), text_value(e, sink)])
+      if e.thrown or e.stopped
+        return ""
+      if not is_nullish(res)
+        keep(e, res)
+        let out_val = to_text(e, res)
+        if e.thrown
+          return ""
+        return text_from(e, out_val)
+  if blocks_trusted_sink(e, p, input, sink)
+    throw_type(e, "This document requires '" + expected + "' assignment.")
+    return ""
+  return input
+
+# Whether the page that runs now has a policy about this at all.
+fn asks_trusted(e: Engine) -> bool
+  if e.realm >= length(e.pages)
+    return false
+  know_policies(e, e.pages[e.realm])
+  return e.pages[e.realm].requires_trusted
+
+# A script whose text came in a way that the policy allows may run with just that text.
+fn note_trusted_text(p: Page, n: int, words: text)
+  if p.requires_trusted
+    p.script_trusted_text[n] = copy(words)
+
+# A value as text, but as it is when a policy made it, because the check comes later.
+fn text_or_trusted(e: Engine, v: int) -> int
+  if is_object(v) and (is_trusted_kind(e, v, "TrustedHTML") or is_trusted_kind(e, v, "TrustedScript") or is_trusted_kind(e, v, "TrustedScriptURL"))
+    return v
+  let out = to_text(e, v)
+  if not e.thrown
+    keep(e, out)
+  return out
+
+# Checks an attribute assignment against Trusted Types if the (element, attribute, namespace) is a sink.
+fn trusted_attr_value(e: Engine, p: Page, d: nonion.Document, n: int, name: text, space: nonion.Space, v: int) -> text
+  let expected = ""
+  let sink = ""
+  if space == nonion.Space.plain
+    let elem_space = d.nodes[n].space
+    if (elem_space == nonion.Space.html or elem_space == nonion.Space.svg or elem_space == nonion.Space.math) and is_event_handler_attr(name)
+      expected = "TrustedScript"
+      sink = "Element " + name
+    else if is_html(d, n, "iframe") and name == "srcdoc"
+      expected = "TrustedHTML"
+      sink = "HTMLIFrameElement srcdoc"
+    else if is_html(d, n, "script") and name == "src"
+      expected = "TrustedScriptURL"
+      sink = "HTMLScriptElement src"
+    else if elem_space == nonion.Space.svg and d.names[d.nodes[n].name] == "script" and name == "href"
+      expected = "TrustedScriptURL"
+      sink = "SVGScriptElement href"
+  else if space == nonion.Space.xlink
+    if d.nodes[n].space == nonion.Space.svg and d.names[d.nodes[n].name] == "script" and name == "href"
+      expected = "TrustedScriptURL"
+      sink = "SVGScriptElement href"
+  if expected != ""
+    return trusted_string(e, p, v, expected, sink, false)
+  let s_val = to_text(e, v)
+  if e.thrown
+    return ""
+  return text_from(e, s_val)
+
+# Trusted Types check for `eval` and `Function` (HostEnsureCanCompileStrings).
+# Throws EvalError if blocked; requires the default policy to return the exact same string.
+fn trusted_eval_check(e: Engine, input: text, sink: text) -> bool
+  let p = e.pages[e.realm]
+  let def = p.trusted_default_policy
+  if def != undefined
+    let cb = field(e, def, 2)
+    if cb != undefined
+      keep(e, cb)
+      let v = text_value(e, input)
+      keep(e, v)
+      let res = call(e, cb, undefined, [v, text_value(e, "TrustedScript"), text_value(e, sink)])
+      if e.thrown or e.stopped
+        return false
+      if not is_nullish(res)
+        keep(e, res)
+        let out_val = to_text(e, res)
+        if e.thrown
+          return false
+        if text_from(e, out_val) == input
+          return true
+  if blocks_trusted_sink(e, p, input, sink)
+    if not e.thrown
+      throw_value(e, new_error(e, Built.eval_error_proto, "Evaluating a string as JavaScript violates this document's Trusted Type assignment requirements."))
+    return false
+  return true

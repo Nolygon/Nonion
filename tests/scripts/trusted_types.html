@@ -1,0 +1,229 @@
+<!doctype html>
+<meta http-equiv="Content-Security-Policy" content="require-trusted-types-for 'script'; trusted-types alpha beta nullpol default">
+<body>
+<script>
+const log = (...values) => console.log(...values);
+function throws(fn) {
+  try { fn(); return 'accepted'; } catch (e) { return e.name; }
+}
+
+(async () => {
+  const spv = [];
+  document.addEventListener('securitypolicyviolation', e => {
+    spv.push([e.violatedDirective, e.effectiveDirective, e.blockedURI, e.sample, e.disposition].join('|'));
+  });
+
+  log('factory', trustedTypes instanceof TrustedTypePolicyFactory,
+      typeof TrustedHTML, typeof TrustedScript, typeof TrustedScriptURL,
+      typeof TrustedTypePolicy, typeof TrustedTypePolicyFactory);
+  log('ctors',
+      throws(() => new TrustedHTML()),
+      throws(() => new TrustedScript()),
+      throws(() => new TrustedScriptURL()),
+      throws(() => new TrustedTypePolicy()),
+      throws(() => new TrustedTypePolicyFactory()));
+  log('brand',
+      throws(() => TrustedTypePolicyFactory.prototype.createPolicy.call(undefined, 'alpha')),
+      throws(() => TrustedTypePolicyFactory.prototype.isHTML.call({}, '')),
+      throws(() => TrustedHTML.prototype.toString.call({})),
+      throws(() => TrustedTypePolicy.prototype.createHTML.call({}, 'x')));
+
+  log('empty',
+      trustedTypes.emptyHTML === trustedTypes.emptyHTML,
+      trustedTypes.emptyScript === trustedTypes.emptyScript,
+      trustedTypes.isHTML(trustedTypes.emptyHTML),
+      trustedTypes.isScript(trustedTypes.emptyScript),
+      String(trustedTypes.emptyHTML) === '',
+      JSON.stringify(trustedTypes.emptyHTML),
+      JSON.stringify(trustedTypes.emptyScript),
+      trustedTypes.defaultPolicy === null,
+      trustedTypes.isHTML({}),
+      trustedTypes.isScript('x'),
+      trustedTypes.isScriptURL(null));
+
+  const htmlNs = 'http://www.w3.org/1999/xhtml';
+  const svgNs = 'http://www.w3.org/2000/svg';
+  const xlinkNs = 'http://www.w3.org/1999/xlink';
+  log('attrs',
+      trustedTypes.getAttributeType('iframe', 'srcdoc'),
+      trustedTypes.getAttributeType('IFRAME', 'SRCDOC'),
+      trustedTypes.getAttributeType('script', 'src'),
+      trustedTypes.getAttributeType('script', 'src', ''),
+      trustedTypes.getAttributeType('script', 'href', svgNs),
+      trustedTypes.getAttributeType('script', 'href', svgNs, xlinkNs),
+      trustedTypes.getAttributeType('div', 'onclick'),
+      trustedTypes.getAttributeType('div', 'ONCLICK'),
+      trustedTypes.getAttributeType('div', 'onfoo'),
+      trustedTypes.getAttributeType('div', 'onclick', htmlNs, xlinkNs),
+      trustedTypes.getAttributeType('script', 'src', svgNs));
+  log('props',
+      trustedTypes.getPropertyType('div', 'innerHTML'),
+      trustedTypes.getPropertyType('div', 'outerHTML'),
+      trustedTypes.getPropertyType('DIV', 'innerHTML'),
+      trustedTypes.getPropertyType('div', 'INNERHTML'),
+      trustedTypes.getPropertyType('iframe', 'srcdoc'),
+      trustedTypes.getPropertyType('script', 'src'),
+      trustedTypes.getPropertyType('script', 'text'),
+      trustedTypes.getPropertyType('script', 'textContent'),
+      trustedTypes.getPropertyType('script', 'innerText'),
+      trustedTypes.getPropertyType('div', 'textContent'),
+      trustedTypes.getPropertyType('div', 'onclick'),
+      trustedTypes.getPropertyType('script', 'href', svgNs),
+      trustedTypes.getPropertyType('svg', 'innerHTML', svgNs));
+
+  const alpha = trustedTypes.createPolicy('alpha', {
+    createHTML: (s, tag) => tag ? `<${tag}>${s}</${tag}>` : s,
+    createScript: s => s,
+    createScriptURL: s => s
+  });
+  const htmlVal = alpha.createHTML('ok', 'b');
+  const scriptVal = alpha.createScript('1 + 2');
+  const urlVal = alpha.createScriptURL('data:text/javascript,1');
+  log('policy',
+      alpha instanceof TrustedTypePolicy,
+      alpha.name,
+      htmlVal instanceof TrustedHTML,
+      scriptVal instanceof TrustedScript,
+      urlVal instanceof TrustedScriptURL,
+      trustedTypes.isHTML(htmlVal),
+      trustedTypes.isScript(scriptVal),
+      trustedTypes.isScriptURL(urlVal),
+      String(htmlVal),
+      htmlVal.toJSON());
+
+  const beta = trustedTypes.createPolicy('beta');
+  log('policy errors',
+      throws(() => beta.createHTML('x')),
+      throws(() => trustedTypes.createPolicy('gamma', {})),
+      throws(() => trustedTypes.createPolicy('alpha', {})));
+
+  const box = document.createElement('div');
+  document.body.append(box);
+  const child = document.createElement('span');
+  box.append(child);
+  const host = document.createElement('div');
+  const shadow = host.attachShadow({mode: 'open'});
+  const frame = document.createElement('iframe');
+  const doc2 = document.implementation.createHTMLDocument();
+  const scr = document.createElement('script');
+  const svgScr = document.createElementNS(svgNs, 'script');
+
+  log('blocked html',
+      throws(() => { box.innerHTML = 'raw'; }),
+      throws(() => { child.outerHTML = 'raw'; }),
+      throws(() => box.insertAdjacentHTML('beforeend', 'raw')),
+      throws(() => box.setHTMLUnsafe('raw')),
+      throws(() => { shadow.innerHTML = 'raw'; }),
+      throws(() => shadow.setHTMLUnsafe('raw')),
+      throws(() => { frame.srcdoc = 'raw'; }),
+      throws(() => frame.setAttribute('srcdoc', 'raw')),
+      throws(() => new DOMParser().parseFromString('<p>x</p>', 'text/html')),
+      throws(() => document.createRange().createContextualFragment('<i>x</i>')),
+      throws(() => doc2.write('<b>w</b>')),
+      throws(() => doc2.writeln('<b>w</b>')));
+
+  log('blocked script',
+      throws(() => { scr.src = 'a.js'; }),
+      throws(() => scr.setAttribute('src', 'a.js')),
+      throws(() => { scr.text = '1'; }),
+      throws(() => { scr.textContent = '1'; }),
+      throws(() => { scr.innerText = '1'; }),
+      throws(() => svgScr.setAttribute('href', 'a.js')),
+      throws(() => svgScr.setAttributeNS(xlinkNs, 'xlink:href', 'a.js')),
+      throws(() => { svgScr.href.baseVal = 'a.js'; }),
+      throws(() => box.setAttribute('onclick', '1')),
+      throws(() => eval('1+1')),
+      throws(() => new Function('return 1')),
+      throws(() => setTimeout('1', 0)),
+      throws(() => setInterval('1', 0)),
+      throws(() => new Worker('data:text/javascript,1')));
+
+  box.innerHTML = htmlVal;
+  box.insertAdjacentHTML('beforeend', alpha.createHTML('!', 'i'));
+  shadow.innerHTML = alpha.createHTML('s', 'em');
+  frame.srcdoc = alpha.createHTML('f', 'p');
+  const parsed = new DOMParser().parseFromString(alpha.createHTML('<p>p</p>'), 'text/html');
+  const frag = document.createRange().createContextualFragment(alpha.createHTML('<u>u</u>'));
+  scr.text = scriptVal;
+  scr.src = urlVal;
+  svgScr.href.baseVal = urlVal;
+  box.setAttribute('onclick', alpha.createScript('void 0'));
+  let resolveTimer;
+  const timerDone = new Promise(resolve => { resolveTimer = resolve; });
+  window.__ttTimer = () => { resolveTimer(true); };
+  setTimeout(alpha.createScript('__ttTimer()'), 0);
+  const nullPol = trustedTypes.createPolicy('nullpol', {
+    createHTML: () => null,
+    createScript: () => undefined
+  });
+  log('allowed',
+      box.innerHTML,
+      shadow.innerHTML,
+      frame.getAttribute('srcdoc'),
+      parsed.body.innerHTML,
+      frag.firstChild.outerHTML,
+      scr.text,
+      scr.getAttribute('src'),
+      svgScr.getAttribute('href'),
+      eval(scriptVal),
+      eval({v: 9}).v,
+      String(nullPol.createHTML('x')) === '',
+      String(nullPol.createScript('x')) === '');
+
+  const workerBlob = URL.createObjectURL(new Blob([`
+    let impErr = 'ok';
+    try { importScripts('data:text/javascript,1'); } catch (e) { impErr = e.name; }
+    postMessage([trustedTypes instanceof TrustedTypePolicyFactory, impErr].join(' '));
+  `], {type: 'text/javascript'}));
+  const worker = new Worker(alpha.createScriptURL(workerBlob));
+  const workerMsg = await new Promise(resolve => { worker.onmessage = e => resolve(e.data); });
+  worker.terminate();
+  URL.revokeObjectURL(workerBlob);
+  log('worker', workerMsg, await timerDone);
+
+  const sinks = [];
+  let tweakEval = false;
+  const def = trustedTypes.createPolicy('default', {
+    createHTML: (s, t, sink) => {
+      sinks.push(t + ':' + sink);
+      if (s === 'reject') return null;
+      return 'safe:' + s;
+    },
+    createScript: (s, t, sink) => {
+      sinks.push(t + ':' + sink);
+      if (s === 'reject') return undefined;
+      return tweakEval ? s + '+1' : s;
+    },
+    createScriptURL: (s, t, sink) => {
+      sinks.push(t + ':' + sink);
+      return s;
+    }
+  });
+  log('default', trustedTypes.defaultPolicy === def,
+      throws(() => trustedTypes.createPolicy('default', {})));
+
+  box.innerHTML = 'hi';
+  log('def html', box.innerHTML, throws(() => { box.innerHTML = 'reject'; }));
+  frame.srcdoc = 'doc';
+  scr.text = '10';
+  scr.textContent = '11';
+  scr.innerText = '12';
+  scr.src = 'data:text/javascript,2';
+  box.setAttribute('onclick', 'void 0');
+  log('def eval', eval('4+5'), new Function('x', 'return x * 3')(4));
+  tweakEval = true;
+  log('def eval tweak', throws(() => eval('4+5')));
+  tweakEval = false;
+  log('def sinks', sinks.join(','));
+
+  await new Promise(r => setTimeout(r, 50));
+  log('spv count', spv.length > 10,
+      spv.includes('trusted-types|trusted-types|trusted-types-policy|gamma|enforce'),
+      spv.includes('trusted-types|trusted-types|trusted-types-policy|alpha|enforce'),
+      spv.includes('require-trusted-types-for|require-trusted-types-for|trusted-types-sink|Element innerHTML|raw|enforce'),
+      spv.includes('require-trusted-types-for|require-trusted-types-for|trusted-types-sink|eval|1+1|enforce'),
+      spv.includes('require-trusted-types-for|require-trusted-types-for|trusted-types-sink|Window setTimeout|1|enforce'),
+      spv.includes('require-trusted-types-for|require-trusted-types-for|trusted-types-sink|Element innerHTML|reject|enforce'));
+  log('end');
+})();
+</script>

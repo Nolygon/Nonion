@@ -3,6 +3,17 @@
 
 record Popup node=0 invoker=0 before=0 kind="auto" parent=0
 
+# One entry in the window's close watcher stack: a JS CloseWatcher, an open dialog, or an open auto/hint popover.
+record CloseEntry kind=0 node=0 object=0 group=0
+
+const close_watcher_kind = 0
+const close_dialog_kind = 1
+const close_popover_kind = 2
+
+const cw_active = 0
+const cw_canceling = 1
+const cw_signal = 2
+
 const toggle_open = 1
 const toggle_closed = 2
 
@@ -94,6 +105,8 @@ fn show_popover(e: Engine, p: Page, d: nonion.Document, n: int, invoker: int, sa
     before = d.focused
   nonion.raise_node(d, n, false)
   push(p.popups, Popup(node=n, invoker=invoker, before=before, kind=kind, parent=parent))
+  if kind != "manual"
+    add_close_node(p, close_popover_kind, n)
   focus_inside(e, p, d, n, is_html(d, n, "dialog"))
   toggle_later(e, p, n, true, invoker)
   return true
@@ -181,6 +194,7 @@ fn hide_popover(e: Engine, p: Page, d: nonion.Document, n: int, takes_keys: bool
     return
   let before = p.popups[at].before
   remove(p.popups, at)
+  remove_close_node(p, close_popover_kind, n)
   nonion.lower_node(d, n)
   if says
     toggle_later(e, p, n, false, source)
@@ -238,6 +252,8 @@ fn open_dialog(e: Engine, p: Page, d: nonion.Document, n: int, modal: bool, invo
     nonion.raise_node(d, n, true)
   p.dialogs[n] = before
   hide_popovers(e, p, d, popover_around(p, d, n, 0), false, false, true)
+  if nonion.has_attribute(d, n, "open") and dialog_closes_by(d, n) != "none"
+    add_close_node(p, close_dialog_kind, n)
   focus_inside(e, p, d, n, true)
 
 fn close_dialog(e: Engine, p: Page, d: nonion.Document, n: int, says: bool, words: text, source: int)
@@ -247,6 +263,7 @@ fn close_dialog(e: Engine, p: Page, d: nonion.Document, n: int, says: bool, word
   if not nonion.has_attribute(d, n, "open")
     return
   lose_attribute(e, p, d, n, "open", nonion.Space.plain)
+  remove_close_node(p, close_dialog_kind, n)
   let was_modal = contains(d.modal, n)
   nonion.lower_node(d, n)
   if says
@@ -261,10 +278,24 @@ fn close_dialog(e: Engine, p: Page, d: nonion.Document, n: int, says: bool, word
 
 # The person, or `requestClose`, wants to close a dialog. A script can keep it open.
 fn ask_to_close(e: Engine, p: Page, d: nonion.Document, n: int, says: bool, words: text, source: int)
+  ask_to_close_with(e, p, d, n, says, words, source, false)
+
+fn ask_to_close_with(e: Engine, p: Page, d: nonion.Document, n: int, says: bool, words: text, source: int, require_activation: bool) -> bool
   if not nonion.has_attribute(d, n, "open")
-    return
-  if send_event(e, p, d, new_event(e, p, "Event", "cancel", bit_cancelable + bit_trusted), object_of(e, p, n)) and not e.stopped
-    close_dialog(e, p, d, n, says, words, source)
+    return true
+  let can_prevent = not require_activation or p.close_history_active and count_close_groups(p) < p.close_allowed_groups
+  let bits = bit_trusted
+  if can_prevent
+    bits += bit_cancelable
+  let ok = send_event(e, p, d, new_event(e, p, "Event", "cancel", bits), object_of(e, p, n))
+  if e.stopped
+    return false
+  if not ok
+    if require_activation
+      p.close_history_active = false
+    return false
+  close_dialog(e, p, d, n, says, words, source)
+  return true
 
 # How a person may close a dialog: "any" is a click outside too, "closerequest" only the Escape key, and "none" neither.
 fn dialog_closes_by(d: nonion.Document, n: int) -> text
@@ -275,26 +306,218 @@ fn dialog_closes_by(d: nonion.Document, n: int) -> text
     return "closerequest"
   return "none"
 
-# The Escape key closes what is on top. True when there was something.
+# CloseWatcher API and unified close-request stack: https://html.spec.whatwg.org/multipage/interaction.html#close-requests-and-close-watchers
+
+fn count_close_groups(p: Page) -> int
+  let groups = 0
+  let last = -1
+  for one in p.close_watchers
+    if one.group != last
+      groups += 1
+      last = one.group
+  return groups
+
+fn notify_close_activation(p: Page)
+  if p.close_next_allows_group
+    p.close_allowed_groups += 1
+    p.close_next_allows_group = false
+  p.close_history_active = true
+
+fn close_node_at(p: Page, kind: int, n: int) -> int
+  for i, one in p.close_watchers
+    if one.kind == kind and one.node == n
+      return i
+  return -1
+
+fn close_object_at(p: Page, o: int) -> int
+  for i, one in p.close_watchers
+    if one.kind == close_watcher_kind and one.object == o
+      return i
+  return -1
+
+fn push_close_entry(p: Page, kind: int, node: int, object: int)
+  if kind != close_watcher_kind and close_node_at(p, kind, node) >= 0
+    return
+  let group = 0
+  if count_close_groups(p) < p.close_allowed_groups or length(p.close_watchers) == 0
+    p.close_group_id += 1
+    group = p.close_group_id
+  else
+    group = p.close_watchers[length(p.close_watchers) - 1].group
+  push(p.close_watchers, CloseEntry(kind=kind, node=node, object=object, group=group))
+  p.close_next_allows_group = true
+
+fn add_close_node(p: Page, kind: int, n: int)
+  push_close_entry(p, kind, n, 0)
+
+fn remove_close_node(p: Page, kind: int, n: int)
+  let at = close_node_at(p, kind, n)
+  if at >= 0
+    remove(p.close_watchers, at)
+
+fn remove_close_node_any(p: Page, n: int)
+  let i = 0
+  while i < length(p.close_watchers)
+    if p.close_watchers[i].kind != close_watcher_kind and p.close_watchers[i].node == n
+      remove(p.close_watchers, i)
+    else
+      i += 1
+
+fn destroy_close_watcher(e: Engine, p: Page, o: int)
+  set_field(e, o, cw_active, false_value)
+  set_field(e, o, cw_signal, undefined)
+  let at = close_object_at(p, o)
+  if at >= 0
+    remove(p.close_watchers, at)
+
+fn abort_close_watchers(e: Engine, signal: int)
+  for page in 0..length(e.pages)
+    if not is_at_work(e, page)
+      continue
+    let p = e.pages[page]
+    let i = 0
+    while i < length(p.close_watchers)
+      let one = p.close_watchers[i]
+      if one.kind == close_watcher_kind and field(e, one.object, cw_signal) == signal
+        set_field(e, one.object, cw_active, false_value)
+        set_field(e, one.object, cw_signal, undefined)
+        remove(p.close_watchers, i)
+      else
+        i += 1
+
+fn make_close_watcher(e: Engine, p: Page, f: int) -> int
+  let how = arg(e, f, 0)
+  let signal = undefined
+  if not is_nullish(how)
+    if not is_object(how)
+      throw_type(e, "`CloseWatcher` options must be an object")
+      return undefined
+    let v = option(e, how, "signal")
+    if e.thrown
+      return undefined
+    if v != undefined
+      if not is_named(e, p, v, "AbortSignal")
+        throw_type(e, "`signal` must be an AbortSignal")
+        return undefined
+      signal = v
+      keep(e, signal)
+  if not is_at_work(e, p.number)
+    throw_dom(e, p, "InvalidStateError", "the page of this `CloseWatcher` is gone")
+    return undefined
+  let out = new_thing(e, p, "CloseWatcher", 3)
+  keep(e, out)
+  set_field(e, out, cw_canceling, false_value)
+  set_field(e, out, cw_signal, signal)
+  if not is_at_work(e, p.number) or signal != undefined and field(e, signal, 0) == true_value
+    set_field(e, out, cw_active, false_value)
+    set_field(e, out, cw_signal, undefined)
+    return out
+  set_field(e, out, cw_active, true_value)
+  push_close_entry(p, close_watcher_kind, 0, out)
+  return out
+
+fn close_watcher_do(e: Engine, p: Page, d: nonion.Document, what: FieldDo, o: int)
+  if what == FieldDo.cwDestroy
+    destroy_close_watcher(e, p, o)
+    return
+  if what == FieldDo.cwClose
+    if field(e, o, cw_active) != true_value or not is_at_work(e, p.number)
+      return
+    keep(e, o)
+    destroy_close_watcher(e, p, o)
+    send_event(e, p, d, new_event(e, p, "Event", "close", bit_trusted), o)
+    return
+  request_close_watcher(e, p, d, o, false)
+
+fn request_close_watcher(e: Engine, p: Page, d: nonion.Document, o: int, require_activation: bool) -> bool
+  if field(e, o, cw_active) != true_value or field(e, o, cw_canceling) == true_value or not is_at_work(e, p.number)
+    return true
+  keep(e, o)
+  let can_prevent = not require_activation or p.close_history_active and count_close_groups(p) < p.close_allowed_groups
+  set_field(e, o, cw_canceling, true_value)
+  let bits = bit_trusted
+  if can_prevent
+    bits += bit_cancelable
+  let ok = send_event(e, p, d, new_event(e, p, "Event", "cancel", bits), o)
+  set_field(e, o, cw_canceling, false_value)
+  if e.stopped
+    return false
+  if not ok
+    if require_activation
+      p.close_history_active = false
+    return false
+  if field(e, o, cw_active) == true_value and is_at_work(e, p.number)
+    destroy_close_watcher(e, p, o)
+    send_event(e, p, d, new_event(e, p, "Event", "close", bit_trusted), o)
+  return true
+
+# Drops dialog and popover entries that left the document or closed without going through the API.
+fn tidy_close_watchers(e: Engine, p: Page, d: nonion.Document)
+  let i = 0
+  while i < length(p.close_watchers)
+    let one = p.close_watchers[i]
+    let valid = true
+    if one.kind == close_watcher_kind
+      valid = field(e, one.object, cw_active) == true_value
+    else if one.kind == close_dialog_kind
+      valid = one.node > 0 and one.node < length(d.nodes) and nonion.is_there(d, one.node) and is_connected(p, d, one.node) and nonion.has_attribute(d, one.node, "open") and dialog_closes_by(d, one.node) != "none"
+    else
+      valid = one.node > 0 and one.node < length(d.nodes) and nonion.is_there(d, one.node) and is_connected(p, d, one.node) and is_popover_open(d, one.node) and popover_kind(d, one.node) != "manual"
+    if valid
+      i += 1
+    else
+      remove(p.close_watchers, i)
+
+# The Escape key closes the newest close-watcher group (CloseWatchers, dialogs and popovers in one order).
 fn escape_popups(e: Engine, p: Page, d: nonion.Document) -> bool
   tidy_popups(p, d)
-  let i = length(d.raised) - 1
-  while i >= 0
-    let n = d.raised[i]
-    if contains(d.modal, n)
-      if dialog_closes_by(d, n) != "none"
-        ask_to_close(e, p, d, n, false, "", 0)
+  tidy_close_watchers(e, p, d)
+  let processed = false
+  let last = length(p.close_watchers) - 1
+  if length(d.raised) > 0 and (last < 0 or p.close_watchers[last].kind != close_watcher_kind)
+    # A dialog with `closedby="none"` on top keeps what is below it open too.
+    let n = d.raised[length(d.raised) - 1]
+    if contains(d.modal, n) and dialog_closes_by(d, n) == "none"
       return true
-    let at = popup_at(p, n)
-    if at >= 0 and p.popups[at].kind != "manual"
-      hide_popover(e, p, d, n, true, true, 0)
-      return true
-    i -= 1
-  for n in open_dialogs(p, d)
-    if dialog_closes_by(d, n) != "none"
-      ask_to_close(e, p, d, n, false, "", 0)
-      return true
-  return false
+  if length(p.close_watchers) > 0
+    let top_group = p.close_watchers[length(p.close_watchers) - 1].group
+    let snap: [CloseEntry] = []
+    let idx = length(p.close_watchers) - 1
+    while idx >= 0 and p.close_watchers[idx].group == top_group
+      let one = copy(p.close_watchers[idx])
+      if one.object != 0
+        keep(e, one.object)
+      push(snap, one)
+      idx -= 1
+    for one in snap
+      if e.stopped or not is_at_work(e, p.number)
+        break
+      if one.kind == close_watcher_kind
+        if close_object_at(p, one.object) < 0 or field(e, one.object, cw_active) != true_value
+          continue
+        processed = true
+        if not request_close_watcher(e, p, d, one.object, true)
+          break
+      else if one.kind == close_dialog_kind
+        if close_node_at(p, close_dialog_kind, one.node) < 0
+          continue
+        if not nonion.is_there(d, one.node) or not is_connected(p, d, one.node) or not nonion.has_attribute(d, one.node, "open") or dialog_closes_by(d, one.node) == "none"
+          remove_close_node(p, close_dialog_kind, one.node)
+          continue
+        processed = true
+        if not ask_to_close_with(e, p, d, one.node, false, "", 0, true)
+          break
+      else
+        if close_node_at(p, close_popover_kind, one.node) < 0
+          continue
+        if not nonion.is_there(d, one.node) or not is_connected(p, d, one.node) or not is_popover_open(d, one.node) or popover_kind(d, one.node) == "manual"
+          remove_close_node(p, close_popover_kind, one.node)
+          continue
+        processed = true
+        hide_popover(e, p, d, one.node, true, true, 0)
+  if p.close_allowed_groups > 1
+    p.close_allowed_groups -= 1
+  return processed
 
 # The open popover that a click is for: the one around it, or the one that its button shows.
 fn popover_clicked(p: Page, d: nonion.Document, n: int) -> int

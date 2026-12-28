@@ -57,6 +57,18 @@ fn begin_script(e: Engine, p: Page, d: nonion.Document, n: int)
   p.script_state[n] = script_done
   if kind == 1 and nonion.has_attribute(d, n, "nomodule")
     return
+  if not has_source and not from_page and kind != 3
+    know_policies(e, p)
+    if p.requires_trusted and (not contains(p.script_trusted_text, n) or p.script_trusted_text[n] != words)
+      let sink = "HTMLScriptElement text"
+      if is_vector
+        sink = "SVGScriptElement text"
+      words = trusted_string(e, p, text_value(e, words), "TrustedScript", sink, false)
+      if e.thrown or e.stopped
+        e.thrown = false
+        return
+      if words == ""
+        return
   if kind == 3
     if may_say(e, p, d, Asked(kind="script-src-elem", nonce=usable_nonce(p, d, n), node=n, by_page=from_page), words)
       read_import_map(e, p, d, words)
@@ -189,6 +201,8 @@ fn see_new_nodes(e: Engine, p: Page, d: nonion.Document, from: int)
         take_shadow(p, d, n)
       else if name == "details" and d.nodes[n].attributes > 0 and nonion.is_there(d, n)
         push(details, n)
+      else if name == "dialog" and d.nodes[n].attributes > 0 and nonion.has_attribute(d, n, "open") and dialog_closes_by(d, n) != "none"
+        add_close_node(p, close_dialog_kind, n)
       if not p.has_named and d.nodes[n].attributes > 0 and is_named_kind(d, n) and nonion.has_attribute(d, n, "name")
         p.has_named = true
         add_flag(e, object_of(e, p, 0), is_strange)

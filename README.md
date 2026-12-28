@@ -204,6 +204,8 @@ Pages can ask for the whole screen, with the names that begin with `webkit` too,
 
 `Content-Security-Policy` works for scripts with nonces, hashes and `strict-dynamic`, for `eval`, handlers and `javascript:` addresses, for `style` elements and attributes, and for everything that a page loads. A frame with a `data:` address or `srcdoc` has the policies of the page that made it, which a program with several processes passes on in `Want.policies`. The program puts the headers of the page into `Document.policies`, and asks `may_load` before it gets a picture, a font, a film or a frame by itself. Pages hear about what was refused through `securitypolicyviolation`. Reports to a server and `trusted-types` are missing. `integrity` is checked for scripts, modules, style sheets and `fetch`, with 62 of 65 public tests right.
 
+`trustedTypes` works, with the checks that `require-trusted-types-for` and `trusted-types` ask for: 2,605 of 2,993 public tests are right. `CloseWatcher`, dialogs and popovers share one order for the Escape key, with 76 of 83 right.
+
 `EventSource` works, with 134 of 140 public tests right. The other six measure pauses with a clock that our test program lets run ahead. A `fetch` whose answer takes a while hands its script what is there so far, so chats that write word by word do that here too. The program says how a load goes on with `load_began`, `load_brings` and `load_ended`.
 
 `WebSocket` works, with 655 of 730 public tests right. Most of the others need a server that our test program doesn't play. The line itself is in `libraries/fetch` (`begin_line`), and the program carries what both sides say between it and the page.

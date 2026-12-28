@@ -25,6 +25,15 @@ fn read_policies(p: Page, all: text, own: Address, in_page: bool, only_tells: bo
     if length(policy.directives) > 0
       push(p.policies, policy)
   guard_styles(p)
+  note_trusted_policies(p)
+
+# Remembers whether any policy uses Trusted Types, so pages without them do no extra work.
+fn note_trusted_policies(p: Page)
+  for one in p.policies
+    if contains(one.directives, "require-trusted-types-for") and lists_word(one.directives["require-trusted-types-for"], "'script'")
+      p.requires_trusted = true
+    if contains(one.directives, "trusted-types")
+      p.guards_trusted_policies = true
 
 # Whether some policy is about styles that stand in the page. Then each of them is looked at, and none counts before that.
 fn guard_styles(p: Page)
@@ -106,10 +115,12 @@ fn know_policies(e: Engine, p: Page)
     for one in q.policies
       push(p.policies, copy(one))
     guard_styles(p)
+    note_trusted_policies(p)
   if p.number == 0 and not p.is_worker and length(e.around) > 0 and is_made_here(d.address)
     for one in e.around[0].policies
       take_policy(p, one)
     guard_styles(p)
+    note_trusted_policies(p)
   for one in p.policies
     if contains(one.directives, "sandbox") and not one.only_tells
       let both: [text] = []
@@ -506,7 +517,7 @@ fn tell_refused(e: Engine, p: Page, d: nonion.Document, policy: Policy, one: Ask
   if policy.only_tells
     how = "report"
   set_event_more(e, event, EventDo.disposition, text_value(e, how))
-  if one.sample != "" and lists_word(policy.directives[name], "'report-sample'")
+  if one.sample != "" and (name == "require-trusted-types-for" or name == "trusted-types" or lists_word(policy.directives[name], "'report-sample'"))
     set_event_more(e, event, EventDo.sample, text_value(e, one.sample))
   set_event_more(e, event, EventDo.statusCode, whole_0 + 200)
   let target = e.global
@@ -576,3 +587,45 @@ fn check_base(e: Engine, p: Page, d: nonion.Document, n: int)
   if address_from(words, own, to) and not may_get(e, p, d, Asked(kind="base-uri", address=address_text(to), node=n))
     d.bad_bases[words] = true
     p.base_for = -1
+
+# Valid `tt-policy-name` characters per W3C Trusted Types: [0-9A-Za-z-#=_/@.%]+
+fn is_tt_policy_name(name: text) -> bool
+  if name == ""
+    return false
+  for i in 0..length(name)
+    let c = name[i]
+    let ok = c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 45 or c == 35 or c == 61 or c == 95 or c == 47 or c == 64 or c == 46 or c == 37
+    if not ok
+      return false
+  return true
+
+# Checks `trusted-types` directives before creating a policy. Reports violations and returns true if blocked.
+fn blocks_trusted_policy(e: Engine, p: Page, name: text) -> bool
+  let blocked = false
+  let is_dup = contains(p.trusted_policy_names, name)
+  let valid_name = is_tt_policy_name(name)
+  for i in 0..length(p.policies)
+    if not contains(p.policies[i].directives, "trusted-types")
+      continue
+    let list = p.policies[i].directives["trusted-types"]
+    let allow_dup = lists_word(list, "'allow-duplicates'")
+    let allowed = (not is_dup or allow_dup) and (contains(list, "*") or valid_name and contains(list, name))
+    if not allowed
+      if not p.policies[i].only_tells
+        blocked = true
+      tell_refused(e, p, p.documents[0], p.policies[i], Asked(kind="trusted-types", sample=sample_of(name, 40)), "trusted-types", "trusted-types-policy")
+  return blocked
+
+# Checks `require-trusted-types-for` directives on a sink mismatch. Reports violations and returns true if blocked.
+fn blocks_trusted_sink(e: Engine, p: Page, value: text, sink: text) -> bool
+  let blocked = false
+  let sample = sink + "|" + sample_of(value, 40)
+  for i in 0..length(p.policies)
+    if not contains(p.policies[i].directives, "require-trusted-types-for")
+      continue
+    if not lists_word(p.policies[i].directives["require-trusted-types-for"], "'script'")
+      continue
+    if not p.policies[i].only_tells
+      blocked = true
+    tell_refused(e, p, p.documents[0], p.policies[i], Asked(kind="require-trusted-types-for", sample=copy(sample)), "require-trusted-types-for", "trusted-types-sink")
+  return blocked

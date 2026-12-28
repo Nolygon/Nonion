@@ -80,26 +80,37 @@ fn element_do(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, n
       return truth(trait_in_space(p, d, n, nullable_text(e, f, 0), text_arg(e, f, 1)) > 0)
     ElementDo.setAttribute
       let name = text_arg(e, f, 0)
-      let value = text_arg(e, f, 1)
+      if e.thrown
+        return undefined
+      let v = text_or_trusted(e, arg(e, f, 1))
       if e.thrown
         return undefined
       if not is_attribute_name(name)
         throw_dom(e, p, "InvalidCharacterError", "`" + name + "` can't be the name of an attribute")
         return undefined
-      set_named(e, p, d, n, name, value)
+      set_named(e, p, d, n, name, v)
       return undefined
     ElementDo.setAttributeNS
       let uri = nullable_text(e, f, 0)
       let name = text_arg(e, f, 1)
-      let value = text_arg(e, f, 2)
       let parts = Parted()
+      if e.thrown
+        return undefined
+      let v = text_or_trusted(e, arg(e, f, 2))
       if e.thrown or not part_name(e, p, uri, name, parts, false)
         return undefined
       let space = space_named(uri)
+      let stored = parts.local
       if space == nonion.Space.plain
-        change_attribute(e, p, d, n, name, space, value)
+        stored = name
+      let value = ""
+      if space == nonion.Space.plain and uri != ""
+        # A space that nobody knows, so nothing there runs.
+        value = text_from(e, to_text(e, v))
       else
-        change_attribute(e, p, d, n, parts.local, space, value)
+        value = trusted_attr_value(e, p, d, n, stored, space, v)
+      if not e.thrown
+        change_attribute(e, p, d, n, stored, space, value)
       return undefined
     ElementDo.removeAttribute
       let at = trait_named(p, d, n, text_arg(e, f, 0))
@@ -123,7 +134,10 @@ fn element_do(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, n
       if arg(e, f, 1) != undefined
         wanted = to_bool(e, arg(e, f, 1))
       if wanted and at == 0
-        set_named(e, p, d, n, name, "")
+        # An empty attribute runs nothing, so no policy is asked.
+        if d.nodes[n].space == nonion.Space.html and is_html_document(p, document_for(p, d, n))
+          name = lower_ascii(name)
+        change_attribute(e, p, d, n, name, nonion.Space.plain, "")
       else if not wanted and at > 0
         lose_attribute(e, p, d, n, d.names[d.attributes[at].name], d.attributes[at].space)
       return truth(wanted)
@@ -190,7 +204,12 @@ fn element_do(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, n
         return text_value(e, xml_of(p, d, n, ""))
       return text_value(e, nonion.whole_html_of(d, n, true))
     ElementDo.setHTMLUnsafe
-      element_set(e, p, d, ElementDo.innerHTML, o, n, arg(e, f, 0))
+      let sink = "Element setHTMLUnsafe"
+      if d.nodes[n].kind == nonion.Kind.fragment
+        sink = "ShadowRoot setHTMLUnsafe"
+      set_inner_html(e, p, d, n, arg(e, f, 0), sink, false)
+      if e.thrown
+        return undefined
       let at = nonion.following(d, n, n)
       while at > 0
         let next = int(nonion.following(d, at, n))
@@ -404,45 +423,51 @@ fn element_set(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, 
     return
   match what
     ElementDo.innerHTML
-      let words = letters_of_nothing(e)
-      if v != null_value
-        words = to_text(e, v)
-      if e.thrown
-        return
-      let around = n
-      let to = n
-      if is_html(d, n, "template") and d.nodes[n].from > 0
-        to = d.nodes[n].from
+      let sink = "Element innerHTML"
       if d.nodes[n].kind == nonion.Kind.fragment
-        around = get(p.hosts, n, n)
-      let part = parse_for(e, p, d, around, text_from(e, words))
-      if part >= 0
-        replace_all(e, p, d, part, to)
+        sink = "ShadowRoot innerHTML"
+      set_inner_html(e, p, d, n, v, sink, true)
     ElementDo.outerHTML
-      let words = letters_of_nothing(e)
-      if v != null_value
-        words = to_text(e, v)
+      let source = trusted_string(e, p, v, "TrustedHTML", "Element outerHTML", true)
       let parent = int(d.nodes[n].parent)
       if e.thrown or parent < 0
         return
       if d.nodes[parent].kind == nonion.Kind.document
         throw_dom(e, p, "NoModificationAllowedError", "the root of a document can't be replaced this way")
         return
-      let part = parse_for(e, p, d, parent, text_from(e, words))
+      let part = parse_for(e, p, d, parent, source)
       if part >= 0
         replace_node(e, p, d, n, part, parent, d.nodes[n].next)
     ElementDo.innerText, ElementDo.outerText
-      let words = letters_of_nothing(e)
-      if v != null_value
-        words = to_text(e, v)
-      if e.thrown
-        return
-      let part = lines_as_nodes(p, d, text_from(e, words), document_for(p, d, n))
+      let words = ""
+      if what == ElementDo.innerText and is_html(d, n, "script")
+        words = trusted_string(e, p, v, "TrustedScript", "HTMLScriptElement innerText", true)
+        if e.thrown
+          return
+        note_trusted_text(p, n, words)
+      else
+        let raw = letters_of_nothing(e)
+        if v != null_value
+          raw = to_text(e, v)
+        if e.thrown
+          return
+        words = text_from(e, raw)
+      let part = lines_as_nodes(p, d, words, document_for(p, d, n))
       if what == ElementDo.innerText
         replace_all(e, p, d, part, n)
       else if d.nodes[n].parent > 0
         replace_node(e, p, d, n, part, d.nodes[n].parent, d.nodes[n].next)
     ElementDo.ownText
+      if is_html(d, n, "script")
+        let words = trusted_string(e, p, v, "TrustedScript", "HTMLScriptElement text", false)
+        if e.thrown
+          return
+        note_trusted_text(p, n, words)
+        let m = -1
+        if words != ""
+          m = new_node(p, d, nonion.Kind.words, "", words, document_for(p, d, n))
+        replace_all(e, p, d, m, n)
+        return
       node_set(e, p, d, NodeDo.textContent, o, n, to_text(e, v))
     ElementDo.classList
       set_from(e, p, d, n, "class", v)
@@ -507,6 +532,20 @@ fn element_set(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, 
         write_look(e, p, d, n, text_from(e, words))
     else
       return
+
+fn set_inner_html(e: Engine, p: Page, d: nonion.Document, n: int, v: int, sink: text, null_is_empty: bool)
+  let source = trusted_string(e, p, v, "TrustedHTML", sink, null_is_empty)
+  if e.thrown
+    return
+  let around = n
+  let to = n
+  if is_html(d, n, "template") and d.nodes[n].from > 0
+    to = d.nodes[n].from
+  if d.nodes[n].kind == nonion.Kind.fragment
+    around = get(p.hosts, n, n)
+  let part = parse_for(e, p, d, around, source)
+  if part >= 0
+    replace_all(e, p, d, part, to)
 
 fn set_from(e: Engine, p: Page, d: nonion.Document, n: int, name: text, v: int)
   let words = to_text(e, v)
@@ -606,15 +645,21 @@ fn trait_in_space(p: Page, d: nonion.Document, n: int, uri: text, name: text) ->
     at = d.attributes[at].next
   return 0
 
-fn set_named(e: Engine, p: Page, d: nonion.Document, n: int, name: text, value: text)
+fn set_named(e: Engine, p: Page, d: nonion.Document, n: int, name: text, v: int)
   let at = trait_named(p, d, n, name)
   if at > 0
-    change_attribute(e, p, d, n, d.names[d.attributes[at].name], d.attributes[at].space, value)
+    let stored = d.names[d.attributes[at].name]
+    let space = d.attributes[at].space
+    let value = trusted_attr_value(e, p, d, n, stored, space, v)
+    if not e.thrown
+      change_attribute(e, p, d, n, stored, space, value)
     return
   let wanted = name
   if d.nodes[n].space == nonion.Space.html and is_html_document(p, document_for(p, d, n))
     wanted = lower_ascii(name)
-  change_attribute(e, p, d, n, wanted, nonion.Space.plain, value)
+  let value = trusted_attr_value(e, p, d, n, wanted, nonion.Space.plain, v)
+  if not e.thrown
+    change_attribute(e, p, d, n, wanted, nonion.Space.plain, value)
 
 # Every change of an attribute by a script goes through these two.
 fn change_attribute(e: Engine, p: Page, d: nonion.Document, n: int, name: text, space: nonion.Space, value: text)
@@ -684,6 +729,16 @@ fn attribute_changed(e: Engine, p: Page, d: nonion.Document, n: int, name: text,
   else if name == "open"
     if is_html(d, n, "details")
       details_changed(e, p, d, n, there, was_there)
+    else if is_html(d, n, "dialog")
+      if not there
+        remove_close_node(p, close_dialog_kind, n)
+      else if not was_there and dialog_closes_by(d, n) != "none"
+        add_close_node(p, close_dialog_kind, n)
+  else if name == "closedby" and is_html(d, n, "dialog") and nonion.has_attribute(d, n, "open")
+    if dialog_closes_by(d, n) == "none"
+      remove_close_node(p, close_dialog_kind, n)
+    else
+      add_close_node(p, close_dialog_kind, n)
   else if name == "name" and there and is_html(d, n, "details")
     details_arrived(e, p, d, [n], false)
   else if name == "popover"
@@ -736,9 +791,20 @@ fn attr_value(e: Engine, p: Page, d: nonion.Document, a: int) -> int
 fn set_attr_value(e: Engine, p: Page, d: nonion.Document, a: int, v: int)
   let owner = field(e, a, 0)
   if not is_object(owner)
-    set_field(e, a, 4, v)
+    let words = to_text(e, v)
+    if not e.thrown
+      set_field(e, a, 4, words)
     return
-  change_attribute(e, p, d, node_in(e, owner), attr_store_name(e, a), space_named(words_or_nothing(e, field(e, a, 2))), text_from(e, v))
+  let n = node_in(e, owner)
+  let name = attr_store_name(e, a)
+  let space = space_named(words_or_nothing(e, field(e, a, 2)))
+  let words = ""
+  if space == nonion.Space.plain and words_or_nothing(e, field(e, a, 2)) != ""
+    words = text_from(e, to_text(e, v))
+  else
+    words = trusted_attr_value(e, p, d, n, name, space, v)
+  if not e.thrown
+    change_attribute(e, p, d, n, name, space, words)
 
 # `attributes`: 1 the element, 2 a list with the objects that scripts asked for.
 fn traits_of(e: Engine, p: Page, o: int) -> int
@@ -794,11 +860,17 @@ fn put_attr(e: Engine, p: Page, d: nonion.Document, o: int, n: int, a: int) -> i
   let traits = traits_of(e, p, o)
   let name = attr_store_name(e, a)
   let space = space_named(words_or_nothing(e, field(e, a, 2)))
+  let value = ""
+  if space == nonion.Space.plain and words_or_nothing(e, field(e, a, 2)) != ""
+    value = text_from(e, field(e, a, 4))
+  else
+    value = trusted_attr_value(e, p, d, n, name, space, field(e, a, 4))
+  if e.thrown
+    return undefined
   let at = nonion.attribute_at(d, n, name, space)
   let old = attr_at(e, p, d, traits, at)
   if at > 0
     loosen_attr(e, traits, name, space, text_value(e, nonion.attribute_value(d, at)))
-  let value = text_from(e, field(e, a, 4))
   set_field(e, a, 0, o)
   push_to_list(e, field(e, traits, 2), a)
   change_attribute(e, p, d, n, name, space, value)
@@ -841,7 +913,7 @@ fn insert_beside(e: Engine, p: Page, d: nonion.Document, what: ElementDo, n: int
     before = first_child(d, n)
   let m = -1
   if what == ElementDo.insertAdjacentHTML
-    let source = text_arg(e, f, 1)
+    let source = trusted_string(e, p, arg(e, f, 1), "TrustedHTML", "Element insertAdjacentHTML", false)
     if e.thrown
       return undefined
     if outside and (parent < 0 or d.nodes[parent].kind == nonion.Kind.document)

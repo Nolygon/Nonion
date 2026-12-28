@@ -1,0 +1,144 @@
+<!doctype html>
+<body>
+<dialog id="dlg">dialog</dialog>
+<div id="pop" popover>popover</div>
+<script>
+const log = (...values) => console.log(...values);
+function throws(fn) {
+  try { fn(); return 'accepted'; } catch (e) { return e.name; }
+}
+
+(async () => {
+  const probe = new CloseWatcher();
+  log('interface',
+      typeof CloseWatcher,
+      probe instanceof CloseWatcher,
+      probe instanceof EventTarget,
+      throws(() => CloseWatcher()),
+      throws(() => new CloseWatcher(123)),
+      throws(() => new CloseWatcher({signal: {}})),
+      throws(() => CloseWatcher.prototype.requestClose.call({})),
+      throws(() => CloseWatcher.prototype.close.call(null)),
+      throws(() => CloseWatcher.prototype.destroy.call(undefined)));
+  probe.destroy();
+
+  const seq = [];
+  const w1 = new CloseWatcher();
+  w1.addEventListener('cancel', e => {
+    seq.push(`cancel:${e.cancelable}:${e.bubbles}:${e.isTrusted}:${e.target === w1}`);
+  });
+  w1.onclose = e => {
+    seq.push(`close:${e.cancelable}:${e.bubbles}:${e.isTrusted}:${e.target === w1}`);
+  };
+  w1.requestClose();
+  w1.requestClose();
+  w1.close();
+  log('basic requestClose', seq.join(','));
+
+  seq.length = 0;
+  const w2 = new CloseWatcher();
+  let block = true;
+  w2.oncancel = e => {
+    seq.push('cancel:' + block);
+    if (block) e.preventDefault();
+  };
+  w2.onclose = () => seq.push('close');
+  w2.requestClose();
+  block = false;
+  w2.requestClose();
+  w2.requestClose();
+  log('prevent cancel', seq.join(','));
+
+  seq.length = 0;
+  const w3 = new CloseWatcher();
+  w3.oncancel = () => seq.push('cancel');
+  w3.onclose = () => {
+    seq.push('close');
+    w3.close();
+  };
+  w3.close();
+  w3.requestClose();
+  log('direct close', seq.join(','));
+
+  seq.length = 0;
+  const w4 = new CloseWatcher();
+  w4.oncancel = () => seq.push('cancel');
+  w4.onclose = () => seq.push('close');
+  w4.destroy();
+  w4.requestClose();
+  w4.close();
+  log('destroy', seq.join(',') || 'none');
+
+  seq.length = 0;
+  const w5 = new CloseWatcher();
+  w5.oncancel = () => {
+    seq.push('cancel');
+    w5.requestClose();
+    w5.destroy();
+  };
+  w5.onclose = () => seq.push('close');
+  w5.requestClose();
+  log('reentrant destroy', seq.join(','));
+
+  seq.length = 0;
+  const w6 = new CloseWatcher();
+  w6.oncancel = () => {
+    seq.push('cancel');
+    w6.close();
+  };
+  w6.onclose = () => seq.push('close');
+  w6.requestClose();
+  log('reentrant close', seq.join(','));
+
+  seq.length = 0;
+  const ac1 = new AbortController();
+  const w7 = new CloseWatcher({signal: ac1.signal});
+  w7.oncancel = () => seq.push('w7-cancel');
+  w7.onclose = () => seq.push('w7-close');
+  ac1.abort();
+  w7.requestClose();
+  w7.close();
+
+  const ac2 = new AbortController();
+  ac2.abort();
+  const w8 = new CloseWatcher({signal: ac2.signal});
+  w8.oncancel = () => seq.push('w8-cancel');
+  w8.onclose = () => seq.push('w8-close');
+  w8.requestClose();
+  w8.close();
+  log('signal abort', seq.join(',') || 'none');
+
+  seq.length = 0;
+  const a = new CloseWatcher();
+  const b = new CloseWatcher();
+  a.onclose = () => seq.push('a');
+  b.onclose = () => seq.push('b');
+  b.requestClose();
+  a.requestClose();
+  log('two watchers', seq.join(','));
+
+  seq.length = 0;
+  const dlg = document.getElementById('dlg');
+  const pop = document.getElementById('pop');
+  let stopDlg = true;
+  dlg.oncancel = e => {
+    seq.push('dlg-cancel:' + e.cancelable);
+    if (stopDlg) e.preventDefault();
+  };
+  dlg.onclose = () => seq.push('dlg-close');
+  dlg.showModal();
+  const w9 = new CloseWatcher();
+  w9.onclose = () => seq.push('w9-close');
+  pop.showPopover();
+  dlg.requestClose();
+  seq.push('open1:' + dlg.open);
+  stopDlg = false;
+  dlg.requestClose();
+  seq.push('open2:' + dlg.open);
+  w9.requestClose();
+  pop.hidePopover();
+  await new Promise(r => setTimeout(r, 30));
+  log('with dialog popover', seq.join(','), pop.matches(':popover-open'));
+  log('end');
+})();
+</script>

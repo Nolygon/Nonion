@@ -136,9 +136,19 @@ fn window_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: 
     WindowDo.setTimeout, WindowDo.setInterval
       let call_what = arg(e, f, 0)
       if not is_function(e, call_what)
-        call_what = to_text(e, call_what)
-        if e.thrown or not lets_eval(e, text_from(e, call_what), false)
+        let scope_name = "Window"
+        if p.is_worker
+          scope_name = "WorkerGlobalScope"
+        let method_name = "setTimeout"
+        if what == WindowDo.setInterval
+          method_name = "setInterval"
+        let code = trusted_string(e, p, call_what, "TrustedScript", scope_name + " " + method_name, false)
+        if e.thrown
+          return undefined
+        if not lets_eval(e, code, false)
           return whole_0
+        call_what = text_value(e, code)
+        keep(e, call_what)
       let ms = to_number(e, arg(e, f, 1))
       if e.thrown
         return undefined
@@ -783,6 +793,9 @@ fn mark_window(e: Engine, p: Page)
   mark_films(e, p)
   for one in p.media
     mark_value(e, one)
+  for one in p.close_watchers
+    if one.object != 0
+      mark_value(e, one.object)
   for one in p.timers
     if one.number > 0
       mark_value(e, one.what)

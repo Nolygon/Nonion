@@ -138,9 +138,16 @@ fn text_of_function(e: Engine, v: int) -> int
 # `new Function("a", "return a")` and its relatives.
 fn function_from(e: Engine, f: int, kind: int) -> int
   let count = arg_count(e, f)
+  let all_trusted = count > 0
   let names = ""
   for i in 0..count - 1
-    let one = to_text(e, arg(e, f, i))
+    let a = arg(e, f, i)
+    let one = undefined
+    if is_trusted_kind(e, a, "TrustedScript")
+      one = field(e, a, 0)
+    else
+      all_trusted = false
+      one = to_text(e, a)
     if e.thrown
       return undefined
     if i > 0
@@ -148,7 +155,13 @@ fn function_from(e: Engine, f: int, kind: int) -> int
     names += text_from(e, one)
   let body = ""
   if count > 0
-    let one = to_text(e, arg(e, f, count - 1))
+    let a = arg(e, f, count - 1)
+    let one = undefined
+    if is_trusted_kind(e, a, "TrustedScript")
+      one = field(e, a, 0)
+    else
+      all_trusted = false
+      one = to_text(e, a)
     if e.thrown
       return undefined
     body = text_from(e, one)
@@ -163,7 +176,10 @@ fn function_from(e: Engine, f: int, kind: int) -> int
   else if kind == 3
     start = "async function"
     default = Built.async_function_proto
-  if not may_eval(e, start + " anonymous(" + names + "\n) {\n" + body + "\n}")
+  let whole = start + " anonymous(" + names + "\n) {\n" + body + "\n}"
+  if not all_trusted and asks_trusted(e) and not trusted_eval_check(e, "(" + whole + ")", "Function")
+    return undefined
+  if not may_eval(e, whole)
     return undefined
   # Both parts have to be complete on their own.
   let first = start + " anonymous(" + names + "\n) {\n"
@@ -839,8 +855,16 @@ fn global_call(e: Engine, i: int, f: int) -> int
         print(line)
     return undefined
   if i == 1
+    let from_trusted = false
     if not is_string(v)
-      return v
+      if is_trusted_kind(e, v, "TrustedScript")
+        v = field(e, v, 0)
+        from_trusted = true
+      else
+        return v
+    keep(e, v)
+    if not from_trusted and asks_trusted(e) and not trusted_eval_check(e, text_from(e, v), "eval")
+      return undefined
     if not may_eval(e, text_from(e, v))
       return undefined
     return eval_with(e, v, Wishes(kind=Holds.eval, flags=is_eval_code, inside=[InFunction()]), undefined)

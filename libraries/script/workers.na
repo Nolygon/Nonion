@@ -14,7 +14,7 @@ enum WorkDo
   end_of_work
 
 # What of the interfaces a worker has too.
-const for_workers = " EventTarget Event CustomEvent MessageEvent ErrorEvent PromiseRejectionEvent ProgressEvent CloseEvent AbortController AbortSignal Blob File FileList FileReader FormData Headers Request Response URL URLSearchParams TextEncoder TextDecoder MessageChannel MessagePort BroadcastChannel DOMException Worker Crypto SubtleCrypto CryptoKey XMLHttpRequestEventTarget XMLHttpRequest XMLHttpRequestUpload DOMPointReadOnly DOMPoint DOMRectReadOnly DOMRect DOMMatrixReadOnly DOMMatrix DOMQuad DOMStringList ImageData ImageBitmap OffscreenCanvas OffscreenCanvasRenderingContext2D CanvasGradient CanvasPattern TextMetrics Path2D FontFace FontFaceSet WorkerGlobalScope DedicatedWorkerGlobalScope SharedWorkerGlobalScope WorkerLocation WorkerNavigator WebSocket EventSource IDBRequest IDBOpenDBRequest IDBVersionChangeEvent IDBFactory IDBDatabase IDBObjectStore IDBIndex IDBKeyRange IDBRecord IDBCursor IDBCursorWithValue IDBTransaction LockManager Lock Scheduler TaskController TaskSignal TaskPriorityChangeEvent Permissions PermissionStatus StorageManager MediaCapabilities Notification "
+const for_workers = " EventTarget Event CustomEvent MessageEvent ErrorEvent PromiseRejectionEvent ProgressEvent CloseEvent AbortController AbortSignal Blob File FileList FileReader FormData Headers Request Response URL URLSearchParams TextEncoder TextDecoder MessageChannel MessagePort BroadcastChannel DOMException Worker Crypto SubtleCrypto CryptoKey XMLHttpRequestEventTarget XMLHttpRequest XMLHttpRequestUpload DOMPointReadOnly DOMPoint DOMRectReadOnly DOMRect DOMMatrixReadOnly DOMMatrix DOMQuad DOMStringList ImageData ImageBitmap OffscreenCanvas OffscreenCanvasRenderingContext2D CanvasGradient CanvasPattern TextMetrics Path2D FontFace FontFaceSet WorkerGlobalScope DedicatedWorkerGlobalScope SharedWorkerGlobalScope WorkerLocation WorkerNavigator WebSocket EventSource IDBRequest IDBOpenDBRequest IDBVersionChangeEvent IDBFactory IDBDatabase IDBObjectStore IDBIndex IDBKeyRange IDBRecord IDBCursor IDBCursorWithValue IDBTransaction LockManager Lock Scheduler TaskController TaskSignal TaskPriorityChangeEvent Permissions PermissionStatus StorageManager MediaCapabilities Notification TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory "
 
 fn is_worker_part(name: text) -> bool
   return name == "WorkerGlobalScope" or name == "DedicatedWorkerGlobalScope" or name == "SharedWorkerGlobalScope" or name == "WorkerLocation" or name == "WorkerNavigator"
@@ -119,7 +119,9 @@ fn make_worker(e: Engine, p: Page, d: nonion.Document, f: int) -> int
   if e.stack[f + 6] < 1
     throw_type(e, "`Worker` needs an address")
     return undefined
-  let words = text_arg(e, f, 0)
+  let words = trusted_string(e, p, arg(e, f, 0), "TrustedScriptURL", "Worker constructor", false)
+  if e.thrown
+    return undefined
   let how = arg(e, f, 1)
   let type = option(e, how, "type")
   let name = option(e, how, "name")
@@ -284,7 +286,7 @@ fn make_shared_worker(e: Engine, p: Page, d: nonion.Document, f: int) -> int
   if e.stack[f + 6] < 1
     throw_type(e, "`SharedWorker` needs an address")
     return undefined
-  let words = text_arg(e, f, 0)
+  let words = trusted_string(e, p, arg(e, f, 0), "TrustedScriptURL", "SharedWorker constructor", false)
   if e.thrown
     return undefined
   let how = arg(e, f, 1)
@@ -451,6 +453,7 @@ fn start_worker(e: Engine, one: NewWorker) -> bool
     know_policies(e, p)
     for policy in p.policies
       push(q.policies, copy(policy))
+    note_trusted_policies(q)
   if one.is_module
     let key = " " + one.address
     q.module_words[key] = one.words
@@ -834,7 +837,7 @@ fn import_scripts(e: Engine, p: Page, d: nonion.Document, f: int)
     return
   let names: [text] = []
   for i in 0..e.stack[f + 6]
-    let words = text_from(e, to_text(e, arg(e, f, i)))
+    let words = trusted_string(e, p, arg(e, f, i), "TrustedScriptURL", "WorkerGlobalScope importScripts", false)
     if e.thrown
       return
     let to = Address()

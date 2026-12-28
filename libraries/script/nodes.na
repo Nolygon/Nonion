@@ -613,11 +613,20 @@ fn node_set(e: Engine, p: Page, d: nonion.Document, what: NodeDo, o: int, n: int
   if n < 0
     # An attribute.
     if what == NodeDo.attrValue or what == NodeDo.nodeValue or what == NodeDo.textContent
-      let words = letters_of_nothing(e)
-      if v != null_value or what == NodeDo.attrValue
-        words = to_text(e, v)
-      if not e.thrown
-        set_attr_value(e, p, d, o, words)
+      let raw = v
+      if raw == null_value and what != NodeDo.attrValue
+        raw = letters_of_nothing(e)
+      set_attr_value(e, p, d, o, raw)
+    return
+  if what == NodeDo.textContent and is_html(d, n, "script")
+    let words = trusted_string(e, p, v, "TrustedScript", "HTMLScriptElement textContent", true)
+    if e.thrown
+      return
+    note_trusted_text(p, n, words)
+    let m = -1
+    if words != ""
+      m = new_node(p, d, nonion.Kind.words, "", words, document_for(p, d, n))
+    replace_all(e, p, d, m, n)
     return
   let words = letters_of_nothing(e)
   if v != null_value and (v != undefined or what == NodeDo.data)
@@ -1383,7 +1392,9 @@ fn other_node_do(e: Engine, p: Page, d: nonion.Document, what: NodeDo, o: int, f
       nonion.put_node(d, new_element(p, d, "body", nonion.Space.html, out), html, 0)
       return object_of(e, p, out)
     NodeDo.parseFromString
-      let source = text_arg(e, f, 0)
+      let source = trusted_string(e, p, arg(e, f, 0), "TrustedHTML", "DOMParser parseFromString", false)
+      if e.thrown
+        return undefined
       let type = text_arg(e, f, 1)
       if e.thrown
         return undefined

@@ -97,9 +97,25 @@ fn document_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n
         open_or_close(e, p, d, what == WindowDo.documentOpen)
       return o
     WindowDo.write, WindowDo.writeln
+      let sink = "Document write"
+      if what == WindowDo.writeln
+        sink = "Document writeln"
       let words = ""
+      # All of it is checked at once, and only when some part didn't come from a policy.
+      let all_trusted = true
       for i in 0..arg_count(e, f)
-        words += text_from(e, to_text(e, arg(e, f, i)))
+        let v = arg(e, f, i)
+        if is_trusted_kind(e, v, "TrustedHTML")
+          words += text_from(e, field(e, v, 0))
+        else
+          all_trusted = false
+          words += text_from(e, to_text(e, v))
+        if e.thrown
+          return undefined
+      if not all_trusted and asks_trusted(e)
+        words = trusted_string(e, p, text_value(e, words), "TrustedHTML", sink, false)
+        if e.thrown
+          return undefined
       if what == WindowDo.writeln
         words += "\n"
       if not e.thrown and is_page
