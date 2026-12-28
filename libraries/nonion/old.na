@@ -413,6 +413,10 @@ fn told_row(l: Looks, s: Style, which: int, w: number, h: number) -> text
         push(out, cuts_text(l, row.from[i], row.to[i]))
     else if which == p_box_shadow or which == p_text_shadow
       push(out, told_shadow(l, s, which, i))
+    else if which == p_background_position_x or which == p_background_position_y
+      push(out, told_place_on(l, s, tokens_for(l, s, which, i), which == p_background_position_y, row.alone))
+    else if which == p_mask_position
+      push(out, told_place_on(l, s, tokens_for(l, s, which, i), false, false) + " " + told_place_on(l, s, tokens_for(l, s, which, i), true, false))
     else
       let words: [text] = []
       for at in tokens_for(l, s, which, i)
@@ -422,6 +426,36 @@ fn told_row(l: Looks, s: Style, which: int, w: number, h: number) -> text
 
 fn last_to(row: Layers) -> int
   return row.to[length(row.to) - 1]
+
+# What `place_said` works out, as words: where a picture lies across the box, or down.
+fn told_place_on(l: Looks, s: Style, tokens: [int], down: bool, alone: bool) -> text
+  let count = length(tokens)
+  if count == 0
+    return "0%"
+  if count == 1 or count == 2 and not alone
+    let which = 0
+    if count == 2
+      let first = plain_word(l, tokens[0])
+      let second = plain_word(l, tokens[1])
+      let turned = first == "top" or first == "bottom" or second == "left" or second == "right"
+      which = pick_word(down != turned, 1, 0)
+    let word = plain_word(l, tokens[which])
+    let across = word == "left" or word == "right"
+    let up = word == "top" or word == "bottom"
+    if across and down or up and not down or count == 1 and down and not alone and not up
+      return "50%"
+    return told_token(l, s, tokens[which])
+  for i in 0..count
+    let word = plain_word(l, tokens[i])
+    if word == pick_text(down, "top", "left") or word == pick_text(down, "bottom", "right")
+      let far = word == "right" or word == "bottom"
+      let by = Sum()
+      if i + 1 < count and plain_word(l, tokens[i + 1]) == ""
+        by = add_up(l, tokens[i + 1], after(l, tokens[i + 1]), measures_of(l, s))
+      if far
+        return told_sum(0.0 - by.size, 100.0 - by.part)
+      return told_sum(by.size, by.part)
+  return "50%"
 
 fn told_token(l: Looks, s: Style, at: int) -> text
   let word = plain_word(l, at)
@@ -434,11 +468,18 @@ fn told_token(l: Looks, s: Style, at: int) -> text
   if word != ""
     return word
   let sum = add_up(l, at, after(l, at), measures_of(l, s))
-  if sum.part == 0.0
-    return number_text(sum.size) + "px"
-  if sum.size == 0.0
+  if sum.kind == Worth.percent and sum.size == 0.0
     return number_text(sum.part) + "%"
-  return "calc(" + number_text(sum.part) + "% + " + number_text(sum.size) + "px)"
+  return told_sum(sum.size, sum.part)
+
+fn told_sum(size: number, part: number) -> text
+  if part == 0.0
+    return number_text(size) + "px"
+  if size == 0.0
+    return number_text(part) + "%"
+  if size < 0.0
+    return "calc(" + number_text(part) + "% - " + number_text(0.0 - size) + "px)"
+  return "calc(" + number_text(part) + "% + " + number_text(size) + "px)"
 
 # The color comes first, and then four sizes, or three for `text-shadow`.
 fn told_shadow(l: Looks, s: Style, property: int, which: int) -> text
