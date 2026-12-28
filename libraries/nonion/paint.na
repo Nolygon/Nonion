@@ -980,7 +980,7 @@ fn paint_words(d: Document, l: Looks, g: Plan, lines: int, only: int)
       if g.pieces[i - 1].shown >= 0 and abs(g.pieces[i - 1].base - piece.base) < 0.01 and g.pieces[i - 1].left > next
         next = g.pieces[i - 1].left
     let ends = piece.left + piece.w
-    if i_inside(g, piece, piece.box, next)
+    if goes_on_inside(g, i, piece.box, next)
       ends = next
     let count = length(g.targets)
     mark_target(d, l, g, piece.box, true, piece.left, piece.base - ink.up, ends, piece.base + ink.down)
@@ -992,7 +992,7 @@ fn paint_words(d: Document, l: Looks, g: Plan, lines: int, only: int)
     if g.boxes[piece.box].from < 0 and get(l.hint_of, int(g.boxes[piece.box].node), -1) == style
       # `opacity` of `::placeholder`, which has no box of its own.
       g.strength *= clamp(s.values[p_opacity].size, 0.0, 1.0)
-    paint_marks(d, l, g, lines, piece, next, ink, false)
+    paint_marks(d, l, g, lines, i, piece, next, ink, false)
     let grown = 1.0
     if g.boxes[piece.box].formula > 0
       grown = g.formulas[g.boxes[piece.box].formula].grown
@@ -1002,7 +1002,7 @@ fn paint_words(d: Document, l: Looks, g: Plan, lines: int, only: int)
       paint_found_letters(d, l, g, i, ink, word)
     else
       show_letters(l, g, s, word)
-    paint_marks(d, l, g, lines, piece, next, ink, true)
+    paint_marks(d, l, g, lines, i, piece, next, ink, true)
     g.strength = strength
   if contains(g.dots, lines) and is_seen(l, g, lines) and belongs(l, g, lines, lines, only)
     let s = style_in(l, g, lines)
@@ -1044,7 +1044,7 @@ fn show_letters(l: Looks, g: Plan, s: Style, take word: Drawing)
   show(g, word)
 
 # The lines under, over and through words, which come from every box around them.
-fn paint_marks(d: Document, l: Looks, g: Plan, lines: int, piece: Placed, next: number, ink: Ink, through: bool)
+fn paint_marks(d: Document, l: Looks, g: Plan, lines: int, i: int, piece: Placed, next: number, ink: Ink, through: bool)
   let at = piece.box
   while at > 0
     if g.boxes[at].shape != Shape.words
@@ -1053,7 +1053,7 @@ fn paint_marks(d: Document, l: Looks, g: Plan, lines: int, piece: Placed, next: 
       if kinds > 0
         # The space behind a word has the line too, as long as the next word is in the same box.
         let right = piece.left + piece.w
-        if next > right and i_inside(g, piece, at, next)
+        if next > right and goes_on_inside(g, i, at, next)
           right = next
         let color = color_in(s, p_text_decoration_color)
         let own = copy(ink_of(l, g, g.boxes[at].style))
@@ -1075,16 +1075,17 @@ fn paint_marks(d: Document, l: Looks, g: Plan, lines: int, piece: Placed, next: 
       return
     at = g.boxes[at].parent
 
-# Whether the word that begins at `next` is in the box too.
-fn i_inside(g: Plan, piece: Placed, box: int, next: number) -> bool
+# Whether the word that begins at `next`, before or behind word `i` in the same line, is in the box too.
+fn goes_on_inside(g: Plan, i: int, box: int, next: number) -> bool
   let lines = box
   while lines > 0 and not g.boxes[lines].lines
     lines = g.boxes[lines].parent
   if lines == box
     return true
-  for i in g.boxes[lines].pieces..g.boxes[lines].pieces_to
-    if g.pieces[i].left == next and g.pieces[i].base == piece.base
-      return is_inside(g, g.pieces[i].box, box)
+  # From right to left, the word before this one is behind it.
+  for at in [i + 1, i - 1]
+    if at >= g.boxes[lines].pieces and at < g.boxes[lines].pieces_to and g.pieces[at].left == next and g.pieces[at].base == g.pieces[i].base
+      return is_inside(g, g.pieces[at].box, box)
   return false
 
 # What is selected in the text box that has the keys, and the cursor.
