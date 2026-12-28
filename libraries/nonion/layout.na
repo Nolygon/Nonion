@@ -82,10 +82,21 @@ fn lay_page(d: Document, l: Looks, g: Plan)
   move_relative(d, l, g, root)
   move_shifted(l, g)
   g.height = bottom
-  for box in g.boxes
-    if box.shape != Shape.words and box.shape != Shape.inline
-      g.width = max(g.width, box.left + box.w)
-      g.height = max(g.height, box.top + box.h)
+  # What stays with the window, or is cut off by a box around it, doesn't make the page larger. Those around a box come before it.
+  let within = filled(length(g.boxes), false)
+  for i in 1..length(g.boxes)
+    let shape = g.boxes[i].shape
+    let around = int(g.boxes[i].parent)
+    if g.boxes[i].apart
+      around = around_of(l, g, i)
+      if around == 0 and word_in(style_in(l, g, i), p_position) == w_fixed
+        within[i] = true
+        continue
+    if around > 0 and around < i and (within[around] or cuts_off(l, g, around))
+      within[i] = true
+    else if shape != Shape.words and shape != Shape.inline
+      g.width = max(g.width, g.boxes[i].left + g.boxes[i].w)
+      g.height = max(g.height, g.boxes[i].top + g.boxes[i].h)
 
 # Whether a box has nothing that keeps its upper and its lower margin apart.
 fn falls_through(d: Document, l: Looks, g: Plan, box: int) -> bool
@@ -949,10 +960,12 @@ fn move_parts(g: Plan, box: int, across: number, down: number, done: bool)
 
 # The box that the place of another one is told from.
 fn around_of(l: Looks, g: Plan, box: int) -> int
+  if g.boxes[box].raised
+    return 0
   let fixed = word_in(style_in(l, g, box), p_position) == w_fixed
   let at = g.boxes[box].parent
   while at > 0
-    if not fixed and (word_in(style_in(l, g, at), p_position) != w_static or is_shifted(style_in(l, g, at)))
+    if is_shifted(style_in(l, g, at)) or not fixed and word_in(style_in(l, g, at), p_position) != w_static
       return at
     at = g.boxes[at].parent
   return 0
@@ -1023,7 +1036,8 @@ fn lay_apart(d: Document, l: Looks, g: Plan, box: int, left: number, top: number
         w = tall * ratio
         if word_in(s, p_box_sizing) != w_border_box
           w = max(tall - edges_down, 0.0) * ratio + edges
-    if w < 0.0 and not auto_left and not auto_right and shape != Shape.table
+    let narrows = asks_content(word_in(s, p_width))
+    if w < 0.0 and not auto_left and not auto_right and shape != Shape.table and not narrows
       w = max(wide - from_left - from_right - before - behind, edges)
     if w < 0.0
       let room = wide - from_left - from_right - before - behind
@@ -1032,7 +1046,7 @@ fn lay_apart(d: Document, l: Looks, g: Plan, box: int, left: number, top: number
       let parts = edges - sum_edges_across(l, s, 0.0)
       w = min(max(narrow_of(d, l, g, box) + parts, room), wide_of(d, l, g, box) + parts)
     w = within(l, s, w, p_min_width, p_max_width, wide, edges)
-  if is_auto(s, p_height) and not auto_top and not auto_bottom and shape == Shape.block and s.values[p_aspect_ratio].size <= 0.0
+  if is_auto(s, p_height) and not asks_content(word_in(s, p_height)) and not auto_top and not auto_bottom and shape == Shape.block and s.values[p_aspect_ratio].size <= 0.0
     g.boxes[box].forced = within(l, s, high - from_top - from_bottom - margin_of(l, s, 0, wide) - margin_of(l, s, 2, wide), p_min_height, p_max_height, high, edges_down)
   lay_block(d, l, g, box, wide, high, 0.0, 0.0, f, w)
   let h = g.boxes[box].h

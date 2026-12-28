@@ -518,6 +518,41 @@ fn test_three_dots()
       push(out, f"{one.w}x{one.h}")
   expect(join(out, " ") == "1000x800 ab cd … abc 50x20 ab cd ef g ij kl … 40x10 x")
 
+# What stays in sight while the page is scrolled, and what is above everything.
+fn test_pins_and_raised()
+  let page = nonion.parse("<!doctype html><style>*{margin:0;padding:0;border:0}div{height:100px}</style><body style='font:10px a'><div id=a style='position:fixed;top:5px;left:0;width:30px;height:10px'></div><div></div><section style='height:500px'><div id=b style='position:sticky;top:20px;height:50px'></div></section><div style='height:3000px'></div><div id=c popover style='position:absolute;top:50px;left:40px;width:20px;height:20px;inset:50px auto auto 40px'></div><dialog id=d open style='margin:auto;width:100px;height:60px'></dialog>", false)
+  let looks = nonion.new_looks(1000.0, 800.0)
+  nonion.dress(page, looks)
+  let plan = planned(page, looks)
+  nonion.paint(page, looks, plan)
+  let ids: {text: int} = {}
+  for node in nonion.elements(page)
+    ids[nonion.attribute(page, node, "id")] = node
+  expect(plan.height == 3660.0)
+  expect(nonion.element_at(looks, plan, 10.0, 10.0) == ids["a"])
+  let all = nonion.places(page, looks, plan)
+  expect(all[ids["c"]].w == 0.0)
+  page.top = 200.0
+  nonion.move_mouse(page, looks, plan, 10.0, 210.0)
+  expect(nonion.element_at(looks, plan, 10.0, 210.0) == ids["a"])
+  expect(nonion.element_at(looks, plan, 10.0, 225.0) == ids["b"])
+  page.top = 2000.0
+  all = nonion.places(page, looks, plan)
+  expect(all[ids["a"]].top == 2005.0 and all[ids["b"]].top == 550.0)
+  nonion.raise_node(page, ids["c"], false)
+  nonion.raise_node(page, ids["d"], true)
+  expect(page.stale == 3)
+  nonion.dress(page, looks)
+  plan = planned(page, looks)
+  nonion.paint(page, looks, plan)
+  all = nonion.places(page, looks, plan)
+  expect(all[ids["c"]].top == 50.0 and all[ids["c"]].left == 40.0 and all[ids["c"]].w == 20.0)
+  expect(all[ids["d"]].left == 450.0 and all[ids["d"]].top == 2370.0)
+  expect(nonion.element_at(looks, plan, 1.0, 2001.0) == ids["d"])
+  nonion.lower_node(page, ids["d"])
+  nonion.lower_node(page, ids["c"])
+  expect(length(page.raised) == 0 and length(page.modal) == 0)
+
 # In the middle of a script, new words get the sum of their letters, and what was measured keeps its width.
 fn test_places_in_a_script()
   let page = nonion.parse("<!doctype html><style>input:checked{width:70px}</style><body style='margin:0;font:10px a'><span>ab cd</span><input id=i type=checkbox style='margin:0'><select id=s><option>x<option>new&#233;</select>", false)

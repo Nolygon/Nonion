@@ -1,7 +1,7 @@
 # Turns boxes into a list of things to draw, from the back to the front: https://www.w3.org/TR/CSS22/zindex.html
 
 fn show(g: Plan, take thing: Drawing)
-  if length(g.change) == 6 and thing.kind != Draw.uncut
+  if length(g.change) == 6 and thing.kind != Draw.uncut and thing.kind != Draw.pin and thing.kind != Draw.unpin
     change_drawing(g.change, thing)
     if thing.kind != Draw.cut and (thing.w <= 0.0 or thing.h <= 0.0 and thing.kind != Draw.word)
       return
@@ -41,7 +41,7 @@ fn mark_target(d: Document, l: Looks, g: Plan, box: int, words: bool, left: numb
     node = int(d.nodes[node].parent)
   if node <= 0 or right <= left or bottom <= top or word_in(style_in(l, g, box), p_pointer_events) == w_none
     return
-  let one = Target(node=node, box=box, text=pick_word(words, g.boxes[box].node, 0), words=words, left=floor(left), top=floor(top), right=ceiling(right), bottom=ceiling(bottom))
+  let one = Target(node=node, box=box, pin=g.pin, text=pick_word(words, g.boxes[box].node, 0), words=words, left=floor(left), top=floor(top), right=ceiling(right), bottom=ceiling(bottom))
   if length(g.change) == 6
     let area = Drawing(kind=Draw.cut, left=one.left, top=one.top, w=one.right - one.left, h=one.bottom - one.top)
     change_drawing(g.change, area)
@@ -77,7 +77,7 @@ fn is_placed(l: Looks, g: Plan, box: int) -> bool
 # Whether everything in a box is drawn together, so that nothing from outside comes between.
 fn is_closed(l: Looks, g: Plan, box: int) -> bool
   let s = style_in(l, g, box)
-  return s.values[p_z_index].word != w_auto or is_shifted(s) or word_in(s, p_position) == w_fixed or s.values[p_opacity].size < 1.0 or s.values[p_filter].word >= own_text or is_clipped(s)
+  return s.values[p_z_index].word != w_auto or is_shifted(s) or word_in(s, p_position) == w_fixed or word_in(s, p_position) == w_sticky or s.values[p_opacity].size < 1.0 or s.values[p_filter].word >= own_text or is_clipped(s)
 
 record Layer box:int32 z:int32
 
@@ -109,7 +109,9 @@ fn paint_page(d: Document, l: Looks, g: Plan)
   let canvas = style_in(l, g, g.canvas)
   if canvas.values[p_background_image].word >= own_text
     paint_fills(l, g, canvas, 0.0, 0.0, max(g.width, l.width), max(g.height, l.height), 0.0, [0.0, 0.0, 0.0, 0.0])
+  g.pin = 0
   paint_closed(d, l, g, g.root)
+  paint_raised(d, l, g)
   paint_menu(d, l, g)
 
 # A box with all that is in it, with the boxes that have a place of their own sorted by `z-index`.
@@ -176,17 +178,57 @@ fn paint_layer(d: Document, l: Looks, g: Plan, box: int, outer: int)
       cut_to(l, g, at)
       cuts += 1
     at = g.boxes[at].parent
+  let pin = get(g.pin_of, box, 0)
+  let pin_before = g.pin
+  if pin > 0
+    show_pin(g, pin)
   if is_closed(l, g, box)
     paint_closed(d, l, g, box)
   else
     paint_flow(d, l, g, box, true)
+  if pin > 0
+    show(g, Drawing(kind=Draw.unpin))
+    g.pin = pin_before
   for i in 0..cuts
     show(g, Drawing(kind=Draw.uncut))
+
+fn show_pin(g: Plan, pin: int)
+  let one = copy(g.pins[pin])
+  show(g, Drawing(kind=Draw.pin, left=one.start, top=one.shift, w=one.high, h=-one.low))
+  g.pin = pin
+
+# What is above everything, each with what lies between it and the rest.
+fn paint_raised(d: Document, l: Looks, g: Plan)
+  for node in d.raised
+    let box = 0
+    for i in 1..length(g.boxes)
+      if g.boxes[i].raised and g.boxes[i].node == node and g.boxes[i].count > 0
+        box = i
+        break
+    if box == 0
+      continue
+    show_pin(g, 1)
+    let top = g.pins[1].shift
+    let style = get(l.back_of, node, 0)
+    if style > 0 and word_in(l.styles[style], p_display) != w_none
+      let s = l.styles[style]
+      g.strength = clamp(s.values[p_opacity].size, 0.0, 1.0)
+      let color = color_in(s, p_background_color)
+      if color >= 16777216
+        show(g, Drawing(kind=Draw.box, top=top, w=l.width, h=l.height, color=color))
+      if s.values[p_background_image].word >= own_text
+        paint_fills(l, g, s, 0.0, top, l.width, l.height, 0.0, [0.0, 0.0, 0.0, 0.0])
+      g.strength = 1.0
+    if contains(d.modal, node)
+      push(g.targets, Target(node=node, box=box, pin=1, top=top, right=l.width, bottom=top + l.height))
+    show(g, Drawing(kind=Draw.unpin))
+    g.pin = 0
+    paint_layer(d, l, g, box, box)
 
 fn find_layers(l: Looks, g: Plan, box: int, layers: [Layer])
   let child = g.boxes[box].first
   while child > 0
-    if g.boxes[child].shape != Shape.words
+    if g.boxes[child].shape != Shape.words and not g.boxes[child].raised
       let deeper = true
       if is_placed(l, g, child)
         let z = 0

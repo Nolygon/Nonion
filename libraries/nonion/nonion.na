@@ -145,6 +145,9 @@ record Document
   # The elements that are under the mouse, that its button went down on, that has the keys and that the address names, or 0.
   over=0
   held=0
+  # The elements that are shown above everything, from the back to the front, and which of them keep the mouse from all that is behind.
+  raised:[int]
+  modal:{int: bool}
   focused=0
   aimed=0
   # The first two with all around them, and all around the one with the keys.
@@ -272,7 +275,10 @@ record Looks
   mark_ranks:[int]
   # And those of the hints in empty fields.
   hint_of:{int: int}
+  # And of what is behind an element that is above everything.
+  back_of:{int: int}
   hint_ranks:[int]
+  back_ranks:[int]
   root=0
   root_style=0
   # The element that `:scope` means while a script looks for something, or 0 for the first one of the page.
@@ -369,6 +375,7 @@ record Looks
   # What `edits` of the page and its state were when the styles were made, and how much there was after doing all of them.
   done=-1
   state:[int]
+  raised:[int]
   first_styles=0
   first_cuts=0
   # Whether the last `dress` only did a part.
@@ -450,6 +457,8 @@ record Box
   # Neither beside nor under what comes before: `float`, or a place of its own.
   floats=false
   apart=false
+  # Whether it is shown above everything, see `raise_node`.
+  raised=false
   # Its lines and floats have nothing to do with those outside.
   alone=false
   empty:int32
@@ -536,7 +545,9 @@ record Span
 #   tick      the sign in a box that is ticked, with lines `thick` px wide, and `chevron` the one that points down in a menu
 #   cut       from here on, only what is inside of this box shows, until the `uncut` that belongs to it
 #   cursor    the line in a text box where typed letters go. It usually blinks
-enum Draw box frame word picture arrow tick chevron cut uncut cursor tinted shadow
+#   pin       what comes until the `unpin` that belongs to it stays in sight while the page is scrolled. With the page `y` px down, all
+#             of it has to be drawn clamp(y - left, -h, w) - top further down than its places say. One inside of another counts alone
+enum Draw box frame word picture arrow tick chevron cut uncut cursor tinted shadow pin unpin
 
 # With a `turn`, it is turned around its middle, in degrees and to the right.
 # `color` is an int with 8 bits each for how solid it is, red, green and blue, from the top.
@@ -563,10 +574,18 @@ record Target
   text:int32
   box:int32
   words=false
+  # What keeps it in sight, as a place in `pins`, or 0.
+  pin:int32
   left=0.0
   top=0.0
   right=0.0
   bottom=0.0
+
+# Something that stays in sight. It is `y - start` px further down than in the flow when the page is scrolled by `y`, but at least `low`
+# and at most `high`. `shift` is how far it is moved right now.
+record Pin box:int32 start=0.0 low=0.0 high=0.0 shift=0.0
+
+const most_shift = 10000000.0
 
 # How a page stands in its window. `plan` makes one, the program fills in `faces`, `words` and `pictures`, and `lay_out` puts
 # everything in its place.
@@ -611,6 +630,10 @@ record Plan
   rings:[Target]
   # The lines of an open menu.
   choices:[Target]
+  # What stays in sight, by its box, and the one that is drawn right now. The one at 1 is the window itself.
+  pins:[Pin]
+  pin_of:{int: int}
+  pin=0
   joined_cells:[int]
   # The shadows on the inside of the box that is drawn right now.
   late:[Drawing]
@@ -790,6 +813,7 @@ fn lay_out(page: Document, looks: Looks, plan: Plan)
     remember_sizes(page, plan)
   lay_page(page, looks, plan)
   settle_scrolling(page, looks, plan)
+  follow_pins(page, looks, plan)
   learn(page, looks, plan)
 
 # Where one element is in the middle of a script, in px on the page.
@@ -828,6 +852,7 @@ record Place left=0.0 top=0.0 w=0.0 h=0.0
 # Where every element is, by its place in `nodes`. One in lines gets a place around all of its parts. Those without a box have 0
 # everywhere.
 fn places(page: Document, looks: Looks, plan: Plan) -> [Place]
+  follow_pins(page, looks, plan)
   return element_places(page, looks, plan)
 
 # The same as a text: a line for each element with its name, left, top, width and height.
@@ -845,6 +870,7 @@ fn outline_places(page: Document, looks: Looks, plan: Plan) -> text
 
 # Everything that has to be drawn, from the back to the front.
 fn paint(page: Document, looks: Looks, plan: Plan) -> [Drawing]
+  follow_pins(page, looks, plan)
   paint_page(page, looks, plan)
   return plan.drawings
 
@@ -853,6 +879,7 @@ fn paint(page: Document, looks: Looks, plan: Plan) -> [Drawing]
 # and `page.copied` what goes onto the clipboard. The program takes them out.
 
 fn move_mouse(page: Document, looks: Looks, plan: Plan, x: number, y: number)
+  follow_pins(page, looks, plan)
   mouse_moves(page, looks, plan, x, y)
 
 # The mouse isn't over the page any more.
@@ -861,13 +888,16 @@ fn leave_mouse(page: Document, looks: Looks)
 
 # The left button goes down, for the first, second or third time in a row.
 fn press_mouse(page: Document, looks: Looks, plan: Plan, x: number, y: number, clicks: int, shift: bool, ctrl: bool)
+  follow_pins(page, looks, plan)
   mouse_goes_down(page, looks, plan, x, y, clicks, shift, ctrl)
 
 fn release_mouse(page: Document, looks: Looks, plan: Plan, x: number, y: number, ctrl: bool)
+  follow_pins(page, looks, plan)
   mouse_goes_up(page, looks, plan, x, y, ctrl)
 
 # The wheel, in px. False when nothing under the mouse scrolls by itself, so that the program can scroll the page.
 fn turn_wheel(page: Document, looks: Looks, plan: Plan, x: number, y: number, across: number, down: number) -> bool
+  follow_pins(page, looks, plan)
   return wheel_turns(page, looks, plan, x, y, across, down)
 
 # Letters that were typed or pasted.
@@ -877,7 +907,22 @@ fn type_text(page: Document, looks: Looks, what: text)
 # Any other key, and letters with Ctrl: "Return", "Tab", "Backspace", "Left", "PageDown", "Space", "A". False when the page has no use
 # for it.
 fn press_key(page: Document, looks: Looks, plan: Plan, key: text, ctrl: bool, shift: bool, alt: bool) -> bool
+  follow_pins(page, looks, plan)
   return key_goes_down(page, looks, plan, key, ctrl, shift, alt)
+
+# Shows an element above everything else, as open popovers and dialogs are, or lets it go back to its place. With `modal`, the mouse
+# meets nothing behind it. A page's own styles still decide whether and where it shows: a popover is hidden until it is raised, and a
+# dialog as long as it has no `open`.
+fn raise_node(page: Document, node: int, modal: bool)
+  take_down(page, node)
+  push(page.raised, node)
+  if modal
+    page.modal[node] = true
+  grow_stale(page, 3)
+
+fn lower_node(page: Document, node: int)
+  if take_down(page, node)
+    grow_stale(page, 3)
 
 # The element at a place on the page.
 fn element_at(looks: Looks, plan: Plan, x: number, y: number) -> int
@@ -885,6 +930,7 @@ fn element_at(looks: Looks, plan: Plan, x: number, y: number) -> int
 
 # How the mouse should look, as a word of CSS such as "pointer", "text" or "default".
 fn pointer_at(page: Document, looks: Looks, plan: Plan, x: number, y: number) -> text
+  follow_pins(page, looks, plan)
   return pointer_word(page, looks, plan, x, y)
 
 # The element that the end of an address names, for `:target`: 0 for the top of the page, and -1 when there is none.

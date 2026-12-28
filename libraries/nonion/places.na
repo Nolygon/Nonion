@@ -241,6 +241,7 @@ fn settle_scrolling(d: Document, l: Looks, g: Plan)
     if g.controls[i].field == Field.list
       show_option(d, l, g, i)
   shift_scrolled(d, l, g)
+  find_pins(d, l, g)
 
 # Moves what is in boxes as far as they are scrolled.
 fn shift_scrolled(d: Document, l: Looks, g: Plan)
@@ -257,6 +258,102 @@ fn shift_scrolled(d: Document, l: Looks, g: Plan)
     if contains(d.aside, node) and not field
       d.aside[node] = clamp(d.aside[node], 0.0, most.w)
     move_inside(l, g, box, -get(d.aside, node, 0.0), -get(d.down, node, 0.0))
+
+# Finds what stays in sight while the page is scrolled: boxes with `position: fixed`, and those with `sticky` as long as there is room
+# in the box around them. Everything was laid out as if the page was at its top.
+fn find_pins(d: Document, l: Looks, g: Plan)
+  g.pins = [Pin(), Pin(high=most_shift)]
+  g.pin_of = {}
+  let held = filled(length(g.boxes), false)
+  for box in 1..length(g.boxes)
+    let shape = g.boxes[box].shape
+    if shape == Shape.words
+      continue
+    let parent = int(g.boxes[box].parent)
+    held[box] = parent > 0 and held[parent]
+    let position = word_in(style_in(l, g, box), p_position)
+    if position == w_fixed and around_of(l, g, box) == 0
+      held[box] = true
+      g.pin_of[box] = length(g.pins)
+      push(g.pins, Pin(box=box, high=most_shift))
+    else if position == w_sticky and shape != Shape.inline and parent > 0
+      stick(d, l, g, box, held)
+
+fn stick(d: Document, l: Looks, g: Plan, box: int, held: [bool])
+  let s = style_in(l, g, box)
+  let parent = int(g.boxes[box].parent)
+  while parent > 0 and g.boxes[parent].shape == Shape.inline
+    parent = int(g.boxes[parent].parent)
+  # Cells and rows stay in their table.
+  while parent > 0 and (g.boxes[parent].shape == Shape.row or g.boxes[parent].shape == Shape.cell and g.boxes[parent].count == 0)
+    parent = int(g.boxes[parent].parent)
+  let outer = parent
+  while outer > 0 and not scrolls(d, l, g, outer)
+    outer = int(g.boxes[outer].parent)
+  if parent == 0
+    return
+  let b = copy(g.boxes[box])
+  let p = copy(g.boxes[parent])
+  let around = style_in(l, g, parent)
+  let wide = p.w
+  # How far it can go in the box around it.
+  let up = min(p.top + edge_top(l, around, wide) + margin_of(l, s, 0, wide) - b.top, 0.0)
+  let down = max(p.top + p.h - edge_bottom(l, around, wide) - margin_of(l, s, 2, wide) - b.top - b.h, 0.0)
+  if outer == 0
+    if held[box] or l.height <= 0.0
+      return
+    if not is_auto(s, p_top)
+      held[box] = true
+      g.pin_of[box] = length(g.pins)
+      push(g.pins, Pin(box=box, start=round(b.top - length_of(l, s.values[p_top], l.height)), high=floor(down)))
+    else if not is_auto(s, p_bottom)
+      held[box] = true
+      g.pin_of[box] = length(g.pins)
+      push(g.pins, Pin(box=box, start=round(b.top + b.h + length_of(l, s.values[p_bottom], l.height) - l.height), low=ceiling(up), high=0.0))
+    return
+  let o = copy(g.boxes[outer])
+  let lines = style_in(l, g, outer)
+  let y = 0.0
+  let x = 0.0
+  if not is_auto(s, p_top)
+    y = clamp(o.top + line_wide(lines, 0) + length_of(l, s.values[p_top], o.h) - b.top, 0.0, down)
+  else if not is_auto(s, p_bottom)
+    y = clamp(o.top + o.h - line_wide(lines, 2) - length_of(l, s.values[p_bottom], o.h) - b.top - b.h, up, 0.0)
+  if not is_auto(s, p_left)
+    let room = max(p.left + max(p.w, o.w + get(d.aside, o.node, 0.0)) - edge_right(l, around, wide) - margin_of(l, s, 1, wide) - b.left - b.w, 0.0)
+    x = clamp(o.left + line_wide(lines, 3) + length_of(l, s.values[p_left], o.w) - b.left, 0.0, room)
+  else if not is_auto(s, p_right)
+    x = clamp(o.left + o.w - line_wide(lines, 1) - length_of(l, s.values[p_right], o.w) - b.left - b.w, min(p.left + edge_left(l, around, wide) - b.left, 0.0), 0.0)
+  move_all(l, g, box, x, y)
+
+# Moves what stays in sight to where it is with the page scrolled as far as `d.top` says. False when nothing moved.
+fn follow_pins(d: Document, l: Looks, g: Plan) -> bool
+  let steps: [number] = []
+  let moved = false
+  for i in 0..length(g.pins)
+    let pin = g.pins[i]
+    let next = clamp(round(d.top) - pin.start, pin.low, pin.high)
+    let step = next - pin.shift
+    push(steps, step)
+    if step != 0.0
+      moved = true
+      pin.shift = next
+      if pin.box > 0
+        move_all(l, g, int(pin.box), 0.0, step)
+  if not moved
+    return false
+  for one in g.targets
+    if one.pin > 0
+      one.top += steps[one.pin]
+      one.bottom += steps[one.pin]
+  if length(d.now_boxes) > 0
+    d.now_boxes = []
+  return true
+
+fn move_all(l: Looks, g: Plan, box: int, across: number, down: number)
+  if across == 0.0 and down == 0.0
+    return
+  move_held(l, g, box, box, across, down, false)
 
 # Scrolls a list so far that the chosen option is in sight.
 fn show_option(d: Document, l: Looks, g: Plan, control: int)
@@ -343,7 +440,35 @@ fn move_inside(l: Looks, g: Plan, box: int, across: number, down: number)
   let child = g.boxes[box].first
   while child > 0
     if stays_with(l, g, child, box)
-      move_parts(g, child, across, down, g.boxes[box].lines and not g.boxes[child].apart)
+      move_held(l, g, child, box, across, down, g.boxes[box].lines and not g.boxes[child].apart)
+    child = g.boxes[child].next
+
+# The same without the boxes that belong to something further out than `outer`.
+fn move_held(l: Looks, g: Plan, box: int, outer: int, across: number, down: number, done: bool)
+  g.boxes[box].left += across
+  g.boxes[box].top += down
+  if g.boxes[box].base > no_base
+    g.boxes[box].base += down
+    g.boxes[box].first_base += down
+  let mark = g.boxes[box].mark
+  if mark > 0
+    g.marks[mark].left += across
+    g.marks[mark].base += down
+  if g.boxes[box].lines and not done
+    for i in g.boxes[box].pieces..g.boxes[box].pieces_to
+      g.pieces[i].left += across
+      g.pieces[i].base += down
+    move_dots(g, box, across, down)
+    for i in g.boxes[box].spans..g.boxes[box].spans_to
+      g.spans[i].left += across
+      g.spans[i].right += across
+      g.spans[i].top += down
+      g.spans[i].bottom += down
+  let inner = done or g.boxes[box].lines
+  let child = g.boxes[box].first
+  while child > 0
+    if stays_with(l, g, child, outer)
+      move_held(l, g, child, outer, across, down, inner and not g.boxes[child].apart)
     child = g.boxes[child].next
 
 # Puts the cursor where the mouse is. `extends` leaves the other end of what is selected where it was.

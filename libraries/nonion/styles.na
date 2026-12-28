@@ -315,6 +315,8 @@ fn try_list(l: Looks, d: Document, first: int, node: int, above: int, out: [int]
           add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, behind)
         else if pseudo == 5
           add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, l.hint_ranks)
+        else if pseudo == 6
+          add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, l.back_ranks)
         else
           add_ranks(l, l.selectors[selector].rule, l.selectors[selector].weight, l.mark_ranks)
     at = l.spots[at].next
@@ -335,6 +337,7 @@ fn style_all(l: Looks, d: Document)
   l.behind = {}
   l.mark_of = {}
   l.hint_of = {}
+  l.back_of = {}
   l.styles = []
   l.shared = {}
   # Style 0 is what the whole page begins with.
@@ -368,6 +371,7 @@ fn style_node(l: Looks, d: Document, node: int, lists: Ranks)
   clear(lists.behind)
   clear(l.mark_ranks)
   clear(l.hint_ranks)
+  clear(l.back_ranks)
   read_classes(l, d, node)
   let id = l.id_of[node]
   let name = d.nodes[node].name
@@ -410,6 +414,9 @@ fn style_node(l: Looks, d: Document, node: int, lists: Ranks)
   if length(l.hint_ranks) > 0
     let hints = copy(l.hint_ranks)
     l.hint_of[node] = shared_style(l, d, style, hints)
+  if length(l.back_ranks) > 0 and length(d.raised) > 0 and contains(d.raised, node)
+    let backs = copy(l.back_ranks)
+    l.back_of[node] = shared_style(l, d, style, backs)
   if length(l.mark_ranks) > 0
     let marks = copy(l.mark_ranks)
     l.mark_of[node] = shared_style(l, d, style, marks)
@@ -419,13 +426,14 @@ fn style_node(l: Looks, d: Document, node: int, lists: Ranks)
 
 # What the page did besides changing its nodes, which selectors such as `:hover` ask for.
 fn remember_state(l: Looks, d: Document)
+  l.raised = copy(d.raised)
   l.done = d.edits
   l.state = [d.over, d.held, d.focused, d.aimed]
 
 # Works out only the styles that the changes since the last time can have touched. False when that isn't known, and then everything has to
 # be done again.
 fn restyle(l: Looks, d: Document) -> bool
-  if l.done < 0 or l.state != [d.over, d.held, d.focused, d.aimed]
+  if l.done < 0 or l.state != [d.over, d.held, d.focused, d.aimed] or l.raised != d.raised
     return false
   if length(l.styles) > l.first_styles * 2 + 1000 or length(l.cuts) > l.first_cuts * 2 + 10000
     return false
@@ -568,6 +576,7 @@ fn forget_styles(l: Looks, d: Document, top: int) -> bool
     drop_int(l.behind, node)
     drop_int(l.mark_of, node)
     drop_int(l.hint_of, node)
+    drop_int(l.back_of, node)
     node = next_node(d, node, top)
   return true
 
