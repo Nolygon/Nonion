@@ -25,7 +25,7 @@ fn plain_font(data: text, weight: number, wide: number, italic: bool) -> text or
   else
     parts = try font_parts(data)
   if find_part(parts, "fvar") >= 0 and find_part(parts, "gvar") >= 0 and find_part(parts, "glyf") >= 0
-    font_at(parts, weight, wide, italic)
+    try font_at(parts, weight, wide, italic)
   else if not starts_with(data, "wOF2")
     return copy(data)
   return joined_font(parts)
@@ -318,6 +318,8 @@ fn undo_letters(parts: [FontPart]) or mistake
       for i in 0..4
         push(box, read2_signed(boxes))
     add_font_letter(out, one, box)
+    if length(out.data) > most_font
+      fail "this font is too large"
   set_letters(parts, out)
 
 # All outlines of a font, as they are in a file.
@@ -492,7 +494,7 @@ fn outline_in(letters: text, from: int, to: int) -> Outline
   return out
 
 # Moves all points of a font to where they are at this weight.
-fn font_at(parts: [FontPart], weight: number, wide: number, italic: bool)
+fn font_at(parts: [FontPart], weight: number, wide: number, italic: bool) or mistake
   let place = place_in_font(parts, weight, wide, italic)
   let moves = font_part(parts, "gvar")
   let axes = length(place)
@@ -517,6 +519,9 @@ fn font_at(parts: [FontPart], weight: number, wide: number, italic: bool)
     if axes > 0 and get2(moves, 4) == axes and which < get2(moves, 12)
       added = move_outline(moves, which, place, one)
     add_font_letter(out, one, [])
+    if length(out.data) > most_font
+      # Many letters can share one outline in the file, and each gets its own here.
+      fail "this font is too large"
     add2(new_widths, clamp(get2(widths, row) + added, 0, 65535))
     add2(new_widths, out.lefts[which])
   set_letters(parts, out)
