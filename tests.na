@@ -1064,6 +1064,29 @@ fn test_own_fields()
   nonion.show_shadow(page, host, other)
   expect(nonion.shown_above(page, first_of(page, "i")) == slot and nonion.shown_above(page, first_of(page, "b")) != slot)
 
+# The file that each `img` shows, out of several.
+fn test_picture_offers()
+  let source = "<img id=a src=1.png srcset='2.png 2x, 3.png 3x'><img id=b srcset='300.png 300w, 600.png 600w, 900.png 900w' sizes='(max-width: 500px) 100vw, calc(50vw + 10px)' src=x.png><img id=c srcset='300.png 300w, 600.png 600w, 900.png 900w'><picture><source type=image/avif srcset=a.avif><source media='(min-width: 5000px)' srcset=wide.png><source media='(min-width: 100px)' srcset='https://e.com/a,b.png?x=1,2 1x, c.png 2x'><img id=d src=d.png></picture><picture><source type=image/webp srcset='data:image/webp;base64,AAA= 1x'><img id=e src=e.png></picture><img id=f srcset=' , '>"
+  let page = nonion.parse(source, false)
+  let looks = nonion.new_looks(800.0, 600.0)
+  let out: [text] = []
+  for node in nonion.elements(page)
+    if nonion.name_of(page, node) == "img"
+      push(out, nonion.picture_address(page, looks, node))
+  expect(out == ["1.png", "600.png", "900.png", "https://e.com/a,b.png?x=1,2", "data:image/webp;base64,AAA=", ""])
+  let sharp = nonion.new_looks(800.0, 600.0)
+  sharp.dots = 2.0
+  expect(nonion.picture_address(page, sharp, first_of(page, "img")) == "2.png")
+
+# Items that keep their place in a box that is laid out twice move with it.
+fn test_items_kept()
+  let page = nonion.parse("<style>body{margin:10px}.o{display:flex;height:32px}span{display:inline-flex;height:100%}</style><div class=o><div><span>words</span></div></div>", false)
+  let looks = nonion.new_looks(600.0, 400.0)
+  nonion.dress(page, looks)
+  let plan = planned(page, looks)
+  let last = plan.pieces[length(plan.pieces) - 1]
+  expect(last.left == 10.0 and last.base > 10.0)
+
 fn in_shadow(page: nonion.Document, shadow: int, name: text) -> int
   let at = page.nodes[shadow].first
   while at > 0 and nonion.name_of(page, at) != name

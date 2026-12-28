@@ -353,7 +353,7 @@ fn follow_pins(d: Document, l: Looks, g: Plan) -> bool
 fn move_all(l: Looks, g: Plan, box: int, across: number, down: number)
   if across == 0.0 and down == 0.0
     return
-  move_held(l, g, box, box, across, down, false)
+  move_held(l, g, box, box, across, down, 0, -1)
 
 # Scrolls a list so far that the chosen option is in sight.
 fn show_option(d: Document, l: Looks, g: Plan, control: int)
@@ -440,11 +440,14 @@ fn move_inside(l: Looks, g: Plan, box: int, across: number, down: number)
   let child = g.boxes[box].first
   while child > 0
     if stays_with(l, g, child, box)
-      move_held(l, g, child, box, across, down, g.boxes[box].lines and not g.boxes[child].apart)
+      if g.boxes[box].lines and not g.boxes[child].apart
+        move_held(l, g, child, box, across, down, int(g.boxes[box].pieces), int(g.boxes[box].pieces_to))
+      else
+        move_held(l, g, child, box, across, down, 0, -1)
     child = g.boxes[child].next
 
 # The same without the boxes that belong to something further out than `outer`.
-fn move_held(l: Looks, g: Plan, box: int, outer: int, across: number, down: number, done: bool)
+fn move_held(l: Looks, g: Plan, box: int, outer: int, across: number, down: number, first: int, last: int)
   g.boxes[box].left += across
   g.boxes[box].top += down
   if g.boxes[box].base > no_base
@@ -454,7 +457,9 @@ fn move_held(l: Looks, g: Plan, box: int, outer: int, across: number, down: numb
   if mark > 0
     g.marks[mark].left += across
     g.marks[mark].base += down
-  if g.boxes[box].lines and not done
+  if g.boxes[box].lines and not (g.boxes[box].pieces >= first and g.boxes[box].pieces_to <= last)
+    first = int(g.boxes[box].pieces)
+    last = int(g.boxes[box].pieces_to)
     for i in g.boxes[box].pieces..g.boxes[box].pieces_to
       g.pieces[i].left += across
       g.pieces[i].base += down
@@ -465,11 +470,13 @@ fn move_held(l: Looks, g: Plan, box: int, outer: int, across: number, down: numb
       g.spans[i].bottom += down
   # Each box has its own dots, also one in the lines of another.
   move_dots(g, box, across, down)
-  let inner = done or g.boxes[box].lines
   let child = g.boxes[box].first
   while child > 0
     if stays_with(l, g, child, outer)
-      move_held(l, g, child, outer, across, down, inner and not g.boxes[child].apart)
+      if g.boxes[child].apart
+        move_held(l, g, child, outer, across, down, 0, -1)
+      else
+        move_held(l, g, child, outer, across, down, first, last)
     child = g.boxes[child].next
 
 # Puts the cursor where the mouse is. `extends` leaves the other end of what is selected where it was.

@@ -244,6 +244,13 @@ fn element_arrived(e: Engine, p: Page, d: nonion.Document, n: int)
   let name = d.names[d.nodes[n].name]
   if name == "img"
     want_picture(e, p, d, n)
+  else if name == "source"
+    # A `picture` around both can offer another file now.
+    let next = d.nodes[n].next
+    while next > 0
+      if is_html(d, next, "img")
+        want_picture(e, p, d, next)
+      next = d.nodes[next].next
   else if name == "style"
     fire_later(e, p, object_of(e, p, n), "load")
   else if name == "iframe" or name == "frame"
@@ -318,7 +325,7 @@ fn sheet_came(e: Engine, p: Page, d: nonion.Document, name: text, there: bool)
 
 # Pictures, by their whole address. Sizes below 0 mean that nobody knows them yet, or -2 that there is no picture.
 fn picture_of(p: Page, d: nonion.Document, n: int) -> Shot
-  let what = trim(nonion.attribute(d, n, "src"))
+  let what = nonion.picture_address(d, p.looks[0], n)
   if what == ""
     return Shot(done=true)
   let to = full_address(p, d, what)
@@ -327,9 +334,9 @@ fn picture_of(p: Page, d: nonion.Document, n: int) -> Shot
   return Shot(address=to)
 
 fn want_picture(e: Engine, p: Page, d: nonion.Document, n: int)
-  let what = trim(nonion.attribute(d, n, "src"))
+  let what = nonion.picture_address(d, p.looks[0], n)
   if what == ""
-    if nonion.has_attribute(d, n, "src")
+    if nonion.has_attribute(d, n, "src") or nonion.has_attribute(d, n, "srcset")
       fire_later(e, p, object_of(e, p, n), "error")
     return
   let to = full_address(p, d, what)
@@ -363,7 +370,7 @@ fn picture_came(e: Engine, p: Page, d: nonion.Document, to: text, w: number, h: 
   let left: [int] = []
   let held: [int] = []
   for i, n in p.picture_nodes
-    let now = full_address(p, d, trim(nonion.attribute(d, n, "src")))
+    let now = full_address(p, d, nonion.picture_address(d, p.looks[0], n))
     if now == to
       if w >= 0.0
         fire_later(e, p, p.picture_objects[i], "load")

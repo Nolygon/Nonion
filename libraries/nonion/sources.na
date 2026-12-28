@@ -1,0 +1,139 @@
+# Which file an `img` shows when the page offers several: https://html.spec.whatwg.org/multipage/images.html#select-an-image-source
+
+# The kinds of pictures that programs can read here. Others are left out when a `source` names them.
+const known_pictures = " image/png image/jpeg image/jpg image/gif image/webp image/bmp image/svg+xml image/x-icon image/vnd.microsoft.icon image/apng "
+
+# One of the files of a `srcset`. `dense` says how many of its dots go into one px.
+record Offer address="" wide=0.0 dense=1.0
+
+# The file for an `img`, as the page wrote its address, and how dense its dots are.
+fn chosen_picture(d: Document, l: Looks, node: int) -> Offer
+  let above = d.nodes[node].parent
+  if above > 0
+    if d.nodes[above].kind == Kind.element and d.names[d.nodes[above].name] == "picture"
+      let at = int(d.nodes[above].first)
+      while at > 0 and at != node
+        if d.nodes[at].kind == Kind.element and d.names[d.nodes[at].name] == "source" and has_attribute(d, at, "srcset")
+          let type = small_letters(trim(before_letter(attribute(d, at, "type"), ";")))
+          if (type == "" or contains(known_pictures, " " + type + " ")) and query_known(l, attribute(d, at, "media"))
+            let offers = offers_in(attribute(d, at, "srcset"))
+            if length(offers) > 0
+              return best_offer(l, offers, attribute(d, at, "sizes"))
+        at = int(d.nodes[at].next)
+  let src = trim(attribute(d, node, "src"))
+  if not has_attribute(d, node, "srcset")
+    return Offer(address=src)
+  let offers = offers_in(attribute(d, node, "srcset"))
+  let by_width = false
+  let plain = false
+  for one in offers
+    by_width = by_width or one.wide > 0.0
+    plain = plain or one.dense == 1.0
+  if src != "" and not by_width and not plain or length(offers) == 0
+    push(offers, Offer(address=src))
+  return best_offer(l, offers, attribute(d, node, "sizes"))
+
+fn before_letter(what: text, letter: text) -> text
+  let at = find(what, letter)
+  if at < 0
+    return copy(what)
+  return slice(what, 0, at)
+
+fn offers_in(what: text) -> [Offer]
+  let out: [Offer] = []
+  let i = 0
+  let end = length(what)
+  while i < end
+    while i < end and (is_space(what[i]) or what[i] == 44)
+      i += 1
+    let from = i
+    while i < end and not is_space(what[i])
+      i += 1
+    let to = i
+    while to > from and what[to - 1] == 44
+      to -= 1
+    if to == from
+      continue
+    let one = Offer(address=slice(what, from, to))
+    let good = true
+    if to == i
+      # What stands behind the address, up to the next comma outside of brackets.
+      let start = i
+      let depth = 0
+      while i < end and (what[i] != 44 or depth > 0)
+        if what[i] == 40
+          depth += 1
+        if what[i] == 41 and depth > 0
+          depth -= 1
+        i += 1
+      for word in split(slice(what, start, i))
+        let size = number(slice(word, 0, length(word) - 1)) else -1.0
+        if ends_with(word, "w") and size > 0.0
+          one.wide = size
+        else if ends_with(word, "x") and size >= 0.0
+          one.dense = max(size, 0.0001)
+        else if not ends_with(word, "h")
+          good = false
+    if good
+      push(out, one)
+  return out
+
+fn best_offer(l: Looks, take offers: [Offer], sizes: text) -> Offer
+  let room = -1.0
+  for one in offers
+    if one.wide > 0.0
+      if room < 0.0
+        room = max(sizes_known(l, sizes), 1.0)
+      one.dense = one.wide / room
+  let best = 0
+  let wanted = max(l.dots, 0.1)
+  # The one with the fewest dots that has enough of them, as in Chrome, or else the one with the most.
+  for i in 1..length(offers)
+    let now = offers[best].dense
+    let new = offers[i].dense
+    if now < wanted and new > now or new < now and new >= wanted
+      best = i
+  return copy(offers[best])
+
+fn asked_of(l: Looks, what: text) -> text
+  return f"{l.width} {l.height} {l.dots} {l.dark} " + what
+
+fn query_known(l: Looks, query: text) -> bool
+  if trim(query) == ""
+    return true
+  let key = asked_of(l, query)
+  if not contains(l.said_sizes, key)
+    l.said_sizes[key] = pick(fits_query(l, query), 1.0, 0.0)
+  return l.said_sizes[key] == 1.0
+
+# How wide the page says that a picture is going to be. Without a word about it, it's as wide as the window.
+fn sizes_known(l: Looks, sizes: text) -> number
+  if trim(sizes) == ""
+    return l.width
+  let key = asked_of(l, "sizes " + sizes)
+  if contains(l.said_sizes, key)
+    return l.said_sizes[key]
+  let cuts = length(l.cuts)
+  let homes = length(l.homes)
+  let source = length(l.source)
+  let made = length(l.made)
+  let at = cut_css(l, sizes)
+  let end = length(l.cuts) - 1
+  let out = l.width
+  while at < end
+    let from = after_space(l, at, end)
+    let last = -1
+    at = from
+    while at < end and l.cuts[at].sign != Sign.comma
+      if l.cuts[at].sign != Sign.space
+        last = at
+      at = after(l, at)
+    if last >= 0 and (last == from or media_fits(l, from, last))
+      let sum = add_up(l, last, after(l, last), Measures(width=l.width, height=l.height))
+      if sum.kind != Worth.nothing
+        out = max(sum.size, 0.0)
+        break
+    at += 1
+  cut_back(l, cuts, homes, source, made)
+  l.said_sizes[key] = out
+  return out

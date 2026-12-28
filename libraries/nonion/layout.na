@@ -858,7 +858,7 @@ fn own_size(d: Document, node: int, picture: Picture, room: number) -> Size
     if picture.w > 0.0 and picture.h > 0.0
       if picture.fits and room > 0.0
         return Size(w=room, h=room * picture.h / picture.w)
-      return Size(w=picture.w, h=picture.h)
+      return Size(w=picture.w / picture.dense, h=picture.h / picture.dense)
     let w = number(attribute(d, node, "width")) else 0.0
     let h = number(attribute(d, node, "height")) else 0.0
     if w > 0.0 and h > 0.0
@@ -955,10 +955,11 @@ fn place_mark(l: Looks, g: Plan, box: int, left: number, top: number, end: numbe
 # Moves a box with everything in it.
 fn move_box(g: Plan, box: int, across: number, down: number)
   if across != 0.0 or down != 0.0
-    move_parts(g, box, across, down, false)
+    move_parts(g, box, across, down, 0, -1)
 
-# `done` says that the words in it are moved already: those of a box with lines include the ones of all boxes in it.
-fn move_parts(g: Plan, box: int, across: number, down: number, done: bool)
+# The words from `first` to `last` are moved already: those of a box with lines include the ones of all boxes in it. Only items that weren't
+# laid out again with it still have theirs elsewhere.
+fn move_parts(g: Plan, box: int, across: number, down: number, first: int, last: int)
   g.boxes[box].left += across
   g.boxes[box].top += down
   if g.boxes[box].base > no_base
@@ -968,7 +969,9 @@ fn move_parts(g: Plan, box: int, across: number, down: number, done: bool)
   if mark > 0
     g.marks[mark].left += across
     g.marks[mark].base += down
-  if g.boxes[box].lines and not done
+  if g.boxes[box].lines and not (g.boxes[box].pieces >= first and g.boxes[box].pieces_to <= last)
+    first = int(g.boxes[box].pieces)
+    last = int(g.boxes[box].pieces_to)
     for i in g.boxes[box].pieces..g.boxes[box].pieces_to
       g.pieces[i].left += across
       g.pieces[i].base += down
@@ -979,10 +982,12 @@ fn move_parts(g: Plan, box: int, across: number, down: number, done: bool)
       g.spans[i].bottom += down
   # Each box has its own dots, also one in the lines of another.
   move_dots(g, box, across, down)
-  let inner = done or g.boxes[box].lines
   let child = g.boxes[box].first
   while child > 0
-    move_parts(g, child, across, down, inner and not g.boxes[child].apart)
+    if g.boxes[child].apart
+      move_parts(g, child, across, down, 0, -1)
+    else
+      move_parts(g, child, across, down, first, last)
     child = g.boxes[child].next
 
 # Boxes with a place of their own.
