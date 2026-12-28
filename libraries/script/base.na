@@ -1,0 +1,860 @@
+# What the engine always knows, how values turn into others, and mistakes.
+
+# Everything in `Engine.built`. Names that begin with `key` and `word` are texts, those with `sym` are symbols that all scripts share.
+enum Built
+  key_length key_proto key_prototype key_constructor key_name key_message key_stack key_cause key_errors key_error key_suppressed
+  key_next key_return key_throw key_done key_value key_get key_set key_enumerable key_configurable key_writable
+  key_to_string key_value_of key_to_json key_then key_resolve key_index key_input key_groups key_indices key_last_index key_exec
+  key_flags key_source key_raw key_callee key_caller key_arguments key_join key_has key_add key_size key_keys key_default
+  key_promise key_reject key_status key_reason key_day_period key_global key_ignore_case key_multiline key_dot_all key_unicode key_unicode_sets
+  key_sticky key_has_indices key_apply key_construct key_define_property key_delete_property key_get_own_property_descriptor
+  key_get_prototype_of key_is_extensible key_own_keys key_prevent_extensions key_set_prototype_of key_proxy key_revoke
+  key_max_byte_length key_raw_json key_type key_with key_url key_async_dispose
+  word_arguments word_eval word_undefined word_object word_function word_string word_number word_boolean word_symbol word_bigint
+  word_null word_true word_false word_nan word_infinity word_empty word_minus_infinity word_zero word_anonymous word_get word_set
+  sym_iterator sym_async_iterator sym_has_instance sym_to_primitive sym_to_string_tag sym_species sym_is_concat_spreadable sym_unscopables
+  sym_match sym_match_all sym_replace sym_search sym_split sym_dispose sym_async_dispose
+  object_proto function_proto list_proto text_proto number_proto bool_proto symbol_proto big_proto
+  error_proto type_error_proto range_error_proto syntax_error_proto reference_error_proto eval_error_proto uri_error_proto
+  many_error_proto suppressed_error_proto
+  iterator_proto async_iterator_proto list_walk_proto text_walk_proto map_walk_proto set_walk_proto pattern_walk_proto
+  generator_proto generator_function_proto async_generator_proto async_generator_function_proto async_function_proto from_sync_proto
+  map_proto set_proto weak_map_proto weak_set_proto weak_ref_proto registry_proto promise_proto pattern_proto date_proto
+  buffer_proto shared_proto view_proto typed_proto helper_proto wrap_proto disposer_proto async_disposer_proto
+  int8_proto uint8_proto clamped_proto int16_proto uint16_proto int32_proto uint32_proto float16_proto float32_proto float64_proto
+  big_int64_proto big_uint64_proto
+  object_maker function_maker list_maker promise_maker pattern_maker typed_maker buffer_maker shared_maker error_maker symbol_maker
+  int8_maker uint8_maker clamped_maker int16_maker uint16_maker int32_maker uint32_maker float16_maker float32_maker float64_maker
+  big_int64_maker big_uint64_maker
+  list_values list_walk_next promise_resolve promise_then eval_function throw_function pattern_exec object_to_string list_join
+  template_lists pattern_flags last_matched
+  waiting_functions last_built
+
+const hidden_flags = 5
+const visible_flags = 7
+
+fn set_up_built(e: Engine)
+  let i = 0
+  while i < int(Built.last_built)
+    let name = text(Built(i))
+    let v = undefined
+    if starts_with(name, "key_")
+      v = named(e, shown_as(slice(name, 4, length(name))))
+    else if starts_with(name, "word_")
+      v = named(e, word_text(slice(name, 5, length(name))))
+    else if starts_with(name, "sym_")
+      v = new_symbol(e, text_value(e, "Symbol." + shown_as(slice(name, 4, length(name)))), 0)
+    push(e.built, v)
+    i += 1
+
+fn word_text(name: text) -> text
+  if name == "nan"
+    return "NaN"
+  if name == "infinity"
+    return "Infinity"
+  if name == "minus_infinity"
+    return "-Infinity"
+  if name == "empty"
+    return ""
+  if name == "zero"
+    return "0"
+  return name
+
+# `last_index` is `lastIndex` in scripts.
+fn shown_as(name: text) -> text
+  if name == "proto"
+    return "__proto__"
+  if name == "to_json"
+    return "toJSON"
+  if name == "raw_json"
+    return "rawJSON"
+  let out = ""
+  let parts = split(name, "_")
+  for i, part in parts
+    if i == 0 or part == ""
+      out += part
+    else
+      out += upper(slice(part, 0, 1)) + slice(part, 1, length(part))
+  return out
+
+# A symbol is a block: 1 what it says about itself, 2 whether it is a private name (1) or one of `Symbol.for` (2).
+fn new_symbol(e: Engine, says: int, kind: int) -> int
+  let at = new_block(e, values_kind, 3)
+  e.cells[at + 1] = says
+  e.cells[at + 2] = kind
+  return at + symbol_0
+
+# Mistakes.
+
+fn new_error(e: Engine, proto: Built, message: text) -> int
+  let o = new_object(e, built(e, proto), error_class)
+  put(e, o, built(e, Built.key_message), text_value(e, message), hidden_flags)
+  add_stack(e, o, true)
+  return o
+
+fn throw_value(e: Engine, v: int)
+  e.thrown = true
+  e.error = v
+
+fn throw_type(e: Engine, message: text)
+  if not e.thrown
+    throw_value(e, new_error(e, Built.type_error_proto, message))
+
+fn throw_range(e: Engine, message: text)
+  if not e.thrown
+    throw_value(e, new_error(e, Built.range_error_proto, message))
+
+fn throw_reference(e: Engine, message: text)
+  if not e.thrown
+    throw_value(e, new_error(e, Built.reference_error_proto, message))
+
+fn throw_syntax(e: Engine, message: text)
+  if not e.thrown
+    throw_value(e, new_error(e, Built.syntax_error_proto, message))
+
+# Where the script was, in a property that all engines have although the language doesn't know it.
+fn add_stack(e: Engine, o: int, has_message: bool)
+  let out = ""
+  let name = get_named(e, o, Built.key_name)
+  if is_string(name)
+    out = text_from(e, name)
+  let message = get_named(e, o, Built.key_message)
+  if is_string(message) and letter_count(e, message) > 0
+    out += ": " + text_from(e, message)
+  let b = e.base
+  let pc = e.pc
+  let count = 0
+  while b > 0 and count < 10
+    let c = e.codes[e.stack[b + 7]]
+    let who = "<anonymous>"
+    if is_string(c.name) and letter_count(e, c.name) > 0
+      who = text_from(e, c.name)
+    out += "\n    at " + who + " (" + e.sources[c.source].name + ":" + shown_place(e, c, pc - 1) + ")"
+    pc = e.stack[b + 5]
+    b = bit_and(e.stack[b + 4], 4294967295)
+    count += 1
+  put(e, o, built(e, Built.key_stack), text_value(e, out), hidden_flags)
+
+# The line and column of a step.
+fn shown_place(e: Engine, c: Code, pc: int) -> text
+  let at = c.text_from
+  let i = 0
+  while i + 1 < length(c.lines) and c.lines[i] + c.from <= pc
+    at = c.lines[i + 1]
+    i += 2
+  let letters = e.sources[c.source].letters
+  let line = 1
+  let column = 1
+  for k in 0..min(at, length(letters))
+    if letters[k] == 10
+      line += 1
+      column = 1
+    else
+      column += 1
+  return f"{line}:{column}"
+
+# How something looks in a message.
+fn shown_key(e: Engine, key: int) -> text
+  if is_whole(key)
+    return f"[{whole_of(key)}]"
+  if is_symbol(key)
+    let says = e.cells[key - symbol_0 + 1]
+    if is_string(says)
+      return "[" + text_from(e, says) + "]"
+    return "[a symbol]"
+  if is_string(key)
+    return "`" + text_from(e, key) + "`"
+  return "a property"
+
+fn shown_simple(e: Engine, v: int) -> text
+  if v == undefined or v == nothing or v == absent
+    return "undefined"
+  if v == null_value
+    return "null"
+  if is_object(v)
+    if is_function(e, v)
+      return "a function"
+    return "an object"
+  if is_symbol(v)
+    return "a symbol"
+  if is_string(v)
+    if letter_count(e, v) > 40
+      return "a text"
+    return "\"" + text_from(e, v) + "\""
+  return text_from(e, to_text(e, v))
+
+# Numbers as texts.
+
+# The shortest digits that mean this number, in the way of the language.
+fn text_of_number(e: Engine, v: int) -> int
+  if is_whole(v)
+    let n = whole_of(v)
+    if n >= 0 and n < 10
+      return e.letters[48 + n]
+    return text_value(e, text(n))
+  return text_value(e, shown_number(number64_of_bits(v)))
+
+fn shown_number(n: number64) -> text
+  if n != n
+    return "NaN"
+  if n == 0.0
+    return "0"
+  if n < 0.0
+    return "-" + shown_number(-n)
+  if n == infinity()
+    return "Infinity"
+  let digits: [int] = []
+  let power = digits_of(n, digits)
+  let count = length(digits)
+  let out: [int] = []
+  if power > 0 and power <= 21
+    for i in 0..max(count, power)
+      if i == power
+        push(out, 46)
+      if i < count
+        push(out, digits[i] + 48)
+      else
+        push(out, 48)
+  else if power <= 0 and power > -6
+    push(out, 48, 46)
+    for i in 0..-power
+      push(out, 48)
+    for d in digits
+      push(out, d + 48)
+  else
+    push(out, digits[0] + 48)
+    if count > 1
+      push(out, 46)
+      for i in 1..count
+        push(out, digits[i] + 48)
+    let sign = "+"
+    if power < 1
+      sign = ""
+    return from_bytes(out) + "e" + sign + text(power - 1)
+  return from_bytes(out)
+
+# The shortest digits, and gives back where the dot is behind them: 0.5 is [5] and 0, and 50 is [5] and 2.
+fn digits_of(n: number64, out: [int]) -> int
+  let what = text(n)
+  let power = 0
+  let dot = -1
+  let i = 0
+  while i < length(what)
+    let c = what[i]
+    if c == 46
+      dot = length(out)
+    else if c == 101
+      power = int(replace(slice(what, i + 1, length(what)), "+", "")) else 0
+      break
+    else if c >= 48 and c <= 57
+      push(out, c - 48)
+    i += 1
+  if dot < 0
+    dot = length(out)
+  let first = 0
+  while first < length(out) - 1 and out[first] == 0
+    first += 1
+  if first > 0
+    let rest = slice(out, first, length(out))
+    clear(out)
+    push_all(out, rest)
+  while length(out) > 1 and out[length(out) - 1] == 0
+    pop(out)
+  return dot - first + power
+
+fn is_blank_unit(u: int) -> bool
+  return u == 32 or u >= 9 and u <= 13 or u > 127 and is_space_code(u)
+
+# Without blanks at both ends.
+fn trimmed(e: Engine, v: int, start: bool, end: bool) -> int
+  let at = flat(e, v)
+  let from = 0
+  let to = e.cells[at + 1]
+  if start
+    while from < to and is_blank_unit(unit_at(e, at, from))
+      from += 1
+  if end
+    while to > from and is_blank_unit(unit_at(e, at, to - 1))
+      to -= 1
+  return slice_letters(e, at + text_0, from, to)
+
+# What a text means as a number, as a value.
+fn number_of_text(e: Engine, v: int) -> int
+  let at = flat(e, v)
+  let count = e.cells[at + 1]
+  if count == 0
+    return whole_0
+  if count < 15
+    let n = 0
+    let i = 0
+    while i < count
+      let u = unit_at(e, at, i)
+      if u < 48 or u > 57
+        break
+      n = n * 10 + u - 48
+      i += 1
+    if i == count
+      return whole_0 + n
+  let what = trim_ascii(text_from(e, trimmed(e, v, true, true)))
+  let size = length(what)
+  if size == 0
+    return whole_0
+  if size > 2 and what[0] == 48
+    let mark = bit_or(what[1], 32)
+    let base = 0
+    if mark == 120
+      base = 16
+    else if mark == 111
+      base = 8
+    else if mark == 98
+      base = 2
+    if base > 0
+      let digits: [int] = []
+      for i in 2..size
+        let d = hex_digit(what[i])
+        if d < 0 or d >= base
+          return not_a_number_value()
+        push(digits, d)
+      return number_value(number_from_digits(digits, base))
+  let i = 0
+  let minus = false
+  if what[0] == 43 or what[0] == 45
+    minus = what[0] == 45
+    i = 1
+  let rest = slice(what, i, size)
+  let n = infinity()
+  if rest != "Infinity"
+    if decimal_end(rest, 0) != length(rest) or length(rest) == 0
+      return not_a_number_value()
+    n = number_from_text(rest)
+  if minus
+    n = -n
+  return number_value(n)
+
+fn trim_ascii(what: text) -> text
+  return what
+
+# Where a number such as `12.5e3` ends, from `i` on. `i` itself when there is none.
+fn decimal_end(what: text, i: int) -> int
+  let size = length(what)
+  let k = i
+  let digits = 0
+  while k < size and what[k] >= 48 and what[k] <= 57
+    k += 1
+    digits += 1
+  if k < size and what[k] == 46
+    k += 1
+    while k < size and what[k] >= 48 and what[k] <= 57
+      k += 1
+      digits += 1
+    if digits == 0
+      return i
+  if digits == 0
+    return i
+  if k < size and (what[k] == 101 or what[k] == 69)
+    let m = k + 1
+    if m < size and (what[m] == 43 or what[m] == 45)
+      m += 1
+    if m < size and what[m] >= 48 and what[m] <= 57
+      while m < size and what[m] >= 48 and what[m] <= 57
+        m += 1
+      k = m
+  return k
+
+# Values as others.
+
+fn to_bool(e: Engine, v: int) -> bool
+  if v >= 0 or v <= block_0
+    let n = number64_of_bits(v)
+    return n == n and n != 0.0
+  if v < 0 and v > -100
+    return v == true_value
+  let kind = shift_right(v, 48)
+  if kind == -4
+    return letter_count(e, v) > 0
+  if kind == -7
+    return bit_and(e.cells[v - object_0], is_hidden) == 0
+  if kind == -2
+    return not big_is_zero(e, v)
+  return v != whole_0
+
+enum Wish default number text
+
+# Turns an object into something simple, by asking it.
+fn to_simple(e: Engine, v: int, wish: Wish) -> int
+  if not is_object(v)
+    return v
+  let how = get_from(e, v, built(e, Built.sym_to_primitive), v)
+  if e.thrown
+    return undefined
+  if not is_nullish(how)
+    if not is_function(e, how)
+      throw_type(e, "`Symbol.toPrimitive` isn't a function")
+      return undefined
+    let word = built(e, Built.key_default)
+    if wish == Wish.number
+      word = built(e, Built.word_number)
+    else if wish == Wish.text
+      word = built(e, Built.word_string)
+    let out = call(e, how, v, [word])
+    if e.thrown
+      return undefined
+    if is_object(out)
+      throw_type(e, "can't turn an object into something simple")
+      return undefined
+    return out
+  for i in 0..2
+    let name = Built.key_value_of
+    if (i == 0) == (wish == Wish.text)
+      name = Built.key_to_string
+    let f = get_named(e, v, name)
+    if e.thrown
+      return undefined
+    if is_function(e, f)
+      let out = call(e, f, v, [])
+      if e.thrown
+        return undefined
+      if not is_object(out)
+        return out
+  throw_type(e, "can't turn an object into something simple")
+  return undefined
+
+# A number as a value, for anything but a bigint.
+fn to_number_value(e: Engine, v: int) -> int
+  if is_numeric(v)
+    return v
+  if v == undefined
+    return not_a_number_value()
+  if v == true_value
+    return whole_0 + 1
+  if v == false_value or v == null_value
+    return whole_0
+  if is_string(v)
+    return number_of_text(e, v)
+  if is_symbol(v)
+    throw_type(e, "a symbol can't be a number")
+    return not_a_number_value()
+  if is_big(v)
+    throw_type(e, "a bigint can't be mixed with numbers")
+    return not_a_number_value()
+  if not is_object(v)
+    return not_a_number_value()
+  let simple = to_simple(e, v, Wish.number)
+  if e.thrown
+    return not_a_number_value()
+  return to_number_value(e, simple)
+
+fn to_number(e: Engine, v: int) -> number64
+  return as_number64(to_number_value(e, v))
+
+# A number or a bigint.
+fn to_numeric(e: Engine, v: int) -> int
+  if is_numeric(v) or is_big(v)
+    return v
+  let simple = to_simple(e, v, Wish.number)
+  if e.thrown
+    return whole_0
+  if is_big(simple)
+    return simple
+  return to_number_value(e, simple)
+
+# Without a fraction, where NaN is 0.
+fn to_integer(e: Engine, v: int) -> number64
+  if is_whole(v)
+    return number64(v - whole_0)
+  let n = to_number(e, v)
+  if n != n
+    return 0.0
+  return cut_off(n) + 0.0
+
+# The same as an int, where everything too large is as large as an int can safely be.
+fn to_int(e: Engine, v: int) -> int
+  if is_whole(v)
+    return v - whole_0
+  return int_of(to_integer(e, v))
+
+fn int_of(n: number64) -> int
+  if n != n
+    return 0
+  if n > 90000000000000000.0
+    return 90000000000000000
+  if n < -90000000000000000.0
+    return -90000000000000000
+  return int(n)
+
+fn to_int32(e: Engine, v: int) -> int
+  if is_whole(v)
+    return wrap32(v - whole_0)
+  return int32_of(to_number(e, v))
+
+fn to_length(e: Engine, v: int) -> int
+  return clamp(to_int(e, v), 0, 9007199254740991)
+
+# A place from a script, such as the first of `slice`, where negative ones count from the end.
+fn place_from(e: Engine, v: int, count: int, default: int) -> int
+  if v == undefined
+    return default
+  let n = to_int(e, v)
+  if n < 0
+    return max(count + n, 0)
+  return min(n, count)
+
+# How long a buffer or its place can be.
+fn to_index(e: Engine, v: int) -> int
+  if v == undefined
+    return 0
+  let n = to_int(e, v)
+  if not e.thrown and (n < 0 or n > 9007199254740991)
+    throw_range(e, "this is no place that something can have")
+    return 0
+  return n
+
+fn to_text(e: Engine, v: int) -> int
+  if is_string(v)
+    return v
+  if is_numeric(v)
+    return text_of_number(e, v)
+  if v == undefined
+    return built(e, Built.word_undefined)
+  if v == null_value
+    return built(e, Built.word_null)
+  if v == true_value
+    return built(e, Built.word_true)
+  if v == false_value
+    return built(e, Built.word_false)
+  if is_symbol(v)
+    throw_type(e, "a symbol can't be a text")
+    return letters_of_nothing(e)
+  if is_big(v)
+    return text_of_big(e, v, 10)
+  if not is_object(v)
+    return built(e, Built.word_undefined)
+  let simple = to_simple(e, v, Wish.text)
+  if e.thrown
+    return letters_of_nothing(e)
+  return to_text(e, simple)
+
+fn to_key(e: Engine, v: int) -> int
+  if is_whole(v)
+    let i = v - whole_0
+    if i >= 0 and i < 4294967295
+      return v
+    return atom(e, text_value(e, text(i)))
+  if is_string(v)
+    if is_atom(e, v) and letter_count(e, v) > 10
+      return v
+    return key_of_text(e, v)
+  if is_symbol(v)
+    return v
+  if is_object(v)
+    let simple = to_simple(e, v, Wish.text)
+    if e.thrown
+      return whole_0
+    return to_key(e, simple)
+  return key_of_text(e, to_text(e, v))
+
+# An object for anything but `undefined` and `null`.
+fn to_object(e: Engine, v: int) -> int
+  if is_object(v)
+    return v
+  let proto = proto_for(e, v)
+  if proto == undefined
+    throw_type(e, shown_simple(e, v) + " can't be an object")
+    return undefined
+  let class = number_class
+  if is_string(v)
+    class = text_class
+  else if is_symbol(v)
+    class = symbol_class
+  else if is_big(v)
+    class = big_class
+  else if v == true_value or v == false_value
+    class = bool_class
+  let o = new_object(e, proto, class)
+  set_own_cell(e, o, 0, v)
+  if class == text_class
+    add_flag(e, o, is_strange)
+  return o
+
+fn type_word(e: Engine, v: int) -> int
+  if is_numeric(v)
+    return built(e, Built.word_number)
+  let kind = shift_right(v, 48)
+  if kind == -4
+    return built(e, Built.word_string)
+  if kind == -7
+    let head = e.cells[v - object_0]
+    if bit_and(head, is_hidden) != 0
+      return built(e, Built.word_undefined)
+    if bit_and(head, can_call) != 0
+      return built(e, Built.word_function)
+    return built(e, Built.word_object)
+  if kind == -3
+    return built(e, Built.word_symbol)
+  if kind == -2
+    return built(e, Built.word_bigint)
+  if v == null_value
+    return built(e, Built.word_object)
+  if v == true_value or v == false_value
+    return built(e, Built.word_boolean)
+  return built(e, Built.word_undefined)
+
+# `===`.
+fn same_strictly(e: Engine, a: int, b: int) -> bool
+  if a == b
+    return not is_nan_value(a)
+  let kind = shift_right(a, 48)
+  if kind == -4
+    return is_string(b) and same_letters(e, a, b)
+  if kind == -2
+    return is_big(b) and big_compare(e, a, b) == 0
+  if is_fraction(a) or is_fraction(b)
+    if is_numeric(a) and is_numeric(b)
+      return as_number64(a) == as_number64(b)
+  return false
+
+# `Object.is`, where NaN is itself and 0 isn't -0.
+fn same_value(e: Engine, a: int, b: int) -> bool
+  if a == b
+    return true
+  if is_numeric(a) and is_numeric(b)
+    if is_nan_value(a)
+      return is_nan_value(b)
+    let x = as_number64(a)
+    let y = as_number64(b)
+    return x == y and (x != 0.0 or number64_bits(x) == number64_bits(y))
+  return same_strictly(e, a, b)
+
+# As maps compare.
+fn same_or_zero(e: Engine, a: int, b: int) -> bool
+  return same_strictly(e, a, b) or is_nan_value(a) and is_nan_value(b)
+
+# `==`.
+fn same_loosely(e: Engine, a: int, b: int) -> bool
+  if is_numeric(a) and is_numeric(b)
+    return as_number64(a) == as_number64(b)
+  let x = shift_right(a, 48)
+  let y = shift_right(b, 48)
+  if x == y and x != -1
+    return same_strictly(e, a, b)
+  let a_null = is_nullish(a) or is_object(a) and has_flag(e, a, is_hidden)
+  let b_null = is_nullish(b) or is_object(b) and has_flag(e, b, is_hidden)
+  if a_null and b_null
+    return true
+  if is_nullish(a) or is_nullish(b)
+    return false
+  if a == b
+    return true
+  if a == true_value or a == false_value
+    return same_loosely(e, to_number_value(e, a), b)
+  if b == true_value or b == false_value
+    return same_loosely(e, a, to_number_value(e, b))
+  if x == -7 and y != -7
+    let simple = to_simple(e, a, Wish.default)
+    return not e.thrown and same_loosely(e, simple, b)
+  if y == -7 and x != -7
+    let simple = to_simple(e, b, Wish.default)
+    return not e.thrown and same_loosely(e, a, simple)
+  if x == -3 or y == -3
+    return false
+  if x == -2 or y == -2
+    if x == -4
+      let n = big_from_text(e, a)
+      return n != undefined and big_compare(e, n, b) == 0
+    if y == -4
+      let n = big_from_text(e, b)
+      return n != undefined and big_compare(e, a, n) == 0
+    if x == -2
+      return big_and_number(e, a, as_number64(b)) == 0
+    return big_and_number(e, b, as_number64(a)) == 0
+  if x == -4
+    return as_number64(number_of_text(e, a)) == as_number64(b)
+  return as_number64(a) == as_number64(number_of_text(e, b))
+
+# -1, 0 or 1 when `a` is less, equal or more, and 2 when they can't be compared. The first is asked first.
+fn compare(e: Engine, a: int, b: int) -> int
+  let x = to_simple(e, a, Wish.number)
+  if e.thrown
+    return 2
+  let y = to_simple(e, b, Wish.number)
+  if e.thrown
+    return 2
+  if is_string(x) and is_string(y)
+    return clamp(compare_letters(e, x, y), -1, 1)
+  if is_big(x) and is_string(y)
+    y = big_from_text(e, y)
+    if y == undefined
+      return 2
+  if is_big(y) and is_string(x)
+    x = big_from_text(e, x)
+    if x == undefined
+      return 2
+  if not is_big(x)
+    x = to_number_value(e, x)
+    if e.thrown
+      return 2
+  if not is_big(y)
+    y = to_number_value(e, y)
+    if e.thrown
+      return 2
+  if is_big(x) and is_big(y)
+    return big_compare(e, x, y)
+  if is_big(x)
+    return big_and_number(e, x, as_number64(y))
+  if is_big(y)
+    let out = big_and_number(e, y, as_number64(x))
+    if out == 2
+      return 2
+    return -out
+  let n = as_number64(x)
+  let m = as_number64(y)
+  if n < m
+    return -1
+  if n > m
+    return 1
+  if n == m
+    return 0
+  return 2
+
+# Slow ways of the operators, for everything that isn't two numbers.
+fn add_values(e: Engine, a: int, b: int) -> int
+  if is_string(a) and is_string(b)
+    return add_texts(e, a, b)
+  if is_string(a) and is_numeric(b)
+    return add_texts(e, a, text_of_number(e, b))
+  if is_string(b) and is_numeric(a)
+    return add_texts(e, text_of_number(e, a), b)
+  let x = to_simple(e, a, Wish.default)
+  if e.thrown
+    return undefined
+  let y = to_simple(e, b, Wish.default)
+  if e.thrown
+    return undefined
+  if is_string(x) or is_string(y)
+    let s = to_text(e, x)
+    if e.thrown
+      return undefined
+    let t = to_text(e, y)
+    if e.thrown
+      return undefined
+    return add_texts(e, s, t)
+  x = to_numeric(e, x)
+  if e.thrown
+    return undefined
+  y = to_numeric(e, y)
+  if e.thrown
+    return undefined
+  if is_big(x) or is_big(y)
+    return big_math(e, Op.add, x, y)
+  return number_value(as_number64(x) + as_number64(y))
+
+const longest_text = 536870888
+
+fn add_texts(e: Engine, a: int, b: int) -> int
+  if letter_count(e, a) + letter_count(e, b) > longest_text
+    throw_range(e, "a text can't be this long")
+    return undefined
+  return join_letters(e, a, b)
+
+fn calculate(e: Engine, op: Op, a: int, b: int) -> int
+  let x = to_numeric(e, a)
+  if e.thrown
+    return undefined
+  let y = to_numeric(e, b)
+  if e.thrown
+    return undefined
+  if is_big(x) or is_big(y)
+    return big_math(e, op, x, y)
+  let n = as_number64(x)
+  let m = as_number64(y)
+  match op
+    Op.subtract
+      return number_value(n - m)
+    Op.multiply
+      return number_value(n * m)
+    Op.divide
+      return number_value(divided(n, m))
+    Op.rest
+      return number_value(rest_of(n, m))
+    Op.power
+      return number_value(power_of(n, m))
+    Op.bit_and
+      return whole_0 + bit_and(int32_of(n), int32_of(m))
+    Op.bit_or
+      return whole_0 + bit_or(int32_of(n), int32_of(m))
+    Op.bit_xor
+      return whole_0 + bit_xor(int32_of(n), int32_of(m))
+    Op.shift_left
+      return whole_0 + wrap32(shift_left(int32_of(n), bit_and(int32_of(m), 31)))
+    Op.shift_right
+      return whole_0 + shift_right(int32_of(n), bit_and(int32_of(m), 31))
+    Op.shift_right_plain
+      return whole_0 + shift_right(bit_and(int32_of(n), 4294967295), bit_and(int32_of(m), 31))
+    else
+      return undefined
+
+fn divided(n: number64, m: number64) -> number64
+  return n / m
+
+# What is left over, with the sign of `n`. Exact, also for numbers far apart.
+fn rest_of(n: number64, m: number64) -> number64
+  if n != n or m != m or m == 0.0 or is_infinite(n)
+    return nan()
+  if is_infinite(m) or n == 0.0
+    return n
+  let minus = number64_bits(n) < 0
+  let a = abs(n)
+  let b = abs(m)
+  if a < 9007199254740992.0 and b < 9007199254740992.0 and number64(int(a)) == a and number64(int(b)) == b
+    let out = number64(int(a) % int(b))
+    if minus
+      return -out
+    return out
+  if a >= b
+    # Subtracts `b` times a power of 2 again and again, as with pen and paper.
+    let x = number64_bits(a)
+    let y = number64_bits(b)
+    let ex = shift_right(x, 52)
+    let ey = shift_right(y, 52)
+    let mx = bit_and(x, 4503599627370495)
+    let my = bit_and(y, 4503599627370495)
+    if ex == 0
+      ex = 1
+    else
+      mx += 4503599627370496
+    if ey == 0
+      ey = 1
+    else
+      my += 4503599627370496
+    mx = mx % my
+    while ex > ey and mx != 0
+      let by = min(ex - ey, 10)
+      mx = shift_left(mx, by) % my
+      ex -= by
+    if mx == 0
+      a = 0.0
+    else
+      ex = ey
+      while mx < 4503599627370496 and ex > 1
+        mx = shift_left(mx, 1)
+        ex -= 1
+      if mx < 4503599627370496
+        a = number64_of_bits(mx)
+      else
+        a = number64_of_bits(shift_left(ex, 52) + bit_and(mx, 4503599627370495))
+  if minus
+    return -a
+  return a
+
+# A frozen way to say what goes wrong while something is worked out.
+fn need_function(e: Engine, v: int, who: text) -> bool
+  if is_function(e, v)
+    return true
+  throw_type(e, who + " needs a function, not " + shown_simple(e, v))
+  return false
+
+fn need_object(e: Engine, v: int, who: text) -> bool
+  if is_object(v)
+    return true
+  throw_type(e, who + " needs an object, not " + shown_simple(e, v))
+  return false

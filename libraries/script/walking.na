@@ -1,0 +1,386 @@
+# Going through things: `for`, `...`, and everything else that asks an iterator for one value after the other.
+#
+# In a frame, a walk takes three places: the iterator, its `next`, and whether it is done. For lists that nobody has changed the rules of,
+# there is no iterator: the first place has the list, and the second is a whole number, the place of the next item.
+
+fn is_plain_list(e: Engine, v: int) -> bool
+  if not is_class(e, v, list_class)
+    return false
+  let shape = e.cells[v - object_0 + 1]
+  let proto = built(e, Built.list_proto)
+  if e.cells[shape + 1] != proto or e.cells[shape + 5] != 0
+    return false
+  let p = proto - object_0
+  let there = find_name(e, e.cells[p + 1], built(e, Built.sym_iterator))
+  if there < 0 or e.cells[e.cells[p + 2] + shift_right(there, 4)] != built(e, Built.list_values)
+    return false
+  p = built(e, Built.list_walk_proto) - object_0
+  there = find_name(e, e.cells[p + 1], built(e, Built.key_next))
+  return there >= 0 and e.cells[e.cells[p + 2] + shift_right(there, 4)] == built(e, Built.list_walk_next)
+
+fn start_walk(e: Engine, a: int, v: int, quick: bool)
+  e.stack[a + 2] = false_value
+  if quick and is_plain_list(e, v)
+    e.stack[a] = v
+    e.stack[a + 1] = whole_0
+    return
+  let how = undefined
+  if not is_nullish(v)
+    how = get_any(e, v, built(e, Built.sym_iterator))
+  if e.thrown
+    return
+  if not is_function(e, how)
+    throw_type(e, shown_simple(e, v) + " isn't something to go through")
+    return
+  let it = call(e, how, v, [])
+  put_walk(e, a, it)
+
+fn put_walk(e: Engine, a: int, it: int)
+  if e.thrown or not need_object(e, it, "an iterator")
+    return
+  e.stack[a] = it
+  let next = get_named(e, it, Built.key_next)
+  if is_numeric(next)
+    next = undefined
+  e.stack[a + 1] = next
+  e.stack[a + 2] = false_value
+
+# The next value, or `absent` at the end.
+fn step_walk(e: Engine, a: int) -> int
+  let stack = e.stack
+  if stack[a + 2] == true_value
+    return absent
+  let list = stack[a]
+  if is_whole(stack[a + 1])
+    let i = whole_of(stack[a + 1])
+    if i >= e.cells[list - object_0 + 4]
+      stack[a + 2] = true_value
+      return absent
+    stack[a + 1] += 1
+    return get_place(e, list, i)
+  stack[a + 2] = true_value
+  let out = call(e, stack[a + 1], list, [])
+  if e.thrown
+    return absent
+  if not need_object(e, out, "an iterator")
+    return absent
+  let done = get_named(e, out, Built.key_done)
+  if e.thrown or to_bool(e, done)
+    return absent
+  let v = get_named(e, out, Built.key_value)
+  if not e.thrown
+    stack[a + 2] = false_value
+  return v
+
+# Tells the iterator that nobody wants more. After a mistake, whatever that does isn't of interest.
+fn close_walk(e: Engine, a: int, quiet: bool) -> int
+  if e.stack[a + 2] == true_value or is_whole(e.stack[a + 1])
+    return undefined
+  e.stack[a + 2] = true_value
+  return close_iterator(e, e.stack[a], quiet)
+
+fn close_iterator(e: Engine, it: int, quiet: bool) -> int
+  let old = e.error
+  if quiet
+    keep(e, old)
+    e.thrown = false
+  let f = method_of(e, it, built(e, Built.key_return))
+  let out = absent
+  if not e.thrown and f != undefined
+    out = call(e, f, it, [])
+  if quiet and not e.stopped
+    e.thrown = false
+    e.error = old
+  if out == absent
+    return undefined
+  return out
+
+fn walk_step_now(e: Engine, op: Op, b: int, a: int, x: int, c: int) -> int
+  let stack = e.stack
+  match op
+    Op.walk_start
+      start_walk(e, a, stack[x], c == 0)
+    Op.walk_next
+      let v = step_walk(e, x)
+      if v == absent and not e.thrown
+        return c
+      stack[a] = v
+    Op.walk_step
+      let v = step_walk(e, x)
+      if v == absent
+        v = undefined
+      stack[a] = v
+    Op.walk_rest
+      let list = new_list_with(e, 0)
+      stack[a] = list
+      while true
+        let v = step_walk(e, x)
+        if v == absent or e.thrown
+          break
+        push_to_list(e, list, v)
+    Op.walk_close
+      let waits = x - b == 1
+      let was_done = stack[a + 2] == true_value or is_whole(stack[a + 1])
+      if waits
+        stack[a + 3] = undefined
+      if was_done
+        return 0
+      stack[a + 2] = true_value
+      let f = method_of(e, stack[a], built(e, Built.key_return))
+      if e.thrown or f == undefined
+        return 0
+      let out = call(e, f, stack[a], [])
+      if waits
+        if out == undefined
+          out = null_value
+        stack[a + 3] = out
+      else if not e.thrown
+        need_object(e, out, "the end of an iterator")
+    Op.walk_close_quiet
+      let out = close_walk(e, a, true)
+      stack[x] = out
+    Op.walk_async
+      let v = stack[x]
+      let how = undefined
+      if not is_nullish(v)
+        how = get_any(e, v, built(e, Built.sym_async_iterator))
+      if e.thrown
+        return 0
+      if not is_nullish(how)
+        if need_function(e, how, "`for await`")
+          let it = call(e, how, v, [])
+          put_walk(e, a, it)
+        return 0
+      start_walk(e, a, v, false)
+      if e.thrown
+        return 0
+      let it = new_object(e, built(e, Built.from_sync_proto), helper_class)
+      set_own_cell(e, it, 0, stack[a])
+      set_own_cell(e, it, 1, stack[a + 1])
+      put_walk(e, a, it)
+    Op.walk_result
+      if c == 0
+        stack[a] = stack[x + 3]
+      else if c == 1
+        need_object(e, stack[a], "the end of an iterator")
+      else
+        let out = call(e, stack[x + 1], stack[x], [])
+        stack[a] = out
+    Op.names_start
+      let v = stack[x]
+      stack[a] = undefined
+      stack[a + 1] = undefined
+      stack[a + 2] = whole_0 + 1
+      if is_nullish(v)
+        return 0
+      let o = to_object(e, v)
+      stack[a] = o
+      stack[a + 1] = names_to_see(e, o)
+    Op.names_next
+      if stack[x + 1] == undefined
+        return c
+      let names = stack[x + 1] - block_0
+      let o = stack[x]
+      while true
+        let i = whole_of(stack[x + 2]) + 1
+        if i >= size_at(e, names)
+          return c
+        stack[x + 2] = whole_0 + i
+        let key = e.cells[names + i]
+        let there = false
+        if is_class(e, o, proxy_class) and i <= whole_of(e.cells[names + 1])
+          # A proxy is only asked now whether anybody may see this one.
+          let f = Found()
+          there = find_own(e, o, key, f) and bit_and(f.flags, can_see) != 0
+        else
+          there = is_class(e, o, proxy_class) or has_key(e, o, key)
+        if there and not e.thrown
+          stack[a] = key_value(e, key)
+          return 0
+        if e.thrown
+          return 0
+    Op.delegate
+      delegate_step(e, a, x, c == 1)
+    else
+      return delegate_end(e, b, a, x, c)
+  return 0
+
+# The names for `for (name in o)`, also those of its prototypes. The first cell says up to where nobody knows yet whether they can be seen.
+fn names_to_see(e: Engine, o: int) -> int
+  let out: [int] = []
+  let seen: {int: int} = {}
+  let is_first = true
+  let unsure = 1
+  while is_object(o) and not e.thrown
+    let is_proxy = is_class(e, o, proxy_class)
+    let keys = own_keys(e, o)
+    if e.thrown
+      break
+    let next = proto_of(e, o)
+    for key in keys
+      if is_symbol(key) or not is_first and contains(seen, key)
+        continue
+      if is_first and is_proxy
+        push(out, key)
+        seen[key] = 1
+        unsure = length(out) + 1
+        continue
+      let f = Found()
+      if not find_own(e, o, key, f)
+        if e.thrown
+          return undefined
+        continue
+      if is_object(next)
+        seen[key] = 1
+      if bit_and(f.flags, can_see) != 0
+        push(out, key)
+    is_first = false
+    o = next
+  let at = new_block(e, values_kind, length(out) + 2)
+  e.cells[at + 1] = whole_0 + unsure
+  for i in 0..length(out)
+    e.cells[at + 2 + i] = out[i]
+  return at + block_0
+
+# One round of `yield*`. At `v` are what came in, how it did, a place for the answer, and whether there is nobody to ask.
+fn delegate_step(e: Engine, a: int, v: int, waits: bool)
+  let stack = e.stack
+  let it = stack[a]
+  let mode = whole_of(stack[v + 1])
+  stack[v + 3] = false_value
+  if mode == 0
+    let out = call(e, stack[a + 1], it, [stack[v]])
+    stack[v + 2] = out
+    return
+  let name = Built.key_throw
+  if mode == 2
+    name = Built.key_return
+  let f = method_of(e, it, built(e, name))
+  if e.thrown
+    return
+  if f == undefined
+    if mode == 2
+      stack[v + 3] = true_value
+      return
+    close_iterator(e, it, false)
+    if not e.thrown
+      throw_type(e, "the iterator has no `throw`")
+    return
+  if mode == 1
+    stack[v + 1] = whole_0
+  let out = call(e, f, it, [stack[v]])
+  stack[v + 2] = out
+
+fn delegate_end(e: Engine, b: int, a: int, x: int, c: int) -> int
+  let stack = e.stack
+  if x != b
+    # A round of `for await`, where `a` has what came.
+    let out = stack[a]
+    if not need_object(e, out, "an iterator")
+      return 0
+    let done = get_named(e, out, Built.key_done)
+    if e.thrown
+      return 0
+    if to_bool(e, done)
+      return c
+    let v = get_named(e, out, Built.key_value)
+    stack[a] = v
+    return 0
+  let out = stack[a + 2]
+  if not need_object(e, out, "an iterator")
+    return 0
+  let done = get_named(e, out, Built.key_done)
+  if e.thrown
+    return 0
+  let is_async = bit_and(e.codes[stack[b + 7]].flags, is_async_function) != 0
+  if to_bool(e, done)
+    let v = get_named(e, out, Built.key_value)
+    stack[a] = v
+    return 0
+  if is_async
+    let v = get_named(e, out, Built.key_value)
+    stack[a] = v
+    if e.thrown
+      return 0
+  else
+    stack[a] = out
+  return c
+
+# The same for what is built in, without places in a frame.
+record Walk it=-1 next=-1 at=0 done=false
+
+fn begin_walk(e: Engine, v: int, w: Walk) -> bool
+  if e.thrown
+    return false
+  if is_plain_list(e, v)
+    w.it = v
+    w.next = whole_0
+    return true
+  let how = undefined
+  if not is_nullish(v)
+    how = get_any(e, v, built(e, Built.sym_iterator))
+  if e.thrown
+    return false
+  if not is_function(e, how)
+    throw_type(e, shown_simple(e, v) + " isn't something to go through")
+    return false
+  return walk_with(e, v, how, w)
+
+fn walk_with(e: Engine, v: int, how: int, w: Walk) -> bool
+  let it = call(e, how, v, [])
+  return walk_from(e, it, w)
+
+fn walk_from(e: Engine, it: int, w: Walk) -> bool
+  if e.thrown or not need_object(e, it, "an iterator")
+    return false
+  w.it = it
+  w.next = get_named(e, it, Built.key_next)
+  if is_numeric(w.next)
+    w.next = undefined
+  return not e.thrown
+
+# The next value, or `absent` at the end and after a mistake.
+fn next_of(e: Engine, w: Walk) -> int
+  if w.done
+    return absent
+  if is_whole(w.next)
+    if w.at >= e.cells[w.it - object_0 + 4]
+      w.done = true
+      return absent
+    w.at += 1
+    return get_place(e, w.it, w.at - 1)
+  w.done = true
+  let out = call(e, w.next, w.it, [])
+  if e.thrown or not need_object(e, out, "an iterator")
+    return absent
+  let done = get_named(e, out, Built.key_done)
+  if e.thrown or to_bool(e, done)
+    return absent
+  let v = get_named(e, out, Built.key_value)
+  if e.thrown
+    return absent
+  w.done = false
+  return v
+
+# Leaves early. When that is because of a mistake, the mistake stays.
+fn end_walk(e: Engine, w: Walk)
+  if w.done or is_whole(w.next)
+    return
+  w.done = true
+  if e.thrown
+    close_iterator(e, w.it, true)
+    if not e.stopped
+      e.thrown = true
+    return
+  let f = method_of(e, w.it, built(e, Built.key_return))
+  if e.thrown or f == undefined
+    return
+  let out = call(e, f, w.it, [])
+  if not e.thrown
+    need_object(e, out, "the end of an iterator")
+
+fn iter_result(e: Engine, v: int, done: bool) -> int
+  let o = plain_object(e)
+  put(e, o, built(e, Built.key_value), v, all_flags)
+  put(e, o, built(e, Built.key_done), truth(done), all_flags)
+  return o

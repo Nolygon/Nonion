@@ -1,0 +1,415 @@
+# Finds out whether a pattern fits somewhere in a text, by trying. What to try next when something doesn't fit is in `Engine.back`, three
+# numbers for each: a step, a place in the text, and how far back `run` may still give letters away. When the first is below zero, a
+# place in `marks` gets its old value back instead.
+
+fn in_set(sets: [int], at: int, c: int) -> bool
+  if c < 256
+    return bit_and(shift_right(sets[at + shift_right(c, 6)], bit_and(c, 63)), 1) == 1
+  let low = 0
+  let high = sets[at + 4]
+  while low < high
+    let middle = shift_right(low + high, 1)
+    if sets[at + 5 + middle] <= c
+      low = middle + 1
+    else
+      high = middle
+  return bit_and(low, 1) == 1
+
+fn is_line_end(u: int) -> bool
+  return u == 10 or u == 13 or u == 8232 or u == 8233
+
+# The letter before a place.
+fn code_before(e: Engine, at: int, i: int) -> int
+  let u = unit_at(e, at, i - 1)
+  if u >= 56320 and u < 57344 and i > 1
+    let high = unit_at(e, at, i - 2)
+    if high >= 55296 and high < 56320
+      return 65536 + (high - 55296) * 1024 + u - 56320
+  return u
+
+fn is_word_at(e: Engine, at: int, i: int, folds: bool) -> bool
+  if i < 0 or i >= e.cells[at + 1]
+    return false
+  let u = unit_at(e, at, i)
+  return u < 128 and is_word_code(u) or folds and (u == 383 or u == 8490)
+
+# Looks for a match from `from` on. Afterwards, `marks` has where it begins and ends, and the same for each group, or -1.
+fn find_match(e: Engine, p: Program, at: int, from: int, stays: bool) -> bool
+  let count = e.cells[at + 1]
+  let new = bit_and(p.flags, by_letter + has_sets) != 0
+  let i = from
+  if new and i > 0 and i < count
+    let u = unit_at(e, at, i)
+    if u >= 56320 and u < 57344 and unit_at(e, at, i - 1) >= 55296 and unit_at(e, at, i - 1) < 56320
+      i -= 1
+  while length(e.marks) < p.places
+    push(e.marks, -1)
+  while i <= count
+    if p.start >= 0 and not stays
+      if new
+        while i < count
+          let c = code_at(e, at, i)
+          if in_set(p.sets, p.start, c)
+            break
+          i += units_in(c)
+      else
+        while i < count and not in_set(p.sets, p.start, unit_at(e, at, i))
+          i += 1
+      if i >= count
+        return false
+    if p.at_start and i > 0
+      return false
+    if match_here(e, p, at, i, new)
+      e.marks[0] = i
+      return true
+    if stays or e.stopped
+      return false
+    if new and i < count
+      i += units_in(code_at(e, at, i))
+    else
+      i += 1
+  return false
+
+fn match_here(e: Engine, p: Program, at: int, start: int, new: bool) -> bool
+  let steps = p.steps
+  let sets = p.sets
+  let marks = e.marks
+  let back = e.back
+  let count = e.cells[at + 1]
+  for k in 0..p.groups * 2 + 2
+    marks[k] = -1
+  let top = 0
+  let pc = 1
+  let i = start
+  let rounds = 0
+  while true
+    if top + 64 > length(back)
+      if top > 200000000
+        throw_range(e, "this pattern has too much to try")
+        return false
+      let some = filled(1024, 0)
+      push_all(back, some)
+    let good = true
+    match PatternOp(steps[pc])
+      PatternOp.one
+        if i < count and unit_at(e, at, i) == steps[pc + 1]
+          i += 1
+          pc += 2
+          continue
+        good = false
+      PatternOp.two
+        if i < count
+          let u = unit_at(e, at, i)
+          if u == steps[pc + 1] or u == steps[pc + 2]
+            i += 1
+            pc += 3
+            continue
+        good = false
+      PatternOp.set
+        good = false
+        if i < count
+          let c = 0
+          if new
+            c = code_at(e, at, i)
+          else
+            c = unit_at(e, at, i)
+          if in_set(sets, steps[pc + 1], c)
+            i += 1
+            if c > 65535
+              i += 1
+            pc += 2
+            continue
+      PatternOp.one_back
+        if i > 0 and unit_at(e, at, i - 1) == steps[pc + 1]
+          i -= 1
+          pc += 2
+          continue
+        good = false
+      PatternOp.two_back
+        if i > 0
+          let u = unit_at(e, at, i - 1)
+          if u == steps[pc + 1] or u == steps[pc + 2]
+            i -= 1
+            pc += 3
+            continue
+        good = false
+      PatternOp.set_back
+        good = false
+        if i > 0
+          let c = 0
+          if new
+            c = code_before(e, at, i)
+          else
+            c = unit_at(e, at, i - 1)
+          if in_set(sets, steps[pc + 1], c)
+            i -= 1
+            if c > 65535
+              i -= 1
+            pc += 2
+            continue
+      PatternOp.run
+        let set = steps[pc + 1]
+        let least = steps[pc + 2]
+        let most = steps[pc + 3]
+        let n = 0
+        let from = i
+        if least == 0
+          n = 0
+        if new
+          while i < count and n != most
+            let c = code_at(e, at, i)
+            if not in_set(sets, set, c)
+              break
+            i += units_in(c)
+            n += 1
+            if n == least
+              from = i
+        else
+          let end = count
+          if most >= 0 and most < count - i
+            end = i + most
+          while i < end and in_set(sets, set, unit_at(e, at, i))
+            i += 1
+          n = i - from
+          from += least
+        if n < least
+          good = false
+        else
+          pc += 4
+          if i > from
+            back[top] = pc
+            back[top + 1] = i
+            back[top + 2] = from
+            top += 3
+          continue
+      PatternOp.fork
+        back[top] = steps[pc + 1]
+        back[top + 1] = i
+        back[top + 2] = -1
+        top += 3
+        pc += 2
+        continue
+      PatternOp.fork_late
+        back[top] = pc + 2
+        back[top + 1] = i
+        back[top + 2] = -1
+        top += 3
+        pc = steps[pc + 1]
+        continue
+      PatternOp.jump
+        pc = steps[pc + 1]
+        continue
+      PatternOp.save
+        let k = steps[pc + 1]
+        back[top] = -1 - k
+        back[top + 1] = marks[k]
+        top += 3
+        marks[k] = i
+        pc += 2
+        continue
+      PatternOp.loop_new
+        let k = steps[pc + 1]
+        back[top] = -1 - k
+        back[top + 1] = marks[k]
+        top += 3
+        marks[k] = 0
+        pc += 2
+        continue
+      PatternOp.loop
+        let n = marks[steps[pc + 1]]
+        if n >= steps[pc + 2]
+          if n == steps[pc + 3]
+            pc = steps[pc + 5]
+            continue
+          back[top + 1] = i
+          back[top + 2] = -1
+          top += 3
+          if steps[pc + 4] == 1
+            back[top - 3] = steps[pc + 5]
+          else
+            back[top - 3] = pc + 6
+            pc = steps[pc + 5]
+            continue
+        pc += 6
+        continue
+      PatternOp.loop_enter
+        let k = steps[pc + 1]
+        back[top] = -1 - k
+        back[top + 1] = marks[k]
+        back[top + 3] = -2 - k
+        back[top + 4] = marks[k + 1]
+        top += 6
+        marks[k] += 1
+        marks[k + 1] = i
+        for g in steps[pc + 2]..steps[pc + 3] + 1
+          if marks[g] >= 0
+            if top + 8 > length(back)
+              push_all(back, filled(1024, 0))
+            back[top] = -1 - g
+            back[top + 1] = marks[g]
+            top += 3
+            marks[g] = -1
+        pc += 4
+        continue
+      PatternOp.loop_end
+        let k = steps[pc + 1]
+        if marks[k + 1] == i
+          # Nothing was taken, so it would go on like this forever.
+          if marks[k] > steps[pc + 2]
+            good = false
+          else if steps[pc + 2] - marks[k] > 10000
+            # Taking nothing so often more changes nothing.
+            back[top] = -1 - k
+            back[top + 1] = marks[k]
+            top += 3
+            marks[k] = steps[pc + 2]
+        if good
+          pc = steps[pc + 3]
+          continue
+      PatternOp.look
+        let k = steps[pc + 1]
+        marks[k] = top
+        marks[k + 1] = i
+        back[top] = 0
+        if steps[pc + 2] == 1
+          back[top] = steps[pc + 3]
+        back[top + 1] = i
+        back[top + 2] = -1
+        top += 3
+        pc += 4
+        continue
+      PatternOp.look_end
+        let k = steps[pc + 1]
+        let height = marks[k]
+        if steps[pc + 2] == 1
+          while top > height
+            top -= 3
+            if back[top] < 0
+              marks[-1 - back[top]] = back[top + 1]
+          good = false
+        else
+          # What the groups were before still matters, but nothing in here is tried again.
+          let to = height
+          let one = height
+          while one < top
+            if back[one] < 0
+              back[to] = back[one]
+              back[to + 1] = back[one + 1]
+              to += 3
+            one += 3
+          top = to
+          i = marks[k + 1]
+          pc += 3
+          continue
+      PatternOp.again
+        let to = same_again(e, p, at, pc, i)
+        if to >= 0
+          i = to
+          pc += 4 + steps[pc + 3]
+          continue
+        good = false
+      PatternOp.text_start
+        pc += 1
+        good = i == 0
+      PatternOp.line_start
+        pc += 1
+        good = i == 0 or is_line_end(unit_at(e, at, i - 1))
+      PatternOp.text_end
+        pc += 1
+        good = i == count
+      PatternOp.line_end
+        pc += 1
+        good = i == count or is_line_end(unit_at(e, at, i))
+      PatternOp.edge
+        let folds = steps[pc + 1] == 1
+        pc += 2
+        good = is_word_at(e, at, i - 1, folds) != is_word_at(e, at, i, folds)
+      PatternOp.no_edge
+        let folds = steps[pc + 1] == 1
+        pc += 2
+        good = is_word_at(e, at, i - 1, folds) == is_word_at(e, at, i, folds)
+      PatternOp.done
+        marks[1] = i
+        return true
+      PatternOp.fail
+        good = false
+    if good
+      continue
+    rounds += 1
+    if bit_and(rounds, 1048575) == 0 and wants_stop(e)
+      return false
+    # Back to the last choice.
+    while true
+      if top == 0
+        return false
+      top -= 3
+      let next = back[top]
+      if next < 0
+        marks[-1 - next] = back[top + 1]
+        continue
+      i = back[top + 1]
+      let least = back[top + 2]
+      pc = next
+      if least >= 0
+        i -= 1
+        if new and i > least
+          let u = unit_at(e, at, i)
+          if u >= 56320 and u < 57344 and unit_at(e, at, i - 1) >= 55296 and unit_at(e, at, i - 1) < 56320
+            i -= 1
+        else if steps[pc] == int(PatternOp.one) and not new
+          # Only places where the next letter fits are worth a try.
+          let c = steps[pc + 1]
+          while i > least and (i >= count or unit_at(e, at, i) != c)
+            i -= 1
+        if i > least
+          back[top + 1] = i
+          top += 3
+      break
+  return false
+
+# A script that takes too long is stopped by whoever runs it, also in here.
+fn wants_stop(e: Engine) -> bool
+  if e.steps_left > 0
+    e.steps_left = max(1, e.steps_left - 1048576)
+    if e.steps_left == 1
+      e.stopped = true
+      e.thrown = true
+  return e.stopped
+
+# Whether the text of a group is there again. Gives back where it ends, or -1.
+fn same_again(e: Engine, p: Program, at: int, pc: int, i: int) -> int
+  let steps = p.steps
+  let from = -1
+  let end = -1
+  for k in 0..steps[pc + 3]
+    let g = steps[pc + 4 + k]
+    if e.marks[g * 2] >= 0 and e.marks[g * 2 + 1] >= 0
+      from = e.marks[g * 2]
+      end = e.marks[g * 2 + 1]
+  if from < 0
+    return i
+  let size = end - from
+  let start = i
+  if steps[pc + 1] == 1
+    start = i - size
+  if start < 0 or start + size > e.cells[at + 1]
+    return -1
+  let folds = steps[pc + 2] == 1
+  let new = bit_and(p.flags, by_letter + has_sets) != 0
+  let k = 0
+  while k < size
+    let a = unit_at(e, at, from + k)
+    let b = unit_at(e, at, start + k)
+    if a != b
+      if not folds
+        return -1
+      if new
+        a = code_at(e, at, from + k)
+        b = code_at(e, at, start + k)
+        k += units_in(a) - 1
+      if plain_case(a, new) != plain_case(b, new)
+        return -1
+    k += 1
+  if steps[pc + 1] == 1
+    return start
+  return start + size

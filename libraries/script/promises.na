@@ -1,0 +1,784 @@
+# Promises, functions that wait, and generators.
+#
+# A promise has 0 its state (0 waiting, 1 fine, 2 failed), 1 its value, 2 a list of who waits, and 3 whether anybody looks at a mistake.
+# Those who wait are four values in the list: what they are, whom it is for, and what to call when it went well and when it didn't.
+
+# What waits for a promise, and what a job is.
+const for_promise = 0
+const for_routine = 1
+const for_end = 2
+const for_then = 3
+
+const job_size = 5
+
+fn new_promise(e: Engine) -> int
+  return promise_like(e, new_object(e, built(e, Built.promise_proto), promise_class))
+
+fn promise_like(e: Engine, p: int) -> int
+  set_own_cell(e, p, 0, whole_0)
+  set_own_cell(e, p, 1, undefined)
+  set_own_cell(e, p, 2, undefined)
+  set_own_cell(e, p, 3, false_value)
+  return p
+
+fn add_job(e: Engine, kind: int, target: int, handler: int, state: int, v: int)
+  push(e.jobs, kind)
+  push(e.jobs, target)
+  push(e.jobs, handler)
+  push(e.jobs, state)
+  push(e.jobs, v)
+
+# Runs everything that waits for its turn, until nothing is left.
+fn do_jobs(e: Engine)
+  while e.job_at < length(e.jobs) and not e.stopped
+    let i = e.job_at
+    e.job_at += job_size
+    let kind = e.jobs[i]
+    let target = e.jobs[i + 1]
+    let handler = e.jobs[i + 2]
+    let state = e.jobs[i + 3]
+    let v = e.jobs[i + 4]
+    e.fresh_at = 0
+    keep(e, target)
+    keep(e, handler)
+    keep(e, v)
+    if e.job_at > 5000
+      # Forgets those that are done.
+      let rest = slice(e.jobs, e.job_at, length(e.jobs))
+      e.jobs = rest
+      e.job_at = 0
+    do_job(e, kind, target, handler, state, v)
+    if not e.stopped
+      e.thrown = false
+    if e.used > e.used_most
+      e.fresh_at = 0
+      clean_up(e)
+  if e.job_at >= length(e.jobs)
+    clear(e.jobs)
+    e.job_at = 0
+
+fn do_job(e: Engine, kind: int, target: int, handler: int, state: int, v: int)
+  if kind == for_routine
+    step_routine(e, target, v, state - 1)
+    return
+  if kind == for_end
+    end_request(e, target, v, state == 2)
+    return
+  if kind == for_then
+    let pair = Resolvers()
+    make_resolvers(e, target, pair)
+    call(e, handler, v, [pair.resolve, pair.reject])
+    if e.thrown and not e.stopped
+      e.thrown = false
+      call(e, pair.reject, undefined, [e.error])
+    return
+  let out = v
+  let failed = state == 2
+  if handler != undefined
+    out = call(e, handler, undefined, [v])
+    failed = e.thrown
+    if e.stopped
+      return
+    if failed
+      out = e.error
+      e.thrown = false
+  if target != undefined
+    settle_capability(e, target, failed, out)
+
+record Resolvers resolve=-1 reject=-1
+
+# The two functions that a promise is settled with. Only the first call of either counts.
+fn make_resolvers(e: Engine, p: int, out: Resolvers)
+  let once = new_values(e, 2, false_value) + block_0
+  out.resolve = native_with(e, Group.promise, resolve_now, p, once, undefined)
+  out.reject = native_with(e, Group.promise, reject_now, p, once, undefined)
+
+fn resolve_promise(e: Engine, p: int, v: int)
+  if v == p
+    reject_promise(e, p, new_error(e, Built.type_error_proto, "a promise can't wait for itself"))
+    return
+  if not is_object(v)
+    settle(e, p, 1, v)
+    return
+  let then = get_named(e, v, Built.key_then)
+  if e.thrown
+    if e.stopped
+      return
+    e.thrown = false
+    reject_promise(e, p, e.error)
+    return
+  if not is_function(e, then)
+    settle(e, p, 1, v)
+    return
+  add_job(e, for_then, p, then, 0, v)
+
+fn reject_promise(e: Engine, p: int, v: int)
+  if own_cell(e, p, 3) != true_value
+    push(e.rejected, p)
+  settle(e, p, 2, v)
+
+fn settle(e: Engine, p: int, state: int, v: int)
+  let list = own_cell(e, p, 2)
+  set_own_cell(e, p, 0, whole_0 + state)
+  set_own_cell(e, p, 1, v)
+  set_own_cell(e, p, 2, undefined)
+  if list == undefined
+    return
+  let at = list - object_0
+  let i = 0
+  while i < e.cells[at + 4]
+    add_job(e, whole_of(quick_item(e, at, i)), quick_item(e, at, i + 1), quick_item(e, at, i + 1 + state), state, v)
+    i += 4
+
+fn wait_for(e: Engine, p: int, kind: int, target: int, good: int, bad: int)
+  let state = whole_of(own_cell(e, p, 0))
+  if state == 0
+    if own_cell(e, p, 2) == undefined
+      set_own_cell(e, p, 2, new_list_with(e, 4))
+    let list = own_cell(e, p, 2)
+    push_to_list(e, list, whole_0 + kind)
+    push_to_list(e, list, target)
+    push_to_list(e, list, good)
+    push_to_list(e, list, bad)
+  else
+    let handler = good
+    if state == 2
+      handler = bad
+      if own_cell(e, p, 3) != true_value
+        let i = find(e.rejected, p)
+        if i >= 0
+          remove(e.rejected, i)
+    add_job(e, kind, target, handler, state, own_cell(e, p, 1))
+  set_own_cell(e, p, 3, true_value)
+
+# A promise with a way to settle it: a block of the promise and the two functions, which are undefined for promises of our own.
+fn new_capability(e: Engine, maker: int) -> int
+  let at = new_values(e, 4, undefined)
+  if maker == built(e, Built.promise_maker)
+    e.cells[at + 1] = new_promise(e)
+    return at + block_0
+  if not is_maker(e, maker)
+    throw_type(e, shown_simple(e, maker) + " can't make promises")
+    return undefined
+  let f = native_with(e, Group.promise, note_resolvers, at + block_0, undefined, undefined)
+  let p = construct(e, maker, [f], maker)
+  if e.thrown
+    return undefined
+  if not is_function(e, e.cells[at + 2]) or not is_function(e, e.cells[at + 3])
+    throw_type(e, "this promise can't be settled")
+    return undefined
+  e.cells[at + 1] = p
+  return at + block_0
+
+fn promise_in(e: Engine, capability: int) -> int
+  return e.cells[capability - block_0 + 1]
+
+fn settle_capability(e: Engine, capability: int, failed: bool, v: int)
+  let at = capability - block_0
+  if e.cells[at + 2] == undefined
+    if failed
+      reject_promise(e, e.cells[at + 1], v)
+    else
+      resolve_promise(e, e.cells[at + 1], v)
+    return
+  if failed
+    call(e, e.cells[at + 3], undefined, [v])
+  else
+    call(e, e.cells[at + 2], undefined, [v])
+
+# Turns a mistake that just happened into a failed promise.
+fn fail_capability(e: Engine, capability: int) -> int
+  if e.stopped
+    return undefined
+  let v = e.error
+  e.thrown = false
+  settle_capability(e, capability, true, v)
+  return promise_in(e, capability)
+
+fn promise_for(e: Engine, maker: int, v: int) -> int
+  if is_class(e, v, promise_class)
+    let its = get_named(e, v, Built.key_constructor)
+    if e.thrown
+      return undefined
+    if its == maker
+      return v
+  let capability = new_capability(e, maker)
+  if e.thrown
+    return undefined
+  settle_capability(e, capability, false, v)
+  if e.thrown
+    return undefined
+  return promise_in(e, capability)
+
+# Functions that stop in the middle. Such a routine is an object with 0 its state, 1 its frame while it stands still, 2 a list of what an
+# async generator was asked for, and 3 the promise of an async function.
+
+const at_start = 0
+const is_running = 1
+const at_give = 2
+const at_end = 3
+const is_over = 4
+
+fn start_routine(e: Engine, f: int, code: Code) -> int
+  let is_async = bit_and(code.flags, is_async_function) != 0
+  if bit_and(code.flags, is_generator_function) == 0
+    let p = new_promise(e)
+    let g = new_object(e, null_value, generator_class)
+    set_own_cell(e, g, 0, whole_0 + is_running)
+    set_own_cell(e, g, 3, p)
+    run_steps(e, f, code.from)
+    after_wait(e, g)
+    return p
+  let callee = e.stack[f]
+  run_steps(e, f, code.from)
+  if e.thrown
+    return undefined
+  e.leaves = left_done
+  let saved = e.saved
+  keep(e, saved)
+  let default = Built.generator_proto
+  let class = generator_class
+  if is_async
+    default = Built.async_generator_proto
+    class = async_generator_class
+  let proto = proto_from(e, callee, default)
+  if e.thrown
+    return undefined
+  let g = new_object(e, proto, class)
+  set_own_cell(e, g, 0, whole_0 + at_start)
+  set_own_cell(e, g, 1, saved)
+  if is_async
+    set_own_cell(e, g, 2, new_list_with(e, 0))
+  return g
+
+# After an async function stopped, for whatever reason.
+fn after_wait(e: Engine, g: int)
+  while true
+    if e.thrown
+      if e.stopped
+        return
+      let v = e.error
+      e.thrown = false
+      e.leaves = left_done
+      reject_promise(e, own_cell(e, g, 3), v)
+      return
+    if e.leaves == left_done
+      let v = e.result
+      e.result = undefined
+      resolve_promise(e, own_cell(e, g, 3), v)
+      return
+    if waits_now(e, g)
+      return
+
+# Lets a routine wait for a value. False when that went wrong at once, and it ran on with the mistake.
+fn waits_now(e: Engine, g: int) -> bool
+  let saved = e.saved
+  let v = e.result
+  e.leaves = left_done
+  keep(e, saved)
+  keep(e, v)
+  let p = promise_for(e, built(e, Built.promise_maker), v)
+  if e.thrown
+    if e.stopped
+      return true
+    let mistake = e.error
+    e.thrown = false
+    resume_frame(e, saved, mistake, 1)
+    return false
+  set_own_cell(e, g, 1, saved)
+  wait_for(e, p, for_routine, g, undefined, undefined)
+  return true
+
+fn step_routine(e: Engine, g: int, v: int, mode: int)
+  let saved = own_cell(e, g, 1)
+  set_own_cell(e, g, 1, undefined)
+  if saved == undefined
+    return
+  resume_frame(e, saved, v, mode)
+  if is_class(e, g, async_generator_class)
+    after_round(e, g)
+  else
+    after_wait(e, g)
+
+# `next`, `throw` and `return` of a generator.
+fn ask_generator(e: Engine, g: int, v: int, mode: int) -> int
+  if not is_class(e, g, generator_class) or own_cell(e, g, 3) != undefined
+    throw_type(e, "this only works for a generator")
+    return undefined
+  let state = whole_of(own_cell(e, g, 0))
+  if state == is_running
+    throw_type(e, "the generator is running already")
+    return undefined
+  if state == at_start and mode != 0
+    set_own_cell(e, g, 0, whole_0 + is_over)
+    set_own_cell(e, g, 1, undefined)
+    state = is_over
+  if state == is_over
+    if mode == 1
+      throw_value(e, v)
+      return undefined
+    if mode == 2
+      return iter_result(e, v, true)
+    return iter_result(e, undefined, true)
+  let saved = own_cell(e, g, 1)
+  set_own_cell(e, g, 0, whole_0 + is_running)
+  set_own_cell(e, g, 1, undefined)
+  resume_frame(e, saved, v, mode)
+  let how = e.leaves
+  e.leaves = left_done
+  if e.thrown or how == left_done
+    set_own_cell(e, g, 0, whole_0 + is_over)
+    if e.thrown
+      return undefined
+    return iter_result(e, ran(e), true)
+  set_own_cell(e, g, 0, whole_0 + at_give)
+  set_own_cell(e, g, 1, e.saved)
+  let out = ran(e)
+  if how == left_raw
+    return out
+  return iter_result(e, out, false)
+
+# Async generators. They can be asked for the next value before they gave the last one, so what they are asked for waits in a list: how,
+# with which value, and the promise that gets the answer.
+
+fn ask_async(e: Engine, g: int, v: int, mode: int) -> int
+  let p = new_promise(e)
+  if not is_class(e, g, async_generator_class)
+    reject_promise(e, p, new_error(e, Built.type_error_proto, "this only works for an async generator"))
+    return p
+  let state = whole_of(own_cell(e, g, 0))
+  if mode == 1 and state == at_start
+    state = is_over
+    set_own_cell(e, g, 0, whole_0 + is_over)
+    set_own_cell(e, g, 1, undefined)
+  if state == is_over and mode == 0
+    resolve_promise(e, p, iter_result(e, undefined, true))
+    return p
+  if state == is_over and mode == 1
+    reject_promise(e, p, v)
+    return p
+  let list = own_cell(e, g, 2)
+  push_to_list(e, list, whole_0 + mode)
+  push_to_list(e, list, v)
+  push_to_list(e, list, p)
+  if mode == 2 and (state == at_start or state == is_over)
+    set_own_cell(e, g, 0, whole_0 + at_end)
+    set_own_cell(e, g, 1, undefined)
+    wait_for_end(e, g)
+  else if state == at_start or state == at_give
+    set_own_cell(e, g, 0, whole_0 + is_running)
+    step_routine(e, g, v, mode)
+  return p
+
+# Answers the first in the list.
+fn answer(e: Engine, g: int, failed: bool, v: int, done: bool)
+  let at = own_cell(e, g, 2) - object_0
+  let p = quick_item(e, at, 2)
+  drop_first(e, at, 3)
+  if failed
+    reject_promise(e, p, v)
+  else
+    resolve_promise(e, p, iter_result(e, v, done))
+
+fn drop_first(e: Engine, at: int, count: int)
+  let items = e.cells[at + 3]
+  let some = e.cells[at + 4]
+  for i in count..some
+    e.cells[items + 2 + i - count] = e.cells[items + 2 + i]
+  shorten(e, at, some - count)
+
+fn after_round(e: Engine, g: int)
+  while true
+    if e.thrown
+      if e.stopped
+        return
+      let v = e.error
+      e.thrown = false
+      e.leaves = left_done
+      set_own_cell(e, g, 0, whole_0 + at_end)
+      answer(e, g, true, v, false)
+      answer_rest(e, g)
+      return
+    if e.leaves == left_done
+      let v = ran(e)
+      set_own_cell(e, g, 0, whole_0 + at_end)
+      answer(e, g, false, v, true)
+      answer_rest(e, g)
+      return
+    if e.leaves == left_await
+      if waits_now(e, g)
+        return
+    else
+      let saved = e.saved
+      e.leaves = left_done
+      keep(e, saved)
+      let v = ran(e)
+      answer(e, g, false, v, false)
+      let list = own_cell(e, g, 2) - object_0
+      if e.cells[list + 4] == 0
+        set_own_cell(e, g, 0, whole_0 + at_give)
+        set_own_cell(e, g, 1, saved)
+        return
+      resume_frame(e, saved, quick_item(e, list, 1), whole_of(quick_item(e, list, 0)))
+
+# The generator is over, and answers what it was still asked for.
+fn answer_rest(e: Engine, g: int)
+  let list = own_cell(e, g, 2) - object_0
+  while e.cells[list + 4] > 0
+    let mode = whole_of(quick_item(e, list, 0))
+    if mode == 2
+      wait_for_end(e, g)
+      return
+    if mode == 1
+      answer(e, g, true, quick_item(e, list, 1), false)
+    else
+      answer(e, g, false, undefined, true)
+  set_own_cell(e, g, 0, whole_0 + is_over)
+
+# A `return` waits for its value first.
+fn wait_for_end(e: Engine, g: int)
+  let list = own_cell(e, g, 2) - object_0
+  let p = promise_for(e, built(e, Built.promise_maker), quick_item(e, list, 1))
+  if e.thrown
+    if e.stopped
+      return
+    e.thrown = false
+    end_request(e, g, e.error, true)
+    return
+  wait_for(e, p, for_end, g, undefined, undefined)
+
+fn end_request(e: Engine, g: int, v: int, failed: bool)
+  answer(e, g, failed, v, true)
+  answer_rest(e, g)
+
+# Built-in functions.
+
+const resolve_now = 0
+const reject_now = 1
+const note_resolvers = 2
+const make_promise = 3
+const promise_statics = 4
+const promise_methods = 13
+const promise_helpers = 16
+
+fn set_up_promises(e: Engine)
+  let proto = new_proto(e, Built.promise_proto, Built.object_proto)
+  describe_native(e, native_id(Group.promise, resolve_now), "", 1)
+  describe_native(e, native_id(Group.promise, reject_now), "", 1)
+  describe_native(e, native_id(Group.promise, note_resolvers), "", 2)
+  let maker = add_maker(e, Group.promise, make_promise, "Promise", 1, proto)
+  set_built(e, Built.promise_maker, maker)
+  install(e, maker, Group.promise, promise_statics, "all:1 allSettled:1 any:1 race:1 resolve:1 reject:1 withResolvers:0 try:1 get=@species:0")
+  install(e, proto, Group.promise, promise_methods, "then:2 catch:1 finally:1")
+  set_tag(e, proto, "Promise")
+  for i in 0..8
+    let count = 1
+    if i == 4 or i == 5
+      count = 0
+    describe_native(e, native_id(Group.promise, promise_helpers + i), "", count)
+  set_built(e, Built.promise_resolve, get_from(e, maker, built(e, Built.key_resolve), maker))
+  set_built(e, Built.promise_then, get_from(e, proto, built(e, Built.key_then), proto))
+
+fn promise_call(e: Engine, i: int, f: int) -> int
+  let this = this_of(e, f)
+  let v = arg(e, f, 0)
+  if i == resolve_now or i == reject_now
+    let once = kept_value(e, f, 2) - block_0
+    if e.cells[once + 1] == true_value
+      return undefined
+    e.cells[once + 1] = true_value
+    if i == resolve_now
+      resolve_promise(e, kept_value(e, f, 1), v)
+    else
+      reject_promise(e, kept_value(e, f, 1), v)
+    return undefined
+  if i == note_resolvers
+    let at = kept_value(e, f, 1) - block_0
+    if e.cells[at + 2] != undefined or e.cells[at + 3] != undefined
+      throw_type(e, "this promise can be settled already")
+      return undefined
+    e.cells[at + 2] = v
+    e.cells[at + 3] = arg(e, f, 1)
+    return undefined
+  if i == make_promise
+    if not need_new(e, f, "Promise") or not need_function(e, v, "`Promise`")
+      return undefined
+    let p = made_object(e, f, Built.promise_proto, promise_class)
+    if e.thrown
+      return undefined
+    promise_like(e, p)
+    let pair = Resolvers()
+    make_resolvers(e, p, pair)
+    call(e, v, undefined, [pair.resolve, pair.reject])
+    if e.thrown and not e.stopped
+      e.thrown = false
+      call(e, pair.reject, undefined, [e.error])
+    return p
+  if i < 8
+    return combine_promises(e, this, v, i - promise_statics)
+  if i == 8 or i == 9 or i == 10 or i == 11
+    if not need_object(e, this, "`Promise`")
+      return undefined
+    if i == 8
+      return promise_for(e, this, v)
+    let capability = new_capability(e, this)
+    if e.thrown
+      return undefined
+    if i == 9
+      let at = capability - block_0
+      if e.cells[at + 3] == undefined
+        reject_promise(e, e.cells[at + 1], v)
+      else
+        call(e, e.cells[at + 3], undefined, [v])
+      return promise_in(e, capability)
+    if i == 10
+      let o = plain_object(e)
+      let pair = Resolvers()
+      resolvers_of(e, capability, pair)
+      put(e, o, built(e, Built.key_promise), promise_in(e, capability), all_flags)
+      put(e, o, built(e, Built.key_resolve), pair.resolve, all_flags)
+      put(e, o, built(e, Built.key_reject), pair.reject, all_flags)
+      return o
+    let out = call(e, v, undefined, args_from(e, f, 1))
+    if e.thrown
+      return fail_capability(e, capability)
+    settle_capability(e, capability, false, out)
+    return promise_in(e, capability)
+  if i == 12
+    return this
+  if i == 13
+    if not this_is(e, f, promise_class, "promise")
+      return undefined
+    let maker = maker_for(e, this, built(e, Built.promise_maker))
+    if e.thrown
+      return undefined
+    let capability = new_capability(e, maker)
+    if e.thrown
+      return undefined
+    let good = undefined
+    let bad = undefined
+    if is_function(e, v)
+      good = v
+    if is_function(e, arg(e, f, 1))
+      bad = arg(e, f, 1)
+    wait_for(e, this, for_promise, capability, good, bad)
+    return promise_in(e, capability)
+  if i == 14
+    return invoke(e, this, Built.key_then, [undefined, v])
+  if i == 15
+    if not need_object(e, this, "`finally`")
+      return undefined
+    let maker = maker_for(e, this, built(e, Built.promise_maker))
+    if e.thrown
+      return undefined
+    if not is_function(e, v)
+      return invoke(e, this, Built.key_then, [v, v])
+    let good = native_with(e, Group.promise, promise_helpers, v, maker, undefined)
+    let bad = native_with(e, Group.promise, promise_helpers + 1, v, maker, undefined)
+    return invoke(e, this, Built.key_then, [good, bad])
+  return promise_helper(e, i - promise_helpers, f)
+
+fn resolvers_of(e: Engine, capability: int, out: Resolvers)
+  let at = capability - block_0
+  if e.cells[at + 2] == undefined
+    make_resolvers(e, e.cells[at + 1], out)
+    e.cells[at + 2] = out.resolve
+    e.cells[at + 3] = out.reject
+  out.resolve = e.cells[at + 2]
+  out.reject = e.cells[at + 3]
+
+fn invoke(e: Engine, o: int, name: Built, args: [int]) -> int
+  let f = get_any(e, o, built(e, name))
+  if e.thrown
+    return undefined
+  return call(e, f, o, args)
+
+# `all`, `allSettled`, `any` and `race`, as 0 to 3.
+fn combine_promises(e: Engine, maker: int, from: int, how: int) -> int
+  if not need_object(e, maker, "`Promise`")
+    return undefined
+  let capability = new_capability(e, maker)
+  if e.thrown
+    return undefined
+  let pair = Resolvers()
+  resolvers_of(e, capability, pair)
+  let resolve = get_named(e, maker, Built.key_resolve)
+  if not e.thrown
+    need_function(e, resolve, "`Promise.resolve`")
+  let w = Walk()
+  if e.thrown or not begin_walk(e, from, w)
+    return fail_capability(e, capability)
+  # 1 the values, 2 how many are still missing, 3 the capability.
+  let shared = new_values(e, 4, undefined)
+  let list = new_list_with(e, 0)
+  e.cells[shared + 1] = list
+  e.cells[shared + 2] = whole_0 + 1
+  e.cells[shared + 3] = capability
+  let i = 0
+  while true
+    let v = next_of(e, w)
+    if e.thrown
+      return fail_capability(e, capability)
+    if v == absent
+      break
+    push_to_list(e, list, undefined)
+    let p = call(e, resolve, maker, [v])
+    let good = pair.resolve
+    let bad = pair.reject
+    if how != 3
+      let note = new_values(e, 3, false_value)
+      e.cells[note + 2] = whole_0 + i
+      if how == 0
+        good = native_with(e, Group.promise, promise_helpers + 2, shared + block_0, note + block_0, undefined)
+      else if how == 1
+        good = native_with(e, Group.promise, promise_helpers + 6, shared + block_0, note + block_0, undefined)
+        bad = native_with(e, Group.promise, promise_helpers + 7, shared + block_0, note + block_0, undefined)
+      else
+        bad = native_with(e, Group.promise, promise_helpers + 3, shared + block_0, note + block_0, undefined)
+      e.cells[shared + 2] += 1
+    if not e.thrown
+      invoke(e, p, Built.key_then, [good, bad])
+    if e.thrown
+      end_walk(e, w)
+      return fail_capability(e, capability)
+    i += 1
+  if how != 3
+    one_less(e, shared, how == 2)
+    if e.thrown
+      return fail_capability(e, capability)
+  return promise_in(e, capability)
+
+# One promise fewer to wait for. After the last one, the whole is settled.
+fn one_less(e: Engine, shared: int, is_any: bool)
+  e.cells[shared + 2] -= 1
+  if e.cells[shared + 2] != whole_0
+    return
+  let list = e.cells[shared + 1]
+  if is_any
+    let o = new_error(e, Built.many_error_proto, "every promise failed")
+    put(e, o, built(e, Built.key_errors), list, hidden_flags)
+    settle_capability(e, e.cells[shared + 3], true, o)
+  else
+    settle_capability(e, e.cells[shared + 3], false, list)
+
+fn promise_helper(e: Engine, i: int, f: int) -> int
+  let v = arg(e, f, 0)
+  if i < 2
+    # `finally`: runs the function, waits for what it gives, and goes on with what was there before.
+    let out = call(e, kept_value(e, f, 1), undefined, [])
+    if e.thrown
+      return undefined
+    let p = promise_for(e, kept_value(e, f, 2), out)
+    if e.thrown
+      return undefined
+    return invoke(e, p, Built.key_then, [native_with(e, Group.promise, promise_helpers + 4 + i, v, undefined, undefined)])
+  if i == 4
+    return kept_value(e, f, 1)
+  if i == 5
+    throw_value(e, kept_value(e, f, 1))
+    return undefined
+  let shared = kept_value(e, f, 1) - block_0
+  let note = kept_value(e, f, 2) - block_0
+  if e.cells[note + 1] == true_value
+    return undefined
+  e.cells[note + 1] = true_value
+  let out = v
+  if i >= 6
+    out = plain_object(e)
+    if i == 6
+      put(e, out, built(e, Built.key_status), text_value(e, "fulfilled"), all_flags)
+      put(e, out, built(e, Built.key_value), v, all_flags)
+    else
+      put(e, out, built(e, Built.key_status), text_value(e, "rejected"), all_flags)
+      put(e, out, built(e, Built.key_reason), v, all_flags)
+  put_item(e, e.cells[shared + 1] - object_0, whole_of(e.cells[note + 2]), out, all_flags)
+  one_less(e, shared, i == 3)
+  return undefined
+
+fn set_up_generators(e: Engine)
+  let function_proto = Built.function_proto
+  let kinds = [Built.generator_function_proto, Built.async_generator_function_proto, Built.async_function_proto]
+  let names = ["GeneratorFunction", "AsyncGeneratorFunction", "AsyncFunction"]
+  for i in 0..3
+    let proto = new_proto(e, kinds[i], function_proto)
+    set_tag(e, proto, names[i])
+    let maker = add_maker(e, Group.function, 1 + i, names[i], 1, proto)
+    delete_key(e, e.global, named(e, names[i]))
+    give_proto(e, maker - object_0, built(e, Built.function_maker))
+    put(e, proto, built(e, Built.key_constructor), maker, can_change)
+  let proto = new_proto(e, Built.generator_proto, Built.iterator_proto)
+  install(e, proto, Group.generator, 0, "next:1 throw:1 return:1")
+  set_tag(e, proto, "Generator")
+  put(e, built(e, Built.generator_function_proto), built(e, Built.key_prototype), proto, can_change)
+  put(e, proto, built(e, Built.key_constructor), built(e, Built.generator_function_proto), can_change)
+  let second = new_proto(e, Built.async_generator_proto, Built.async_iterator_proto)
+  install(e, second, Group.generator, 3, "next:1 throw:1 return:1")
+  set_tag(e, second, "AsyncGenerator")
+  put(e, built(e, Built.async_generator_function_proto), built(e, Built.key_prototype), second, can_change)
+  put(e, second, built(e, Built.key_constructor), built(e, Built.async_generator_function_proto), can_change)
+  let third = new_proto(e, Built.from_sync_proto, Built.async_iterator_proto)
+  install(e, third, Group.generator, 6, "next:1 throw:1 return:1")
+  describe_native(e, native_id(Group.generator, 9), "", 1)
+  describe_native(e, native_id(Group.generator, 10), "", 1)
+
+fn generator_call(e: Engine, i: int, f: int) -> int
+  let this = this_of(e, f)
+  let v = arg(e, f, 0)
+  if i < 3
+    return ask_generator(e, this, v, i)
+  if i < 6
+    return ask_async(e, this, v, i - 3)
+  if i < 9
+    return ask_wrapped(e, this, f, i - 6)
+  if i == 9
+    return iter_result(e, v, kept_value(e, f, 1) == true_value)
+  # The value that a wrapped iterator gave was a promise that failed.
+  close_iterator(e, kept_value(e, f, 1), true)
+  if not e.stopped
+    throw_value(e, v)
+  return undefined
+
+# An iterator that doesn't know promises, made to look like one that does.
+fn ask_wrapped(e: Engine, this: int, f: int, mode: int) -> int
+  let capability = new_capability(e, built(e, Built.promise_maker))
+  let it = own_cell(e, this, 0)
+  let args = args_from(e, f, 0)
+  let out = undefined
+  if mode == 0
+    out = call(e, own_cell(e, this, 1), it, args)
+  else
+    let name = Built.key_throw
+    if mode == 2
+      name = Built.key_return
+    let how = method_of(e, it, built(e, name))
+    if e.thrown
+      return fail_capability(e, capability)
+    if how == undefined
+      if mode == 2
+        settle_capability(e, capability, false, iter_result(e, arg(e, f, 0), true))
+        return promise_in(e, capability)
+      close_iterator(e, it, false)
+      throw_type(e, "the iterator has no `throw`")
+      return fail_capability(e, capability)
+    out = call(e, how, it, args)
+  if e.thrown or not need_object(e, out, "an iterator")
+    return fail_capability(e, capability)
+  let done = get_named(e, out, Built.key_done)
+  if e.thrown
+    return fail_capability(e, capability)
+  let is_done = to_bool(e, done)
+  let v = get_named(e, out, Built.key_value)
+  if e.thrown
+    return fail_capability(e, capability)
+  let p = promise_for(e, built(e, Built.promise_maker), v)
+  if e.thrown
+    if not is_done and mode != 2
+      close_iterator(e, it, true)
+      e.thrown = true
+    return fail_capability(e, capability)
+  let good = native_with(e, Group.generator, 9, truth(is_done), undefined, undefined)
+  let bad = undefined
+  if not is_done and mode != 2
+    bad = native_with(e, Group.generator, 10, it, undefined, undefined)
+  wait_for(e, p, for_promise, capability, good, bad)
+  return promise_in(e, capability)

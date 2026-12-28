@@ -1,0 +1,316 @@
+# Makes an engine, and turns texts into something that runs.
+
+fn make_engine() -> Engine
+  let e = Engine()
+  push(e.cells, 0)
+  e.atoms = filled(1024, 0)
+  # `letters` has the texts with one letter, and the empty one at the end.
+  for i in 0..256
+    let at = new_letters(e, 1, false)
+    e.cells[at + 3] = i
+    push(e.letters, at + text_0)
+  let nothing_at = new_letters(e, 0, false)
+  push(e.letters, nothing_at + text_0)
+  push(e.scopes, Names())
+  push(e.sources, Source())
+  push(e.codes, Code())
+  e.steps = [0]
+  # Places in caches begin behind 0, which means that nothing is known.
+  e.caches = filled(6, 0)
+  e.constants = [0]
+  e.stack = filled(stack_size, 0)
+  e.top = 8
+  set_up_built(e)
+  for i in 0..word_count
+    let name = text(Word(i))
+    e.words[named(e, slice(name, 2, length(name)))] = i
+  let object_proto = new_object(e, null_value, plain_class)
+  set_built(e, Built.object_proto, object_proto)
+  e.global = new_object(e, object_proto, plain_class)
+  e.global_this = e.global
+  e.global_names = new_object(e, null_value, plain_class)
+  set_up_all(e)
+  e.fresh_at = 0
+  return e
+
+# Reads a script and turns it into steps. Gives back its place in `Engine.codes`, or -1 after a mistake.
+record Wishes
+  kind = Holds.program
+  flags = 0
+  strict = false
+  outer_scope = 0
+  # What the function that is read now allows. A list with one item, because that is never empty.
+  inside: [InFunction]
+  private: [int]
+  # The function in it can't be found by its own name.
+  hides_name = false
+
+fn compile(e: Engine, source: text, name: text, wishes: Wishes, r: Reader) -> int
+  push(e.sources, Source(name=name, letters=source))
+  if length(r.inside) == 0
+    push(r.inside, InFunction())
+  r.source = source
+  r.source_index = length(e.sources) - 1
+  r.strict = wishes.strict
+  r.is_module = wishes.kind == Holds.module
+  r.outer_scope = wishes.outer_scope
+  # A first line such as `#!/usr/bin/env node` doesn't count.
+  if length(source) > 1 and source[0] == 35 and source[1] == 33
+    r.end = end_of_line(source, 2)
+  let f = read_program(e, r, wishes.flags)
+  if wishes.hides_name and length(r.functions) > 1
+    let one = r.functions[length(r.functions) - 2]
+    one.flags = bit_and(one.flags, -1 - has_name_scope)
+  if not failed(r)
+    scope_program(e, r, f, wishes.kind)
+  if failed(r)
+    throw_reading(e, r)
+    return -1
+  place_variables(e, r)
+  let code = make_program(e, r, f)
+  if failed(r)
+    throw_reading(e, r)
+    return -1
+  return code
+
+fn throw_reading(e: Engine, r: Reader)
+  let line = 1
+  let column = 1
+  for k in 0..min(r.mistake_at, length(r.source))
+    if r.source[k] == 10
+      line += 1
+      column = 1
+    else
+      column += 1
+  let name = e.sources[r.source_index].name
+  e.thrown = false
+  throw_value(e, new_error(e, Built.syntax_error_proto, f"{r.mistake} ({name}:{line}:{column})"))
+
+# Runs a whole script, and gives back the value of its last line.
+fn run_source(e: Engine, source: text, name: text) -> int
+  let r = Reader()
+  let wishes = Wishes(flags=is_program)
+  let mark = e.fresh_at
+  let code = compile(e, source, name, wishes, r)
+  if code < 0
+    return undefined
+  add_globals(e, r)
+  if e.thrown
+    return undefined
+  let out = run_code(e, code, undefined, e.global_this)
+  e.fresh_at = mark
+  keep(e, out)
+  return out
+
+fn run_code(e: Engine, code: int, scope: int, this: int) -> int
+  let f = new_function(e, code, scope)
+  let at = put_call(e, f, this, undefined, [])
+  if at < 0
+    return undefined
+  if not open_frame(e, e.codes[code], at, 0, e.base, e.pc)
+    return undefined
+  run_steps(e, at, e.codes[code].from)
+  return ran(e)
+
+# The names that a script adds for everybody, before its first line runs.
+fn add_globals(e: Engine, r: Reader)
+  let names = e.global_names - object_0
+  let f = r.functions[length(r.functions) - 1]
+  for v in r.program_names
+    let name = r.variables[v].name
+    let old = Found()
+    if find_name(e, e.cells[names + 1], name) >= 0 or find_own(e, e.global, name, old) and bit_and(old.flags, can_change) == 0
+      throw_syntax(e, "`" + text_from(e, name) + "` is declared twice")
+      return
+  let functions = function_names(r, f.body)
+  for name in r.var_names
+    if find_name(e, e.cells[names + 1], name) >= 0
+      throw_syntax(e, "`" + text_from(e, name) + "` is declared twice")
+      return
+  for name in functions
+    if find_name(e, e.cells[names + 1], name) >= 0
+      throw_syntax(e, "`" + text_from(e, name) + "` is declared twice")
+      return
+    if not can_add_function(e, name)
+      throw_type(e, "the global `" + text_from(e, name) + "` can't be a function")
+      return
+  for name in r.var_names
+    if not has_own(e, e.global, name) and not is_open(e, e.global)
+      throw_type(e, "the global object doesn't take `" + text_from(e, name) + "`")
+      return
+  for name in r.loose_functions
+    if find_name(e, e.cells[names + 1], name) < 0 and (has_own(e, e.global, name) or is_open(e, e.global))
+      add_global_var(e, name, can_write + can_see)
+  for name in r.var_names
+    add_global_var(e, name, can_write + can_see)
+  for v in r.program_names
+    let flags = all_flags
+    if r.variables[v].kind == Declared.constant
+      flags = can_see + can_change
+    add_property(e, names, r.variables[v].name, nothing, flags)
+  if length(r.program_names) > 0
+    # What was found in the global object could now be hidden.
+    for i in 0..length(e.caches) // 6
+      if e.caches[i * 6 + 3] == e.global - object_0
+        e.caches[i * 6 + 1] = 0
+
+fn can_add_function(e: Engine, name: int) -> bool
+  let old = Found()
+  if not find_own(e, e.global, name, old)
+    return is_open(e, e.global)
+  return bit_and(old.flags, can_change) != 0 or bit_and(old.flags, has_calls) == 0 and bit_and(old.flags, can_write + can_see) == can_write + can_see
+
+fn add_global_var(e: Engine, name: int, flags: int)
+  if not has_own(e, e.global, name)
+    define(e, e.global, name, Found(value=undefined, flags=flags, given=gives_value + all_flags * 16))
+
+fn function_names(r: Reader, first: int) -> [int]
+  let out: [int] = []
+  let k = first
+  while k >= 0
+    let line = k
+    while is_kind(r, line, Kind.label)
+      line = r.nodes[line].a
+    if is_kind(r, line, Kind.declare_function)
+      push(out, r.nodes[r.nodes[line].b].value)
+    k = r.nodes[k].next
+  return out
+
+# `eval` called by its own name, which sees everything around it.
+fn eval_here(e: Engine, v: int, b: int, strict: bool) -> int
+  if not is_string(v)
+    return v
+  let wishes = Wishes(kind=Holds.eval, flags=is_eval_code, strict=strict, outer_scope=1)
+  let scope = e.stack[b + 2]
+  # What the closest function that isn't an arrow allows.
+  let s = scope
+  let inside = false
+  push(wishes.inside, InFunction())
+  while s != undefined
+    let id = e.cells[s - block_0 + 2]
+    if id > 0
+      let names = e.scopes[id]
+      for i in 0..length(names.keys)
+        if names.keys[i] >= private_0
+          push(wishes.private, names.keys[i] - private_0 + text_0)
+      if (names.kind == 2 or names.kind == 4) and not inside and bit_and(names.function_flags, is_arrow_function) == 0
+        inside = true
+        let its = names.function_flags
+        wishes.inside[0].can_target = true
+        wishes.inside[0].can_super = bit_and(its, is_method + is_getter + is_setter + is_class_maker + is_field_code + is_static_code) != 0
+        wishes.inside[0].can_super_call = bit_and(its, is_child_maker) != 0
+        wishes.inside[0].no_arguments = bit_and(its, is_field_code + is_static_code) != 0
+    s = e.cells[s - block_0 + 1]
+  return eval_with(e, v, wishes, scope)
+
+fn eval_with(e: Engine, v: int, wishes: Wishes, scope: int) -> int
+  let r = Reader()
+  r.inside = copy(wishes.inside)
+  r.outer_private = copy(wishes.private)
+  let code = compile(e, text_from(e, v), "eval", wishes, r)
+  if code < 0
+    return undefined
+  if not r.scopes[r.functions[length(r.functions) - 1].scope].strict
+    if scope == undefined
+      add_eval_globals(e, r)
+    else
+      add_eval_names(e, r, scope)
+    if e.thrown
+      return undefined
+  return run_code(e, code, scope, e.global_this)
+
+fn add_eval_globals(e: Engine, r: Reader)
+  let names = e.global_names - object_0
+  let functions = function_names(r, r.functions[length(r.functions) - 1].body)
+  for name in r.var_names
+    if find_name(e, e.cells[names + 1], name) >= 0
+      throw_syntax(e, "`" + text_from(e, name) + "` is declared twice")
+      return
+  for name in functions
+    if find_name(e, e.cells[names + 1], name) >= 0
+      throw_syntax(e, "`" + text_from(e, name) + "` is declared twice")
+      return
+    if not can_add_function(e, name)
+      throw_type(e, "the global `" + text_from(e, name) + "` can't be a function")
+      return
+  for name in r.var_names
+    if not has_own(e, e.global, name) and not is_open(e, e.global)
+      throw_type(e, "the global object doesn't take `" + text_from(e, name) + "`")
+      return
+    add_global_var(e, name, all_flags)
+  for name in r.loose_functions
+    if find_name(e, e.cells[names + 1], name) < 0 and is_open(e, e.global)
+      add_global_var(e, name, all_flags)
+
+# Variables of an `eval` in a function belong to that function, unless a `let` in between has the same name.
+fn add_eval_names(e: Engine, r: Reader, scope: int)
+  let all = copy(r.var_names)
+  push_all(all, function_names(r, r.functions[length(r.functions) - 1].body))
+  for name in all
+    if hidden_by(e, scope, name)
+      throw_syntax(e, "`" + text_from(e, name) + "` is declared twice")
+      return
+  let functions = function_names(r, r.functions[length(r.functions) - 1].body)
+  for name in r.var_names
+    add_eval_name(e, scope, name)
+  for name in functions
+    if not in_function(e, scope) and not can_add_function(e, name)
+      throw_type(e, "the global `" + text_from(e, name) + "` can't be a function")
+      return
+  for name in r.loose_functions
+    if not hidden_by(e, scope, name)
+      add_eval_name(e, scope, name)
+
+fn in_function(e: Engine, scope: int) -> bool
+  let where = Where()
+  find_var_place(e, scope, whole_0, where)
+  return is_object(where.object)
+
+fn add_eval_name(e: Engine, scope: int, name: int)
+  let where = Where()
+  find_var_place(e, scope, name, where)
+  if where.cell > 0
+    return
+  if is_object(where.object)
+    if not has_own(e, where.object, name)
+      create(e, where.object, name, undefined)
+    return
+  add_global_var(e, name, all_flags)
+
+fn hidden_by(e: Engine, scope: int, name: int) -> bool
+  let s = scope
+  while s != undefined
+    let at = s - block_0
+    let id = e.cells[at + 2]
+    if id > 0
+      let names = e.scopes[id]
+      if names.kind == 4
+        # An `eval` in what a function gets.
+        return contains(names.keys, name)
+      for i in 0..length(names.keys)
+        let kind = Declared(names.kinds[i])
+        if names.keys[i] == name and (is_once(kind) or kind == Declared.function and names.kind != 2)
+          return true
+      if names.kind == 2
+        return false
+    s = e.cells[at + 1]
+  return find_name(e, e.cells[e.global_names - object_0 + 1], name) >= 0
+
+fn set_up_all(e: Engine)
+  set_up_basics(e)
+  set_up_walks(e)
+  set_up_lists(e)
+  set_up_texts(e)
+  set_up_numbers(e)
+  set_up_bigs(e)
+  set_up_maps(e)
+  set_up_json(e)
+  set_up_dates(e)
+  set_up_patterns(e)
+  set_up_buffers(e)
+  set_up_typed(e)
+  set_up_proxies(e)
+  e.random_1 = bit_xor(e.random_1, wrapping_mul(int(time_now()), 1000003))
+  set_up_promises(e)
+  set_up_generators(e)
+  set_up_disposers(e)

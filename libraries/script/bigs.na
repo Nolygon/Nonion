@@ -1,0 +1,608 @@
+# `BigInt`: whole numbers of any size. A block has 1 whether it is below zero, and then its digits in pieces of 30 bits, the lowest
+# first. Zero has none, and the last piece is never 0.
+
+const piece_bits = 30
+const piece_most = 1073741823
+const piece_size = 1073741824
+# What other engines allow too.
+const most_pieces = 35791394
+
+enum BigDo maker as_int as_uint locale text value
+
+fn set_up_bigs(e: Engine)
+  let proto = new_proto(e, Built.big_proto, Built.object_proto)
+  let maker = add_maker(e, Group.big, 0, "BigInt", 1, proto)
+  install(e, maker, Group.big, int(BigDo.as_int), "asIntN:2 asUintN:2")
+  install(e, proto, Group.big, int(BigDo.locale), "toLocaleString:0 toString:0 valueOf:0")
+  set_tag(e, proto, "BigInt")
+
+fn big_call(e: Engine, i: int, f: int) -> int
+  let v = arg(e, f, 0)
+  let what = BigDo(i)
+  match what
+    BigDo.maker
+      if is_new(e, f)
+        throw_type(e, "`BigInt` doesn't take `new`")
+        return undefined
+      let simple = to_simple(e, v, Wish.number)
+      if e.thrown
+        return undefined
+      if is_numeric(simple)
+        let n = as_number64(simple)
+        if n != n or is_infinite(n) or cut_off(n) != n
+          throw_range(e, shown_number(n) + " isn't a whole number, so it can't be a bigint")
+          return undefined
+        return big_of_number(e, n)
+      return to_big(e, simple)
+    BigDo.as_int, BigDo.as_uint
+      let bits = to_index(e, v)
+      if e.thrown
+        return undefined
+      let big = to_big(e, arg(e, f, 1))
+      if e.thrown
+        return undefined
+      return big_in_bits(e, big, bits, what == BigDo.as_int)
+    else
+      let this = this_of(e, f)
+      if is_class(e, this, big_class)
+        this = own_cell(e, this, 0)
+      if not is_big(this)
+        throw_type(e, "this only works for a bigint")
+        return undefined
+      if what == BigDo.value
+        return this
+      let base = 10
+      if what == BigDo.text and v != undefined
+        base = to_int(e, v)
+        if e.thrown
+          return undefined
+        if base < 2 or base > 36
+          throw_range(e, "a base is between 2 and 36")
+          return undefined
+      let out = text_of_big(e, this, base)
+      if what == BigDo.locale
+        let digits = text_from(e, out)
+        let grouped = ""
+        let start = 0
+        if starts_with(digits, "-")
+          grouped = "-"
+          start = 1
+        for k in start..length(digits)
+          if k > start and (length(digits) - k) % 3 == 0
+            grouped += ","
+          grouped += slice(digits, k, k + 1)
+        return text_value(e, grouped)
+      return out
+
+# Any value as a bigint, but not a number.
+fn to_big(e: Engine, v: int) -> int
+  let simple = to_simple(e, v, Wish.number)
+  if e.thrown
+    return undefined
+  if is_big(simple)
+    return simple
+  if simple == true_value
+    return big_from_int(e, 1)
+  if simple == false_value
+    return big_from_int(e, 0)
+  if is_string(simple)
+    let out = big_from_text(e, simple)
+    if out == undefined
+      throw_syntax(e, shown_simple(e, simple) + " isn't a whole number")
+    return out
+  throw_type(e, shown_simple(e, simple) + " can't be a bigint")
+  return undefined
+
+# Takes the pieces, and forgets those in front that are 0.
+fn big_of(e: Engine, minus: bool, pieces: [int]) -> int
+  let count = length(pieces)
+  while count > 0 and pieces[count - 1] == 0
+    count -= 1
+  if count > most_pieces
+    throw_range(e, "a bigint can't be this large")
+    return undefined
+  let at = new_block(e, plain_kind, count + 2)
+  let cells = e.cells
+  cells[at + 1] = 0
+  if minus and count > 0
+    cells[at + 1] = 1
+  for i in 0..count
+    cells[at + 2 + i] = pieces[i]
+  return at + big_0
+
+fn pieces_of(e: Engine, v: int) -> [int]
+  let at = v - big_0
+  return slice(e.cells, at + 2, at + size_at(e, at))
+
+fn is_below_zero(e: Engine, v: int) -> bool
+  return e.cells[v - big_0 + 1] == 1
+
+fn big_is_zero(e: Engine, v: int) -> bool
+  return size_at(e, v - big_0) == 2
+
+fn compare_pieces(a: [int], b: [int]) -> int
+  if length(a) != length(b)
+    if length(a) < length(b)
+      return -1
+    return 1
+  let i = length(a) - 1
+  while i >= 0
+    if a[i] != b[i]
+      if a[i] < b[i]
+        return -1
+      return 1
+    i -= 1
+  return 0
+
+fn big_compare(e: Engine, a: int, b: int) -> int
+  let minus = is_below_zero(e, a)
+  if minus != is_below_zero(e, b)
+    if minus
+      return -1
+    return 1
+  let out = compare_pieces(pieces_of(e, a), pieces_of(e, b))
+  if minus
+    return -out
+  return out
+
+# -1, 0 or 1, and 2 when the number is none.
+fn big_and_number(e: Engine, a: int, b: number64) -> int
+  if b != b
+    return 2
+  if is_infinite(b)
+    if b > 0.0
+      return -1
+    return 1
+  let near = cut_off(b)
+  let out = big_compare(e, a, big_of_number(e, near))
+  if out != 0 or near == b
+    return out
+  if b > near
+    return -1
+  return 1
+
+fn big_from_int(e: Engine, n: int) -> int
+  let pieces: [int] = []
+  let rest = n
+  # Counts down from zero, because the lowest int has no positive one.
+  if rest > 0
+    rest = -rest
+  while rest != 0
+    let next = -(-(rest + 1) // piece_size)
+    if rest > -piece_size
+      next = 0
+    else
+      next = shift_right(rest + piece_most, 30)
+    push(pieces, next * piece_size - rest)
+    rest = next
+  return big_of(e, n < 0, pieces)
+
+# A number without a fraction.
+fn big_of_number(e: Engine, n: number64) -> int
+  if abs(n) < 9007199254740992.0
+    return big_from_int(e, int(n))
+  let bits = number64_bits(n)
+  let part = bit_or(bit_and(bits, 4503599627370495), 4503599627370496)
+  let power = bit_and(shift_right(bits, 52), 2047) - 1075
+  let pieces = [bit_and(part, piece_most), shift_right(part, 30)]
+  return big_of(e, bits < 0, shifted_left(pieces, power))
+
+fn number_of_big(e: Engine, v: int) -> number64
+  let pieces = pieces_of(e, v)
+  let count = length(pieces)
+  if count == 0
+    return 0.0
+  let out: number64 = 0.0
+  if count <= 2
+    let n = pieces[0]
+    if count == 2
+      n += pieces[1] * piece_size
+    out = number64(n)
+  else
+    # 54 bits and one that says whether there is anything below them.
+    let bits = count * 30
+    let top = pieces[count - 1]
+    while shift_right(top, 29) == 0
+      top = shift_left(top, 1)
+      bits -= 1
+    if bits > 1024
+      out = infinity()
+    else
+      let part = 0
+      let low = bits - 54
+      let some = shifted_right(pieces, low)
+      part = some[0] + shift_left(some[1], 30)
+      let odd = part % 2 == 1
+      part = shift_right(part, 1)
+      if odd and (part % 2 == 1 or has_bits_below(pieces, low))
+        part += 1
+      out = scaled(number64(part), low + 1)
+  if is_below_zero(e, v)
+    return -out
+  return out
+
+fn has_bits_below(pieces: [int], bit: int) -> bool
+  for i in 0..bit // 30
+    if pieces[i] != 0
+      return true
+  return bit_and(pieces[bit // 30], shift_left(1, bit % 30) - 1) != 0
+
+fn shifted_left(pieces: [int], by: int) -> [int]
+  let out = filled(by // 30, 0)
+  let some = by % 30
+  let carry = 0
+  for p in pieces
+    let n = shift_left(p, some) + carry
+    push(out, bit_and(n, piece_most))
+    carry = shift_right(n, 30)
+  if carry > 0
+    push(out, carry)
+  return out
+
+fn shifted_right(pieces: [int], by: int) -> [int]
+  let first = by // 30
+  let some = by % 30
+  let out: [int] = []
+  for i in first..length(pieces)
+    let n = pieces[i]
+    if i + 1 < length(pieces)
+      n += shift_left(pieces[i + 1], 30)
+    push(out, bit_and(shift_right(n, some), piece_most))
+  return out
+
+fn trim_pieces(pieces: [int])
+  while length(pieces) > 0 and pieces[length(pieces) - 1] == 0
+    pop(pieces)
+
+fn add_pieces(a: [int], b: [int]) -> [int]
+  let out: [int] = []
+  let carry = 0
+  for i in 0..max(length(a), length(b))
+    let n = carry
+    if i < length(a)
+      n += a[i]
+    if i < length(b)
+      n += b[i]
+    push(out, bit_and(n, piece_most))
+    carry = shift_right(n, 30)
+  if carry > 0
+    push(out, carry)
+  return out
+
+# `a` without `b`, which isn't larger.
+fn subtract_pieces(a: [int], b: [int]) -> [int]
+  let out: [int] = []
+  let carry = 0
+  for i in 0..length(a)
+    let n = a[i] + carry
+    if i < length(b)
+      n -= b[i]
+    push(out, bit_and(n, piece_most))
+    carry = shift_right(n, 30)
+  trim_pieces(out)
+  return out
+
+fn multiply_all(a: [int], b: [int]) -> [int]
+  let out = filled(length(a) + length(b), 0)
+  for i, x in a
+    if x == 0
+      continue
+    let carry = 0
+    for k in 0..length(b)
+      let n = out[i + k] + x * b[k] + carry
+      out[i + k] = bit_and(n, piece_most)
+      carry = shift_right(n, 30)
+    out[i + length(b)] = carry
+  trim_pieces(out)
+  return out
+
+# Divides, leaves what remains in `a`, and gives back how often it went.
+fn divide_pieces(a: [int], b: [int]) -> [int]
+  let count = length(b)
+  if compare_pieces(a, b) < 0
+    return []
+  let out = filled(length(a), 0)
+  if count == 1
+    let rest = 0
+    let i = length(a) - 1
+    while i >= 0
+      let n = shift_left(rest, 30) + a[i]
+      out[i] = n // b[0]
+      rest = n % b[0]
+      i -= 1
+    clear(a)
+    if rest > 0
+      push(a, rest)
+    trim_pieces(out)
+    return out
+  # As with pen and paper, where the first two pieces guess each digit. The highest bit has to be set for that.
+  let by = 0
+  while shift_left(b[count - 1], by) < 536870912
+    by += 1
+  let x = shifted_left(a, by)
+  let y = shifted_left(b, by)
+  if length(x) == length(a)
+    push(x, 0)
+  let i = length(x) - count - 1
+  while i >= 0
+    let first = shift_left(x[i + count], 30) + x[i + count - 1]
+    let guess = first // y[count - 1]
+    let rest = first % y[count - 1]
+    while guess >= piece_size or guess * y[count - 2] > shift_left(rest, 30) + x[i + count - 2]
+      guess -= 1
+      rest += y[count - 1]
+      if rest >= piece_size
+        break
+    let carry = 0
+    for k in 0..count
+      let n = x[i + k] - guess * y[k] + carry
+      x[i + k] = bit_and(n, piece_most)
+      carry = shift_right(n, 30)
+    let n = x[i + count] + carry
+    x[i + count] = bit_and(n, piece_most)
+    if n < 0
+      guess -= 1
+      carry = 0
+      for k in 0..count
+        let m = x[i + k] + y[k] + carry
+        x[i + k] = bit_and(m, piece_most)
+        carry = shift_right(m, 30)
+      x[i + count] = bit_and(x[i + count] + carry, piece_most)
+    out[i] = guess
+    i -= 1
+  trim_pieces(x)
+  let left = shifted_right(x, by)
+  trim_pieces(left)
+  clear(a)
+  push_all(a, left)
+  trim_pieces(out)
+  return out
+
+fn big_math(e: Engine, op: Op, a: int, b: int) -> int
+  if not is_big(a) or not is_big(b)
+    throw_type(e, "a bigint can't be mixed with numbers")
+    return undefined
+  let x = pieces_of(e, a)
+  let y = pieces_of(e, b)
+  let x_minus = is_below_zero(e, a)
+  let y_minus = is_below_zero(e, b)
+  match op
+    Op.add
+      return add_signed(e, x, x_minus, y, y_minus)
+    Op.subtract
+      return add_signed(e, x, x_minus, y, not y_minus)
+    Op.multiply
+      if length(x) + length(y) > most_pieces
+        throw_range(e, "a bigint can't be this large")
+        return undefined
+      return big_of(e, x_minus != y_minus, multiply_all(x, y))
+    Op.divide, Op.rest
+      if length(y) == 0
+        throw_range(e, "a bigint can't be divided by 0")
+        return undefined
+      let out = divide_pieces(x, y)
+      if op == Op.rest
+        return big_of(e, x_minus, x)
+      return big_of(e, x_minus != y_minus, out)
+    Op.power
+      if y_minus
+        throw_range(e, "a bigint can't have a power below 0")
+        return undefined
+      return big_power(e, a, x, y)
+    Op.shift_left, Op.shift_right
+      let left = (op == Op.shift_left) != y_minus
+      if length(x) == 0 or length(y) == 0
+        return a
+      if length(y) > 1
+        if left
+          throw_range(e, "a bigint can't be this large")
+          return undefined
+        if x_minus
+          return big_from_int(e, -1)
+        return big_from_int(e, 0)
+      if left
+        if y[0] // 30 + length(x) > most_pieces
+          throw_range(e, "a bigint can't be this large")
+          return undefined
+        return big_of(e, x_minus, shifted_left(x, y[0]))
+      if y[0] >= length(x) * 30
+        if x_minus
+          return big_from_int(e, -1)
+        return big_from_int(e, 0)
+      let out = shifted_right(x, y[0])
+      # Those below zero go down, not towards zero.
+      if x_minus and has_bits_below(x, y[0])
+        out = add_pieces(out, [1])
+      return big_of(e, x_minus, out)
+    Op.shift_right_plain
+      throw_type(e, "a bigint has no `>>>`, because it has no highest bit")
+      return undefined
+    else
+      return big_bits(e, op, x, x_minus, y, y_minus)
+
+fn add_signed(e: Engine, x: [int], x_minus: bool, y: [int], y_minus: bool) -> int
+  if x_minus == y_minus
+    return big_of(e, x_minus, add_pieces(x, y))
+  if compare_pieces(x, y) >= 0
+    return big_of(e, x_minus, subtract_pieces(x, y))
+  return big_of(e, y_minus, subtract_pieces(y, x))
+
+fn big_power(e: Engine, a: int, x: [int], y: [int]) -> int
+  if length(y) == 0
+    return big_from_int(e, 1)
+  if length(x) == 0
+    return a
+  let minus = is_below_zero(e, a) and y[0] % 2 == 1
+  if length(x) == 1 and x[0] == 1
+    return big_of(e, minus, x)
+  if length(y) > 1 or (length(x) - 1) * y[0] > most_pieces
+    throw_range(e, "a bigint can't be this large")
+    return undefined
+  let out = [1]
+  let part = copy(x)
+  let n = y[0]
+  while n > 0
+    if n % 2 == 1
+      out = multiply_all(out, part)
+    n = n // 2
+    if n > 0
+      if length(part) * 2 > most_pieces + 1
+        throw_range(e, "a bigint can't be this large")
+        return undefined
+      part = multiply_all(part, part)
+  return big_of(e, minus, out)
+
+# The pieces of a number below zero as if it had bits without an end: all others turned around, plus 1.
+fn turned_bits(pieces: [int], count: int, minus: bool) -> [int]
+  let out: [int] = []
+  let carry = 1
+  for i in 0..count
+    let n = 0
+    if i < length(pieces)
+      n = pieces[i]
+    if minus
+      n = bit_xor(n, piece_most) + carry
+      carry = shift_right(n, 30)
+      n = bit_and(n, piece_most)
+    push(out, n)
+  return out
+
+fn big_bits(e: Engine, op: Op, x: [int], x_minus: bool, y: [int], y_minus: bool) -> int
+  let count = max(length(x), length(y)) + 1
+  let a = turned_bits(x, count, x_minus)
+  let b = turned_bits(y, count, y_minus)
+  let minus = x_minus and y_minus
+  if op == Op.bit_or
+    minus = x_minus or y_minus
+  else if op == Op.bit_xor
+    minus = x_minus != y_minus
+  for i in 0..count
+    if op == Op.bit_and
+      a[i] = bit_and(a[i], b[i])
+    else if op == Op.bit_or
+      a[i] = bit_or(a[i], b[i])
+    else
+      a[i] = bit_xor(a[i], b[i])
+  return big_of(e, minus, turned_bits(a, count, minus))
+
+fn big_in_bits(e: Engine, v: int, bits: int, signed: bool) -> int
+  if bits == 0
+    return big_from_int(e, 0)
+  let pieces = pieces_of(e, v)
+  let minus = is_below_zero(e, v)
+  if length(pieces) * 30 < bits and (signed or not minus)
+    return v
+  if bits // 30 > most_pieces
+    throw_range(e, "a bigint can't be this large")
+    return undefined
+  let count = (bits + 29) // 30
+  let out = turned_bits(pieces, count, minus)
+  let last = (bits - 1) % 30
+  let highest = bit_and(shift_right(out[count - 1], last), 1)
+  out[count - 1] = bit_and(out[count - 1], shift_left(1, last + 1) - 1)
+  if not signed or highest == 0
+    return big_of(e, false, out)
+  # Below zero: what is missing to the next power of 2.
+  let all = filled(bits // 30, 0)
+  push(all, shift_left(1, bits % 30))
+  trim_pieces(out)
+  return big_of(e, true, subtract_pieces(all, out))
+
+fn big_negate(e: Engine, a: int) -> int
+  return big_of(e, not is_below_zero(e, a), pieces_of(e, a))
+
+fn big_flip(e: Engine, a: int) -> int
+  if is_below_zero(e, a)
+    return big_of(e, false, subtract_pieces(pieces_of(e, a), [1]))
+  return big_of(e, true, add_pieces(pieces_of(e, a), [1]))
+
+fn big_from_digits(e: Engine, digits: [int], base: int) -> int
+  let pieces: [int] = []
+  # As many digits at once as fit into a piece.
+  let step = 1
+  let scale = base
+  while scale * base < piece_size
+    scale *= base
+    step += 1
+  let i = 0
+  let first = length(digits) % step
+  if first == 0
+    first = step
+  while i < length(digits)
+    let some = step
+    if i == 0
+      some = first
+    let n = 0
+    for k in i..min(i + some, length(digits))
+      n = n * base + digits[k]
+    i += some
+    let carry = n
+    for k in 0..length(pieces)
+      let m = pieces[k] * scale + carry
+      pieces[k] = bit_and(m, piece_most)
+      carry = shift_right(m, 30)
+    if carry > 0
+      push(pieces, carry)
+  return big_of(e, false, pieces)
+
+# What a text means as a bigint, or undefined.
+fn big_from_text(e: Engine, v: int) -> int
+  let s = trimmed(e, v, true, true)
+  let at = flat(e, s)
+  let count = e.cells[at + 1]
+  let i = 0
+  let base = 10
+  let minus = false
+  if count > 2 and unit_at(e, at, 0) == 48
+    let mark = bit_or(unit_at(e, at, 1), 32)
+    if mark == 120
+      base = 16
+    else if mark == 111
+      base = 8
+    else if mark == 98
+      base = 2
+    if base != 10
+      i = 2
+  if count > 1 and base == 10 and (unit_at(e, at, 0) == 43 or unit_at(e, at, 0) == 45)
+    minus = unit_at(e, at, 0) == 45
+    i = 1
+  let digits: [int] = []
+  while i < count
+    let d = digit_of(unit_at(e, at, i))
+    if d < 0 or d >= base
+      return undefined
+    push(digits, d)
+    i += 1
+  let out = big_from_digits(e, digits, base)
+  if minus and not e.thrown
+    return big_negate(e, out)
+  return out
+
+fn text_of_big(e: Engine, v: int, base: int) -> int
+  let pieces = pieces_of(e, v)
+  if length(pieces) == 0
+    return built(e, Built.word_zero)
+  let step = 1
+  let scale = base
+  while scale * base < piece_size
+    scale *= base
+    step += 1
+  let out: [int] = []
+  while length(pieces) > 0
+    let rest = 0
+    let i = length(pieces) - 1
+    while i >= 0
+      let n = shift_left(rest, 30) + pieces[i]
+      pieces[i] = n // scale
+      rest = n % scale
+      i -= 1
+    trim_pieces(pieces)
+    for k in 0..step
+      if rest == 0 and length(pieces) == 0
+        break
+      push(out, digit_letter(rest % base))
+      rest = rest // base
+  if is_below_zero(e, v)
+    push(out, 45)
+  reverse(out)
+  return letters_from(e, out)

@@ -1,0 +1,678 @@
+# `Date`. A date has one number: the milliseconds since the beginning of 1970 in London, or NaN.
+
+library "libc.so.6", "libSystem.B.dylib"
+  fn c_day_time(which: int32, out: bytes) -> int32 = "clock_gettime"
+
+library "kernel32.dll"
+  fn w_day_time(out: bytes) = "GetSystemTimeAsFileTime"
+
+# Milliseconds since 1970.
+fn time_now() -> number64
+  let out = bytes(16)
+  if platform() == "windows"
+    w_day_time(out)
+    return number64(read_int64(out, 0) // 10000 - 11644473600000)
+  c_day_time(0, out)
+  return number64(read_int64(out, 0) * 1000 + read_int64(out, 8) // 1000000)
+
+fn read_int64(from: bytes, at: int) -> int
+  let out = 0
+  for i in 0..8
+    out = bit_or(shift_left(out, 8), get_byte(from, at + 7 - i))
+  return out
+
+enum DateDo
+  maker now parse utc
+  get_day get_weekday get_year get_hours get_ms get_minutes get_month get_seconds get_time get_zone
+  utc_day utc_weekday utc_year utc_hours utc_ms utc_minutes utc_month utc_seconds get_old_year
+  set_day set_year set_hours set_ms set_minutes set_month set_seconds set_time
+  set_utc_day set_utc_year set_utc_hours set_utc_ms set_utc_minutes set_utc_month set_utc_seconds set_old_year
+  day_text iso json local_day local_text local_time text time_text utc_text value simple
+
+fn set_up_dates(e: Engine)
+  let proto = new_proto(e, Built.date_proto, Built.object_proto)
+  let maker = add_maker(e, Group.date, 0, "Date", 7, proto)
+  install(e, maker, Group.date, 1, "now:0 parse:1 UTC:7")
+  install(e, proto, Group.date, int(DateDo.get_day), "getDate:0 getDay:0 getFullYear:0 getHours:0 getMilliseconds:0 getMinutes:0 getMonth:0 getSeconds:0 getTime:0 getTimezoneOffset:0 getUTCDate:0 getUTCDay:0 getUTCFullYear:0 getUTCHours:0 getUTCMilliseconds:0 getUTCMinutes:0 getUTCMonth:0 getUTCSeconds:0 getYear:0 setDate:1 setFullYear:3 setHours:4 setMilliseconds:1 setMinutes:3 setMonth:2 setSeconds:2 setTime:1 setUTCDate:1 setUTCFullYear:3 setUTCHours:4 setUTCMilliseconds:1 setUTCMinutes:3 setUTCMonth:2 setUTCSeconds:2 setYear:1 toDateString:0 toISOString:0 toJSON:1 toLocaleDateString:0 toLocaleString:0 toLocaleTimeString:0 toString:0 toTimeString:0 toUTCString:0 valueOf:0 @toPrimitive:1")
+  put_named(e, proto, "toGMTString", get_named_text(e, proto, "toUTCString"), hidden_flags)
+
+# The parts of a time. `day` is the day since 1970.
+record Moment day=0 year=0 month=0 date=0 weekday=0 hours=0 minutes=0 seconds=0 ms=0
+
+fn days_before(year: int, month: int) -> int
+  # Counts from March on, so that the day more of some years is the last one.
+  let y = year
+  if month < 2
+    y -= 1
+  let era = floor_div(y, 400)
+  let of_era = y - era * 400
+  let m = (month + 10) % 12
+  return era * 146097 + of_era * 365 + of_era // 4 - of_era // 100 + (m * 153 + 2) // 5 - 719468
+
+fn floor_div(a: int, b: int) -> int
+  let out = a // b
+  if out * b > a
+    out -= 1
+  return out
+
+fn moment_of(t: number64) -> Moment
+  let ms = int(t)
+  let out = Moment(day=floor_div(ms, 86400000))
+  let rest = ms - out.day * 86400000
+  out.hours = rest // 3600000
+  out.minutes = rest // 60000 % 60
+  out.seconds = rest // 1000 % 60
+  out.ms = rest % 1000
+  out.weekday = (out.day + 4) - floor_div(out.day + 4, 7) * 7
+  let z = out.day + 719468
+  let era = floor_div(z, 146097)
+  let of_era = z - era * 146097
+  let y = (of_era - of_era // 1460 + of_era // 36524 - of_era // 146096) // 365
+  let of_year = of_era - (365 * y + y // 4 - y // 100)
+  let m = (5 * of_year + 2) // 153
+  out.date = of_year - (153 * m + 2) // 5 + 1
+  out.month = (m + 2) % 12
+  out.year = y + era * 400
+  if out.month < 2
+    out.year += 1
+  return out
+
+# How many minutes the clock here is before London's at a time.
+fn zone_at(e: Engine, t: number64) -> int
+  let out = e.time_zone
+  let i = 0
+  while i < length(e.zone_from) and number64(e.zone_from[i]) <= t
+    out = e.zone_minutes[i]
+    i += 1
+  return out
+
+fn to_local(e: Engine, t: number64) -> number64
+  return t + number64(zone_at(e, t) * 60000)
+
+fn to_utc(e: Engine, t: number64) -> number64
+  if t != t or is_infinite(t)
+    return nan()
+  # Where the clock jumps, the time before the jump counts.
+  let before = zone_at(e, t - 86400000.0)
+  let guess = t - number64(before * 60000)
+  if zone_at(e, guess) == before
+    return guess
+  let after = zone_at(e, t + 86400000.0)
+  let other = t - number64(after * 60000)
+  if zone_at(e, other) == after
+    return other
+  return guess
+
+fn time_clip(t: number64) -> number64
+  if t != t or abs(t) > 8640000000000000.0
+    return nan()
+  return cut_off(t) + 0.0
+
+fn whole_or_nan(n: number64) -> number64
+  if n != n or is_infinite(n)
+    return nan()
+  return cut_off(n)
+
+# Year, month and day, where the last two can be too large or small.
+fn make_day(year: number64, month: number64, date: number64) -> number64
+  let y = whole_or_nan(year)
+  let m = whole_or_nan(month)
+  let d = whole_or_nan(date)
+  if y != y or m != m or d != d or abs(y) > 400000.0 or abs(m) > 5000000.0
+    return nan()
+  let years = floor_div(int(m), 12)
+  return number64(days_before(int(y) + years, int(m) - years * 12)) + d - 1.0
+
+fn make_time(hours: number64, minutes: number64, seconds: number64, ms: number64) -> number64
+  return whole_or_nan(hours) * 3600000.0 + whole_or_nan(minutes) * 60000.0 + whole_or_nan(seconds) * 1000.0 + whole_or_nan(ms)
+
+fn make_date(day: number64, time: number64) -> number64
+  let out = day * 86400000.0 + time
+  if is_infinite(out)
+    return nan()
+  return out
+
+fn date_from_args(e: Engine, f: int) -> number64
+  let n: [number64] = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+  for i in 0..min(arg_count(e, f), 7)
+    n[i] = to_number(e, arg(e, f, i))
+    if e.thrown
+      return nan()
+  if arg_count(e, f) == 0
+    return nan()
+  return make_date(make_day(full_year(n[0]), n[1], n[2]), make_time(n[3], n[4], n[5], n[6]))
+
+# 99 means 1999.
+fn full_year(n: number64) -> number64
+  if n == n and cut_off(n) >= 0.0 and cut_off(n) <= 99.0
+    return 1900.0 + cut_off(n)
+  return n
+
+fn date_call(e: Engine, i: int, f: int) -> int
+  let what = DateDo(i)
+  let v = arg(e, f, 0)
+  let this = this_of(e, f)
+  match what
+    DateDo.maker
+      if not is_new(e, f)
+        return text_value(e, shown_date(e, time_now(), true, true))
+      let t = time_now()
+      if arg_count(e, f) == 1
+        if is_class(e, v, date_class)
+          t = as_number64(own_cell(e, v, 0))
+        else
+          let simple = to_simple(e, v, Wish.default)
+          if e.thrown
+            return undefined
+          if is_string(simple)
+            t = read_date(e, simple)
+          else
+            t = time_clip(to_number(e, simple))
+      else if arg_count(e, f) > 1
+        t = time_clip(to_utc(e, date_from_args(e, f)))
+      if e.thrown
+        return undefined
+      let o = made_object(e, f, Built.date_proto, date_class)
+      if not e.thrown
+        set_own_cell(e, o, 0, number_value(t))
+      return o
+    DateDo.now
+      return number_value(time_now())
+    DateDo.parse
+      let s = to_text(e, v)
+      if e.thrown
+        return undefined
+      return number_value(read_date(e, s))
+    DateDo.utc
+      return number_value(time_clip(date_from_args(e, f)))
+    DateDo.simple
+      if not need_object(e, this, "`Symbol.toPrimitive`")
+        return undefined
+      let wish = Built.key_to_string
+      if v == built(e, Built.word_number)
+        wish = Built.key_value_of
+      else if v != built(e, Built.word_string) and v != built(e, Built.key_default) and not (is_string(v) and is_wish(e, v))
+        throw_type(e, "a date can only become a text or a number")
+        return undefined
+      else if is_string(v) and text_from(e, v) == "number"
+        wish = Built.key_value_of
+      for k in 0..2
+        let how = get_named(e, this, wish)
+        if e.thrown
+          return undefined
+        if is_function(e, how)
+          let out = call(e, how, this, [])
+          if e.thrown or not is_object(out)
+            return out
+        if wish == Built.key_to_string
+          wish = Built.key_value_of
+        else
+          wish = Built.key_to_string
+      throw_type(e, "can't turn an object into something simple")
+      return undefined
+    DateDo.json
+      let o = to_object(e, this)
+      if e.thrown
+        return undefined
+      let simple = to_simple(e, o, Wish.number)
+      if e.thrown
+        return undefined
+      if is_numeric(simple)
+        let n = as_number64(simple)
+        if n != n or is_infinite(n)
+          return null_value
+      let how = get_named_text(e, o, "toISOString")
+      if e.thrown or not need_function(e, how, "`toISOString`")
+        return undefined
+      return call(e, how, o, [])
+    else
+      if not this_is(e, f, date_class, "date")
+        return undefined
+      let t = as_number64(own_cell(e, this, 0))
+      if i >= int(DateDo.set_day) and i <= int(DateDo.set_old_year)
+        t = changed_date(e, what, t, f)
+        if e.thrown
+          return undefined
+        set_own_cell(e, this, 0, number_value(t))
+        return number_value(t)
+      if i < int(DateDo.set_day)
+        return date_part(e, what, t)
+      return date_as_text(e, what, t, f)
+
+fn is_wish(e: Engine, v: int) -> bool
+  let word = text_from(e, v)
+  return word == "default" or word == "number" or word == "string"
+
+fn date_part(e: Engine, what: DateDo, t: number64) -> int
+  if t != t
+    return not_a_number_value()
+  if what == DateDo.get_time
+    return number_value(t)
+  if what == DateDo.get_zone
+    return whole_0 - zone_at(e, t)
+  let i = int(what)
+  let m = moment_of(t)
+  if i < int(DateDo.utc_day) or what == DateDo.get_old_year
+    m = moment_of(to_local(e, t))
+  match what
+    DateDo.get_day, DateDo.utc_day
+      return whole_0 + m.date
+    DateDo.get_weekday, DateDo.utc_weekday
+      return whole_0 + m.weekday
+    DateDo.get_year, DateDo.utc_year
+      return whole_0 + m.year
+    DateDo.get_old_year
+      return whole_0 + m.year - 1900
+    DateDo.get_hours, DateDo.utc_hours
+      return whole_0 + m.hours
+    DateDo.get_ms, DateDo.utc_ms
+      return whole_0 + m.ms
+    DateDo.get_minutes, DateDo.utc_minutes
+      return whole_0 + m.minutes
+    DateDo.get_month, DateDo.utc_month
+      return whole_0 + m.month
+    else
+      return whole_0 + m.seconds
+
+fn changed_date(e: Engine, what: DateDo, t: number64, f: int) -> number64
+  let n: [number64] = []
+  for i in 0..max(1, min(arg_count(e, f), 4))
+    push(n, to_number(e, arg(e, f, i)))
+    if e.thrown
+      return nan()
+  if what == DateDo.set_time
+    return time_clip(n[0])
+  let from = t
+  let is_utc = int(what) >= int(DateDo.set_utc_day) and what != DateDo.set_old_year
+  if t != t
+    if what != DateDo.set_year and what != DateDo.set_utc_year and what != DateDo.set_old_year
+      return nan()
+    from = 0.0
+  else if not is_utc
+    from = to_local(e, t)
+  let m = moment_of(from)
+  let year = number64(m.year)
+  let month = number64(m.month)
+  let date = number64(m.date)
+  let hours = number64(m.hours)
+  let minutes = number64(m.minutes)
+  let seconds = number64(m.seconds)
+  let ms = number64(m.ms)
+  match what
+    DateDo.set_day, DateDo.set_utc_day
+      date = n[0]
+    DateDo.set_month, DateDo.set_utc_month
+      month = n[0]
+      if length(n) > 1
+        date = n[1]
+    DateDo.set_year, DateDo.set_utc_year
+      year = n[0]
+      if length(n) > 1
+        month = n[1]
+      if length(n) > 2
+        date = n[2]
+    DateDo.set_old_year
+      year = full_year(n[0])
+    DateDo.set_hours, DateDo.set_utc_hours
+      hours = n[0]
+      if length(n) > 1
+        minutes = n[1]
+      if length(n) > 2
+        seconds = n[2]
+      if length(n) > 3
+        ms = n[3]
+    DateDo.set_minutes, DateDo.set_utc_minutes
+      minutes = n[0]
+      if length(n) > 1
+        seconds = n[1]
+      if length(n) > 2
+        ms = n[2]
+    DateDo.set_seconds, DateDo.set_utc_seconds
+      seconds = n[0]
+      if length(n) > 1
+        ms = n[1]
+    else
+      ms = n[0]
+  let out = make_date(make_day(year, month, date), make_time(hours, minutes, seconds, ms))
+  if not is_utc
+    out = to_utc(e, out)
+  return time_clip(out)
+
+const day_names = "Sun Mon Tue Wed Thu Fri Sat"
+const month_names = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec"
+
+fn word_at(words: text, i: int) -> text
+  return slice(words, i * 4, i * 4 + 3)
+
+fn padded(n: int, count: int) -> text
+  let out = text(abs(n))
+  while length(out) < count
+    out = "0" + out
+  if n < 0
+    return "-" + out
+  return out
+
+fn shown_clock(m: Moment) -> text
+  return padded(m.hours, 2) + ":" + padded(m.minutes, 2) + ":" + padded(m.seconds, 2)
+
+# `Tue Feb 01 2022 10:00:00 GMT+0100 (CET)`, or one half of it.
+fn shown_date(e: Engine, t: number64, day: bool, time: bool) -> text
+  if t != t
+    return "Invalid Date"
+  let zone = zone_at(e, t)
+  let m = moment_of(to_local(e, t))
+  let out = ""
+  if day
+    out = word_at(day_names, m.weekday) + " " + word_at(month_names, m.month) + " " + padded(m.date, 2) + " " + padded(m.year, 4)
+  if time
+    if day
+      out += " "
+    let sign = "+"
+    if zone < 0
+      sign = "-"
+    out += shown_clock(m) + " GMT" + sign + padded(abs(zone) // 60, 2) + padded(abs(zone) % 60, 2) + " (" + e.zone_name + ")"
+  return out
+
+fn date_as_text(e: Engine, what: DateDo, t: number64, f: int) -> int
+  if what == DateDo.value
+    return number_value(t)
+  if t != t
+    if what == DateDo.iso
+      throw_range(e, "this date isn't valid")
+      return undefined
+    return text_value(e, "Invalid Date")
+  match what
+    DateDo.text
+      return text_value(e, shown_date(e, t, true, true))
+    DateDo.day_text
+      return text_value(e, shown_date(e, t, true, false))
+    DateDo.time_text
+      return text_value(e, shown_date(e, t, false, true))
+    DateDo.utc_text
+      let m = moment_of(t)
+      return text_value(e, word_at(day_names, m.weekday) + ", " + padded(m.date, 2) + " " + word_at(month_names, m.month) + " " + padded(m.year, 4) + " " + shown_clock(m) + " GMT")
+    DateDo.iso
+      let m = moment_of(t)
+      let year = padded(m.year, 4)
+      if m.year < 0
+        year = padded(m.year, 6)
+      else if m.year > 9999
+        year = "+" + padded(m.year, 6)
+      return text_value(e, year + "-" + padded(m.month + 1, 2) + "-" + padded(m.date, 2) + "T" + shown_clock(m) + "." + padded(m.ms, 3) + "Z")
+    else
+      # As in English.
+      let m = moment_of(to_local(e, t))
+      let year = m.year
+      if year < 1
+        year = 1 - year
+      let day = f"{m.month + 1}/{m.date}/{year}"
+      let half = "AM"
+      if m.hours >= 12
+        half = "PM"
+      let time = f"{(m.hours + 11) % 12 + 1}:" + padded(m.minutes, 2) + ":" + padded(m.seconds, 2) + " " + half
+      if what == DateDo.local_day
+        return text_value(e, day)
+      if what == DateDo.local_time
+        return text_value(e, time)
+      return text_value(e, day + ", " + time)
+
+# Reading. First the form of the standard, then whatever people write.
+
+fn read_date(e: Engine, v: int) -> number64
+  let s = text_from(e, trimmed(e, v, true, true))
+  let r = DateReader(source=s)
+  let out = read_iso(e, r)
+  if r.good
+    return time_clip(out)
+  return time_clip(read_free_date(e, s))
+
+record DateReader source="" i=0 good=true
+
+# Exactly `count` digits.
+fn iso_digits(r: DateReader, count: int) -> int
+  let n = 0
+  for k in 0..count
+    if r.i >= length(r.source) or r.source[r.i] < 48 or r.source[r.i] > 57
+      r.good = false
+      return 0
+    n = n * 10 + r.source[r.i] - 48
+    r.i += 1
+  return n
+
+fn iso_sign(r: DateReader, c: int) -> bool
+  if r.i < length(r.source) and r.source[r.i] == c
+    r.i += 1
+    return true
+  return false
+
+fn read_iso(e: Engine, r: DateReader) -> number64
+  let year = 0
+  if iso_sign(r, 43)
+    year = iso_digits(r, 6)
+  else if iso_sign(r, 45)
+    year = -iso_digits(r, 6)
+    if year == 0
+      r.good = false
+  else
+    year = iso_digits(r, 4)
+  let month = 1
+  let date = 1
+  let is_local = false
+  if r.good and iso_sign(r, 45)
+    month = iso_digits(r, 2)
+    if r.good and iso_sign(r, 45)
+      date = iso_digits(r, 2)
+  let hours = 0
+  let minutes = 0
+  let seconds = 0
+  let ms = 0
+  let zone = 0
+  if r.good and (iso_sign(r, 84) or iso_sign(r, 116) or iso_sign(r, 32))
+    is_local = true
+    hours = iso_digits(r, 2)
+    if not iso_sign(r, 58)
+      r.good = false
+    minutes = iso_digits(r, 2)
+    if r.good and iso_sign(r, 58)
+      seconds = iso_digits(r, 2)
+      if r.good and (iso_sign(r, 46) or iso_sign(r, 44))
+        let scale = 100
+        let from = r.i
+        while r.i < length(r.source) and r.source[r.i] >= 48 and r.source[r.i] <= 57
+          ms += (r.source[r.i] - 48) * scale
+          scale = scale // 10
+          r.i += 1
+        if r.i == from
+          r.good = false
+    if iso_sign(r, 90) or iso_sign(r, 122)
+      is_local = false
+    else if r.i < length(r.source) and (r.source[r.i] == 43 or r.source[r.i] == 45)
+      let minus = r.source[r.i] == 45
+      r.i += 1
+      zone = iso_digits(r, 2) * 60
+      iso_sign(r, 58)
+      zone += iso_digits(r, 2)
+      if minus
+        zone = -zone
+      is_local = false
+  if r.i < length(r.source) or month < 1 or month > 12 or date < 1 or date > days_in(year, month - 1) or minutes > 59 or seconds > 59
+    r.good = false
+  if hours > 24 or hours == 24 and (minutes > 0 or seconds > 0 or ms > 0)
+    r.good = false
+  if not r.good
+    return nan()
+  let out = number64(((days_before(year, month - 1) + date - 1) * 86400 + hours * 3600 + (minutes - zone) * 60 + seconds) * 1000 + ms)
+  if is_local
+    return to_utc(e, out)
+  return out
+
+fn days_in(year: int, month: int) -> int
+  if month == 11
+    return 31
+  return days_before(year, month + 1) - days_before(year, month)
+
+# `Feb 1, 2022 10:00 PM`, `1 February 2022`, `2/1/2022`, `Tue Feb 01 2022 10:00:00 GMT+0100 (CET)` and the like.
+fn read_free_date(e: Engine, s: text) -> number64
+  let size = length(s)
+  let i = 0
+  let numbers: [int] = []
+  let month = -1
+  let clock: [int] = []
+  let ms = 0
+  let zone = 0
+  let has_zone = false
+  let half = 0
+  while i < size
+    let c = s[i]
+    if c == 40
+      # Something in brackets is a remark.
+      let deep = 1
+      i += 1
+      while i < size and deep > 0
+        if s[i] == 40
+          deep += 1
+        else if s[i] == 41
+          deep -= 1
+        i += 1
+      continue
+    if c >= 48 and c <= 57
+      let from = i
+      let n = 0
+      while i < size and s[i] >= 48 and s[i] <= 57 and i - from < 9
+        n = n * 10 + s[i] - 48
+        i += 1
+      if i < size and s[i] == 58 and length(clock) < 3
+        push(clock, n)
+        i += 1
+        while length(clock) < 3 and i < size and s[i] >= 48 and s[i] <= 57
+          n = 0
+          while i < size and s[i] >= 48 and s[i] <= 57 and n < 100000
+            n = n * 10 + s[i] - 48
+            i += 1
+          push(clock, n)
+          if i < size and s[i] == 58 and length(clock) < 3
+            i += 1
+          else
+            break
+        if i < size and s[i] == 46 and length(clock) == 3
+          i += 1
+          if i == size
+            return nan()
+          let scale = 100
+          while i < size and s[i] >= 48 and s[i] <= 57
+            ms += (s[i] - 48) * scale
+            scale = scale // 10
+            i += 1
+        continue
+      push(numbers, n)
+      if i < size and (s[i] == 47 or s[i] == 45 or s[i] == 46 or s[i] == 44)
+        i += 1
+      continue
+    if (c == 43 or c == 45) and (length(clock) > 0 or has_zone)
+      let from = i + 1
+      let n = 0
+      i += 1
+      while i < size and s[i] >= 48 and s[i] <= 57
+        n = n * 10 + s[i] - 48
+        i += 1
+      if i == from
+        return nan()
+      if i - from <= 2
+        n = n * 100
+        if i < size and s[i] == 58
+          i += 1
+          let more = 0
+          while i < size and s[i] >= 48 and s[i] <= 57
+            more = more * 10 + s[i] - 48
+            i += 1
+          n += more
+      zone = n // 100 * 60 + n % 100
+      if c == 45
+        zone = -zone
+      has_zone = true
+      continue
+    if bit_or(c, 32) >= 97 and bit_or(c, 32) <= 122
+      let from = i
+      while i < size and bit_or(s[i], 32) >= 97 and bit_or(s[i], 32) <= 122
+        i += 1
+      let word = lower(slice(s, from, i))
+      if word == "am"
+        half = 1
+      else if word == "pm"
+        half = 2
+      else if word == "z" or word == "gmt" or word == "ut" or word == "utc"
+        has_zone = true
+      else if word == "t" and length(numbers) > 0
+        continue
+      else if length(word) == 3 and find("est edt cst cdt mst mdt pst pdt", word) >= 0
+        zone = -60 * (5 + find("est edt cst cdt mst mdt pst pdt", word) // 8)
+        if word[1] == 100
+          zone += 60
+        has_zone = true
+      else if length(word) >= 3
+        let first = slice(word, 0, 3)
+        let k = find(lower(month_names), first)
+        if k >= 0 and k % 4 == 0
+          month = k // 4
+        else
+          k = find(lower(day_names), first)
+          # Other engines pass over words in front, but not over those behind a number.
+          if (k < 0 or k % 4 != 0) and length(numbers) > 0
+            return nan()
+      else if length(numbers) > 0
+        return nan()
+      continue
+    i += 1
+  let year = 0
+  let date = 1
+  if month >= 0
+    if length(numbers) == 0 or length(numbers) > 2
+      return nan()
+    if length(numbers) == 1
+      # `Feb 2022` or `Feb 3`.
+      if numbers[0] > 31
+        year = numbers[0]
+      else
+        year = 2001
+        date = numbers[0]
+    else if numbers[0] > 31
+      year = numbers[0]
+      date = numbers[1]
+    else
+      date = numbers[0]
+      year = numbers[1]
+  else
+    if length(numbers) < 2 or length(numbers) > 3
+      return nan()
+    if numbers[0] > 31
+      year = numbers[0]
+      month = numbers[1] - 1
+      if length(numbers) > 2
+        date = numbers[2]
+    else
+      month = numbers[0] - 1
+      date = numbers[1]
+      year = 2001
+      if length(numbers) > 2
+        year = numbers[2]
+  if year < 50
+    year += 2000
+  else if year < 100
+    year += 1900
+  if month < 0 or month > 11 or date < 1 or date > 31 or year > 400000
+    return nan()
+  while length(clock) < 3
+    push(clock, 0)
+  let hours = clock[0]
+  if half > 0
+    if hours < 1 or hours > 12
+      return nan()
+    hours = hours % 12
+    if half == 2
+      hours += 12
+  if hours > 24 or clock[1] > 59 or clock[2] > 59
+    return nan()
+  let out = number64(((days_before(year, month) + date - 1) * 86400 + hours * 3600 + (clock[1] - zone) * 60 + clock[2]) * 1000 + ms)
+  if has_zone
+    return out
+  return to_utc(e, out)

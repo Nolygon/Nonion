@@ -1,0 +1,216 @@
+# Tests what runs JavaScript.
+#
+#     tests_js <folder of scripts>
+#     tests_js test262 <folder of test262> <list of files> <known.txt>
+#
+# Each script in `tests/js` prints lines, and the file with `.txt` next to it has what Node prints there, apart from the words of
+# mistakes. test262 has the public tests of JavaScript. `known.txt` names the ones that go wrong, so that others are noticed. The files
+# in the list are named from the folder on, one in each line.
+use script
+
+record Test source="" includes:[text] flags:[text] phase="" mistake=""
+
+fn scripts() -> [text]
+  return ["texts", "lists", "dates", "patterns", "random_patterns", "buffers", "numbers", "oddities"]
+
+# Gives back how many are wrong.
+fn run_scripts(folder: text) -> int or mistake
+  let wrong = 0
+  for name in scripts()
+    let e = script.new_engine()
+    script.add_test_tools(e)
+    script.run_script(e, try read_file(folder + "/" + name + ".js"), name + ".js")
+    if script.has_failed(e)
+      push(e.says, "mistake: " + script.shown_mistake(e))
+    script.run_jobs(e)
+    let wanted = split(trim(replace(try read_file(folder + "/" + name + ".txt"), "\r\n", "\n")), "\n")
+    let said = split(trim(join(e.says, "\n")), "\n")
+    let here = 0
+    for i in 0..max(length(wanted), length(said))
+      let want = "nothing"
+      if i < length(wanted)
+        want = wanted[i]
+      let one = "nothing"
+      if i < length(said)
+        one = said[i]
+      if want != one
+        here += 1
+        if here <= 5
+          print(f"{name}.txt:{i + 1}: should be {want}, and is {one}")
+    print(f"{name}: {length(wanted) - here} of {length(wanted)} lines right")
+    wrong += here
+  return wrong
+
+fn words_in(line: text) -> [text]
+  let out: [text] = []
+  for one in split(replace(replace(line, "[", ""), "]", ""), ",")
+    let name = trim(one)
+    if name != ""
+      push(out, name)
+  return out
+
+# The notes are lines such as `flags: [module, async]`, or a name with a `- item` in each line below.
+fn read_notes(source: text) -> Test
+  let out = Test(source=source)
+  let from = find(source, "/*---")
+  if from < 0
+    return out
+  let end = find(source, "---*/")
+  let key = ""
+  for raw in split(replace(slice(source, from + 5, max(end, from + 5)), "\r", "\n"), "\n")
+    let line = trim(raw)
+    if starts_with(line, "- ")
+      if key == "includes"
+        push(out.includes, trim(slice(line, 2, length(line))))
+      else if key == "flags"
+        push(out.flags, trim(slice(line, 2, length(line))))
+      continue
+    let cut = find(line, ":")
+    if cut < 0
+      continue
+    let name = slice(line, 0, cut)
+    let value = trim(slice(line, cut + 1, length(line)))
+    if name == "phase"
+      out.phase = value
+    else if name == "type" and key == "negative"
+      out.mistake = value
+    else if not starts_with(raw, " ")
+      key = name
+      if name == "includes"
+        out.includes = words_in(value)
+      else if name == "flags"
+        out.flags = words_in(value)
+  return out
+
+fn folder_of(path: text) -> text
+  let i = length(path) - 1
+  while i >= 0
+    if path[i] == 47
+      return slice(path, 0, i + 1)
+    i -= 1
+  return ""
+
+fn full_name(from: text, name: text) -> text
+  let folder = folder_of(from)
+  let rest = name
+  while starts_with(rest, "./") or starts_with(rest, "../")
+    if starts_with(rest, "./")
+      rest = slice(rest, 2, length(rest))
+    else
+      folder = folder_of(slice(folder, 0, length(folder) - 1))
+      rest = slice(rest, 3, length(rest))
+  return folder + rest
+
+fn bring_modules(e: script.Engine)
+  while length(e.asks) > 0
+    let name = full_name(e.asks[0].from, e.asks[0].name)
+    let there = script.find_module(e, name, e.asks[0].type)
+    if there >= 0
+      script.give_module(e, 0, there)
+      continue
+    let source = read_file(name) else "?"
+    if source == "?"
+      script.give_nothing(e, 0, "there is no " + name)
+    else
+      script.give_source(e, 0, source, name)
+
+fn run_test(root: text, path: text, test: Test, strict: bool, helpers: {text: text}) -> text
+  let e = script.new_engine()
+  script.add_test_tools(e)
+  let is_module = contains(test.flags, "module")
+  let is_async = contains(test.flags, "async")
+  if not contains(test.flags, "raw")
+    let names = ["assert.js", "sta.js"]
+    if is_async
+      push(names, "doneprintHandle.js")
+    push_all(names, test.includes)
+    for name in names
+      if not contains(helpers, name)
+        helpers[name] = read_file(root + "/harness/" + name) else ""
+      script.run_script(e, helpers[name], name)
+      if script.has_failed(e)
+        return "in " + name + ": " + script.shown_mistake(e)
+  let source = test.source
+  if strict
+    source = "\"use strict\";\n" + source
+  let full = root + "/" + path
+  if is_module
+    let promise = script.run_module(e, source, full)
+    script.run_jobs(e)
+    while length(e.asks) > 0 and not e.stopped
+      bring_modules(e)
+      script.run_jobs(e)
+    script.look_at_end(e, promise)
+  else
+    script.run_script(e, source, full)
+  if e.stopped
+    return "too slow"
+  if test.mistake != ""
+    if not script.has_failed(e)
+      return "no " + test.mistake
+    let name = script.mistake_name(e)
+    if name != test.mistake
+      return "a " + name + " and no " + test.mistake + ": " + script.shown_mistake(e)
+    return ""
+  if script.has_failed(e)
+    return script.shown_mistake(e)
+  script.run_jobs(e)
+  while length(e.asks) > 0 and not e.stopped
+    bring_modules(e)
+    script.run_jobs(e)
+  if e.stopped
+    return "too slow"
+  if is_async
+    for line in e.says
+      if line == "Test262:AsyncTestComplete"
+        return ""
+      if starts_with(line, "Test262:AsyncTestFailure")
+        return line
+    return "never done"
+  return ""
+
+# Gives back how many went another way than `known` says. Each of them has a line such as `strict test/language/some.js`.
+fn run_test262(root: text, list: text, known: text) -> int or mistake
+  let knows: {text: bool} = {}
+  for line in split(trim(try read_file(known)), "\n")
+    knows[trim(line)] = true
+  let helpers: {text: text} = {}
+  let right = 0
+  let wrong = 0
+  let other = 0
+  for raw in split(trim(try read_file(list)), "\n")
+    let path = trim(raw)
+    let test = read_notes(try read_file(root + "/" + path))
+    let ways = ["sloppy", "strict"]
+    if contains(test.flags, "module") or contains(test.flags, "raw") or contains(test.flags, "noStrict")
+      ways = ["sloppy"]
+    else if contains(test.flags, "onlyStrict")
+      ways = ["strict"]
+    for way in ways
+      let name = way + " " + path
+      let out = run_test(root, path, test, way == "strict", helpers)
+      if out == ""
+        right += 1
+        if contains(knows, name)
+          other += 1
+          print(f"{name} is right now")
+      else
+        wrong += 1
+        if not contains(knows, name)
+          other += 1
+          print(f"{name}: " + replace(out, "\n", " / "))
+  print(f"test262: {right} right, {wrong} wrong, {other} of them not as known.txt says")
+  return other
+
+fn main()
+  let words = args()
+  let bad = 0
+  if length(words) == 1
+    bad = try run_scripts(words[0])
+  else if length(words) == 4 and words[0] == "test262"
+    bad = try run_test262(words[1], words[2], words[3])
+  else
+    print("tests_js.na says at its top what it can do")
+    bad = 1
+  if bad > 0
+    exit(1)

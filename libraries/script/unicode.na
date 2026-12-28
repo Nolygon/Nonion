@@ -1,0 +1,261 @@
+# What Unicode says about letters. `letter_tables.na` has the tables.
+
+fn four_at(table: text, i: int) -> int
+  let n = 0
+  for k in 0..4
+    let c = table[i + k]
+    let d = 0
+    if c >= 97
+      d = c - 71
+    else if c >= 65
+      d = c - 65
+    else if c >= 48
+      d = c + 4
+    else if c == 43
+      d = 62
+    else
+      d = 63
+    n = n * 64 + d
+  return n
+
+# Whether a letter is in a set such as "ID_Start".
+fn has_property(c: int, name: text) -> bool
+  let table = set_letters(name)
+  let low = 0
+  let high = length(table) // 4
+  while low < high
+    let middle = (low + high) // 2
+    if four_at(table, middle * 4) <= c
+      low = middle + 1
+    else
+      high = middle
+  return low % 2 == 1
+
+fn list_of_fours(table: text) -> [int]
+  let out: [int] = []
+  let i = 0
+  while i < length(table)
+    push(out, four_at(table, i))
+    i += 4
+  return out
+
+# Finds a letter in a table of entries with `size` numbers each. -1 when it isn't there.
+fn entry_of(table: text, size: int, c: int) -> int
+  let low = 0
+  let high = length(table) // (size * 4)
+  while low < high
+    let middle = (low + high) // 2
+    let there = four_at(table, middle * size * 4)
+    if there == c
+      return middle * size * 4
+    if there < c
+      low = middle + 1
+    else
+      high = middle
+  return -1
+
+fn small_letter(c: int) -> int
+  if c < 128
+    if c >= 65 and c <= 90
+      return c + 32
+    return c
+  let i = entry_of(u_lower(), 2, c)
+  if i < 0
+    return c
+  return four_at(u_lower(), i + 4)
+
+fn large_letter(c: int) -> int
+  if c < 128
+    if c >= 97 and c <= 122
+      return c - 32
+    return c
+  let i = entry_of(u_upper(), 2, c)
+  if i < 0
+    return c
+  return four_at(u_upper(), i + 4)
+
+# The letter that stands for all that are the same apart from being small or large.
+fn folded_letter(c: int) -> int
+  let i = entry_of(u_fold(), 2, c)
+  if i < 0
+    return c
+  return four_at(u_fold(), i + 4)
+
+fn is_plain_text(e: Engine, at: int) -> bool
+  if is_wide(e, at)
+    return false
+  for i in 0..e.cells[at + 1]
+    if unit_at(e, at, i) >= 128
+      return false
+  return true
+
+fn small_text(e: Engine, v: int) -> int
+  let at = flat(e, v)
+  let count = e.cells[at + 1]
+  let out: [int] = []
+  let i = 0
+  let changes = false
+  while i < count
+    let c = code_at(e, at, i)
+    let d = small_letter(c)
+    if c == 931 and ends_word(e, at, i)
+      d = 962
+    else if c == 304
+      push(out, 105)
+      d = 775
+      changes = true
+    if d != c
+      changes = true
+    add_code(out, d)
+    i += units_in(c)
+  if not changes
+    return v
+  return letters_from(e, out)
+
+# The Greek sigma has another form at the end of a word.
+fn ends_word(e: Engine, at: int, i: int) -> bool
+  let k = i - 1
+  let before = false
+  while k >= 0
+    let c = unit_at(e, at, k)
+    if c >= 56320 and c < 57344 and k > 0
+      k -= 1
+      c = code_at(e, at, k)
+    if not has_property(c, "Case_Ignorable")
+      before = has_property(c, "Cased")
+      break
+    k -= 1
+  if not before
+    return false
+  k = i + 1
+  while k < e.cells[at + 1]
+    let c = code_at(e, at, k)
+    if not has_property(c, "Case_Ignorable")
+      return not has_property(c, "Cased")
+    k += units_in(c)
+  return true
+
+fn large_text(e: Engine, v: int) -> int
+  let at = flat(e, v)
+  let count = e.cells[at + 1]
+  let out: [int] = []
+  let i = 0
+  let changes = false
+  while i < count
+    let c = code_at(e, at, i)
+    let more = -1
+    if c >= 128
+      more = entry_of(u_special(), 4, c)
+    if more >= 0
+      changes = true
+      for k in 1..4
+        let one = four_at(u_special(), more + k * 4)
+        if one != 0
+          add_code(out, one)
+    else
+      let d = large_letter(c)
+      if d != c
+        changes = true
+      add_code(out, d)
+    i += units_in(c)
+  if not changes
+    return v
+  return letters_from(e, out)
+
+# Taking letters apart and putting them together, for `normalize`.
+
+record Parts apart:{int: int} compat:{int: int} order:{int: int} pairs:{int: int}
+
+fn read_parts(e: Engine)
+  if length(e.parts) > 0
+    return
+  let p = Parts()
+  read_apart(u_apart(), p.apart)
+  read_apart(u_compat(), p.compat)
+  let i = 0
+  while i < length(u_order())
+    p.order[four_at(u_order(), i)] = four_at(u_order(), i + 4)
+    i += 8
+  i = 0
+  while i < length(u_pairs())
+    p.pairs[four_at(u_pairs(), i) * 2097152 + four_at(u_pairs(), i + 4)] = four_at(u_pairs(), i + 8)
+    i += 12
+  push(e.parts, p)
+
+# Where in the table the parts of each letter are.
+fn read_apart(table: text, out: {int: int})
+  let i = 0
+  while i < length(table)
+    out[four_at(table, i)] = i + 4
+    i += 5 + four_at("AAA" + slice(table, i + 4, i + 5), 0) * 4
+
+fn normal_text(e: Engine, v: int, compat: bool, together: bool) -> int
+  let at = flat(e, v)
+  if is_plain_text(e, at)
+    return v
+  read_parts(e)
+  let p = e.parts[0]
+  let out: [int] = []
+  let orders: [int] = []
+  let i = 0
+  while i < e.cells[at + 1]
+    let c = code_at(e, at, i)
+    i += units_in(c)
+    let some: [int] = []
+    if c >= 44032 and c < 55204
+      let k = c - 44032
+      push(some, 4352 + k // 588, 4449 + k % 588 // 28)
+      if k % 28 > 0
+        push(some, 4519 + k % 28)
+    else
+      let table = u_apart()
+      let place = -1
+      if compat and contains(p.compat, c)
+        table = u_compat()
+        place = p.compat[c]
+      else if contains(p.apart, c)
+        place = p.apart[c]
+      if place < 0
+        push(some, c)
+      else
+        for k in 0..four_at("AAA" + slice(table, place, place + 1), 0)
+          push(some, four_at(table, place + 1 + k * 4))
+    for one in some
+      let order = get(p.order, one, 0)
+      # Marks go behind those with a lower number.
+      let to = length(out)
+      if order > 0
+        while to > 0 and orders[to - 1] > order
+          to -= 1
+      insert(out, to, one)
+      insert(orders, to, order)
+  if together
+    out = put_together(p, out, orders)
+  let units: [int] = []
+  for c in out
+    add_code(units, c)
+  return letters_from(e, units)
+
+fn put_together(p: Parts, codes: [int], orders: [int]) -> [int]
+  let out: [int] = []
+  let first = -1
+  let last = 0
+  for i, c in codes
+    let order = orders[i]
+    if first >= 0 and (last < order or last == 0 and first == length(out) - 1)
+      let a = out[first]
+      let one = -1
+      if a >= 4352 and a < 4371 and c >= 4449 and c < 4470
+        one = 44032 + ((a - 4352) * 21 + c - 4449) * 28
+      else if a >= 44032 and a < 55204 and (a - 44032) % 28 == 0 and c > 4519 and c < 4547
+        one = a + c - 4519
+      else
+        one = get(p.pairs, a * 2097152 + c, -1)
+      if one >= 0
+        out[first] = one
+        continue
+    if order == 0
+      first = length(out)
+    last = order
+    push(out, c)
+  return out

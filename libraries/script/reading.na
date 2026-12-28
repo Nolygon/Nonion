@@ -1,0 +1,2698 @@
+# Reads a script into a tree of nodes, which are items of one list. A node knows others by their place in it, and those that belong
+# together, such as the statements of a block, lead from one to the next with `next`.
+#
+# A script can turn out to be something else than it looked like: `(a, b)` are the names of a function when `=>` comes behind it, and
+# `[a, b]` is a pattern when `=` does. Both are read as values first, and `make_pattern` looks at them again.
+
+enum Kind
+  missing hole number text big template name this super constant pattern list object property spread function class
+  unary update binary logical assign choose call make member place private_member private_in chain sequence give give_all await
+  tagged import_call import_meta new_target default rest paren
+  variables declarator declare_function declare_class expression block if_line for_line for_in for_of while_line do return_line break_line continue_line throw try
+  switch case label empty debugger with import_line export_names export_all export_default export_line static_block field
+
+record Node
+  kind = Kind.missing
+  a:int32 = -1
+  b:int32 = -1
+  c:int32 = -1
+  d:int32 = -1
+  next:int32 = -1
+  at:int32 = 0
+  end:int32 = 0
+  flags:int32 = 0
+  # The scope that belongs to it, or for a name the variable, both from `scopes.na`.
+  scope:int32 = -1
+  sign = Sign.plain
+  value = 0
+
+# What a function is, in `Written.flags`.
+const is_arrow_function = 1
+const is_async_function = 2
+const is_generator_function = 4
+const is_method = 8
+const is_getter = 16
+const is_setter = 32
+const is_class_maker = 64
+const is_child_maker = 128
+const is_strict_code = 256
+const has_simple_params = 512
+const gives_expression = 1024
+const is_field_code = 2048
+const is_static_code = 4096
+const is_program = 8192
+const is_eval_code = 16384
+const is_module_code = 32768
+const uses_eval = 65536
+const uses_arguments = 131072
+const uses_this = 262144
+const has_name_scope = 524288
+const uses_super = 1048576
+# Somewhere inside, also in functions in it, is an `eval` or a `with`, so names can be looked up while it runs.
+const holds_eval = 2097152
+const has_param_scope = 4194304
+
+record Written
+  flags = 0
+  # The name as a value, or -1.
+  name = -1
+  name_at = 0
+  params = -1
+  body = -1
+  at = 0
+  end = 0
+  # How many come before the first with a default.
+  counted = 0
+  scope = -1
+
+record InFunction
+  is_async = false
+  is_generator = false
+  can_return = false
+  can_super = false
+  can_super_call = false
+  can_target = false
+  no_arguments = false
+  static_block = false
+  loops = 0
+  switches = 0
+  in_params = false
+
+record Label name=0 is_loop=false
+
+record PrivateNames names:[int] kinds:[int] wanted:[int] wanted_at:[int]
+
+# Flags of nodes.
+const computed_flag = 1
+const static_flag = 2
+const short_flag = 4
+const maybe_flag = 8
+const paren_flag = 16
+const comma_flag = 32
+const getter_flag = 64
+const setter_flag = 128
+const method_flag = 256
+const await_flag = 512
+const async_flag = 1024
+const prefix_flag = 2048
+const accessor_flag = 4096
+const var_kind = 1
+const let_kind = 2
+const const_kind = 3
+const using_kind = 4
+const await_using_kind = 5
+
+fn add_node(r: Reader, kind: Kind, at: int) -> int
+  push(r.nodes, Node(kind=kind, at=at, end=r.last_end))
+  return length(r.nodes) - 1
+
+fn node_with(r: Reader, kind: Kind, at: int, a: int, b: int) -> int
+  push(r.nodes, Node(kind=kind, at=at, end=r.last_end, a=a, b=b))
+  return length(r.nodes) - 1
+
+fn node_of(r: Reader, kind: Kind, at: int, value: int) -> int
+  push(r.nodes, Node(kind=kind, at=at, end=r.last_end, value=value))
+  return length(r.nodes) - 1
+
+fn is_kind(r: Reader, i: int, kind: Kind) -> bool
+  return i >= 0 and r.nodes[i].kind == kind
+
+# Puts items behind each other.
+record Chain first=-1 last=-1 count=0
+
+fn link(r: Reader, c: Chain, i: int)
+  if c.first < 0
+    c.first = i
+  else
+    r.nodes[c.last].next = i
+  c.last = i
+  c.count += 1
+
+fn next_token(e: Engine, r: Reader)
+  advance(e, r, false)
+
+fn next_value(e: Engine, r: Reader)
+  advance(e, r, true)
+
+fn is_sign(r: Reader, sign: Sign) -> bool
+  return r.sign == sign
+
+# Whether this word comes next, as itself.
+fn is_word(r: Reader, word: Word) -> bool
+  return r.token == Token.name and r.word == word and not r.escaped
+
+fn unexpected(r: Reader)
+  if r.token == Token.end
+    fail_at(r, r.start, "the script ends too early")
+  else
+    fail_at(r, r.start, "this isn't expected here")
+
+fn need(e: Engine, r: Reader, sign: Sign)
+  if r.sign != sign
+    unexpected(r)
+  else
+    advance(e, r, false)
+
+# The same, where a value comes next.
+fn need_then_value(e: Engine, r: Reader, sign: Sign)
+  if r.sign != sign
+    unexpected(r)
+  else
+    advance(e, r, true)
+
+fn eat_sign(e: Engine, r: Reader, sign: Sign) -> bool
+  if r.sign != sign
+    return false
+  advance(e, r, true)
+  return true
+
+# The end of a statement: a `;`, or a place where the language puts one.
+fn end_line(e: Engine, r: Reader)
+  if r.sign == Sign.semicolon
+    advance(e, r, true)
+  else if r.sign == Sign.close_block or r.token == Token.end or r.after_line
+    # A pattern could come next, and that was read as a sign.
+    read_again(e, r)
+  else
+    unexpected(r)
+
+# Reads the last word or sign once more, where a `/` begins a pattern.
+fn read_again(e: Engine, r: Reader)
+  if r.sign == Sign.divide or r.sign == Sign.set_divide
+    let line = r.after_line
+    let last = r.last_end
+    r.end = r.start
+    advance(e, r, true)
+    r.after_line = line
+    r.last_end = last
+
+record Mark end=0 start=0 last_end=0 token=Token.end sign=Sign.plain word=Word.w_none value=0 after_line=false escaped=false
+
+fn here(r: Reader) -> Mark
+  return Mark(end=r.end, start=r.start, last_end=r.last_end, token=r.token, sign=r.sign, word=r.word, value=r.value, after_line=r.after_line, escaped=r.escaped)
+
+fn go_back(r: Reader, m: Mark)
+  r.end = m.end
+  r.start = m.start
+  r.last_end = m.last_end
+  r.token = m.token
+  r.sign = m.sign
+  r.word = m.word
+  r.value = m.value
+  r.after_line = m.after_line
+  r.escaped = m.escaped
+
+# Names.
+
+fn is_reserved(r: Reader, word: Word) -> bool
+  let i = int(word)
+  if i == 0
+    return false
+  if i <= int(Word.w_with)
+    return true
+  if i <= int(Word.w_yield)
+    return r.strict or word == Word.w_yield and r.inside[0].is_generator
+  return word == Word.w_await and (r.is_module or r.inside[0].is_async or r.inside[0].static_block)
+
+# Whether the next word can be the name of something.
+fn is_name(r: Reader) -> bool
+  return r.token == Token.name and not is_reserved(r, r.word)
+
+fn read_name(e: Engine, r: Reader) -> int
+  if r.token != Token.name
+    unexpected(r)
+    return add_node(r, Kind.name, r.start)
+  if is_reserved(r, r.word)
+    fail_at(r, r.start, "this word can't be a name here")
+  if r.inside[0].no_arguments and r.word == Word.w_arguments
+    fail_at(r, r.start, "`arguments` can't be used here")
+  let at = r.start
+  if r.word == Word.w_await
+    r.await_name_at = at
+  let v = r.value
+  advance(e, r, false)
+  return node_of(r, Kind.name, at, v)
+
+# A name that gets a value, which can't be `eval` or `arguments` in strict code.
+fn check_target_name(e: Engine, r: Reader, i: int)
+  let word = Word(get(e.words, r.nodes[i].value, 0))
+  if r.strict and (word == Word.w_eval or word == Word.w_arguments)
+    fail_at(r, r.nodes[i].at, "strict code can't set this name")
+
+# Programs.
+
+fn read_program(e: Engine, r: Reader, flags: int) -> int
+  let from = r.start
+  advance(e, r, true)
+  let out = Written(flags=flags, at=0, params=-1)
+  let body = read_body(e, r, Sign.hash)
+  if r.token != Token.end
+    unexpected(r)
+  if r.strict
+    out.flags = bit_or(out.flags, is_strict_code)
+  out.flags = bit_or(out.flags, has_simple_params)
+  if r.evals > 0
+    out.flags = bit_or(out.flags, uses_eval)
+  if r.dynamic > 0
+    out.flags = bit_or(out.flags, holds_eval)
+  if r.is_module and r.await_at >= 0
+    out.flags = bit_or(out.flags, is_async_function)
+  out.body = body
+  out.end = length(r.source)
+  out.at = from
+  push(r.functions, out)
+  return length(r.functions) - 1
+
+# Statements up to `end`, where the first ones can be texts such as "use strict".
+fn read_body(e: Engine, r: Reader, end: Sign) -> int
+  let c = Chain()
+  let first = true
+  let says = false
+  let old = -1
+  while r.token != Token.end and r.sign != end and not failed(r)
+    let is_text = r.token == Token.text and first
+    let plain_strict = is_text and r.end - r.start == 12 and slice(r.source, r.start + 1, r.end - 1) == "use strict"
+    if is_text and old < 0 and r.old_form >= r.start
+      old = r.old_form
+    if end == Sign.hash and not r.is_module and is_word(r, Word.w_using) and begins_using(e, r)
+      fail_at(r, r.start, "`using` needs a block, a function or a module around it")
+    let i = read_statement(e, r, true)
+    if is_text and is_kind(r, i, Kind.expression) and is_kind(r, r.nodes[i].a, Kind.text) and bit_and(r.nodes[r.nodes[i].a].flags, paren_flag) == 0
+      if plain_strict
+        if old >= 0
+          fail_at(r, old, "strict code can't have this old kind of escape")
+        r.strict = true
+        says = true
+        r.nodes[i].flags = 1
+        # What was read already could be a word that strict code doesn't have.
+        if r.token == Token.name or r.token == Token.number or r.token == Token.text
+          let line = r.after_line
+          let last = r.last_end
+          r.end = r.start
+          r.old_form = -1
+          advance(e, r, true)
+          r.after_line = line
+          r.last_end = last
+    else
+      first = false
+    link(r, c, i)
+  r.says_strict = says
+  return c.first
+
+fn too_deep(r: Reader) -> bool
+  r.depth += 1
+  if r.depth > 700
+    fail_at(r, r.start, "too many things are inside each other here")
+    return true
+  return false
+
+# With `declares`, functions, classes and `let` can stand here.
+fn read_statement(e: Engine, r: Reader, declares: bool) -> int
+  if too_deep(r)
+    return add_node(r, Kind.empty, r.start)
+  let out = one_statement(e, r, declares)
+  r.depth -= 1
+  if out >= 0
+    r.nodes[out].end = r.last_end
+  return out
+
+fn one_statement(e: Engine, r: Reader, declares: bool) -> int
+  let at = r.start
+  if r.sign == Sign.open_block
+    return read_block(e, r)
+  if r.sign == Sign.semicolon
+    advance(e, r, true)
+    return add_node(r, Kind.empty, at)
+  if r.sign == Sign.at and declares
+    return read_class_line(e, r, false)
+  if r.token != Token.name or r.escaped and int(r.word) != 0
+    if r.token == Token.name and is_reserved(r, r.word)
+      fail_at(r, r.start, "this word can't be written with an escape")
+    return read_expression_line(e, r)
+  match r.word
+    Word.w_var
+      advance(e, r, false)
+      let out = read_variables(e, r, at, var_kind)
+      end_line(e, r)
+      return out
+    Word.w_const
+      if not declares
+        fail_at(r, r.start, "`const` needs a block around it here")
+      advance(e, r, false)
+      let out = read_variables(e, r, at, const_kind)
+      end_line(e, r)
+      return out
+    Word.w_let
+      if begins_let(e, r, declares)
+        if not declares
+          fail_at(r, r.start, "`let` needs a block around it here")
+        advance(e, r, false)
+        let out = read_variables(e, r, at, let_kind)
+        end_line(e, r)
+        return out
+      return read_expression_line(e, r)
+    Word.w_function
+      if not declares
+        fail_at(r, r.start, "a function needs a block around it here")
+      return read_function_line(e, r, at, false)
+    Word.w_async
+      let m = here(r)
+      advance(e, r, false)
+      let is_function = is_word(r, Word.w_function) and not r.after_line
+      go_back(r, m)
+      if is_function
+        if not declares
+          fail_at(r, r.start, "a function needs a block around it here")
+        advance(e, r, false)
+        return read_function_line(e, r, at, true)
+      return read_expression_line(e, r)
+    Word.w_class
+      if not declares
+        fail_at(r, r.start, "a class needs a block around it here")
+      return read_class_line(e, r, false)
+    Word.w_if
+      return read_if(e, r)
+    Word.w_for
+      return read_for(e, r)
+    Word.w_while
+      advance(e, r, false)
+      need_then_value(e, r, Sign.open)
+      let question = read_values(e, r)
+      need_then_value(e, r, Sign.close)
+      let body = read_loop_body(e, r)
+      return node_with(r, Kind.while_line, at, question, body)
+    Word.w_do
+      advance(e, r, true)
+      let body = read_loop_body(e, r)
+      if not is_word(r, Word.w_while)
+        unexpected(r)
+      advance(e, r, false)
+      need_then_value(e, r, Sign.open)
+      let question = read_values(e, r)
+      need_then_value(e, r, Sign.close)
+      if r.sign == Sign.semicolon
+        advance(e, r, true)
+      return node_with(r, Kind.do, at, question, body)
+    Word.w_return
+      if not r.inside[0].can_return
+        fail_at(r, r.start, "`return` belongs in a function")
+      advance(e, r, true)
+      let v = -1
+      if r.sign != Sign.semicolon and r.sign != Sign.close_block and r.token != Token.end and not r.after_line
+        v = read_values(e, r)
+      end_line(e, r)
+      return node_with(r, Kind.return_line, at, v, -1)
+    Word.w_break
+      return read_jump(e, r, Kind.break_line)
+    Word.w_continue
+      return read_jump(e, r, Kind.continue_line)
+    Word.w_throw
+      advance(e, r, true)
+      if r.after_line
+        fail_at(r, r.start, "what `throw` throws has to be on the same line")
+      let v = read_values(e, r)
+      end_line(e, r)
+      return node_with(r, Kind.throw, at, v, -1)
+    Word.w_try
+      return read_try(e, r)
+    Word.w_switch
+      return read_switch(e, r)
+    Word.w_with
+      if r.strict
+        fail_at(r, r.start, "strict code has no `with`")
+      advance(e, r, false)
+      need_then_value(e, r, Sign.open)
+      let v = read_values(e, r)
+      need_then_value(e, r, Sign.close)
+      let body = read_plain_body(e, r)
+      r.dynamic += 1
+      return node_with(r, Kind.with, at, v, body)
+    Word.w_debugger
+      advance(e, r, false)
+      end_line(e, r)
+      return add_node(r, Kind.debugger, at)
+    Word.w_import
+      let m = here(r)
+      advance(e, r, false)
+      let is_value = r.sign == Sign.open or r.sign == Sign.dot
+      go_back(r, m)
+      if is_value
+        return read_expression_line(e, r)
+      return read_import(e, r)
+    Word.w_export
+      return read_export(e, r)
+    else
+      if r.word == Word.w_using and declares and begins_using(e, r)
+        advance(e, r, false)
+        let out = read_variables(e, r, at, using_kind)
+        end_line(e, r)
+        return out
+      if r.word == Word.w_await and declares and is_reserved(r, Word.w_await)
+        let m = here(r)
+        advance(e, r, false)
+        let is_using = is_word(r, Word.w_using) and not r.after_line and begins_using(e, r)
+        if is_using
+          advance(e, r, false)
+          r.await_at = at
+          let out = read_variables(e, r, at, await_using_kind)
+          end_line(e, r)
+          return out
+        go_back(r, m)
+      return read_label_or_line(e, r, declares)
+
+# `using x`, where `using` could also be the name of something.
+fn begins_using(e: Engine, r: Reader) -> bool
+  if r.inside[0].switches > 0 and r.inside[0].in_params
+    return false
+  let m = here(r)
+  advance(e, r, false)
+  let out = r.token == Token.name and not r.after_line and not is_reserved(r, r.word)
+  go_back(r, m)
+  return out
+
+# Whether `let` begins a declaration here, or is a name.
+fn begins_let(e: Engine, r: Reader, declares: bool) -> bool
+  let m = here(r)
+  advance(e, r, false)
+  let out = r.sign == Sign.open_list
+  if r.sign == Sign.open_block or r.token == Token.name and (not is_reserved(r, r.word) or r.word == Word.w_yield or r.word == Word.w_let or r.word == Word.w_static or r.word == Word.w_await)
+    out = declares or not r.after_line
+  go_back(r, m)
+  return out
+
+fn read_label_or_line(e: Engine, r: Reader, declares: bool) -> int
+  let at = r.start
+  if is_name(r)
+    let m = here(r)
+    let name = r.value
+    advance(e, r, false)
+    if r.sign == Sign.colon
+      for l in r.labels
+        if l.name == name
+          fail_at(r, at, "there is already a label with this name around it")
+      advance(e, r, true)
+      # A label can have more labels in front of the loop.
+      let k = here(r)
+      let is_loop = false
+      while r.token == Token.name
+        if is_word(r, Word.w_for) or is_word(r, Word.w_while) or is_word(r, Word.w_do)
+          is_loop = true
+          break
+        advance(e, r, false)
+        if r.sign != Sign.colon
+          break
+        advance(e, r, true)
+      go_back(r, k)
+      push(r.labels, Label(name=name, is_loop=is_loop))
+      let body = -1
+      if is_word(r, Word.w_function)
+        if r.strict or not declares and r.inside[0].loops > 0 and false
+          fail_at(r, r.start, "strict code can't have a function behind a label")
+        body = read_function_line(e, r, r.start, false)
+        if bit_and(r.functions[r.nodes[body].a].flags, is_generator_function) != 0
+          fail_at(r, r.nodes[body].at, "this function can't have a label")
+      else
+        body = read_statement(e, r, false)
+      pop(r.labels)
+      let out = node_with(r, Kind.label, at, body, -1)
+      r.nodes[out].value = name
+      return out
+    go_back(r, m)
+  return read_expression_line(e, r)
+
+fn read_expression_line(e: Engine, r: Reader) -> int
+  let at = r.start
+  let v = read_values(e, r)
+  end_line(e, r)
+  return node_with(r, Kind.expression, at, v, -1)
+
+fn read_block(e: Engine, r: Reader) -> int
+  let at = r.start
+  need_then_value(e, r, Sign.open_block)
+  let c = Chain()
+  while r.sign != Sign.close_block and r.token != Token.end
+    link(r, c, read_statement(e, r, true))
+  need_then_value(e, r, Sign.close_block)
+  return node_with(r, Kind.block, at, c.first, -1)
+
+# What comes behind `if (a)` and the like: one statement that declares nothing.
+fn read_plain_body(e: Engine, r: Reader) -> int
+  let out = read_statement(e, r, false)
+  if holds_labelled_function(r, out)
+    fail_at(r, r.nodes[out].at, "a function needs a block around it here")
+  return out
+
+fn holds_labelled_function(r: Reader, i: int) -> bool
+  while is_kind(r, i, Kind.label)
+    i = r.nodes[i].a
+    if is_kind(r, i, Kind.declare_function)
+      return true
+  return false
+
+fn read_loop_body(e: Engine, r: Reader) -> int
+  r.inside[0].loops += 1
+  let out = read_plain_body(e, r)
+  r.inside[0].loops -= 1
+  return out
+
+fn read_if(e: Engine, r: Reader) -> int
+  let at = r.start
+  advance(e, r, false)
+  need_then_value(e, r, Sign.open)
+  let question = read_values(e, r)
+  need_then_value(e, r, Sign.close)
+  let yes = read_arm(e, r)
+  let no = -1
+  if is_word(r, Word.w_else)
+    advance(e, r, true)
+    no = read_arm(e, r)
+  let out = node_with(r, Kind.if_line, at, question, yes)
+  r.nodes[out].c = no
+  return out
+
+# Old scripts have functions right behind an `if`, as if there were a block around them.
+fn read_arm(e: Engine, r: Reader) -> int
+  if is_word(r, Word.w_function) and not r.strict
+    let at = r.start
+    let f = read_function_line(e, r, at, false)
+    if bit_and(r.functions[r.nodes[f].a].flags, is_generator_function + is_async_function) != 0
+      fail_at(r, at, "this function needs a block around it here")
+    return node_with(r, Kind.block, at, f, -1)
+  return read_plain_body(e, r)
+
+fn read_jump(e: Engine, r: Reader, kind: Kind) -> int
+  let at = r.start
+  advance(e, r, true)
+  let name = 0
+  if r.token == Token.name and not r.after_line
+    if is_reserved(r, r.word)
+      unexpected(r)
+    name = r.value
+    let fits = false
+    for l in r.labels
+      if l.name == name and (kind == Kind.break_line or l.is_loop)
+        fits = true
+    if not fits
+      fail_at(r, r.start, "there is no label with this name around it")
+    advance(e, r, false)
+  else if r.inside[0].loops == 0 and (kind == Kind.continue_line or r.inside[0].switches == 0)
+    fail_at(r, at, "there is nothing around this that it could leave")
+  end_line(e, r)
+  return node_of(r, kind, at, name)
+
+fn read_try(e: Engine, r: Reader) -> int
+  let at = r.start
+  advance(e, r, false)
+  let body = read_block(e, r)
+  let name = -1
+  let caught = -1
+  let last = -1
+  if is_word(r, Word.w_catch)
+    advance(e, r, false)
+    if r.sign == Sign.open
+      advance(e, r, false)
+      name = read_target(e, r)
+      need(e, r, Sign.close)
+    caught = read_block(e, r)
+  if is_word(r, Word.w_finally)
+    advance(e, r, false)
+    last = read_block(e, r)
+  if caught < 0 and last < 0
+    unexpected(r)
+  let out = node_with(r, Kind.try, at, body, name)
+  r.nodes[out].c = caught
+  r.nodes[out].d = last
+  return out
+
+fn read_switch(e: Engine, r: Reader) -> int
+  let at = r.start
+  advance(e, r, false)
+  need_then_value(e, r, Sign.open)
+  let v = read_values(e, r)
+  need(e, r, Sign.close)
+  need(e, r, Sign.open_block)
+  let cases = Chain()
+  let has_default = false
+  r.inside[0].switches += 1
+  while r.sign != Sign.close_block and r.token != Token.end
+    let from = r.start
+    let test = -1
+    if is_word(r, Word.w_case)
+      advance(e, r, true)
+      test = read_values(e, r)
+    else if is_word(r, Word.w_default)
+      if has_default
+        fail_at(r, r.start, "a `switch` has only one `default`")
+      has_default = true
+      advance(e, r, false)
+    else
+      unexpected(r)
+    need_then_value(e, r, Sign.colon)
+    let c = Chain()
+    while r.sign != Sign.close_block and r.token != Token.end and not is_word(r, Word.w_case) and not is_word(r, Word.w_default)
+      if (is_word(r, Word.w_using) or is_word(r, Word.w_await)) and is_using_in_case(e, r)
+        fail_at(r, r.start, "`using` needs a block around it here")
+      link(r, c, read_statement(e, r, true))
+    link(r, cases, node_with(r, Kind.case, from, test, c.first))
+  r.inside[0].switches -= 1
+  need_then_value(e, r, Sign.close_block)
+  return node_with(r, Kind.switch, at, v, cases.first)
+
+fn is_using_in_case(e: Engine, r: Reader) -> bool
+  let m = here(r)
+  if is_word(r, Word.w_await)
+    advance(e, r, false)
+  let out = is_word(r, Word.w_using) and begins_using(e, r)
+  go_back(r, m)
+  return out
+
+fn read_variables(e: Engine, r: Reader, at: int, kind: int) -> int
+  let c = Chain()
+  while true
+    let from = r.start
+    let target = -1
+    if kind >= using_kind
+      target = read_name(e, r)
+      check_target_name(e, r, target)
+    else
+      target = read_target(e, r)
+    if kind != var_kind
+      forbid_let(e, r, target)
+    let v = -1
+    if r.sign == Sign.set
+      advance(e, r, true)
+      v = read_value(e, r)
+      name_function(r, v, target)
+    else if not r.no_in or not (is_word(r, Word.w_in) or is_word(r, Word.w_of))
+      if kind >= const_kind
+        fail_at(r, r.start, "this name needs a value")
+      if not is_kind(r, target, Kind.name)
+        fail_at(r, r.start, "a pattern needs a value")
+    link(r, c, node_with(r, Kind.declarator, from, target, v))
+    if r.sign != Sign.comma
+      break
+    advance(e, r, false)
+  let out = node_with(r, Kind.variables, at, c.first, -1)
+  r.nodes[out].flags = kind
+  return out
+
+# `let let` is a mistake.
+fn forbid_let(e: Engine, r: Reader, i: int)
+  for v in names_in(r, i)
+    if get(e.words, v, 0) == int(Word.w_let)
+      fail_at(r, r.nodes[i].at, "`let` can't be the name of such a variable")
+
+# All names that a pattern gives a value to.
+fn names_in(r: Reader, i: int) -> [int]
+  let out: [int] = []
+  add_names(r, i, out)
+  return out
+
+fn add_names(r: Reader, i: int, out: [int])
+  if i < 0
+    return
+  match r.nodes[i].kind
+    Kind.name
+      push(out, r.nodes[i].value)
+    Kind.default, Kind.rest, Kind.spread
+      add_names(r, r.nodes[i].a, out)
+    Kind.property
+      add_names(r, r.nodes[i].b, out)
+    Kind.list, Kind.object
+      let k = r.nodes[i].a
+      while k >= 0
+        add_names(r, k, out)
+        k = r.nodes[k].next
+    else
+      return
+
+# A name, or a pattern of names, that gets a value.
+fn read_target(e: Engine, r: Reader) -> int
+  if too_deep(r)
+    return add_node(r, Kind.name, r.start)
+  let out = one_target(e, r)
+  r.depth -= 1
+  return out
+
+fn one_target(e: Engine, r: Reader) -> int
+  let at = r.start
+  if r.sign == Sign.open_list
+    advance(e, r, false)
+    let c = Chain()
+    while r.sign != Sign.close_list and r.token != Token.end
+      if r.sign == Sign.comma
+        link(r, c, add_node(r, Kind.hole, r.start))
+        advance(e, r, false)
+        continue
+      if r.sign == Sign.dots
+        let from = r.start
+        advance(e, r, false)
+        let inner = read_target(e, r)
+        link(r, c, node_with(r, Kind.rest, from, inner, -1))
+        break
+      link(r, c, read_target_with_default(e, r))
+      if r.sign != Sign.close_list
+        need(e, r, Sign.comma)
+    need(e, r, Sign.close_list)
+    return node_with(r, Kind.list, at, c.first, -1)
+  if r.sign == Sign.open_block
+    advance(e, r, false)
+    let c = Chain()
+    while r.sign != Sign.close_block and r.token != Token.end
+      let from = r.start
+      if r.sign == Sign.dots
+        advance(e, r, false)
+        let inner = read_name(e, r)
+        check_target_name(e, r, inner)
+        link(r, c, node_with(r, Kind.rest, from, inner, -1))
+        break
+      let can_be_name = is_name(r)
+      let flags = 0
+      let key = read_key(e, r)
+      if is_kind(r, key, Kind.place)
+        flags = computed_flag
+        key = r.nodes[key].a
+      let target = -1
+      if r.sign == Sign.colon
+        advance(e, r, false)
+        target = read_target_with_default(e, r)
+      else
+        if not can_be_name or flags != 0 or not is_kind(r, key, Kind.text)
+          fail_at(r, from, "this can't be a name here")
+        flags = short_flag
+        target = node_of(r, Kind.name, from, r.nodes[key].value)
+        check_target_name(e, r, target)
+        if r.sign == Sign.set
+          advance(e, r, true)
+          let v = read_value_with_in(e, r)
+          name_function(r, v, target)
+          target = node_with(r, Kind.default, from, target, v)
+      let one = node_with(r, Kind.property, from, key, target)
+      r.nodes[one].flags = flags
+      link(r, c, one)
+      if r.sign != Sign.close_block
+        need(e, r, Sign.comma)
+    need(e, r, Sign.close_block)
+    return node_with(r, Kind.object, at, c.first, -1)
+  let out = read_name(e, r)
+  check_target_name(e, r, out)
+  return out
+
+fn read_target_with_default(e: Engine, r: Reader) -> int
+  let at = r.start
+  let target = read_target(e, r)
+  if r.sign == Sign.set
+    advance(e, r, true)
+    let v = read_value_with_in(e, r)
+    name_function(r, v, target)
+    return node_with(r, Kind.default, at, target, v)
+  return target
+
+fn read_value_with_in(e: Engine, r: Reader) -> int
+  let old = r.no_in
+  r.no_in = false
+  let out = read_value(e, r)
+  r.no_in = old
+  return out
+
+# A function without a name gets that of what it goes into. `d` of its node says which.
+fn name_function(r: Reader, v: int, target: int)
+  if v < 0 or not is_kind(r, target, Kind.name)
+    return
+  give_name(r, v, r.nodes[target].value)
+
+fn give_name(r: Reader, v: int, name: int)
+  if v < 0 or bit_and(r.nodes[v].flags, comma_flag) != 0
+    return
+  let kind = r.nodes[v].kind
+  if kind == Kind.function and r.functions[r.nodes[v].a].name == -1
+    r.functions[r.nodes[v].a].name = name
+  else if kind == Kind.class and r.nodes[v].a < 0
+    r.nodes[v].value = name
+
+fn read_for(e: Engine, r: Reader) -> int
+  let at = r.start
+  advance(e, r, false)
+  let waits = false
+  if is_word(r, Word.w_await)
+    if not r.inside[0].is_async and not (r.is_module and not r.inside[0].can_return)
+      unexpected(r)
+    waits = true
+    r.await_at = r.start
+    advance(e, r, false)
+  need_then_value(e, r, Sign.open)
+  let from = r.start
+  let first = -1
+  let is_let_word = is_word(r, Word.w_let)
+  let is_async_word = is_word(r, Word.w_async)
+  let old = r.no_in
+  if r.sign == Sign.semicolon
+    first = -1
+  else
+    r.no_in = true
+    let kind = 0
+    if is_word(r, Word.w_var)
+      kind = var_kind
+    else if is_word(r, Word.w_const)
+      kind = const_kind
+    else if is_let_word and begins_let(e, r, true)
+      kind = let_kind
+    else if is_word(r, Word.w_using) and begins_using_loop(e, r)
+      kind = using_kind
+    else if is_word(r, Word.w_await) and is_reserved(r, Word.w_await)
+      let m = here(r)
+      advance(e, r, false)
+      if is_word(r, Word.w_using) and not r.after_line and begins_using_loop(e, r)
+        kind = await_using_kind
+      else
+        go_back(r, m)
+    if kind != 0
+      advance(e, r, false)
+      first = read_variables(e, r, from, kind)
+    else
+      first = read_left_or_values(e, r)
+      if is_word(r, Word.w_of) or is_word(r, Word.w_in)
+        make_pattern(e, r, first, false)
+        if is_word(r, Word.w_of) and (is_let_word or is_async_word and is_kind(r, first, Kind.name) and r.nodes[first].end == from + 5 and not waits)
+          fail_at(r, from, "this word can't begin such a loop")
+      else if r.only_pattern >= 0
+        fail_at(r, r.only_pattern, "this isn't a value")
+    r.no_in = old
+  if first >= 0 and (is_word(r, Word.w_of) or is_word(r, Word.w_in))
+    let is_of = is_word(r, Word.w_of)
+    if is_kind(r, first, Kind.variables)
+      let one = r.nodes[first].a
+      if r.nodes[one].next >= 0
+        fail_at(r, r.nodes[r.nodes[one].next].at, "such a loop has one variable")
+      if r.nodes[one].b >= 0 and (is_of or r.strict or r.nodes[first].flags != var_kind or not is_kind(r, r.nodes[one].a, Kind.name))
+        fail_at(r, r.nodes[one].at, "the variable of such a loop gets its values from it")
+      if r.nodes[first].flags >= using_kind and not is_of
+        fail_at(r, r.nodes[one].at, "`using` needs `of` in a loop")
+    advance(e, r, true)
+    let v = -1
+    if is_of
+      v = read_value_with_in(e, r)
+    else
+      let was = r.no_in
+      r.no_in = false
+      v = read_values(e, r)
+      r.no_in = was
+    need_then_value(e, r, Sign.close)
+    let body = read_loop_body(e, r)
+    let kind = Kind.for_in
+    if is_of
+      kind = Kind.for_of
+    else if waits
+      fail_at(r, at, "`for await` needs `of`")
+    let out = node_with(r, kind, at, first, v)
+    r.nodes[out].c = body
+    if waits
+      r.nodes[out].flags = await_flag
+    return out
+  if waits
+    fail_at(r, at, "`for await` needs `of`")
+  if first >= 0 and is_kind(r, first, Kind.variables)
+    let k = r.nodes[first].a
+    while k >= 0
+      if r.nodes[k].b < 0 and (r.nodes[first].flags >= const_kind or not is_kind(r, r.nodes[k].a, Kind.name))
+        fail_at(r, r.nodes[k].at, "this name needs a value")
+      k = r.nodes[k].next
+  need_then_value(e, r, Sign.semicolon)
+  let question = -1
+  if r.sign != Sign.semicolon
+    question = read_values(e, r)
+  need_then_value(e, r, Sign.semicolon)
+  let step = -1
+  if r.sign != Sign.close
+    step = read_values(e, r)
+  need_then_value(e, r, Sign.close)
+  let body = read_loop_body(e, r)
+  let out = node_with(r, Kind.for_line, at, first, question)
+  r.nodes[out].c = step
+  r.nodes[out].d = body
+  return out
+
+# `for (using x of y)`, but `for (using of y)` has a variable with the name `using`.
+fn begins_using_loop(e: Engine, r: Reader) -> bool
+  let m = here(r)
+  advance(e, r, false)
+  let out = r.token == Token.name and not r.after_line and not is_reserved(r, r.word)
+  if out and is_word(r, Word.w_of)
+    advance(e, r, false)
+    out = r.sign == Sign.set or r.sign == Sign.semicolon or r.sign == Sign.comma
+  go_back(r, m)
+  return out
+
+# Functions.
+
+fn read_function_line(e: Engine, r: Reader, at: int, is_async: bool) -> int
+  let flags = 0
+  if is_async
+    flags = is_async_function
+  advance(e, r, false)
+  if r.sign == Sign.multiply
+    flags += is_generator_function
+    advance(e, r, false)
+  let name = read_name(e, r)
+  check_target_name(e, r, name)
+  let f = read_function(e, r, at, flags, r.nodes[name].value, r.nodes[name].at)
+  let out = node_with(r, Kind.declare_function, at, f, name)
+  read_again(e, r)
+  return out
+
+fn read_function_value(e: Engine, r: Reader) -> int
+  let at = r.start
+  let flags = 0
+  if is_word(r, Word.w_async)
+    flags = is_async_function
+    advance(e, r, false)
+  advance(e, r, false)
+  if r.sign == Sign.multiply
+    flags += is_generator_function
+    advance(e, r, false)
+  let name = -1
+  let name_at = 0
+  if r.token == Token.name
+    # The function's own rules count for its name.
+    let inner = InFunction(is_async=bit_and(flags, is_async_function) != 0, is_generator=bit_and(flags, is_generator_function) != 0)
+    let word = r.word
+    if is_reserved(r, word) and word != Word.w_yield and word != Word.w_await or word == Word.w_yield and (r.strict or inner.is_generator) or word == Word.w_await and (inner.is_async or r.is_module)
+      fail_at(r, r.start, "this word can't be a name here")
+    name = r.value
+    name_at = r.start
+    flags += has_name_scope
+    if r.strict and (word == Word.w_eval or word == Word.w_arguments)
+      fail_at(r, r.start, "strict code can't set this name")
+    advance(e, r, false)
+  let f = read_function(e, r, at, flags, name, name_at)
+  return node_with(r, Kind.function, at, f, -1)
+
+# From the `(` on.
+fn read_function(e: Engine, r: Reader, at: int, flags: int, name: int, name_at: int) -> int
+  let out = Written(flags=flags, at=at, name=name, name_at=name_at)
+  let is_async = bit_and(flags, is_async_function) != 0
+  let is_generator = bit_and(flags, is_generator_function) != 0
+  let own = bit_and(flags, is_method + is_getter + is_setter + is_class_maker) != 0
+  let inner = InFunction(is_async=is_async, is_generator=is_generator, can_return=true, can_target=true, can_super=own, can_super_call=bit_and(flags, is_child_maker) != 0)
+  let outer = take r.inside
+  r.inside = [inner]
+  let old_labels = take r.labels
+  let old_evals = r.evals
+  let old_dynamic = r.dynamic
+  r.evals = 0
+  let old_no_in = r.no_in
+  let old_await_name = r.await_name_at
+  let old_await = r.await_at
+  let old_yield = r.yield_at
+  r.no_in = false
+  r.await_at = -1
+  r.yield_at = -1
+  r.inside[0].in_params = true
+  need(e, r, Sign.open)
+  let c = Chain()
+  let simple = true
+  let counting = true
+  while r.sign != Sign.close and r.token != Token.end
+    let from = r.start
+    if r.sign == Sign.dots
+      advance(e, r, false)
+      let target = read_target(e, r)
+      link(r, c, node_with(r, Kind.rest, from, target, -1))
+      simple = false
+      if bit_and(flags, is_setter) != 0
+        fail_at(r, from, "a setter gets exactly one value")
+      break
+    let one = read_target_with_default(e, r)
+    if not is_kind(r, one, Kind.name)
+      simple = false
+    if is_kind(r, one, Kind.default)
+      counting = false
+    if counting
+      out.counted += 1
+    link(r, c, one)
+    if r.sign != Sign.close
+      need(e, r, Sign.comma)
+  if bit_and(flags, is_getter) != 0 and c.count > 0
+    fail_at(r, at, "a getter gets no values")
+  if bit_and(flags, is_setter) != 0 and c.count != 1
+    fail_at(r, at, "a setter gets exactly one value")
+  if r.await_at >= 0
+    fail_at(r, r.await_at, "`await` can't be used where a function says what it gets")
+  if r.yield_at >= 0
+    fail_at(r, r.yield_at, "`yield` can't be used where a function says what it gets")
+  need(e, r, Sign.close)
+  r.inside[0].in_params = false
+  if simple
+    out.flags = bit_or(out.flags, has_simple_params)
+  out.params = c.first
+  read_function_body(e, r, out)
+  note_evals(r, out, old_evals, old_dynamic)
+  out.end = r.last_end
+  r.inside = outer
+  r.labels = old_labels
+  r.no_in = old_no_in
+  r.await_name_at = old_await_name
+  r.await_at = old_await
+  r.yield_at = old_yield
+  push(r.functions, out)
+  return length(r.functions) - 1
+
+# Whether an `eval` is right in it, or anywhere inside.
+fn note_evals(r: Reader, out: Written, outer: int, dynamic: int)
+  if r.evals > 0
+    out.flags = bit_or(out.flags, uses_eval)
+  if r.dynamic > dynamic
+    out.flags = bit_or(out.flags, holds_eval)
+  r.evals = outer
+
+fn read_function_body(e: Engine, r: Reader, out: Written)
+  let was_strict = r.strict
+  if r.sign != Sign.open_block
+    unexpected(r)
+    return
+  r.old_form = -1
+  advance(e, r, true)
+  out.body = read_body(e, r, Sign.close_block)
+  if r.says_strict and bit_and(out.flags, has_simple_params) == 0
+    fail_at(r, out.at, "a function with such parameters can't have \"use strict\"")
+  check_params(e, r, out)
+  # Strict only inside.
+  let inner = r.strict
+  r.strict = was_strict
+  if inner
+    out.flags = bit_or(out.flags, is_strict_code)
+  need(e, r, Sign.close_block)
+
+# Names that appear twice, or that strict code doesn't allow.
+fn check_params(e: Engine, r: Reader, f: Written)
+  let names: [int] = []
+  let k = f.params
+  while k >= 0
+    add_names(r, k, names)
+    k = r.nodes[k].next
+  let once = r.strict or bit_and(f.flags, has_simple_params) == 0 or bit_and(f.flags, is_arrow_function + is_method + is_getter + is_setter + is_class_maker) != 0
+  let seen: {int: int} = {}
+  for v in names
+    if once and contains(seen, v)
+      fail_at(r, f.at, "two values that this function gets have the same name")
+    seen[v] = 1
+    check_strict_name(e, r, v, f.at)
+  if f.name >= 0 or f.name < -1
+    if bit_and(f.flags, is_method + is_getter + is_setter + is_class_maker + is_arrow_function) == 0 and is_string(f.name)
+      check_strict_name(e, r, f.name, f.at)
+
+fn check_strict_name(e: Engine, r: Reader, v: int, at: int)
+  if not r.strict
+    return
+  let word = Word(get(e.words, v, 0))
+  if word == Word.w_eval or word == Word.w_arguments or int(word) >= int(Word.w_let) and int(word) <= int(Word.w_yield)
+    fail_at(r, at, "strict code can't have this name")
+
+# The function for `a => b`, whose names are in the nodes from `first` on.
+fn read_arrow(e: Engine, r: Reader, at: int, first: int, is_async: bool) -> int
+  let out = Written(flags=is_arrow_function, at=at)
+  if is_async
+    out.flags += is_async_function
+  if r.after_line
+    fail_at(r, r.start, "`=>` has to be on the same line")
+  let k = first
+  let simple = true
+  let counting = true
+  while k >= 0
+    if not is_kind(r, k, Kind.name)
+      simple = false
+    if is_kind(r, k, Kind.default)
+      counting = false
+    if counting and not is_kind(r, k, Kind.rest)
+      out.counted += 1
+    k = r.nodes[k].next
+  if simple
+    out.flags += has_simple_params
+  out.params = first
+  let outer = take r.inside
+  r.inside = [InFunction(is_async=is_async, can_return=true, can_super=outer[0].can_super, can_super_call=outer[0].can_super_call, can_target=outer[0].can_target, no_arguments=outer[0].no_arguments)]
+  let old_labels = take r.labels
+  let old_evals = r.evals
+  # An `eval` in what it gets was read before anybody knew that this is a function.
+  let old_dynamic = r.dynamic
+  if first >= 0 and r.eval_at >= at
+    r.evals = 1
+    r.dynamic += 1
+    old_dynamic -= 1
+  else
+    r.evals = 0
+  let old_await = r.await_at
+  let old_yield = r.yield_at
+  # Names in front of the arrow are read with the rules outside.
+  let old_await_name = r.await_name_at
+  if is_async and r.await_name_at >= at
+    fail_at(r, r.await_name_at, "`await` can't be a name here")
+  if is_async or outer[0].static_block
+    for v in names_of_list(r, first)
+      if get(e.words, v, 0) == int(Word.w_await)
+        fail_at(r, at, "`await` can't be a name here")
+  advance(e, r, true)
+  if r.sign == Sign.open_block
+    let old_no_in = r.no_in
+    r.no_in = false
+    read_function_body(e, r, out)
+    r.no_in = old_no_in
+  else
+    let from = r.start
+    let v = read_value(e, r)
+    check_params(e, r, out)
+    if r.strict
+      out.flags = bit_or(out.flags, is_strict_code)
+    out.flags += gives_expression
+    out.body = node_with(r, Kind.return_line, from, v, -1)
+  note_evals(r, out, old_evals, old_dynamic)
+  out.end = r.last_end
+  r.inside = outer
+  r.labels = old_labels
+  r.await_name_at = old_await_name
+  r.await_at = old_await
+  r.yield_at = old_yield
+  push(r.functions, out)
+  let f = length(r.functions) - 1
+  let node = node_with(r, Kind.function, at, f, -1)
+  r.nodes[node].flags = comma_flag * 0
+  return node
+
+fn names_of_list(r: Reader, first: int) -> [int]
+  let out: [int] = []
+  let k = first
+  while k >= 0
+    add_names(r, k, out)
+    k = r.nodes[k].next
+  return out
+
+# Classes.
+
+# `a => b` without brackets around it.
+fn is_bare_arrow(r: Reader, k: int) -> bool
+  return is_kind(r, k, Kind.function) and bit_and(r.nodes[k].flags, paren_flag) == 0 and bit_and(r.functions[r.nodes[k].a].flags, is_arrow_function) != 0
+
+fn read_class_line(e: Engine, r: Reader, unnamed: bool) -> int
+  let at = r.start
+  let c = read_class(e, r, not unnamed)
+  # Inside of the class, its name is another variable than outside.
+  let name = r.nodes[c].a
+  if name >= 0
+    name = node_of(r, Kind.name, r.nodes[name].at, r.nodes[name].value)
+  let out = node_with(r, Kind.declare_class, at, c, name)
+  read_again(e, r)
+  return out
+
+# `a` is the name, `b` what it extends, `c` the first member and `d` the function that makes objects, or -1. `value` is the name that it
+# gets from outside, or 0.
+fn read_class(e: Engine, r: Reader, needs_name: bool) -> int
+  let at = r.start
+  let was_strict = r.strict
+  while r.sign == Sign.at
+    fail_at(r, r.start, "decorators aren't part of the language yet")
+  if not is_word(r, Word.w_class)
+    unexpected(r)
+  advance(e, r, false)
+  r.strict = true
+  let name = -1
+  if r.token == Token.name and not (is_word(r, Word.w_extends))
+    name = read_name(e, r)
+    check_target_name(e, r, name)
+  else if needs_name
+    unexpected(r)
+  let parent = -1
+  if is_word(r, Word.w_extends)
+    advance(e, r, true)
+    parent = read_left(e, r)
+    if is_bare_arrow(r, parent)
+      unexpected(r)
+  push(r.classes, PrivateNames())
+  need(e, r, Sign.open_block)
+  let c = Chain()
+  let maker = -1
+  while r.sign != Sign.close_block and r.token != Token.end
+    if r.sign == Sign.semicolon
+      advance(e, r, false)
+      continue
+    let m = read_member(e, r, parent >= 0)
+    if is_kind(r, m, Kind.function)
+      if maker >= 0
+        fail_at(r, r.nodes[m].at, "a class has only one constructor")
+      maker = r.nodes[m].a
+    else
+      link(r, c, m)
+  let mine = pop(r.classes)
+  close_private(r, mine)
+  r.strict = was_strict
+  need(e, r, Sign.close_block)
+  let out = node_with(r, Kind.class, at, name, parent)
+  r.nodes[out].c = c.first
+  r.nodes[out].d = maker
+  return out
+
+# Names such as `#a` have to be in this class or one around it.
+fn close_private(r: Reader, mine: PrivateNames)
+  for i in 0..length(mine.wanted)
+    if not contains(mine.names, mine.wanted[i])
+      if length(r.classes) == 0
+        fail_at(r, mine.wanted_at[i], "no class around this has such a private name")
+      else
+        let outer = r.classes[length(r.classes) - 1]
+        push(outer.wanted, mine.wanted[i])
+        push(outer.wanted_at, mine.wanted_at[i])
+
+fn want_private(r: Reader, name: int, at: int)
+  if length(r.classes) == 0
+    if not contains(r.outer_private, name)
+      fail_at(r, at, "no class around this has such a private name")
+    return
+  let mine = r.classes[length(r.classes) - 1]
+  push(mine.wanted, name)
+  push(mine.wanted_at, at)
+
+# `kind` is 1 for a getter, 2 for a setter and 0 for anything else, and 4 more when it is static.
+fn add_private(r: Reader, name: int, kind: int, at: int)
+  let mine = r.classes[length(r.classes) - 1]
+  for i in 0..length(mine.names)
+    if mine.names[i] == name
+      let there = mine.kinds[i]
+      if there / 4 >= 1.0 != (kind / 4 >= 1.0) or there % 4 == 0 or kind % 4 == 0 or there % 4 == 3 or there % 4 == kind % 4
+        fail_at(r, at, "this class already has such a private name")
+      mine.kinds[i] = there - there % 4 + 3
+      return
+  push(mine.names, name)
+  push(mine.kinds, kind)
+
+fn is_property_end(r: Reader) -> bool
+  return r.sign == Sign.open or r.sign == Sign.set or r.sign == Sign.semicolon or r.sign == Sign.close_block or r.token == Token.end
+
+# One member of a class. A constructor is given back as a function.
+fn read_member(e: Engine, r: Reader, is_child: bool) -> int
+  let at = r.start
+  let flags = 0
+  let how = 0
+  if r.sign == Sign.at
+    fail_at(r, r.start, "decorators aren't part of the language yet")
+  if is_word(r, Word.w_static)
+    let m = here(r)
+    advance(e, r, false)
+    if r.sign == Sign.open_block
+      return read_static_block(e, r, at)
+    if is_property_end(r)
+      go_back(r, m)
+    else
+      flags = static_flag
+  let from = r.start
+  if is_word(r, Word.w_async)
+    let m = here(r)
+    advance(e, r, false)
+    if is_property_end(r) or r.after_line
+      go_back(r, m)
+    else
+      how = is_async_function
+  if r.sign == Sign.multiply
+    how += is_generator_function
+    advance(e, r, false)
+  else if how == 0 and (is_word(r, Word.w_get) or is_word(r, Word.w_set))
+    let m = here(r)
+    let is_get = r.word == Word.w_get
+    advance(e, r, false)
+    if is_property_end(r) or r.sign == Sign.multiply and r.after_line
+      go_back(r, m)
+    else if is_get
+      how = is_getter
+    else
+      how = is_setter
+  else if how == 0 and is_word(r, Word.w_accessor)
+    let m = here(r)
+    advance(e, r, false)
+    if is_property_end(r) or r.after_line or r.sign == Sign.multiply
+      go_back(r, m)
+    else
+      flags += accessor_flag
+  let key_at = r.start
+  let is_private_name = r.token == Token.private
+  let private_name = r.value
+  let key = -1
+  if is_private_name
+    key = node_of(r, Kind.private_member, r.start, r.value)
+    advance(e, r, false)
+    if get(e.words, private_name, 0) == int(Word.w_constructor)
+      fail_at(r, key_at, "a private name can't be `#constructor`")
+  else
+    key = read_key(e, r)
+    if is_kind(r, key, Kind.place)
+      flags += computed_flag
+      key = r.nodes[key].a
+  let plain = not is_private_name and bit_and(flags, computed_flag) == 0 and is_kind(r, key, Kind.text) and not failed(r)
+  let word = Word.w_none
+  if plain
+    word = Word(get(e.words, atom(e, r.nodes[key].value), 0))
+  let is_static = bit_and(flags, static_flag) != 0
+  if r.sign == Sign.open and bit_and(flags, accessor_flag) == 0
+    if is_static and word == Word.w_prototype
+      fail_at(r, key_at, "a class can't have a static `prototype`")
+    if word == Word.w_constructor and not is_static
+      if how != 0
+        fail_at(r, key_at, "the constructor of a class is a plain function")
+      let made = is_class_maker
+      if is_child
+        made += is_child_maker
+      let f = read_function(e, r, at, made, -1, 0)
+      return node_with(r, Kind.function, at, f, -1)
+    let what = is_method
+    if how == is_getter or how == is_setter
+      what = 0
+    if is_private_name
+      let kind = 0
+      if how == is_getter
+        kind = 1
+      else if how == is_setter
+        kind = 2
+      if is_static
+        kind += 4
+      add_private(r, private_name, kind, key_at)
+    let f = read_function(e, r, from, what + how, -2, 0)
+    let v = node_with(r, Kind.function, from, f, -1)
+    let out = node_with(r, Kind.property, at, key, v)
+    if how == is_getter
+      flags += getter_flag
+    else if how == is_setter
+      flags += setter_flag
+    else
+      flags += method_flag
+    r.nodes[out].flags = flags
+    return out
+  if how != 0
+    unexpected(r)
+  # A field.
+  if is_private_name
+    let kind = 0
+    if is_static
+      kind = 4
+    add_private(r, private_name, kind, key_at)
+  if word == Word.w_constructor or is_static and word == Word.w_prototype
+    fail_at(r, key_at, "a field can't have this name")
+  let v = -1
+  if r.sign == Sign.set
+    let outer = take r.inside
+    r.inside = [InFunction(can_super=true, can_target=true, no_arguments=true)]
+    let old_await = r.await_at
+    let old_yield = r.yield_at
+    let old_evals = r.evals
+    let old_dynamic = r.dynamic
+    r.evals = 0
+    advance(e, r, true)
+    let was = r.no_in
+    r.no_in = false
+    let value = read_value(e, r)
+    r.no_in = was
+    if plain
+      give_name(r, value, atom(e, r.nodes[key].value))
+    r.inside = outer
+    r.await_at = old_await
+    r.yield_at = old_yield
+    let f = Written(flags=is_field_code + is_method + is_strict_code + has_simple_params + gives_expression, at=r.nodes[value].at, end=r.last_end, name=-2)
+    f.body = node_with(r, Kind.return_line, r.nodes[value].at, value, -1)
+    note_evals(r, f, old_evals, old_dynamic)
+    push(r.functions, f)
+    v = length(r.functions) - 1
+  if r.sign == Sign.semicolon
+    advance(e, r, false)
+  else if r.sign != Sign.close_block and not r.after_line
+    unexpected(r)
+  let out = node_with(r, Kind.field, at, key, v)
+  r.nodes[out].flags = flags
+  return out
+
+fn read_static_block(e: Engine, r: Reader, at: int) -> int
+  let outer = take r.inside
+  r.inside = [InFunction(can_super=true, can_target=true, no_arguments=true, static_block=true)]
+  let old_labels = take r.labels
+  let old_await = r.await_at
+  let old_yield = r.yield_at
+  let old_evals = r.evals
+  let old_dynamic = r.dynamic
+  r.evals = 0
+  advance(e, r, true)
+  let c = Chain()
+  while r.sign != Sign.close_block and r.token != Token.end
+    link(r, c, read_statement(e, r, true))
+  r.inside = outer
+  r.labels = old_labels
+  r.await_at = old_await
+  r.yield_at = old_yield
+  need(e, r, Sign.close_block)
+  let f = Written(flags=is_static_code + is_method + is_strict_code + has_simple_params, at=at, end=r.last_end, body=c.first, name=-2)
+  note_evals(r, f, old_evals, old_dynamic)
+  push(r.functions, f)
+  return node_with(r, Kind.static_block, at, length(r.functions) - 1, -1)
+
+# The name of a property, as a text or number. One in brackets comes back inside of a `place`.
+fn read_key(e: Engine, r: Reader) -> int
+  let at = r.start
+  if r.token == Token.name or r.token == Token.text
+    let v = r.value
+    advance(e, r, false)
+    return node_of(r, Kind.text, at, v)
+  if r.token == Token.number
+    let v = r.value
+    advance(e, r, false)
+    return node_of(r, Kind.text, at, text_of_number(e, v))
+  if r.token == Token.big
+    let v = r.value
+    advance(e, r, false)
+    return node_of(r, Kind.text, at, text_of_big(e, v, 10))
+  if r.sign == Sign.open_list
+    advance(e, r, true)
+    let v = read_value_with_in(e, r)
+    need(e, r, Sign.close_list)
+    return node_with(r, Kind.place, at, v, -1)
+  unexpected(r)
+  return add_node(r, Kind.text, at)
+
+# Values.
+
+# One or more with commas between them.
+fn read_values(e: Engine, r: Reader) -> int
+  let out = read_left_or_values(e, r)
+  if r.only_pattern >= 0
+    fail_at(r, r.only_pattern, "this isn't a value")
+  if r.double_proto >= 0
+    fail_at(r, r.double_proto, "an object has only one `__proto__`")
+  return out
+
+fn read_left_or_values(e: Engine, r: Reader) -> int
+  let at = r.start
+  let first = read_loose_value(e, r)
+  if r.sign != Sign.comma
+    return first
+  let c = Chain()
+  link(r, c, first)
+  while r.sign == Sign.comma
+    advance(e, r, true)
+    link(r, c, read_loose_value(e, r))
+  return node_with(r, Kind.sequence, at, c.first, -1)
+
+# One value that is no pattern.
+fn read_value(e: Engine, r: Reader) -> int
+  let old = r.only_pattern
+  let double = r.double_proto
+  r.only_pattern = -1
+  r.double_proto = -1
+  let out = read_loose_value(e, r)
+  if r.only_pattern >= 0
+    fail_at(r, r.only_pattern, "this isn't a value")
+  if r.double_proto >= 0
+    fail_at(r, r.double_proto, "an object has only one `__proto__`")
+  r.only_pattern = old
+  r.double_proto = double
+  return out
+
+fn is_set_sign(sign: Sign) -> bool
+  return sign == Sign.set or int(sign) >= int(Sign.set_add) and int(sign) <= int(Sign.set_either)
+
+# One value, which could still turn out to be a pattern.
+fn read_loose_value(e: Engine, r: Reader) -> int
+  if too_deep(r)
+    return add_node(r, Kind.number, r.start)
+  let out = loose_value(e, r)
+  r.depth -= 1
+  return out
+
+fn loose_value(e: Engine, r: Reader) -> int
+  let at = r.start
+  if r.token == Token.name
+    if is_word(r, Word.w_yield) and r.inside[0].is_generator
+      return read_yield(e, r)
+    if is_word(r, Word.w_async)
+      let arrow = read_async_arrow(e, r)
+      if arrow >= 0
+        return arrow
+    if not is_reserved(r, r.word)
+      let m = here(r)
+      if r.word == Word.w_await
+        r.await_name_at = at
+      let v = r.value
+      let was_word = r.word
+      advance(e, r, false)
+      if r.sign == Sign.arrow
+        if r.inside[0].no_arguments and was_word == Word.w_arguments
+          fail_at(r, at, "`arguments` can't be used here")
+        let name = node_of(r, Kind.name, at, v)
+        check_target_name(e, r, name)
+        return read_arrow(e, r, at, name, false)
+      go_back(r, m)
+  let old = r.only_pattern
+  let double = r.double_proto
+  r.only_pattern = -1
+  r.double_proto = -1
+  let is_open = r.sign == Sign.open_list or r.sign == Sign.open_block
+  let left = read_choice(e, r)
+  if is_set_sign(r.sign)
+    let sign = r.sign
+    if sign == Sign.set
+      if is_open and (is_kind(r, left, Kind.list) or is_kind(r, left, Kind.object))
+        make_pattern(e, r, left, false)
+        r.only_pattern = -1
+        r.double_proto = -1
+      else
+        check_place(e, r, left, true)
+    else
+      check_place(e, r, left, int(sign) < int(Sign.set_both))
+    if r.only_pattern >= 0
+      fail_at(r, r.only_pattern, "this isn't a value")
+    push(r.sets, r.start)
+    advance(e, r, true)
+    let v = read_value(e, r)
+    if (sign == Sign.set or int(sign) >= int(Sign.set_both)) and bit_and(r.nodes[left].flags, paren_flag) == 0
+      name_function(r, v, left)
+    let out = node_with(r, Kind.assign, at, left, v)
+    r.nodes[out].sign = sign
+    r.only_pattern = old
+    r.double_proto = double
+    return out
+  if r.only_pattern < 0
+    r.only_pattern = old
+  if r.double_proto < 0
+    r.double_proto = double
+  return left
+
+# Whether something can get a value. Old scripts can say `f() = 1`, which is a mistake only when it runs.
+fn check_place(e: Engine, r: Reader, i: int, calls: bool)
+  let kind = r.nodes[i].kind
+  if kind == Kind.name
+    check_target_name(e, r, i)
+    return
+  if kind == Kind.member or kind == Kind.place or kind == Kind.private_member
+    return
+  if kind == Kind.call and calls and not r.strict and not is_kind(r, r.nodes[i].a, Kind.super)
+    return
+  fail_at(r, r.nodes[i].at, "this can't get a value")
+
+# Turns values into the pattern that they were. With `binds`, only names can be in it.
+fn make_pattern(e: Engine, r: Reader, i: int, binds: bool)
+  let kind = r.nodes[i].kind
+  if bit_and(r.nodes[i].flags, paren_flag) != 0 and (binds or kind == Kind.list or kind == Kind.object)
+    fail_at(r, r.nodes[i].at, "this can't be in brackets here")
+    return
+  if kind == Kind.name
+    check_target_name(e, r, i)
+    if binds and is_reserved(r, Word(get(e.words, r.nodes[i].value, 0)))
+      fail_at(r, r.nodes[i].at, "this word can't be a name here")
+    return
+  if (kind == Kind.member or kind == Kind.place or kind == Kind.private_member) and not binds
+    return
+  if kind == Kind.call and not binds and not r.strict and not is_kind(r, r.nodes[i].a, Kind.super)
+    return
+  if kind == Kind.assign and r.nodes[i].sign == Sign.set and bit_and(r.nodes[i].flags, paren_flag) == 0
+    r.nodes[i].kind = Kind.default
+    if binds
+      make_pattern(e, r, r.nodes[i].a, true)
+    return
+  if kind == Kind.default
+    make_pattern(e, r, r.nodes[i].a, binds)
+    return
+  if kind == Kind.list
+    r.only_pattern = -1
+    let k = r.nodes[i].a
+    while k >= 0
+      let next = r.nodes[k].next
+      if is_kind(r, k, Kind.spread) or is_kind(r, k, Kind.rest)
+        r.nodes[k].kind = Kind.rest
+        if next >= 0 or bit_and(r.nodes[k].flags, comma_flag) != 0
+          fail_at(r, r.nodes[k].at, "nothing can come behind the rest")
+        if is_kind(r, r.nodes[k].a, Kind.assign) or is_kind(r, r.nodes[k].a, Kind.default)
+          fail_at(r, r.nodes[k].at, "the rest can't have a default")
+        make_pattern(e, r, r.nodes[k].a, binds)
+      else if not is_kind(r, k, Kind.hole)
+        make_pattern(e, r, k, binds)
+      k = next
+    return
+  if kind == Kind.object
+    r.only_pattern = -1
+    r.double_proto = -1
+    let k = r.nodes[i].a
+    while k >= 0
+      let next = r.nodes[k].next
+      if is_kind(r, k, Kind.spread) or is_kind(r, k, Kind.rest)
+        r.nodes[k].kind = Kind.rest
+        let inner = r.nodes[k].a
+        if next >= 0 or bit_and(r.nodes[k].flags, comma_flag) != 0
+          fail_at(r, r.nodes[k].at, "nothing can come behind the rest")
+        if is_kind(r, inner, Kind.list) or is_kind(r, inner, Kind.object) or is_kind(r, inner, Kind.assign) or is_kind(r, inner, Kind.default)
+          fail_at(r, r.nodes[k].at, "the rest of an object needs a name")
+        make_pattern(e, r, inner, binds)
+      else
+        if bit_and(r.nodes[k].flags, getter_flag + setter_flag + method_flag) != 0
+          fail_at(r, r.nodes[k].at, "this can't be in a pattern")
+        make_pattern(e, r, r.nodes[k].b, binds)
+      k = next
+    return
+  fail_at(r, r.nodes[i].at, "this can't get a value")
+
+fn read_yield(e: Engine, r: Reader) -> int
+  let at = r.start
+  r.yield_at = at
+  if r.inside[0].in_params
+    fail_at(r, at, "`yield` can't be used where a function says what it gets")
+  advance(e, r, true)
+  if r.after_line
+    read_again(e, r)
+    return node_with(r, Kind.give, at, -1, -1)
+  if r.sign == Sign.multiply
+    advance(e, r, true)
+    let v = read_value(e, r)
+    return node_with(r, Kind.give_all, at, v, -1)
+  if r.sign == Sign.close or r.sign == Sign.close_list or r.sign == Sign.close_block or r.sign == Sign.comma or r.sign == Sign.semicolon or r.sign == Sign.colon or r.token == Token.end or is_word(r, Word.w_in) or is_word(r, Word.w_of)
+    return node_with(r, Kind.give, at, -1, -1)
+  if r.token == Token.template and r.source[r.start] != 96
+    return node_with(r, Kind.give, at, -1, -1)
+  let v = read_value(e, r)
+  return node_with(r, Kind.give, at, v, -1)
+
+# `async x => ...` and `async (x) => ...`, or -1 with everything as before when it is something else.
+fn read_async_arrow(e: Engine, r: Reader) -> int
+  let at = r.start
+  let m = here(r)
+  advance(e, r, false)
+  if r.after_line
+    go_back(r, m)
+    return -1
+  if r.token == Token.name and not is_word(r, Word.w_function)
+    let from = r.start
+    let v = r.value
+    let word = r.word
+    let ok = not is_reserved(r, word)
+    advance(e, r, false)
+    if r.sign == Sign.arrow and ok
+      if word == Word.w_await
+        fail_at(r, from, "`await` can't be a name here")
+      let name = node_of(r, Kind.name, from, v)
+      check_target_name(e, r, name)
+      return read_arrow(e, r, at, name, true)
+  go_back(r, m)
+  return -1
+
+fn read_choice(e: Engine, r: Reader) -> int
+  let at = r.start
+  let question = read_binary(e, r, 1)
+  if r.sign != Sign.question
+    return question
+  advance(e, r, true)
+  let yes = read_value_with_in(e, r)
+  need_then_value(e, r, Sign.colon)
+  let no = read_value(e, r)
+  let out = node_with(r, Kind.choose, at, question, yes)
+  r.nodes[out].c = no
+  return out
+
+# How tightly an operator holds its values, or 0 when it is none.
+fn hold_of(r: Reader) -> int
+  if r.token == Token.name
+    if r.word == Word.w_instanceof and not r.escaped or r.word == Word.w_in and not r.no_in and not r.escaped
+      return 8
+    return 0
+  match r.sign
+    Sign.either
+      return 1
+    Sign.any
+      return 2
+    Sign.both
+      return 3
+    Sign.bar
+      return 4
+    Sign.xor
+      return 5
+    Sign.ampersand
+      return 6
+    Sign.equal, Sign.same, Sign.different, Sign.unlike
+      return 7
+    Sign.less, Sign.more, Sign.up_to, Sign.from
+      return 8
+    Sign.left, Sign.right, Sign.right_plain
+      return 9
+    Sign.add, Sign.subtract
+      return 10
+    Sign.multiply, Sign.divide, Sign.rest
+      return 11
+    Sign.power
+      return 12
+    else
+      return 0
+
+fn read_binary(e: Engine, r: Reader, least: int) -> int
+  let at = r.start
+  let left = -1
+  if r.token == Token.private
+    # `#a in b`
+    let name = r.value
+    want_private(r, name, at)
+    advance(e, r, false)
+    if not is_word(r, Word.w_in) or r.no_in or least > 8
+      unexpected(r)
+    advance(e, r, true)
+    let v = read_binary(e, r, 9)
+    if is_bare_arrow(r, v)
+      unexpected(r)
+    left = node_with(r, Kind.private_in, at, v, -1)
+    r.nodes[left].value = name
+  else
+    left = read_unary(e, r)
+  while true
+    let hold = hold_of(r)
+    if hold == 0 or hold < least
+      return left
+    let sign = r.sign
+    let word = r.word
+    let is_word_sign = r.token == Token.name
+    if sign == Sign.power and is_kind(r, left, Kind.unary) and bit_and(r.nodes[left].flags, paren_flag) == 0
+      fail_at(r, r.start, "a sign in front of `**` needs brackets")
+    if sign == Sign.power and is_kind(r, left, Kind.await) and bit_and(r.nodes[left].flags, paren_flag) == 0
+      fail_at(r, r.start, "`await` in front of `**` needs brackets")
+    advance(e, r, true)
+    let right = -1
+    if r.token == Token.private and hold < 8
+      right = read_binary(e, r, hold + 1)
+    else if sign == Sign.power
+      right = read_binary(e, r, hold)
+    else
+      right = read_binary(e, r, hold + 1)
+    let kind = Kind.binary
+    if hold <= 3
+      kind = Kind.logical
+      # `??` doesn't mix with `||` and `&&` without brackets.
+      if sign == Sign.either and (is_mixed(r, left, false) or is_mixed(r, right, false)) or sign != Sign.either and (is_mixed(r, left, true) or is_mixed(r, right, true))
+        fail_at(r, at, "`??` next to `||` or `&&` needs brackets")
+    left = node_with(r, kind, at, left, right)
+    r.nodes[left].sign = sign
+    if is_word_sign
+      r.nodes[left].value = int(word)
+  return left
+
+fn is_mixed(r: Reader, i: int, either: bool) -> bool
+  if not is_kind(r, i, Kind.logical) or bit_and(r.nodes[i].flags, paren_flag) != 0
+    return false
+  return (r.nodes[i].sign == Sign.either) == either
+
+fn read_unary(e: Engine, r: Reader) -> int
+  if too_deep(r)
+    return add_node(r, Kind.number, r.start)
+  let out = one_unary(e, r)
+  r.depth -= 1
+  return out
+
+fn one_unary(e: Engine, r: Reader) -> int
+  let at = r.start
+  let sign = r.sign
+  if sign == Sign.bang or sign == Sign.flip or sign == Sign.add or sign == Sign.subtract
+    advance(e, r, true)
+    let v = read_unary(e, r)
+    let out = node_with(r, Kind.unary, at, v, -1)
+    r.nodes[out].sign = sign
+    return out
+  if sign == Sign.grow or sign == Sign.shrink
+    push(r.sets, at)
+    advance(e, r, true)
+    let v = read_unary(e, r)
+    check_place(e, r, v, true)
+    let out = node_with(r, Kind.update, at, v, -1)
+    r.nodes[out].sign = sign
+    r.nodes[out].flags = prefix_flag
+    return out
+  if r.token == Token.name and not r.escaped
+    let word = r.word
+    if word == Word.w_typeof or word == Word.w_void or word == Word.w_delete
+      advance(e, r, true)
+      let v = read_unary(e, r)
+      if word == Word.w_delete
+        if r.strict and is_kind(r, v, Kind.name)
+          fail_at(r, at, "strict code can't delete a name")
+        let last = v
+        if is_kind(r, last, Kind.chain)
+          last = r.nodes[last].a
+        if is_kind(r, last, Kind.private_member)
+          fail_at(r, at, "a private name can't be deleted")
+      let out = node_with(r, Kind.unary, at, v, -1)
+      r.nodes[out].value = int(word)
+      return out
+    if word == Word.w_await and is_reserved(r, word)
+      if not r.inside[0].is_async and r.inside[0].can_return or r.inside[0].static_block or r.inside[0].no_arguments and not r.inside[0].is_async
+        fail_at(r, at, "`await` needs an async function around it")
+      if r.inside[0].in_params
+        fail_at(r, at, "`await` can't be used where a function says what it gets")
+      r.await_at = at
+      advance(e, r, true)
+      let v = read_unary(e, r)
+      return node_with(r, Kind.await, at, v, -1)
+  let v = read_left(e, r)
+  if (r.sign == Sign.grow or r.sign == Sign.shrink) and not r.after_line
+    check_place(e, r, v, true)
+    let out = node_with(r, Kind.update, at, v, -1)
+    r.nodes[out].sign = r.sign
+    push(r.sets, r.start)
+    advance(e, r, false)
+    r.nodes[out].end = r.last_end
+    return out
+  return v
+
+# A value with everything behind it: `.a`, `[b]`, `(c)` and templates.
+fn read_left(e: Engine, r: Reader) -> int
+  let at = r.start
+  let out = -1
+  let is_async_word = is_word(r, Word.w_async)
+  if is_word(r, Word.w_new)
+    out = read_new(e, r)
+  else if is_word(r, Word.w_super)
+    advance(e, r, false)
+    if r.sign == Sign.open
+      if not r.inside[0].can_super_call
+        fail_at(r, at, "`super()` belongs in the constructor of a class that extends another")
+    else if r.sign == Sign.dot or r.sign == Sign.open_list
+      if not r.inside[0].can_super
+        fail_at(r, at, "`super` belongs in a method")
+    else
+      unexpected(r)
+    out = add_node(r, Kind.super, at)
+  else if is_word(r, Word.w_import)
+    out = read_import_value(e, r, true)
+  else
+    out = read_first(e, r)
+  if is_kind(r, out, Kind.function) and bit_and(r.functions[r.nodes[out].a].flags, is_arrow_function) != 0 and bit_and(r.nodes[out].flags, paren_flag) == 0
+    return out
+  return read_behind(e, r, out, at, true, is_async_word)
+
+fn read_behind(e: Engine, r: Reader, out: int, at: int, calls: bool, is_async_word: bool) -> int
+  let in_chain = false
+  while not failed(r)
+    if r.sign == Sign.dot
+      advance(e, r, false)
+      out = read_dot_name(e, r, out, at)
+    else if r.sign == Sign.maybe
+      if not calls
+        fail_at(r, r.start, "`?.` can't be used behind `new`")
+      if is_kind(r, out, Kind.super)
+        unexpected(r)
+      in_chain = true
+      advance(e, r, false)
+      if r.sign == Sign.open
+        out = read_call(e, r, out, at)
+      else if r.sign == Sign.open_list
+        advance(e, r, true)
+        let v = read_values_with_in(e, r)
+        need(e, r, Sign.close_list)
+        out = node_with(r, Kind.place, at, out, v)
+      else if r.token == Token.template
+        unexpected(r)
+      else
+        out = read_dot_name(e, r, out, at)
+      r.nodes[out].flags = bit_or(r.nodes[out].flags, maybe_flag)
+    else if r.sign == Sign.open_list
+      advance(e, r, true)
+      let v = read_values_with_in(e, r)
+      need(e, r, Sign.close_list)
+      out = node_with(r, Kind.place, at, out, v)
+    else if r.sign == Sign.open and calls
+      if is_async_word and is_kind(r, out, Kind.name) and r.nodes[out].end == at + 5 and bit_and(r.nodes[out].flags, paren_flag) == 0 and not r.after_line
+        out = read_async_call(e, r, out, at)
+        if is_kind(r, out, Kind.function)
+          return out
+      else
+        out = read_call(e, r, out, at)
+    else if r.token == Token.template and r.source[r.start] == 96
+      if in_chain
+        fail_at(r, r.start, "a template can't come behind `?.`")
+      let quasi = read_template_value(e, r, true)
+      out = node_with(r, Kind.tagged, at, out, quasi)
+    else
+      break
+  if in_chain
+    out = node_with(r, Kind.chain, at, out, -1)
+  return out
+
+fn read_values_with_in(e: Engine, r: Reader) -> int
+  let old = r.no_in
+  let pattern = r.only_pattern
+  let double = r.double_proto
+  r.only_pattern = -1
+  r.double_proto = -1
+  r.no_in = false
+  let out = read_values(e, r)
+  r.no_in = old
+  r.only_pattern = pattern
+  r.double_proto = double
+  return out
+
+fn read_dot_name(e: Engine, r: Reader, object: int, at: int) -> int
+  if r.token == Token.private
+    if is_kind(r, object, Kind.super)
+      unexpected(r)
+    want_private(r, r.value, r.start)
+    let v = r.value
+    advance(e, r, false)
+    let out = node_with(r, Kind.private_member, at, object, -1)
+    r.nodes[out].value = v
+    return out
+  if r.token != Token.name
+    unexpected(r)
+  let v = r.value
+  advance(e, r, false)
+  let out = node_with(r, Kind.member, at, object, -1)
+  r.nodes[out].value = v
+  return out
+
+fn read_call(e: Engine, r: Reader, what: int, at: int) -> int
+  if is_kind(r, what, Kind.name) and get(e.words, r.nodes[what].value, 0) == int(Word.w_eval) and bit_and(r.nodes[what].flags, paren_flag) == 0
+    r.evals += 1
+    r.dynamic += 1
+    r.eval_at = at
+  let args = read_args(e, r)
+  return node_with(r, Kind.call, at, what, args)
+
+# What a function is called with, from the `(` to behind the `)`.
+fn read_args(e: Engine, r: Reader) -> int
+  let old = r.no_in
+  r.no_in = false
+  need_then_value(e, r, Sign.open)
+  let c = Chain()
+  while r.sign != Sign.close and r.token != Token.end
+    let at = r.start
+    if r.sign == Sign.dots
+      advance(e, r, true)
+      let v = read_value(e, r)
+      link(r, c, node_with(r, Kind.spread, at, v, -1))
+    else
+      link(r, c, read_value(e, r))
+    if r.sign != Sign.close
+      need_then_value(e, r, Sign.comma)
+  r.no_in = old
+  need(e, r, Sign.close)
+  return c.first
+
+# `async (...)` is a call, unless `=>` comes behind it.
+fn read_async_call(e: Engine, r: Reader, name: int, at: int) -> int
+  let old = r.no_in
+  let pattern = r.only_pattern
+  let double = r.double_proto
+  let old_await = r.await_at
+  let old_yield = r.yield_at
+  r.no_in = false
+  r.only_pattern = -1
+  r.double_proto = -1
+  r.await_at = -1
+  r.yield_at = -1
+  let c = Chain()
+  need_then_value(e, r, Sign.open)
+  while r.sign != Sign.close and r.token != Token.end
+    let from = r.start
+    if r.sign == Sign.dots
+      advance(e, r, true)
+      let v = read_loose_value(e, r)
+      let one = node_with(r, Kind.spread, from, v, -1)
+      if r.sign == Sign.comma
+        r.nodes[one].flags = comma_flag
+      link(r, c, one)
+    else
+      link(r, c, read_loose_value(e, r))
+    if r.sign != Sign.close
+      need_then_value(e, r, Sign.comma)
+  r.no_in = old
+  need(e, r, Sign.close)
+  if r.sign == Sign.arrow and not r.after_line
+    if r.await_at >= 0
+      fail_at(r, r.await_at, "`await` can't be used where a function says what it gets")
+    if r.yield_at >= 0
+      fail_at(r, r.yield_at, "`yield` can't be used where a function says what it gets")
+    r.await_at = old_await
+    r.yield_at = old_yield
+    make_params(e, r, c.first)
+    r.only_pattern = pattern
+    r.double_proto = double
+    return read_arrow(e, r, at, c.first, true)
+  if r.only_pattern >= 0
+    fail_at(r, r.only_pattern, "this isn't a value")
+  if r.double_proto >= 0
+    fail_at(r, r.double_proto, "an object has only one `__proto__`")
+  r.only_pattern = pattern
+  r.double_proto = double
+  if r.await_at < 0
+    r.await_at = old_await
+  if r.yield_at < 0
+    r.yield_at = old_yield
+  return node_with(r, Kind.call, at, name, c.first)
+
+# Turns what was in brackets into what a function gets.
+fn make_params(e: Engine, r: Reader, first: int)
+  let k = first
+  while k >= 0
+    let next = r.nodes[k].next
+    if is_kind(r, k, Kind.spread)
+      r.nodes[k].kind = Kind.rest
+      if next >= 0 or bit_and(r.nodes[k].flags, comma_flag) != 0
+        fail_at(r, r.nodes[k].at, "nothing can come behind the rest")
+      make_binding(e, r, r.nodes[k].a)
+      if is_kind(r, r.nodes[k].a, Kind.default)
+        fail_at(r, r.nodes[k].at, "the rest can't have a default")
+    else
+      make_binding(e, r, k)
+    k = next
+
+# Like `make_pattern`, where a pattern inside may already have been one with a default.
+fn make_binding(e: Engine, r: Reader, i: int)
+  make_pattern(e, r, i, true)
+
+fn read_new(e: Engine, r: Reader) -> int
+  let at = r.start
+  if too_deep(r)
+    return add_node(r, Kind.number, at)
+  advance(e, r, false)
+  if r.sign == Sign.dot
+    advance(e, r, false)
+    if not is_word(r, Word.w_target)
+      unexpected(r)
+    if not r.inside[0].can_target
+      fail_at(r, at, "`new.target` belongs in a function")
+    advance(e, r, false)
+    r.depth -= 1
+    return add_node(r, Kind.new_target, at)
+  # A pattern could come next.
+  read_again(e, r)
+  let from = r.start
+  let what = -1
+  if is_word(r, Word.w_new)
+    what = read_new(e, r)
+  else if is_word(r, Word.w_import)
+    what = read_import_value(e, r, false)
+  else if is_word(r, Word.w_super)
+    advance(e, r, false)
+    if not r.inside[0].can_super or r.sign != Sign.dot and r.sign != Sign.open_list
+      fail_at(r, from, "`super` belongs in a method")
+    what = add_node(r, Kind.super, from)
+  else
+    what = read_first(e, r)
+  what = read_behind(e, r, what, from, false, false)
+  let args = -1
+  if r.sign == Sign.open
+    args = read_args(e, r)
+  r.depth -= 1
+  return node_with(r, Kind.make, at, what, args)
+
+fn read_import_value(e: Engine, r: Reader, calls: bool) -> int
+  let at = r.start
+  advance(e, r, false)
+  let phase = 0
+  if r.sign == Sign.dot
+    advance(e, r, false)
+    if is_word(r, Word.w_meta)
+      if not r.is_module
+        fail_at(r, at, "`import.meta` belongs in a module")
+      advance(e, r, false)
+      return add_node(r, Kind.import_meta, at)
+    if is_word(r, Word.w_defer)
+      phase = 1
+    else if is_word(r, Word.w_source)
+      phase = 2
+    else
+      unexpected(r)
+    advance(e, r, false)
+  if not calls or r.sign != Sign.open
+    unexpected(r)
+  let old = r.no_in
+  r.no_in = false
+  advance(e, r, true)
+  let v = read_value(e, r)
+  let more = -1
+  if r.sign == Sign.comma
+    advance(e, r, true)
+    if r.sign != Sign.close
+      more = read_value(e, r)
+      if r.sign == Sign.comma
+        advance(e, r, true)
+  r.no_in = old
+  need(e, r, Sign.close)
+  let out = node_with(r, Kind.import_call, at, v, more)
+  r.nodes[out].value = phase
+  return out
+
+fn read_first(e: Engine, r: Reader) -> int
+  let at = r.start
+  if r.token == Token.name
+    if r.escaped and is_reserved(r, r.word)
+      fail_at(r, at, "this word can't be written with an escape")
+    match r.word
+      Word.w_this
+        advance(e, r, false)
+        return add_node(r, Kind.this, at)
+      Word.w_null
+        advance(e, r, false)
+        return node_of(r, Kind.constant, at, null_value)
+      Word.w_true
+        advance(e, r, false)
+        return node_of(r, Kind.constant, at, true_value)
+      Word.w_false
+        advance(e, r, false)
+        return node_of(r, Kind.constant, at, false_value)
+      Word.w_function
+        return read_function_value(e, r)
+      Word.w_class
+        return read_class(e, r, false)
+      Word.w_async
+        if not r.escaped
+          let m = here(r)
+          advance(e, r, false)
+          let is_function = is_word(r, Word.w_function) and not r.after_line
+          go_back(r, m)
+          if is_function
+            return read_function_value(e, r)
+        return read_name(e, r)
+      else
+        return read_name(e, r)
+  if r.token == Token.number
+    let v = r.value
+    advance(e, r, false)
+    return node_of(r, Kind.number, at, v)
+  if r.token == Token.text
+    let v = r.value
+    advance(e, r, false)
+    return node_of(r, Kind.text, at, v)
+  if r.token == Token.big
+    let v = r.value
+    advance(e, r, false)
+    return node_of(r, Kind.big, at, v)
+  if r.token == Token.template
+    return read_template_value(e, r, false)
+  if r.token == Token.pattern
+    let v = r.value
+    let flags = r.raw
+    let wrong = pattern_mistake(e, v, flags)
+    if wrong != ""
+      fail_at(r, at, wrong)
+    advance(e, r, false)
+    let second = node_of(r, Kind.text, at, flags)
+    let out = node_with(r, Kind.pattern, at, second, -1)
+    r.nodes[out].value = v
+    return out
+  if r.sign == Sign.open
+    return read_paren(e, r)
+  if r.sign == Sign.open_list
+    return read_list(e, r)
+  if r.sign == Sign.open_block
+    return read_object(e, r)
+  if r.sign == Sign.at
+    return read_class(e, r, false)
+  unexpected(r)
+  return add_node(r, Kind.number, at)
+
+fn read_paren(e: Engine, r: Reader) -> int
+  let at = r.start
+  let old = r.no_in
+  let pattern = r.only_pattern
+  let double = r.double_proto
+  let old_await = r.await_at
+  let old_yield = r.yield_at
+  r.no_in = false
+  r.only_pattern = -1
+  r.double_proto = -1
+  r.await_at = -1
+  r.yield_at = -1
+  advance(e, r, true)
+  let c = Chain()
+  let only_params = -1
+  while r.sign != Sign.close and r.token != Token.end
+    let from = r.start
+    if r.sign == Sign.dots
+      only_params = from
+      advance(e, r, false)
+      let target = read_target(e, r)
+      let one = node_with(r, Kind.rest, from, target, -1)
+      link(r, c, one)
+      if r.sign != Sign.close
+        unexpected(r)
+      break
+    link(r, c, read_loose_value(e, r))
+    if r.sign != Sign.close
+      need_then_value(e, r, Sign.comma)
+      if r.sign == Sign.close
+        only_params = r.last_end
+  r.no_in = old
+  need(e, r, Sign.close)
+  if r.sign == Sign.arrow
+    if r.await_at >= 0 and (r.inside[0].is_async or r.is_module)
+      fail_at(r, r.await_at, "`await` can't be used where a function says what it gets")
+    if r.yield_at >= 0
+      fail_at(r, r.yield_at, "`yield` can't be used where a function says what it gets")
+    let k = c.first
+    while k >= 0
+      let next = r.nodes[k].next
+      if not is_kind(r, k, Kind.rest)
+        make_binding(e, r, k)
+      k = next
+    r.only_pattern = pattern
+    r.double_proto = double
+    r.await_at = old_await
+    r.yield_at = old_yield
+    return read_arrow(e, r, at, c.first, false)
+  if c.first < 0
+    unexpected(r)
+    return add_node(r, Kind.number, at)
+  if only_params >= 0
+    fail_at(r, only_params, "this isn't a value")
+  if r.only_pattern >= 0
+    fail_at(r, r.only_pattern, "this isn't a value")
+  if r.double_proto >= 0
+    fail_at(r, r.double_proto, "an object has only one `__proto__`")
+  r.only_pattern = pattern
+  r.double_proto = double
+  if r.await_at < 0
+    r.await_at = old_await
+  if r.yield_at < 0
+    r.yield_at = old_yield
+  let out = c.first
+  if c.count > 1
+    out = node_with(r, Kind.sequence, at, c.first, -1)
+    r.nodes[out].flags = comma_flag
+  r.nodes[out].flags = bit_or(r.nodes[out].flags, paren_flag)
+  return out
+
+fn read_list(e: Engine, r: Reader) -> int
+  let at = r.start
+  let old = r.no_in
+  r.no_in = false
+  advance(e, r, true)
+  let c = Chain()
+  while r.sign != Sign.close_list and r.token != Token.end
+    let from = r.start
+    if r.sign == Sign.comma
+      link(r, c, add_node(r, Kind.hole, from))
+      advance(e, r, true)
+      continue
+    let one = -1
+    if r.sign == Sign.dots
+      advance(e, r, true)
+      let v = read_loose_value(e, r)
+      one = node_with(r, Kind.spread, from, v, -1)
+      if r.sign == Sign.comma
+        r.nodes[one].flags = comma_flag
+    else
+      one = read_loose_value(e, r)
+    link(r, c, one)
+    if r.sign != Sign.close_list
+      need_then_value(e, r, Sign.comma)
+  r.no_in = old
+  need(e, r, Sign.close_list)
+  return node_with(r, Kind.list, at, c.first, -1)
+
+fn is_key_end(r: Reader) -> bool
+  return r.sign == Sign.open or r.sign == Sign.colon or r.sign == Sign.comma or r.sign == Sign.close_block or r.sign == Sign.set or r.token == Token.end
+
+fn read_object(e: Engine, r: Reader) -> int
+  let at = r.start
+  let old = r.no_in
+  r.no_in = false
+  advance(e, r, false)
+  let c = Chain()
+  let has_proto = false
+  while r.sign != Sign.close_block and r.token != Token.end
+    let from = r.start
+    if r.sign == Sign.dots
+      advance(e, r, true)
+      let v = read_loose_value(e, r)
+      let one = node_with(r, Kind.spread, from, v, -1)
+      if r.sign == Sign.comma
+        r.nodes[one].flags = comma_flag
+      link(r, c, one)
+    else
+      let one = read_object_part(e, r)
+      if r.nodes[one].flags == 0 and is_kind(r, r.nodes[one].a, Kind.text) and is_proto_name(e, r.nodes[r.nodes[one].a].value)
+        if has_proto and r.double_proto < 0
+          r.double_proto = from
+        has_proto = true
+      link(r, c, one)
+    if r.sign != Sign.close_block
+      need(e, r, Sign.comma)
+  r.no_in = old
+  need(e, r, Sign.close_block)
+  return node_with(r, Kind.object, at, c.first, -1)
+
+fn is_proto_name(e: Engine, v: int) -> bool
+  return atom(e, v) == e.built[int(Built.key_proto)]
+
+fn read_object_part(e: Engine, r: Reader) -> int
+  let at = r.start
+  let how = 0
+  if is_word(r, Word.w_async)
+    let m = here(r)
+    advance(e, r, false)
+    if is_key_end(r) or r.after_line
+      go_back(r, m)
+    else
+      how = is_async_function
+  if r.sign == Sign.multiply
+    how += is_generator_function
+    advance(e, r, false)
+  else if how == 0 and (is_word(r, Word.w_get) or is_word(r, Word.w_set))
+    let m = here(r)
+    let is_get = r.word == Word.w_get
+    advance(e, r, false)
+    if is_key_end(r)
+      go_back(r, m)
+    else if is_get
+      how = is_getter
+    else
+      how = is_setter
+  let from = r.start
+  let can_be_name = is_name(r)
+  let is_word_key = r.token == Token.name
+  let word = r.word
+  let key = read_key(e, r)
+  let flags = 0
+  if is_kind(r, key, Kind.place)
+    flags = computed_flag
+    key = r.nodes[key].a
+  if r.sign == Sign.open or how != 0
+    let what = is_method
+    if how == is_getter or how == is_setter
+      what = 0
+    let f = read_function(e, r, at, what + how, -2, 0)
+    let v = node_with(r, Kind.function, at, f, -1)
+    let out = node_with(r, Kind.property, at, key, v)
+    if how == is_getter
+      flags += getter_flag
+    else if how == is_setter
+      flags += setter_flag
+    else
+      flags += method_flag
+    r.nodes[out].flags = flags
+    return out
+  if r.sign == Sign.colon
+    advance(e, r, true)
+    let v = read_loose_value(e, r)
+    if flags == 0 and not is_proto_name(e, r.nodes[key].value)
+      give_name(r, v, atom(e, r.nodes[key].value))
+    let out = node_with(r, Kind.property, at, key, v)
+    r.nodes[out].flags = flags
+    return out
+  # `{a}` or `{a = 1}`, which only a pattern can have.
+  if not can_be_name or not is_word_key
+    fail_at(r, from, "this needs a `:` and a value behind it")
+  if r.inside[0].no_arguments and word == Word.w_arguments
+    fail_at(r, from, "`arguments` can't be used here")
+  let v = node_of(r, Kind.name, from, r.nodes[key].value)
+  if r.sign == Sign.set
+    if r.only_pattern < 0
+      r.only_pattern = r.start
+    check_target_name(e, r, v)
+    advance(e, r, true)
+    let default = read_value(e, r)
+    name_function(r, default, v)
+    v = node_with(r, Kind.default, from, v, default)
+  let out = node_with(r, Kind.property, at, key, v)
+  r.nodes[out].flags = short_flag
+  return out
+
+# `a` is the first part and `b` the first value between them. A part has its letters in `value`, and those as written in the node `a`.
+fn read_template_value(e: Engine, r: Reader, is_tagged: bool) -> int
+  let at = r.start
+  let parts = Chain()
+  let values = Chain()
+  let old = r.no_in
+  r.no_in = false
+  while true
+    if r.wrong_escape and not is_tagged
+      fail_at(r, r.start, "a `\\` in this template has something wrong behind it")
+    let raw = node_of(r, Kind.text, r.start, r.raw)
+    let part = node_with(r, Kind.text, r.start, raw, -1)
+    r.nodes[part].value = r.value
+    link(r, parts, part)
+    if not r.goes_on or failed(r)
+      break
+    advance(e, r, true)
+    let v = read_values_with_in(e, r)
+    link(r, values, v)
+    if r.sign != Sign.close_block
+      unexpected(r)
+      break
+    # The template goes on right behind the `}`.
+    r.end = r.start + 1
+    read_template(e, r)
+  r.no_in = old
+  advance(e, r, false)
+  return node_with(r, Kind.template, at, parts.first, values.first)
+
+# Modules.
+
+fn read_module_name(e: Engine, r: Reader) -> int
+  if r.token != Token.text
+    unexpected(r)
+    return add_node(r, Kind.text, r.start)
+  let out = node_of(r, Kind.text, r.start, r.value)
+  advance(e, r, false)
+  return out
+
+# A name in braces of `import` or `export`, which can also be a text.
+fn read_module_key(e: Engine, r: Reader) -> int
+  let at = r.start
+  if r.token != Token.name and r.token != Token.text
+    unexpected(r)
+    return add_node(r, Kind.text, at)
+  let v = r.value
+  if r.token == Token.text
+    let units = units_of(e, v)
+    for i in 0..length(units)
+      if units[i] >= 55296 and units[i] < 57344
+        let is_pair = units[i] < 56320 and i + 1 < length(units) and units[i + 1] >= 56320 and units[i + 1] < 57344 or units[i] >= 56320 and i > 0 and units[i - 1] >= 55296 and units[i - 1] < 56320
+        if not is_pair
+          fail_at(r, at, "this name has half of a letter in it")
+  advance(e, r, false)
+  return node_of(r, Kind.text, at, atom(e, v))
+
+# `with {type: "json"}` behind the name of a module.
+fn read_wishes(e: Engine, r: Reader) -> int
+  if not is_word(r, Word.w_with)
+    return -1
+  advance(e, r, false)
+  need(e, r, Sign.open_block)
+  let c = Chain()
+  let seen: [int] = []
+  while r.sign != Sign.close_block and r.token != Token.end
+    if r.token != Token.name and r.token != Token.text
+      unexpected(r)
+    let key = atom(e, r.value)
+    if contains(seen, key)
+      fail_at(r, r.start, "this is here twice")
+    push(seen, key)
+    let at = r.start
+    advance(e, r, false)
+    need(e, r, Sign.colon)
+    if r.token != Token.text
+      unexpected(r)
+    let v = node_of(r, Kind.text, r.start, r.value)
+    advance(e, r, false)
+    let one = node_with(r, Kind.property, at, node_of(r, Kind.text, at, key), v)
+    link(r, c, one)
+    if r.sign != Sign.close_block
+      need(e, r, Sign.comma)
+  need(e, r, Sign.close_block)
+  return c.first
+
+# `a` is the first name, `b` the module, `c` what it should be. Names are properties: `a` theirs there and `b` the one here, where a
+# `value` of 1 stands for `* as` and 2 for the default.
+fn read_import(e: Engine, r: Reader) -> int
+  let at = r.start
+  check_module_line(r)
+  advance(e, r, false)
+  let c = Chain()
+  let phase = 0
+  if r.token == Token.text
+    let name = read_module_name(e, r)
+    let out = node_with(r, Kind.import_line, at, -1, name)
+    let wishes = read_wishes(e, r)
+    r.nodes[out].c = wishes
+    end_line(e, r)
+    return out
+  if is_word(r, Word.w_defer) or is_word(r, Word.w_source)
+    let m = here(r)
+    let is_defer = r.word == Word.w_defer
+    advance(e, r, false)
+    if is_defer and r.sign == Sign.multiply
+      phase = 1
+    else if not is_defer and r.token == Token.name
+      let k = here(r)
+      let is_from = is_word(r, Word.w_from)
+      advance(e, r, false)
+      if is_word(r, Word.w_from) or not is_from and r.token == Token.name
+        phase = 2
+        go_back(r, k)
+      else
+        go_back(r, m)
+    else
+      go_back(r, m)
+  let more = true
+  if r.token == Token.name
+    let name = read_name(e, r)
+    check_target_name(e, r, name)
+    let one = node_with(r, Kind.property, at, -1, name)
+    r.nodes[one].value = 2
+    link(r, c, one)
+    more = r.sign == Sign.comma and phase == 0
+    if more
+      advance(e, r, false)
+  if more
+    if r.sign == Sign.multiply
+      advance(e, r, false)
+      if not is_word(r, Word.w_as)
+        unexpected(r)
+      advance(e, r, false)
+      let name = read_name(e, r)
+      check_target_name(e, r, name)
+      let one = node_with(r, Kind.property, at, -1, name)
+      r.nodes[one].value = 1
+      link(r, c, one)
+    else
+      need(e, r, Sign.open_block)
+      while r.sign != Sign.close_block and r.token != Token.end
+        let from = r.start
+        let can_be_name = is_name(r)
+        let key = read_module_key(e, r)
+        let name = -1
+        if is_word(r, Word.w_as)
+          advance(e, r, false)
+          name = read_name(e, r)
+        else
+          if not can_be_name
+            fail_at(r, from, "this can't be a name here")
+          name = node_of(r, Kind.name, from, r.nodes[key].value)
+        check_target_name(e, r, name)
+        link(r, c, node_with(r, Kind.property, from, key, name))
+        if r.sign != Sign.close_block
+          need(e, r, Sign.comma)
+      need(e, r, Sign.close_block)
+  if not is_word(r, Word.w_from)
+    unexpected(r)
+  advance(e, r, false)
+  let from_name = read_module_name(e, r)
+  let out = node_with(r, Kind.import_line, at, c.first, from_name)
+  let wishes = read_wishes(e, r)
+  r.nodes[out].c = wishes
+  r.nodes[out].flags = phase
+  end_line(e, r)
+  return out
+
+fn check_module_line(r: Reader)
+  if not r.is_module
+    fail_at(r, r.start, "`import` and `export` lines belong in a module")
+  else if r.depth != 1 or r.inside[0].can_return
+    fail_at(r, r.start, "`import` and `export` lines can't be inside of anything")
+
+fn add_export(r: Reader, name: int, at: int)
+  if contains(r.exports, name)
+    fail_at(r, at, "this module already exports this name")
+  push(r.exports, name)
+
+fn read_export(e: Engine, r: Reader) -> int
+  let at = r.start
+  check_module_line(r)
+  advance(e, r, false)
+  if r.sign == Sign.multiply
+    advance(e, r, false)
+    let name = -1
+    if is_word(r, Word.w_as)
+      advance(e, r, false)
+      name = read_module_key(e, r)
+      add_export(r, r.nodes[name].value, at)
+    if not is_word(r, Word.w_from)
+      unexpected(r)
+    advance(e, r, false)
+    let from_name = read_module_name(e, r)
+    let out = node_with(r, Kind.export_all, at, name, from_name)
+    let wishes = read_wishes(e, r)
+    r.nodes[out].c = wishes
+    end_line(e, r)
+    return out
+  if is_word(r, Word.w_default)
+    add_export(r, named(e, "default"), at)
+    advance(e, r, true)
+    let from = r.start
+    let is_async = false
+    if is_word(r, Word.w_async)
+      let m = here(r)
+      advance(e, r, false)
+      is_async = is_word(r, Word.w_function) and not r.after_line
+      go_back(r, m)
+    if is_word(r, Word.w_function) or is_async
+      let v = read_function_value(e, r)
+      let f = r.nodes[v].a
+      let has_name = r.functions[f].name != -1
+      if has_name
+        r.functions[f].flags -= has_name_scope
+      else
+        r.functions[f].name = named(e, "default")
+      let name = -1
+      if has_name
+        name = node_of(r, Kind.name, r.functions[f].name_at, r.functions[f].name)
+      let line = node_with(r, Kind.declare_function, from, f, name)
+      read_again(e, r)
+      return node_with(r, Kind.export_default, at, line, -1)
+    if is_word(r, Word.w_class) or r.sign == Sign.at
+      let line = read_class_line(e, r, true)
+      let c = r.nodes[line].a
+      if r.nodes[c].a < 0
+        r.nodes[c].value = named(e, "default")
+      return node_with(r, Kind.export_default, at, line, -1)
+    let v = read_value(e, r)
+    give_name(r, v, named(e, "default"))
+    end_line(e, r)
+    return node_with(r, Kind.export_default, at, -1, v)
+  if r.sign == Sign.open_block
+    advance(e, r, false)
+    let c = Chain()
+    let texts = -1
+    let wants: [int] = []
+    while r.sign != Sign.close_block and r.token != Token.end
+      let from = r.start
+      if r.token == Token.text or is_reserved(r, r.word)
+        texts = from
+      let key = read_module_key(e, r)
+      let name = key
+      if is_word(r, Word.w_as)
+        advance(e, r, false)
+        name = read_module_key(e, r)
+      add_export(r, r.nodes[name].value, from)
+      push(wants, r.nodes[key].value, from)
+      link(r, c, node_with(r, Kind.property, from, key, name))
+      if r.sign != Sign.close_block
+        need(e, r, Sign.comma)
+    need(e, r, Sign.close_block)
+    let from_name = -1
+    let wishes = -1
+    if is_word(r, Word.w_from)
+      advance(e, r, false)
+      from_name = read_module_name(e, r)
+      wishes = read_wishes(e, r)
+    else
+      if texts >= 0
+        fail_at(r, texts, "this can't be the name of a variable")
+      push_all(r.export_wants, wants)
+    let out = node_with(r, Kind.export_names, at, c.first, from_name)
+    r.nodes[out].c = wishes
+    end_line(e, r)
+    return out
+  # A line that declares something.
+  let line = -1
+  if is_word(r, Word.w_var) or is_word(r, Word.w_const) or is_word(r, Word.w_let) or is_word(r, Word.w_class) or is_word(r, Word.w_function) or is_word(r, Word.w_async)
+    line = one_statement(e, r, true)
+  else
+    unexpected(r)
+    return add_node(r, Kind.empty, at)
+  let kind = r.nodes[line].kind
+  if kind == Kind.variables
+    let k = r.nodes[line].a
+    while k >= 0
+      for v in names_in(r, r.nodes[k].a)
+        add_export(r, v, at)
+      k = r.nodes[k].next
+  else if kind == Kind.declare_function or kind == Kind.declare_class
+    add_export(r, r.nodes[r.nodes[line].b].value, at)
+  else
+    fail_at(r, at, "this can't be exported")
+  return node_with(r, Kind.export_line, at, line, -1)

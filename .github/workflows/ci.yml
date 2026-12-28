@@ -1,4 +1,4 @@
-# Runs the public tests for HTML, CSS, encryption and certificates on Windows and Linux.
+# Runs the public tests for HTML, CSS, JavaScript, encryption and certificates on Windows and Linux.
 name: CI
 
 on:
@@ -13,12 +13,13 @@ permissions:
 env:
   # Nonion needs a newer Noira than the last release, so that release builds this version first.
   NOIRA_RELEASE: https://github.com/kynthesis/Noira/releases/download/compiler-v0.3.59
-  NOIRA_COMMIT: bbcc37c6f68608125013cda9a81c17288a8a2216b7c147431e4d76ac394e2a2d
+  NOIRA_COMMIT: b4066aa951efab521cfa1f4b2803f738d016fc613fb2caf9cc1a623b2efb319c
   NOICE_COMMIT: a00fd9ba743385d7b7011876c0673e809753b76f00e6118d21ebaf690605059c
   TREES_COMMIT: 4ad746aa56904f76f7ae069c404c66de1e30564d
   CSS_COMMIT: caa4d97c8bdc7b18974e8f389269d28bf1f74563
   WYCHEPROOF_COMMIT: cb2308fa39a7451e03405ef4796d62dc9924d82d
   LIMBO_COMMIT: 815c1fbd1e84768bfb7d4b830f358a3e234a0901
+  TEST262_COMMIT: 3bdf15a6e251c469fea90cc613486b84272785a7
   TOKENS_COMMIT: c5495c539ca8a79c3c5107f5f14010bcff9a35d5
 
 defaults:
@@ -35,7 +36,7 @@ jobs:
           - { system: windows, os: windows-latest, file: noira.exe, hash: c10fc4b219317530760e13d690c1f08b929f38f2d980ce398274ca44cbc1ed13 }
           - { system: linux, os: ubuntu-latest, file: noira, hash: 4e0c61e9bb57ca4bacdbac9c8c99243171f86ccc863938be114f39517ddcc2ce }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - name: Get Noira
@@ -64,6 +65,7 @@ jobs:
           get css https://github.com/servo/rust-cssparser "$CSS_COMMIT" src/css-parsing-tests
           get wycheproof https://github.com/C2SP/wycheproof "$WYCHEPROOF_COMMIT" testvectors_v1
           get limbo https://github.com/C2SP/x509-limbo "$LIMBO_COMMIT" harness
+          get test262 https://github.com/tc39/test262 "$TEST262_COMMIT" ""
           build/old.exe build build/Noira/compiler/main.na --out build/noira.exe
       - run: build/noira.exe check main.na
       - run: build/noira.exe check view.na
@@ -76,3 +78,24 @@ jobs:
       - run: build/noira.exe build tests_fetch.na --out build/tests_fetch.exe
       - run: build/tests_fetch.exe vectors build/wycheproof chains build/limbo/limbo.json
       - run: build/tests_fetch.exe servers internet
+      - run: build/noira.exe check js.na
+      - run: build/noira.exe build tests_js.na --out build/tests_js.exe
+      - run: build/tests_js.exe tests/js
+      - name: The public tests of JavaScript
+        run: |
+          # Proposals that aren't in the browsers yet are left out, and what needs several global objects or threads.
+          later='Temporal|ShadowRealm|decorators|source-phase-imports|immutable-arraybuffer|iterator-chunking|joint-iteration|iterator-join|iterator-includes|await-dictionary|error-stack-accessor|atomicsHelper|cross-realm|AbstractModuleSource|regexp-buffer-boundaries|\$262.createRealm'
+          cd build/test262
+          find test/language test/built-ins test/annexB -name '*.js' ! -name '*_FIXTURE*' | LC_ALL=C sort > ../all.txt
+          (xargs grep -L -E "$later" < ../all.txt || true) > ../list.txt
+          wc -l ../list.txt
+          cd ../..
+          split -n r/4 build/list.txt build/list_
+          for part in aa ab ac ad; do
+            build/tests_js.exe test262 build/test262 build/list_$part tests/js/known.txt > build/said_$part.txt &
+            jobs="$jobs $!"
+          done
+          bad=0
+          for job in $jobs; do wait $job || bad=1; done
+          for part in aa ab ac ad; do tail -n 30 build/said_$part.txt; done
+          exit $bad

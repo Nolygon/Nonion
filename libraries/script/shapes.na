@@ -1,0 +1,268 @@
+# Which properties an object has, apart from their values. Objects that got the same names in the same order share a shape, so a script
+# finds a property again without looking for it: when the shape is the one from the last time, so is the place.
+#
+# An object is a block: 1 its shape, 2 the place of its first value, 3 its items or 0, and then what its class needs, as `objects.na`
+# says. Values first stand behind that in the same block, and move to one of their own when there are more.
+#
+# A shape is a block of values:
+#   1 the prototype     2 the shape before the last name, or undefined     3 the last name     4 the flags of that property
+#   5 how many places the values take     6 shapes with one more name: undefined, one, or a table     7 a table of all names, or undefined
+#   8 is 1 when it belongs to one object only, and 2 when 6 is a table     9 how many properties there are     10 the names in their order, or undefined
+#
+# A shape for one object only comes from removing properties or changing their flags. Each change makes a new block for it that takes over
+# the table, so what was found with the old one never counts for the new one.
+#
+# A table has 1 how many entries it has, 2 how many of its places are taken, and then pairs: a name, and 16 times the place of the
+# value plus the flags.
+
+const can_write = 1
+const can_see = 2
+const can_change = 4
+const has_calls = 8
+const all_flags = 7
+
+const shape_size = 11
+
+fn new_shape(e: Engine, proto: int) -> int
+  let at = new_block(e, values_kind, shape_size)
+  let cells = e.cells
+  cells[at + 1] = proto
+  cells[at + 2] = undefined
+  cells[at + 3] = undefined
+  cells[at + 4] = 0
+  cells[at + 5] = 0
+  cells[at + 6] = undefined
+  cells[at + 7] = undefined
+  cells[at + 8] = 0
+  cells[at + 9] = 0
+  cells[at + 10] = undefined
+  return at
+
+# The shape of an object that has nothing yet.
+fn first_shape(e: Engine, proto: int) -> int
+  let there = get(e.roots, proto, 0)
+  if there != 0
+    return there
+  let at = new_shape(e, proto)
+  e.roots[proto] = at
+  if is_object(proto)
+    let p = place_of(proto)
+    e.cells[p] = bit_or(e.cells[p], is_proto)
+  return at
+
+fn new_table(e: Engine, room: int) -> int
+  let at = new_block(e, values_kind, 3 + room * 2)
+  let cells = e.cells
+  cells[at + 1] = 0
+  cells[at + 2] = 0
+  for i in 0..room
+    cells[at + 3 + i * 2] = nothing
+    cells[at + 4 + i * 2] = 0
+  return at
+
+# What all atoms, symbols and whole numbers have: bits that are different enough.
+fn mix(v: int) -> int
+  let x = wrapping_mul(v, -7046029254386353131)
+  return unsigned_shift_right(x, 32)
+
+# The place of an entry, or -1.
+fn in_table(e: Engine, table: int, key: int) -> int
+  let cells = e.cells
+  let last = shift_right(bit_and(cells[table], 4294967295) - 3, 1) - 1
+  let i = bit_and(mix(key), last)
+  while true
+    let there = cells[table + 3 + i * 2]
+    if there == key
+      return table + 3 + i * 2
+    if there == nothing
+      return -1
+    i = bit_and(i + 1, last)
+  return -1
+
+# Gives back the table, which is another one when it had to grow. `absent` stands where an entry was removed.
+fn put_in(e: Engine, table: int, key: int, what: int) -> int
+  let there = in_table(e, table, key)
+  if there >= 0
+    e.cells[there + 1] = what
+    return table
+  let room = shift_right(size_at(e, table) - 3, 1)
+  if e.cells[table + 2] * 4 >= room * 3
+    table = larger_table(e, table, max(8, e.cells[table + 1] * 4))
+    room = shift_right(size_at(e, table) - 3, 1)
+  let cells = e.cells
+  let i = bit_and(mix(key), room - 1)
+  while cells[table + 3 + i * 2] != nothing
+    i = bit_and(i + 1, room - 1)
+  cells[table + 3 + i * 2] = key
+  cells[table + 4 + i * 2] = what
+  cells[table + 1] += 1
+  cells[table + 2] += 1
+  return table
+
+fn larger_table(e: Engine, old: int, least: int) -> int
+  let room = 8
+  while room < least
+    room *= 2
+  let table = new_table(e, room)
+  let cells = e.cells
+  let size = size_at(e, old)
+  let k = old + 3
+  while k < old + size
+    let key = cells[k]
+    if key != nothing and key != absent
+      let i = bit_and(mix(key), room - 1)
+      while cells[table + 3 + i * 2] != nothing
+        i = bit_and(i + 1, room - 1)
+      cells[table + 3 + i * 2] = key
+      cells[table + 4 + i * 2] = cells[k + 1]
+    k += 2
+  cells[table + 1] = cells[old + 1]
+  cells[table + 2] = cells[old + 1]
+  return table
+
+fn take_out(e: Engine, table: int, key: int) -> bool
+  let there = in_table(e, table, key)
+  if there < 0
+    return false
+  e.cells[there] = absent
+  e.cells[there + 1] = 0
+  e.cells[table + 1] -= 1
+  return true
+
+# 16 times the place of the value plus its flags, or -1.
+fn find_name(e: Engine, shape: int, key: int) -> int
+  let cells = e.cells
+  let table = cells[shape + 7]
+  if table == undefined
+    if cells[shape + 5] <= 8
+      let s = shape
+      while cells[s + 5] > 0
+        if cells[s + 3] == key
+          return (cells[s + 5] - 1) * 16 + cells[s + 4]
+        s = cells[s + 2] - block_0
+      return -1
+    table = make_table(e, shape) + block_0
+  let there = in_table(e, table - block_0, key)
+  if there < 0
+    return -1
+  return e.cells[there + 1]
+
+fn make_table(e: Engine, shape: int) -> int
+  let room = 16
+  while room < e.cells[shape + 5] * 2
+    room *= 2
+  let table = new_table(e, room)
+  let s = shape
+  while e.cells[s + 5] > 0
+    table = put_in(e, table, e.cells[s + 3], (e.cells[s + 5] - 1) * 16 + e.cells[s + 4])
+    s = e.cells[s + 2] - block_0
+  e.cells[shape + 7] = table + block_0
+  return table
+
+# The shape with one more name. Its value is in the last place.
+fn shape_with(e: Engine, shape: int, key: int, flags: int) -> int
+  let cells = e.cells
+  let how = cells[shape + 8]
+  if how == 1
+    return own_shape_with(e, shape, key, flags)
+  let next = cells[shape + 6]
+  if how == 2
+    let there = in_table(e, next - block_0, next_key(key, flags))
+    if there >= 0
+      return cells[there + 1] - block_0
+  else if next != undefined and cells[next - block_0 + 3] == key and cells[next - block_0 + 4] == flags
+    return next - block_0
+  let at = new_shape(e, cells[shape + 1])
+  cells[at + 2] = shape + block_0
+  cells[at + 3] = key
+  cells[at + 4] = flags
+  let place = cells[shape + 5]
+  cells[at + 5] = place + 1
+  cells[at + 9] = cells[shape + 9] + 1
+  # The newest shape is the one that is asked next, so it takes the table along.
+  let table = cells[shape + 7]
+  if table != undefined
+    cells[shape + 7] = undefined
+    cells[at + 7] = put_in(e, table - block_0, key, place * 16 + flags) + block_0
+  if next == undefined
+    cells[shape + 6] = at + block_0
+    return at
+  let many = next - block_0
+  if how == 0
+    many = new_table(e, 8)
+    put_in(e, many, next_key(cells[next - block_0 + 3], cells[next - block_0 + 4]), next)
+    cells[shape + 8] = 2
+  cells[shape + 6] = put_in(e, many, next_key(key, flags), at + block_0) + block_0
+  return at
+
+# A name with its flags as one positive int, which `clean_up` doesn't follow. The shape it leads to has the name too.
+fn next_key(key: int, flags: int) -> int
+  return bit_and(key, 281474976710655) + shift_left(bit_and(shift_right(key, 48), 7), 48) + shift_left(flags, 51)
+
+fn own_shape_with(e: Engine, shape: int, key: int, flags: int) -> int
+  let at = copied_shape(e, shape)
+  let place = e.cells[at + 5]
+  e.cells[at + 5] = place + 1
+  e.cells[at + 9] += 1
+  let table = put_in(e, e.cells[at + 7] - block_0, key, place * 16 + flags)
+  e.cells[at + 7] = table + block_0
+  return at
+
+# A new block for a shape that belongs to one object, with the same table. The old one must not be used again.
+fn copied_shape(e: Engine, shape: int) -> int
+  let at = new_shape(e, e.cells[shape + 1])
+  for i in 5..10
+    e.cells[at + i] = e.cells[shape + i]
+  e.cells[at + 8] = 1
+  e.cells[at + 6] = undefined
+  return at
+
+# The same names and places for one object only.
+fn own_shape(e: Engine, shape: int) -> int
+  if e.cells[shape + 8] == 1
+    return copied_shape(e, shape)
+  let table = e.cells[shape + 7]
+  if table == undefined
+    table = make_table(e, shape) + block_0
+  let at = new_shape(e, e.cells[shape + 1])
+  e.cells[at + 5] = e.cells[shape + 5]
+  e.cells[at + 9] = e.cells[shape + 9]
+  e.cells[at + 8] = 1
+  let size = size_at(e, table - block_0)
+  let mine = new_block(e, values_kind, size)
+  for i in 1..size
+    e.cells[mine + i] = e.cells[table - block_0 + i]
+  e.cells[at + 7] = mine + block_0
+  # The other shape can make its table again.
+  if e.cells[shape + 5] <= 8
+    e.cells[shape + 7] = undefined
+  return at
+
+# The names of a shape in the order they were added, as a block: the names from its second cell on, and their count in the first.
+fn names_of(e: Engine, shape: int) -> int
+  let there = e.cells[shape + 10]
+  if there != undefined
+    return there - block_0
+  let count = e.cells[shape + 9]
+  let out = new_values(e, count + 2, nothing)
+  e.cells[out + 1] = count
+  if e.cells[shape + 8] == 1
+    let table = e.cells[shape + 7] - block_0
+    let order: [int] = []
+    let k = table + 3
+    let end = table + size_at(e, table)
+    # The places say who came first. Both in one int, so that sorting is quick.
+    while k < end
+      if e.cells[k] != nothing and e.cells[k] != absent
+        push(order, shift_right(e.cells[k + 1], 4) * 4294967296 + k)
+      k += 2
+    sort(order)
+    for i in 0..length(order)
+      e.cells[out + 2 + i] = e.cells[bit_and(order[i], 4294967295)]
+  else
+    let s = shape
+    while e.cells[s + 5] > 0
+      e.cells[out + 1 + e.cells[s + 5]] = e.cells[s + 3]
+      s = e.cells[s + 2] - block_0
+  e.cells[shape + 10] = out + block_0
+  return out

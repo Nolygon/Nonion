@@ -1,0 +1,358 @@
+# Runs JavaScript. An `Engine` has everything that the scripts of one page make, and nothing outside of it changes.
+#
+#   let engine = script.new_engine()
+#   let v = script.run_script(engine, "1 + 2", "page.js")
+#   if engine.thrown
+#     print(script.shown_error(engine))
+#   script.run_jobs(engine)
+#
+# What scripts make is in `cells`, one long list of ints, in blocks. `heap.na` hands them out and finds the ones that nothing uses any
+# more. `values.na` says how one int can be any value.
+
+use values
+use heap
+use letters
+use shapes
+use objects
+use base
+use words
+use reading
+use scopes
+use steps
+use running
+use walking
+use natives
+use promises
+use setup
+use basics
+use lists
+use walks
+use texts
+use numbers
+use exact
+use unicode
+use letter_tables
+use bigs
+use maps
+use json
+use dates
+use patterns
+use matching
+use expressions
+use buffers
+use typed
+use proxies
+use disposers
+use modules
+use tester
+use stubs
+
+# One function of a script, after `steps.na` turned it into steps. `from` is where those begin in `Engine.steps`.
+record Code
+  name = -1
+  from = 0
+  end = 0
+  # How many places its frame has, how many of them are for what it is called with, and how many of those count for `length`.
+  places = 0
+  params = 0
+  counted = 0
+  # Bits of `code_` in `steps.na`.
+  flags = 0
+  # Where its text begins and ends in `Engine.sources[source]`.
+  source = 0
+  text_from = 0
+  text_end = 0
+  # Triples: from which step to which one a mistake goes on where.
+  handlers: [int]
+  # Pairs: a step, and where in the text it comes from.
+  lines: [int]
+  # The scope around it, for `eval`.
+  scope = -1
+  # The place of the first field of a class, for functions that make objects.
+  fields = -1
+
+# A script as it was given.
+record Source name="" letters="" first_line=1
+
+# The names in a scope, for `eval` and for looking a name up while the script runs.
+record Names
+  parent = -1
+  kind = 0
+  keys: [int]
+  # What kind of variable each is, as in `scopes.na`.
+  kinds: [int]
+  places: [int]
+  strict = false
+  function_flags = 0
+
+# What is known about a property.
+record Found
+  there = false
+  value = -1
+  getter = -1
+  setter = -1
+  # 1 when it can be written, 2 when loops see it, 4 when it can be changed, 8 when it has a getter or setter. 
+  flags = 0
+  # 16 times the same bits for what somebody asks for.
+  given = 0
+
+record Engine
+  cells: [int]
+  # New blocks go here, up to `end`. `runs` has other free places, as pairs of a place and an end.
+  next = 1
+  end = 1
+  runs: [int]
+  run_at = 0
+  # How many cells were given out since the last look for free ones, and after how many comes the next.
+  used = 0
+  used_most = 4000000
+  marking: [int]
+  weak: [int]
+  # For the values of weak maps whose keys nobody saw yet: chains of a value and the place of the next one.
+  waiting: [int]
+  waits: {int: int}
+  has_waits = false
+  # What always stays.
+  kept: [int]
+  # Texts that are names, by their hash. There is only one of each.
+  atoms: [int]
+  atom_count = 0
+  letters: [int]
+  words: {int: int}
+  # The first shape for each prototype.
+  roots: {int: int}
+
+  steps: [int]
+  constants: [int]
+  codes: [Code]
+  sources: [Source]
+  scopes: [Names]
+  # Where properties were found the last time: the name, the shape, the place, the object that has it, and `epoch` then.
+  caches: [int]
+  epoch = 1
+
+  # Blocks that were made while something still runs, up to `fresh_at`. Nothing else knows them yet, so they stay.
+  fresh: [int]
+  fresh_at = 0
+
+  stack: [int]
+  top = 0
+  base = 0
+  # The step after the one that runs, for mistakes.
+  pc = 0
+  # What the run of a function hands back: how it ended, and with which value.
+  leaves = 0
+  result = -1
+  # The frame that a step wants to begin, or -1, and how the next step of a stopped function goes on.
+  enter = -1
+  enter_count = 0
+  mode = 0
+  saved = -1
+  depth = 0
+  thrown = false
+  error = -1
+  # Set by the program when a script should stop, such as after a long time.
+  stopped = false
+  steps_left = -1
+  # Whether `Atomics.wait` may stand still.
+  can_wait = true
+
+  built: [int]
+  global = -1
+  global_this = -1
+  global_names = -1
+  # Lists that become a text just now.
+  joining: [int]
+  jobs: [int]
+  job_at = 0
+  symbols: {text: int}
+  random_1 = 88172645463325252
+  random_2 = 362436069362436069
+  says: [text]
+  # How many minutes the clock here is before London's, and what that is called. Where it changes, `zone_from` has the milliseconds since
+  # 1970 from which on the one in `zone_minutes` counts.
+  time_zone = 0
+  zone_name = "Coordinated Universal Time"
+  zone_from: [int]
+  zone_minutes: [int]
+  new_target = -1
+  rejected: [int]
+  # For `normalize`, once a script asks for it.
+  parts: [Parts]
+  # Regular expressions that were read, and where each is, by its source and flags. `marks` and `back` belong to `matching.na`.
+  programs: [Program]
+  program_places: {int: int}
+  mates: [Mates]
+  marks: [int]
+  back: [int]
+  last_marks: [int]
+  last_groups = 0
+  old_input = -1
+  modules: [Module]
+  asks: [Ask]
+  loads: [Load]
+  value_names = -1
+  module_count = 0
+  module_order = 0
+  native_names: [text]
+  native_counts: [int]
+  # The function behind `instanceof`, which most programs never replace.
+  native_is_kind = -1
+  is_testing = false
+
+# A module. `modules.na` says what the lists mean.
+record Module
+  name = ""
+  # What it is wanted as, such as `json`. Empty for scripts.
+  type = ""
+  state = 0
+  code = -1
+  source = -1
+  # Whether its lines wait for something, with `await`.
+  waits = false
+  failed = false
+  error = -1
+  bad_wish = ""
+  wants: [text]
+  types: [text]
+  # Which module each of them is, or -1 before anybody asked, -2 while it is on its way, and -3 when it can't be had.
+  given: [int]
+  lines: [int]
+  imports: [int]
+  exports: [int]
+  stars: [int]
+  names: [int]
+  has_names = false
+  scope = -1
+  frame = -1
+  space = -1
+  later_space = -1
+  meta = -1
+  promise = -1
+  first = 0
+  low = 0
+  pending = 0
+  order = -1
+  root = -1
+  parents: [int]
+
+# A module that a script wants, by the name that stands there. `from` is the name of the script.
+record Ask
+  name = ""
+  type = ""
+  from = ""
+  module = -1
+  place = 0
+  promise = -1
+  phase = 0
+
+record Load module=-1 promise=-1 phase=0
+
+fn new_engine() -> Engine
+  return make_engine()
+
+# Runs a script and gives back the value of its last line. When `has_failed` says so afterwards, `shown_mistake` tells what went wrong.
+fn run_script(e: Engine, source: text, name: text) -> int
+  e.thrown = false
+  return run_source(e, source, name)
+
+fn has_failed(e: Engine) -> bool
+  return e.thrown
+
+fn shown_mistake(e: Engine) -> text
+  let v = e.error
+  let was = e.thrown
+  e.thrown = false
+  let out = shown_simple(e, v)
+  if is_object(v)
+    let stack = get_from(e, v, built(e, Built.key_stack), v)
+    if not e.thrown and is_string(stack)
+      out = text_from(e, stack)
+    else if not e.thrown
+      let words = to_text(e, v)
+      if not e.thrown
+        out = text_from(e, words)
+  e.thrown = was
+  return out
+
+# What waits for its turn, such as whatever comes after a promise.
+fn run_jobs(e: Engine)
+  e.thrown = false
+  do_jobs(e)
+
+# Runs a module, and gives back the promise that says when it is done. What it wants is in `e.asks`: the program answers each of them,
+# until none is left. `find_module` knows the modules that are there already.
+fn run_module(e: Engine, source: text, name: text) -> int
+  e.thrown = false
+  let promise = new_promise(e)
+  let m = read_module(e, source, name)
+  if m < 0
+    e.thrown = false
+    reject_promise(e, promise, e.error)
+  else
+    start_load(e, m, promise, 0)
+  return promise
+
+fn find_module(e: Engine, name: text, type: text) -> int
+  for i, m in e.modules
+    if m.name == name and m.type == type
+      return i
+  return -1
+
+# Answers one of `e.asks` with a module that is there.
+fn give_module(e: Engine, ask: int, module: int)
+  answer_with(e, ask, module)
+
+# Answers one with a text. `name` is the full name of what was found.
+fn give_source(e: Engine, ask: int, source: text, name: text)
+  let type = e.asks[ask].type
+  let m = -1
+  if type == ""
+    m = read_module(e, source, name)
+  else if type == "json"
+    let v = parse_json(e, text_value(e, source), undefined)
+    if not e.thrown
+      m = new_value_module(e, name, type, v)
+  else if type == "text"
+    m = new_value_module(e, name, type, text_value(e, source))
+  else
+    throw_type(e, "a module can't be of the type `" + type + "`")
+  if e.thrown
+    e.thrown = false
+    answer_mistake(e, ask, e.error)
+  else
+    answer_with(e, ask, m)
+
+# Says that something can't be had.
+fn give_nothing(e: Engine, ask: int, why: text)
+  answer_mistake(e, ask, new_error(e, Built.type_error_proto, why))
+
+# Gives scripts a `print`, which pages don't have.
+fn add_print(e: Engine)
+  install(e, e.global, Group.global, 0, "print:1")
+
+# For test262, the public tests of JavaScript.
+fn add_test_tools(e: Engine)
+  add_print(e)
+  give_test_tools(e)
+
+# The name of the mistake that just happened, such as `TypeError`.
+fn mistake_name(e: Engine) -> text
+  let v = e.error
+  let was = e.thrown
+  e.thrown = false
+  let out = ""
+  if is_object(v)
+    let maker = get_named(e, v, Built.key_constructor)
+    if is_object(maker) and not e.thrown
+      let name = get_named(e, maker, Built.key_name)
+      if is_string(name)
+        out = text_from(e, name)
+  e.thrown = was
+  return out
+
+# Whether the promise of a module failed. Then it is as if a script had thrown its mistake.
+fn look_at_end(e: Engine, promise: int)
+  if own_cell(e, promise, 0) == whole_0 + 2
+    e.error = own_cell(e, promise, 1)
+    e.thrown = true

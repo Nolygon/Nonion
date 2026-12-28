@@ -1,0 +1,847 @@
+# Modules: what they want from each other, how their names are tied together, and in which order they run.
+#
+# A module goes from `is_untied` to `is_tied`, when all names were found, and then through the states in which it runs. Modules that want each
+# other in a circle are done together, and the first of them is the `root` of the others.
+
+const is_untied = 0
+const is_tied = 1
+const runs_now = 2
+const waits_there = 3
+const has_run = 4
+
+const all_names = 0
+const is_star = 1
+
+# Which functions of `Group.module` go on after a promise.
+const module_went_well = 0
+const module_failed = 1
+const import_went_well = 2
+const import_failed = 3
+const later_went_well = 4
+
+fn new_module(e: Engine, name: text) -> int
+  let m = Module(name=name)
+  m.scope = undefined
+  m.space = undefined
+  m.later_space = undefined
+  m.error = undefined
+  m.frame = undefined
+  m.promise = undefined
+  m.meta = undefined
+  push(e.modules, m)
+  return length(e.modules) - 1
+
+fn is_failed_module(e: Engine, m: int) -> bool
+  return e.modules[m].failed
+
+# Reads a module and finds out what it wants. -1 after a mistake.
+fn read_module(e: Engine, source: text, name: text) -> int
+  let r = Reader()
+  let mark = e.fresh_at
+  let code = compile(e, source, name, Wishes(kind=Holds.module, flags=is_module_code, strict=true), r)
+  if code < 0
+    return -1
+  let i = new_module(e, name)
+  let m = e.modules[i]
+  m.code = code
+  m.source = r.source_index
+  m.waits = bit_and(e.codes[code].flags, is_async_function) != 0
+  let k = r.functions[length(r.functions) - 1].body
+  while k >= 0
+    note_line(e, r, m, k)
+    k = r.nodes[k].next
+  # A name that came from another module and goes out again belongs to that one.
+  let j = 0
+  while j < length(m.exports)
+    let from = -1
+    let n = 0
+    while n < length(m.imports)
+      if m.imports[n] == m.exports[j + 1] and m.imports[n + 2] != is_star
+        from = n
+      n += 4
+    if m.exports[j + 2] < 0 and from >= 0
+      m.exports[j + 2] = m.imports[from + 1]
+      m.exports[j + 1] = m.imports[from + 2]
+    j += 3
+  e.fresh_at = mark
+  return i
+
+# `imports` has four values for each name: the one here, which module, the name there or `is_star`, and the phase. `exports` has three:
+# the name outside, the name inside or in the other module, and which module, or -1.
+fn note_line(e: Engine, r: Reader, m: Module, k: int)
+  let a = r.nodes[k].a
+  let b = r.nodes[k].b
+  match r.nodes[k].kind
+    Kind.import_line
+      let phase = r.nodes[k].flags
+      let which = want(e, r, m, b, r.nodes[k].c, phase)
+      while a >= 0
+        let theirs = is_star
+        if r.nodes[a].value == 2
+          theirs = named(e, "default")
+        else if r.nodes[a].value != 1
+          theirs = r.nodes[r.nodes[a].a].value
+        push(m.imports, r.nodes[r.nodes[a].b].value, which, theirs, phase)
+        a = r.nodes[a].next
+    Kind.export_all
+      let which = want(e, r, m, b, r.nodes[k].c, 0)
+      if a >= 0
+        push(m.exports, r.nodes[a].value, is_star, which)
+      else
+        push(m.stars, which)
+    Kind.export_names
+      let which = -1
+      if b >= 0
+        which = want(e, r, m, b, r.nodes[k].c, 0)
+      while a >= 0
+        push(m.exports, r.nodes[r.nodes[a].b].value, r.nodes[r.nodes[a].a].value, which)
+        a = r.nodes[a].next
+    Kind.export_default
+      let mine = default_name
+      if a >= 0 and r.nodes[a].b >= 0
+        mine = r.nodes[r.nodes[a].b].value
+      push(m.exports, named(e, "default"), mine, -1)
+    Kind.export_line
+      if r.nodes[a].kind == Kind.variables
+        let d = r.nodes[a].a
+        while d >= 0
+          for name in names_in(r, r.nodes[d].a)
+            push(m.exports, name, name, -1)
+          d = r.nodes[d].next
+      else
+        let name = r.nodes[r.nodes[a].b].value
+        push(m.exports, name, name, -1)
+    else
+      return
+
+fn want(e: Engine, r: Reader, m: Module, name_node: int, wishes: int, phase: int) -> int
+  let name = text_from(e, r.nodes[name_node].value)
+  let type = ""
+  let w = wishes
+  while w >= 0
+    let key = text_from(e, r.nodes[r.nodes[w].a].value)
+    if key == "type"
+      type = text_from(e, r.nodes[r.nodes[w].b].value)
+    else
+      m.bad_wish = key
+    w = r.nodes[w].next
+  let which = -1
+  for i, one in m.wants
+    if one == name and m.types[i] == type
+      which = i
+  if which < 0
+    push(m.wants, name)
+    push(m.types, type)
+    push(m.given, -1)
+    which = length(m.wants) - 1
+  push(m.lines, which, phase)
+  return which
+
+# A module that is only a value, such as a JSON file.
+fn new_value_module(e: Engine, name: text, type: text, v: int) -> int
+  let i = new_module(e, name)
+  let m = e.modules[i]
+  m.type = type
+  m.state = has_run
+  if e.value_names < 0
+    let names = Names(strict=true, kind=3)
+    push(names.keys, default_name)
+    push(names.kinds, int(Declared.lets))
+    push(names.places, 0)
+    push(e.scopes, names)
+    e.value_names = length(e.scopes) - 1
+  let at = new_values(e, 4, undefined)
+  e.cells[at + 2] = e.value_names
+  e.cells[at + 3] = v
+  m.scope = at + block_0
+  push(m.exports, named(e, "default"), default_name, -1)
+  return i
+
+# Loading. The engine never reads files: `asks` has what the program should bring, and it answers each of them.
+
+fn ask_for_all(e: Engine, i: int, seen: {int: int})
+  if contains(seen, i)
+    return
+  seen[i] = 1
+  let m = e.modules[i]
+  for k in 0..length(m.wants)
+    if m.given[k] == -1
+      m.given[k] = -2
+      push(e.asks, Ask(name=m.wants[k], type=m.types[k], from=m.name, module=i, place=k, promise=undefined))
+    else if m.given[k] >= 0
+      ask_for_all(e, m.given[k], seen)
+
+# 0 when something is still missing, 1 when all is there and 2 after a mistake, which is in `e.error` then.
+fn is_loaded(e: Engine, i: int, seen: {int: int}) -> int
+  if contains(seen, i)
+    return 1
+  seen[i] = 1
+  let m = e.modules[i]
+  if m.bad_wish != ""
+    e.error = new_error(e, Built.syntax_error_proto, "a module can't be wanted with `" + m.bad_wish + "`")
+    return 2
+  let out = 1
+  for k in 0..length(m.wants)
+    if m.given[k] == -3
+      e.error = m.error
+      return 2
+    if m.given[k] < 0
+      out = 0
+    else
+      let one = is_loaded(e, m.given[k], seen)
+      if one == 2
+        return 2
+      out = min(out, one)
+  return out
+
+fn start_load(e: Engine, i: int, promise: int, phase: int)
+  push(e.loads, Load(module=i, promise=promise, phase=phase))
+  let seen: {int: int} = {}
+  ask_for_all(e, i, seen)
+  look_at_loads(e)
+
+fn look_at_loads(e: Engine)
+  let k = 0
+  while k < length(e.loads)
+    let seen: {int: int} = {}
+    let how = is_loaded(e, e.loads[k].module, seen)
+    if how == 0
+      k += 1
+      continue
+    let one = e.loads[k].module
+    let promise = e.loads[k].promise
+    let phase = e.loads[k].phase
+    keep(e, promise)
+    remove(e.loads, k)
+    if how == 2
+      reject_promise(e, promise, e.error)
+    else
+      run_loaded(e, one, promise, phase)
+
+fn answer_with(e: Engine, ask: int, module: int)
+  let one = e.asks[ask]
+  let place = one.place
+  let from = one.module
+  let phase = one.phase
+  let promise = one.promise
+  remove(e.asks, ask)
+  if from >= 0
+    e.modules[from].given[place] = module
+    let seen: {int: int} = {}
+    ask_for_all(e, module, seen)
+    look_at_loads(e)
+  else
+    keep(e, promise)
+    start_load(e, module, promise, phase)
+
+fn answer_mistake(e: Engine, ask: int, v: int)
+  let one = e.asks[ask]
+  let place = one.place
+  let from = one.module
+  let promise = one.promise
+  remove(e.asks, ask)
+  keep(e, v)
+  if from >= 0
+    e.modules[from].given[place] = -3
+    e.modules[from].error = v
+    look_at_loads(e)
+  else
+    reject_promise(e, promise, v)
+
+# Everything is there: ties the names, runs it, and settles the promise with its name space.
+fn run_loaded(e: Engine, i: int, promise: int, phase: int)
+  if phase == 2
+    throw_syntax(e, "a module has no source to give")
+  else
+    tie_module(e, i)
+  if e.thrown
+    if not e.stopped
+      e.thrown = false
+      reject_promise(e, promise, e.error)
+    return
+  if phase == 1
+    # Only what waits for something runs now.
+    let some: [int] = []
+    let seen: [int] = []
+    gather_waiting(e, i, seen, some)
+    let left = new_values(e, 2, whole_0 + length(some)) + block_0
+    if length(some) == 0
+      resolve_promise(e, promise, space_of(e, i, true))
+      return
+    for one in some
+      let p = evaluate_module(e, one)
+      if e.stopped
+        return
+      let good = native_with(e, Group.module, later_went_well, whole_0 + i, promise, left)
+      let bad = native_with(e, Group.module, import_failed, whole_0 + i, promise, undefined)
+      wait_for(e, p, for_promise, undefined, good, bad)
+    return
+  let p = evaluate_module(e, i)
+  if e.stopped
+    return
+  let good = native_with(e, Group.module, import_went_well, whole_0 + i, promise, undefined)
+  let bad = native_with(e, Group.module, import_failed, whole_0 + i, promise, undefined)
+  wait_for(e, p, for_promise, undefined, good, bad)
+
+fn module_call(e: Engine, i: int, f: int) -> int
+  let m = whole_of(kept_value(e, f, 1))
+  let promise = kept_value(e, f, 2)
+  if i == module_went_well
+    after_module(e, m)
+  else if i == module_failed
+    fail_module(e, m, arg(e, f, 0))
+  else if i == import_went_well
+    resolve_promise(e, promise, space_of(e, m, false))
+  else if i == import_failed
+    if own_cell(e, promise, 0) == whole_0
+      reject_promise(e, promise, arg(e, f, 0))
+  else
+    let left = kept_value(e, f, 3) - block_0 + 1
+    e.cells[left] -= 1
+    if e.cells[left] == whole_0 and own_cell(e, promise, 0) == whole_0
+      resolve_promise(e, promise, space_of(e, m, true))
+  return undefined
+
+# `import(name)`.
+fn import_later(e: Engine, name: int, more: int, source: int, phase: int) -> int
+  let promise = new_promise(e)
+  let type = ""
+  let what = to_text(e, name)
+  if not e.thrown and more != undefined
+    if need_object(e, more, "what stands behind the name for `import`")
+      let wishes = get_named(e, more, Built.key_with)
+      if not e.thrown and wishes != undefined and need_object(e, wishes, "`with`")
+        for key in own_keys(e, wishes)
+          if e.thrown or is_symbol(key)
+            continue
+          let one = Found()
+          if not find_own(e, wishes, key, one) or bit_and(one.flags, can_see) == 0
+            continue
+          let v = get_from(e, wishes, key, wishes)
+          if e.thrown
+            continue
+          if not is_string(v)
+            throw_type(e, "what a module is wanted with has to be a text")
+          else if text_from(e, key_value(e, key)) == "type"
+            type = text_from(e, v)
+          else
+            throw_type(e, "a module can't be wanted with this")
+  if e.thrown
+    if e.stopped
+      return undefined
+    e.thrown = false
+    reject_promise(e, promise, e.error)
+    return promise
+  push(e.asks, Ask(name=text_from(e, what), type=type, from=e.sources[source].name, module=-1, place=0, promise=promise, phase=phase))
+  return promise
+
+fn import_meta(e: Engine, source: int) -> int
+  for m in e.modules
+    if m.source == source
+      if m.meta == undefined
+        let o = plain_object(e)
+        give_proto(e, o - object_0, null_value)
+        put(e, o, built(e, Built.key_url), text_value(e, m.name), visible_flags)
+        m.meta = o
+      return m.meta
+  return undefined
+
+# Tying names.
+
+record Export
+  module = -1
+  # The name there, or `is_star` for all of it.
+  name = 0
+  later = false
+  many = false
+
+# Finds out what a module means by a name that it exports.
+fn find_export(e: Engine, i: int, name: int, seen: [int], out: Export) -> bool
+  let k = 0
+  while k < length(seen)
+    if seen[k] == i and seen[k + 1] == name
+      return false
+    k += 2
+  push(seen, i, name)
+  let m = e.modules[i]
+  k = 0
+  while k < length(m.exports)
+    if m.exports[k] == name
+      let from = m.exports[k + 2]
+      if from < 0
+        out.module = i
+        out.name = m.exports[k + 1]
+        return true
+      if m.exports[k + 1] == is_star
+        out.module = m.given[from]
+        out.name = is_star
+        return true
+      return find_export(e, m.given[from], m.exports[k + 1], seen, out)
+    k += 3
+  if name == named(e, "default")
+    return false
+  let there = false
+  for from in m.stars
+    let one = Export()
+    let ok = find_export(e, m.given[from], name, seen, one)
+    if one.many
+      out.many = true
+      return false
+    if ok
+      if not there
+        there = true
+        out.module = one.module
+        out.name = one.name
+      else if out.module != one.module or out.name != one.name
+        out.many = true
+        return false
+  return there
+
+fn exported_names(e: Engine, i: int, seen: [int], out: [int])
+  if contains(seen, i)
+    return
+  push(seen, i)
+  let m = e.modules[i]
+  let k = 0
+  while k < length(m.exports)
+    push(out, m.exports[k])
+    k += 3
+  let default = named(e, "default")
+  for from in m.stars
+    let more: [int] = []
+    exported_names(e, m.given[from], seen, more)
+    for name in more
+      if name != default and not contains(out, name)
+        push(out, name)
+
+fn new_to_tie(e: Engine, i: int, out: [int])
+  if e.modules[i].state != is_untied or contains(out, i)
+    return
+  push(out, i)
+  let k = 0
+  while k < length(e.modules[i].given)
+    new_to_tie(e, e.modules[i].given[k], out)
+    k += 1
+
+fn tie_module(e: Engine, i: int)
+  let some: [int] = []
+  new_to_tie(e, i, some)
+  # First all mistakes, so that nothing is half done after one.
+  for one in some
+    let m = e.modules[one]
+    let k = 0
+    while k < length(m.exports)
+      if m.exports[k + 2] >= 0 and m.exports[k + 1] != is_star
+        let found = Export()
+        let seen: [int] = []
+        if not find_export(e, one, m.exports[k], seen, found)
+          throw_syntax(e, "`" + m.name + "` exports `" + text_from(e, m.exports[k]) + "`, but the other module doesn't have it")
+          return
+      k += 3
+    k = 0
+    while k < length(m.imports)
+      if m.imports[k + 3] == 2
+        throw_syntax(e, "a module has no source to give")
+        return
+      if m.imports[k + 2] != is_star
+        let found = Export()
+        let seen: [int] = []
+        if not find_export(e, m.given[m.imports[k + 1]], m.imports[k + 2], seen, found)
+          let why = "` has no export `"
+          if found.many
+            why = "` has more than one export `"
+          throw_syntax(e, "`" + m.wants[m.imports[k + 1]] + why + text_from(e, m.imports[k + 2]) + "`")
+          return
+      k += 4
+  # Their functions are made now, and the rest waits.
+  for one in some
+    let m = e.modules[one]
+    let f = new_function(e, m.code, undefined)
+    let at = put_call(e, f, undefined, undefined, [])
+    if at < 0 or not open_frame(e, e.codes[m.code], at, 0, e.base, e.pc)
+      return
+    run_steps(e, at, e.codes[m.code].from)
+    if e.thrown
+      return
+    e.leaves = left_done
+    m.frame = e.saved
+    m.scope = e.cells[e.saved - block_0 + 5]
+  for one in some
+    let m = e.modules[one]
+    m.state = is_tied
+    let k = 0
+    while k < length(m.imports)
+      let v = undefined
+      let other = m.given[m.imports[k + 1]]
+      if m.imports[k + 2] == is_star
+        v = space_of(e, other, m.imports[k + 3] == 1)
+      else
+        let found = Export()
+        let seen: [int] = []
+        find_export(e, other, m.imports[k + 2], seen, found)
+        v = link_to(e, found)
+      let cell = module_cell(e, one, m.imports[k])
+      e.cells[cell] = v
+      k += 4
+
+fn module_cell(e: Engine, i: int, name: int) -> int
+  let at = e.modules[i].scope - block_0
+  let names = e.scopes[e.cells[at + 2]]
+  for k in 0..length(names.keys)
+    if names.keys[k] == name
+      return at + 3 + names.places[k]
+  return 0
+
+fn link_to(e: Engine, found: Export) -> int
+  if found.name == is_star
+    return space_of(e, found.module, false)
+  let cell = module_cell(e, found.module, found.name)
+  let scope = e.modules[found.module].scope
+  let at = new_values(e, 3, undefined)
+  e.cells[at + 1] = scope
+  e.cells[at + 2] = cell - (scope - block_0)
+  return at + block_0
+
+# Running.
+
+fn evaluate_module(e: Engine, start: int) -> int
+  let i = start
+  if e.modules[i].state >= waits_there and e.modules[i].root >= 0
+    i = e.modules[i].root
+  let m = e.modules[i]
+  if m.promise != undefined
+    return m.promise
+  let promise = new_promise(e)
+  m.promise = promise
+  let stack: [int] = []
+  e.module_count = 0
+  run_with_others(e, i, stack)
+  if e.thrown
+    if e.stopped
+      return promise
+    let v = e.error
+    e.thrown = false
+    keep(e, v)
+    for one in stack
+      e.modules[one].state = has_run
+      e.modules[one].failed = true
+      e.modules[one].error = v
+    reject_promise(e, promise, v)
+  else if m.order < 0
+    resolve_promise(e, promise, undefined)
+  return promise
+
+# What a module waits for, in the order of its lines. For `import defer`, that is only what can't run at once later.
+fn runs_before(e: Engine, i: int) -> [int]
+  let out: [int] = []
+  let m = e.modules[i]
+  let k = 0
+  while k < length(m.lines)
+    let other = m.given[m.lines[k]]
+    if m.lines[k + 1] == 1
+      let some: [int] = []
+      let seen: [int] = []
+      gather_waiting(e, other, seen, some)
+      for one in some
+        if not contains(out, one)
+          push(out, one)
+    else if not contains(out, other)
+      push(out, other)
+    k += 2
+  return out
+
+fn gather_waiting(e: Engine, i: int, seen: [int], out: [int])
+  if contains(seen, i)
+    return
+  push(seen, i)
+  let m = e.modules[i]
+  if m.code < 0 or m.state == runs_now or m.state == has_run
+    return
+  if m.waits
+    push(out, i)
+    return
+  let k = 0
+  while k < length(m.lines)
+    gather_waiting(e, m.given[m.lines[k]], seen, out)
+    k += 2
+
+fn run_with_others(e: Engine, i: int, stack: [int])
+  let m = e.modules[i]
+  if m.code < 0
+    return
+  if m.state >= waits_there
+    if m.failed
+      throw_value(e, m.error)
+    return
+  if m.state == runs_now
+    return
+  m.state = runs_now
+  m.first = e.module_count
+  m.low = e.module_count
+  m.pending = 0
+  e.module_count += 1
+  push(stack, i)
+  for one in runs_before(e, i)
+    run_with_others(e, one, stack)
+    if e.thrown
+      return
+    let other = e.modules[one]
+    if other.code < 0
+      continue
+    let its = one
+    if other.state == runs_now
+      m.low = min(m.low, other.low)
+    else if other.root >= 0
+      its = other.root
+      if e.modules[its].failed
+        throw_value(e, e.modules[its].error)
+        return
+    if e.modules[its].order >= 0
+      m.pending += 1
+      push(e.modules[its].parents, i)
+  if m.pending > 0 or m.waits
+    m.order = e.module_order
+    e.module_order += 1
+    if m.pending == 0
+      run_waiting(e, i)
+  else
+    run_module_code(e, i)
+  if e.thrown
+    return
+  if m.low == m.first
+    while true
+      let one = pop(stack)
+      let other = e.modules[one]
+      other.state = has_run
+      if other.order >= 0
+        other.state = waits_there
+      other.root = i
+      if one == i
+        break
+
+fn run_module_code(e: Engine, i: int)
+  let frame = e.modules[i].frame
+  e.modules[i].frame = undefined
+  resume_frame(e, frame, undefined, 0)
+  if not e.thrown
+    ran(e)
+
+# One that waits for something itself.
+fn run_waiting(e: Engine, i: int)
+  let p = new_promise(e)
+  let g = new_object(e, null_value, generator_class)
+  set_own_cell(e, g, 0, whole_0 + is_running)
+  set_own_cell(e, g, 3, p)
+  let good = native_with(e, Group.module, module_went_well, whole_0 + i, undefined, undefined)
+  let bad = native_with(e, Group.module, module_failed, whole_0 + i, undefined, undefined)
+  wait_for(e, p, for_promise, undefined, good, bad)
+  let frame = e.modules[i].frame
+  e.modules[i].frame = undefined
+  resume_frame(e, frame, undefined, 0)
+  after_wait(e, g)
+
+fn module_done(e: Engine, i: int)
+  let m = e.modules[i]
+  m.order = -1
+  m.state = has_run
+  if m.promise != undefined
+    resolve_promise(e, m.promise, undefined)
+
+fn now_ready(e: Engine, i: int, out: [int])
+  for one in e.modules[i].parents
+    let m = e.modules[one]
+    if contains(out, one) or m.root >= 0 and e.modules[m.root].failed
+      continue
+    m.pending -= 1
+    if m.pending == 0
+      push(out, one)
+      if not m.waits
+        now_ready(e, one, out)
+
+fn after_module(e: Engine, i: int)
+  if e.modules[i].state == has_run
+    return
+  module_done(e, i)
+  let some: [int] = []
+  now_ready(e, i, some)
+  # In the order in which they began.
+  for k in 1..length(some)
+    let j = k
+    while j > 0 and e.modules[some[j]].order < e.modules[some[j - 1]].order
+      let one = some[j]
+      some[j] = some[j - 1]
+      some[j - 1] = one
+      j -= 1
+  for one in some
+    if e.modules[one].state == has_run
+      continue
+    if e.modules[one].waits
+      run_waiting(e, one)
+    else
+      run_module_code(e, one)
+      if e.stopped
+        return
+      if e.thrown
+        e.thrown = false
+        fail_module(e, one, e.error)
+      else
+        module_done(e, one)
+
+fn fail_module(e: Engine, i: int, v: int)
+  let m = e.modules[i]
+  if m.state == has_run
+    return
+  m.failed = true
+  m.error = v
+  m.state = has_run
+  m.order = -1
+  for one in m.parents
+    fail_module(e, one, v)
+  if m.promise != undefined
+    reject_promise(e, m.promise, v)
+
+# Name spaces: `import * as all`. The object has 0 its module and 1 whether the module only runs when somebody looks.
+
+fn space_of(e: Engine, i: int, later: bool) -> int
+  let m = e.modules[i]
+  let old = m.space
+  if later
+    old = m.later_space
+  if old != undefined
+    return old
+  if not m.has_names
+    let names: [int] = []
+    let none_seen: [int] = []
+    exported_names(e, i, none_seen, names)
+    let good: [int] = []
+    for name in names
+      let found = Export()
+      let seen: [int] = []
+      if find_export(e, i, name, seen, found)
+        let k = length(good)
+        push(good, name)
+        while k > 0 and compare_letters(e, key_value(e, good[k - 1]), key_value(e, name)) > 0
+          good[k] = good[k - 1]
+          k -= 1
+        good[k] = name
+    m.names = take good
+    m.has_names = true
+  let o = new_object(e, null_value, space_class)
+  set_own_cell(e, o, 0, whole_0 + i)
+  set_own_cell(e, o, 1, truth(later))
+  if later
+    m.later_space = o
+    put(e, o, built(e, Built.sym_to_string_tag), text_value(e, "Deferred Module"), 0)
+  else
+    m.space = o
+    put(e, o, built(e, Built.sym_to_string_tag), text_value(e, "Module"), 0)
+  add_flag(e, o, is_strange + is_closed)
+  return o
+
+# Whether a key means one of the module's names. One that runs later runs now, if somebody asks.
+fn asks_space(e: Engine, o: int, key: int) -> bool
+  if is_symbol(key)
+    return false
+  if own_cell(e, o, 1) == true_value
+    if key == built(e, Built.key_then)
+      return false
+    wake_module(e, whole_of(own_cell(e, o, 0)))
+  return not e.thrown
+
+fn can_run_now(e: Engine, i: int, seen: [int]) -> bool
+  if contains(seen, i)
+    return true
+  push(seen, i)
+  let m = e.modules[i]
+  if m.code < 0 or m.state == has_run
+    return true
+  if m.state == runs_now or m.state == waits_there or m.waits
+    return false
+  let k = 0
+  while k < length(m.lines)
+    if not can_run_now(e, m.given[m.lines[k]], seen)
+      return false
+    k += 2
+  return true
+
+fn wake_module(e: Engine, i: int)
+  let m = e.modules[i]
+  if m.state != has_run
+    let seen: [int] = []
+    if not can_run_now(e, i, seen)
+      throw_type(e, "this module can't run right now")
+      return
+    let count = e.module_count
+    let p = evaluate_module(e, i)
+    e.module_count = count
+    # Whoever looked gets the mistake.
+    set_own_cell(e, p, 3, true_value)
+    let at = find(e.rejected, p)
+    if at >= 0
+      remove(e.rejected, at)
+  if m.failed and not e.thrown
+    throw_value(e, m.error)
+
+fn has_name(e: Engine, o: int, key: int) -> bool
+  return contains(e.modules[whole_of(own_cell(e, o, 0))].names, as_name(e, key))
+
+# Names such as `"0"` are kept as numbers elsewhere.
+fn as_name(e: Engine, key: int) -> int
+  if is_whole(key)
+    return atom(e, key_value(e, key))
+  return key
+
+fn space_has(e: Engine, o: int, key: int) -> bool
+  if asks_space(e, o, key)
+    return has_name(e, o, key)
+  let f = Found()
+  return not e.thrown and usual_find(e, o - object_0, key, f)
+
+fn space_find(e: Engine, o: int, key: int, f: Found) -> bool
+  if not asks_space(e, o, key)
+    return not e.thrown and usual_find(e, o - object_0, key, f)
+  if not has_name(e, o, key)
+    return false
+  let i = whole_of(own_cell(e, o, 0))
+  let found = Export()
+  let seen: [int] = []
+  find_export(e, i, as_name(e, key), seen, found)
+  let v = undefined
+  if found.name == is_star
+    v = space_of(e, found.module, false)
+  else if e.modules[found.module].scope == undefined
+    v = nothing
+  else
+    v = e.cells[module_cell(e, found.module, found.name)]
+  if v == nothing
+    throw_reference(e, "`" + text_from(e, key_value(e, key)) + "` is used before it has a value")
+    return false
+  return found_value(f, v, can_write + can_see)
+
+fn space_define(e: Engine, o: int, key: int, f: Found) -> bool
+  if not asks_space(e, o, key)
+    return not e.thrown and usual_define(e, o, key, f)
+  let old = Found()
+  if not space_find(e, o, key, old)
+    return false
+  let given = shift_right(bit_and(f.given, 240), 4)
+  if bit_and(given, bit_xor(f.flags, can_write + can_see)) != 0 or bit_and(f.given, gives_getter + gives_setter) != 0
+    return false
+  return bit_and(f.given, gives_value) == 0 or same_value(e, f.value, old.value)
+
+fn space_delete(e: Engine, o: int, key: int) -> bool
+  if asks_space(e, o, key)
+    return not has_name(e, o, key)
+  let f = Found()
+  return not e.thrown and not usual_find(e, o - object_0, key, f)
+
+fn space_keys(e: Engine, o: int) -> [int]
+  let i = whole_of(own_cell(e, o, 0))
+  let out: [int] = []
+  if own_cell(e, o, 1) == true_value
+    wake_module(e, i)
+    if e.thrown
+      return out
+  push_all(out, e.modules[i].names)
+  push(out, built(e, Built.sym_to_string_tag))
+  return out

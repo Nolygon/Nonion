@@ -1,0 +1,1005 @@
+# Finds out which variable each name means, before any steps are written. A variable that only its own function uses gets a place in the
+# frame. One that functions inside use as well has to live on after that, so it is in a block of `Engine.cells`:
+#
+#   1 the block around it, or undefined     2 which names it has, a place in `Engine.scopes`, or 0     3 and on: the variables
+#
+# Such a block only exists for scopes with variables of that kind. Where `eval` or `with` can look for any name, all variables are there.
+
+enum Holds function block names params class with program eval module caught
+
+record Scope
+  parent = -1
+  kind = Holds.block
+  function = -1
+  # Name to its place in `Reader.variables`.
+  names: {int: int}
+  # Whether more happens with `arguments` than reading single values.
+  arguments_leave = false
+  order: [int]
+  # How many variables are in its block, and whether there is one.
+  slots = 0
+  early = 0
+  has_block = false
+  # All of its variables have to be in its block.
+  keeps_all = false
+  # A sloppy `eval` in it can add names.
+  is_loose = false
+  # Its lines can be jumped over.
+  is_switch = false
+  names_id = 0
+  strict = false
+
+enum Declared var lets constant function class param caught import own_name special
+
+record Variable
+  name = 0
+  kind = Declared.var
+  scope = 0
+  # In a block, at `place`. Otherwise `place` is in the frame.
+  is_kept = false
+  place = -1
+  # Where it gets its first value, for names that can't be used before that.
+  at = 0
+  is_early = false
+  # Whether lines give it a new value.
+  is_set = false
+  # A function that is async or a generator.
+  is_special_function = false
+
+# Names that no script can write: what a function has besides its variables.
+const this_name = 1
+const target_name = 2
+const callee_name = 3
+const added_name = 4
+const default_name = 5
+
+fn new_scope(r: Reader, parent: int, kind: Holds, function: int) -> int
+  let s = Scope(parent=parent, kind=kind, function=function)
+  s.keeps_all = bit_and(r.functions[function].flags, holds_eval) != 0
+  s.strict = bit_and(r.functions[function].flags, is_strict_code) != 0
+  push(r.scopes, s)
+  return length(r.scopes) - 1
+
+fn add_variable(r: Reader, scope: int, name: int, kind: Declared, at: int) -> int
+  let s = r.scopes[scope]
+  let there = get(s.names, name, -1)
+  if there >= 0
+    return there
+  push(r.variables, Variable(name=name, kind=kind, scope=scope, at=at, is_kept=s.keeps_all))
+  let i = length(r.variables) - 1
+  s.names[name] = i
+  push(s.order, i)
+  return i
+
+fn is_once(kind: Declared) -> bool
+  return kind == Declared.lets or kind == Declared.constant or kind == Declared.class or kind == Declared.import
+
+# A name that can be declared only once in its scope.
+fn declare(e: Engine, r: Reader, scope: int, name: int, kind: Declared, at: int) -> int
+  let there = get(r.scopes[scope].names, name, -1)
+  if there >= 0
+    let old = r.variables[there].kind
+    # Old scripts can have a function twice in a block.
+    let twice = kind == Declared.function and old == Declared.function and not r.variables[there].is_special_function and (not r.scopes[scope].strict or r.scopes[scope].kind != Holds.block) and r.scopes[scope].kind != Holds.module
+    if not twice and not (old == Declared.special)
+      fail_at(r, at, "`" + text_from(e, name) + "` is declared twice")
+  return add_variable(r, scope, name, kind, at)
+
+# What a list of statements declares for the block that they are in.
+fn declare_lines(e: Engine, r: Reader, scope: int, first: int, functions: bool)
+  let k = first
+  while k >= 0
+    declare_line(e, r, scope, k, functions)
+    k = r.nodes[k].next
+
+fn declare_line(e: Engine, r: Reader, scope: int, k: int, functions: bool)
+  match r.nodes[k].kind
+    Kind.variables
+      let flags = r.nodes[k].flags
+      if flags == var_kind
+        return
+      let kind = Declared.constant
+      if flags == let_kind
+        kind = Declared.lets
+      let d = r.nodes[k].a
+      while d >= 0
+        for name in names_in(r, r.nodes[d].a)
+          declare(e, r, scope, name, kind, r.nodes[d].end)
+        d = r.nodes[d].next
+    Kind.declare_class
+      let name = r.nodes[k].b
+      if name >= 0
+        declare(e, r, scope, r.nodes[name].value, Declared.class, r.nodes[k].end)
+    Kind.declare_function
+      let name = r.nodes[k].b
+      if functions and name >= 0
+        let kind = Declared.function
+        let is_special = bit_and(r.functions[r.nodes[k].a].flags, is_async_function + is_generator_function) != 0
+        if is_special and r.scopes[scope].kind == Holds.block and get(r.scopes[scope].names, r.nodes[name].value, -1) >= 0
+          fail_at(r, r.nodes[k].at, "`" + text_from(e, r.nodes[name].value) + "` is declared twice")
+        let v = declare(e, r, scope, r.nodes[name].value, kind, r.nodes[k].at)
+        r.variables[v].is_special_function = is_special and r.scopes[scope].kind == Holds.block
+    Kind.label
+      declare_line(e, r, scope, r.nodes[k].a, functions)
+    Kind.export_line, Kind.export_default
+      if r.nodes[k].a >= 0
+        declare_line(e, r, scope, r.nodes[k].a, functions)
+    Kind.import_line
+      let d = r.nodes[k].a
+      while d >= 0
+        declare(e, r, scope, r.nodes[r.nodes[d].b].value, Declared.import, r.nodes[d].at)
+        d = r.nodes[d].next
+    else
+      return
+
+# All names after `var` in a function, also deep inside of it, with the place of the line.
+fn var_names(r: Reader, first: int, out: [int], places: [int])
+  let k = first
+  while k >= 0
+    add_vars(r, k, out, places)
+    k = r.nodes[k].next
+
+fn add_vars(r: Reader, k: int, out: [int], places: [int])
+  if k < 0
+    return
+  match r.nodes[k].kind
+    Kind.variables
+      if r.nodes[k].flags == var_kind
+        let d = r.nodes[k].a
+        while d >= 0
+          for name in names_in(r, r.nodes[d].a)
+            push(out, name)
+            push(places, r.nodes[k].at)
+          d = r.nodes[d].next
+    Kind.block
+      var_names(r, r.nodes[k].a, out, places)
+    Kind.if_line
+      add_vars(r, r.nodes[k].b, out, places)
+      add_vars(r, r.nodes[k].c, out, places)
+    Kind.for_line
+      add_vars(r, r.nodes[k].a, out, places)
+      add_vars(r, r.nodes[k].d, out, places)
+    Kind.for_in, Kind.for_of
+      add_vars(r, r.nodes[k].a, out, places)
+      add_vars(r, r.nodes[k].c, out, places)
+    Kind.while_line, Kind.do, Kind.with
+      add_vars(r, r.nodes[k].b, out, places)
+    Kind.label, Kind.export_line
+      add_vars(r, r.nodes[k].a, out, places)
+    Kind.try
+      add_vars(r, r.nodes[k].a, out, places)
+      add_vars(r, r.nodes[k].c, out, places)
+      add_vars(r, r.nodes[k].d, out, places)
+    Kind.switch
+      let c = r.nodes[k].b
+      while c >= 0
+        var_names(r, r.nodes[c].b, out, places)
+        c = r.nodes[c].next
+    else
+      return
+
+# Finds a name from a scope outwards, and notes when a function inside of another one uses it. -1 when it is global, and -2 when only
+# the running script can tell.
+fn find_name_in(e: Engine, r: Reader, scope: int, name: int) -> int
+  let s = scope
+  let function = r.scopes[scope].function
+  let loose = false
+  while s >= 0
+    let one = r.scopes[s]
+    if one.kind == Holds.with and name > 0 or one.kind == Holds.with and name < -10
+      loose = true
+    let v = get(one.names, name, -1)
+    if v >= 0
+      if one.function != function
+        r.variables[v].is_kept = true
+      if loose
+        return -2
+      return v
+    if one.is_loose and name < -10
+      loose = true
+    s = one.parent
+  if loose or r.outer_scope > 0 and name < -10
+    return -2
+  return -1
+
+# Whether a function is the kind that has `this` and `arguments` of its own.
+fn has_own_this(flags: int) -> bool
+  return bit_and(flags, is_arrow_function) == 0
+
+# The variable for `this` and the like, in the closest function that has one. -1 in a script outside of functions, and -2 around an
+# `eval`.
+fn special_variable(r: Reader, scope: int, name: int) -> int
+  let s = scope
+  let from = r.scopes[scope].function
+  while s >= 0
+    let one = r.scopes[s]
+    let flags = r.functions[one.function].flags
+    if has_own_this(flags) and (one.kind == Holds.function or one.kind == Holds.params or one.kind == Holds.program or one.kind == Holds.module or one.kind == Holds.eval)
+      # The outermost scope of that function.
+      while r.scopes[s].parent >= 0 and r.scopes[r.scopes[s].parent].function == one.function and r.scopes[r.scopes[s].parent].kind != Holds.names
+        s = r.scopes[s].parent
+      if r.scopes[s].kind == Holds.eval
+        return -2
+      if r.scopes[s].kind == Holds.program
+        return -1
+      let v = add_variable(r, s, name, Declared.special, 0)
+      if one.function != from
+        r.variables[v].is_kept = true
+      return v
+    s = one.parent
+  return -1
+
+# Notes a variable that is used before the line that gives it its first value, or could be.
+fn note_early(r: Reader, scope: int, v: int, at: int)
+  if v < 0
+    return
+  let one = r.variables[v]
+  if one.at > 0 and not starts_undefined(one.kind) and (at < one.at or r.scopes[scope].function != r.scopes[one.scope].function or r.scopes[one.scope].is_switch)
+    one.is_early = true
+
+# Goes through a program or function: makes its scopes and finds what its names mean.
+fn scope_program(e: Engine, r: Reader, f: int, kind: Holds) -> int
+  let s = new_scope(r, -1, kind, f)
+  r.functions[f].scope = s
+  let names: [int] = []
+  let places: [int] = []
+  let first = r.functions[f].body
+  var_names(r, first, names, places)
+  if kind == Holds.module
+    r.scopes[s].keeps_all = true
+    r.scopes[s].strict = true
+    declare_lines(e, r, s, first, true)
+    for i in 0..length(names)
+      add_var(e, r, s, names[i], places[i])
+    for i in 0..length(r.export_wants) // 2
+      if get(r.scopes[s].names, r.export_wants[i * 2], -1) < 0
+        fail_at(r, r.export_wants[i * 2 + 1], "this module has nothing with this name")
+  else if kind == Holds.eval and r.scopes[s].strict
+    declare_lines(e, r, s, first, true)
+    for i in 0..length(names)
+      add_var(e, r, s, names[i], places[i])
+  else
+    # `var` and functions of a script become properties of the global object, and those of an `eval` go where it is.
+    let inner = new_scope(r, s, Holds.block, f)
+    declare_lines(e, r, inner, first, false)
+    for i in 0..length(names)
+      if contains(r.scopes[inner].names, names[i])
+        fail_at(r, places[i], "`" + text_from(e, names[i]) + "` is declared twice")
+    let k = first
+    while k >= 0
+      let line = k
+      while is_kind(r, line, Kind.label)
+        line = r.nodes[line].a
+      if is_kind(r, line, Kind.declare_function) and contains(r.scopes[inner].names, r.nodes[r.nodes[line].b].value)
+        fail_at(r, r.nodes[line].at, "`" + text_from(e, r.nodes[r.nodes[line].b].value) + "` is declared twice")
+      k = r.nodes[k].next
+    if kind == Holds.program
+      # Those of a script are visible for all scripts after it, so they aren't variables of this one.
+      r.scopes[inner].names = {}
+      let none_here: [int] = []
+      r.program_names = take r.scopes[inner].order
+      r.scopes[inner].order = none_here
+    s = inner
+  if kind != Holds.module
+    r.var_names = take names
+    if not r.scopes[s].strict
+      loosen_functions(e, r, -1, s, first, true, r.functions[f].scope)
+  scope_lines(e, r, s, first)
+  return s
+
+fn add_var(e: Engine, r: Reader, scope: int, name: int, at: int)
+  let there = get(r.scopes[scope].names, name, -1)
+  if there >= 0
+    if is_once(r.variables[there].kind) or r.scopes[scope].kind == Holds.module and r.variables[there].kind == Declared.function
+      fail_at(r, at, "`" + text_from(e, name) + "` is declared twice")
+    return
+  add_variable(r, scope, name, Declared.var, at)
+
+fn has_values_in_params(r: Reader, first: int) -> bool
+  let k = first
+  while k >= 0
+    if has_value_in(r, k)
+      return true
+    k = r.nodes[k].next
+  return false
+
+fn has_value_in(r: Reader, k: int) -> bool
+  match r.nodes[k].kind
+    Kind.default
+      return true
+    Kind.rest
+      return has_value_in(r, r.nodes[k].a)
+    Kind.property
+      return bit_and(r.nodes[k].flags, computed_flag) != 0 or has_value_in(r, r.nodes[k].b)
+    Kind.list, Kind.object
+      return has_values_in_params(r, r.nodes[k].a)
+    else
+      return false
+
+fn scope_function(e: Engine, r: Reader, outer: int, f: int)
+  let declaring = r.declaring
+  r.declaring = false
+  scope_inside(e, r, outer, f)
+  r.declaring = declaring
+
+fn scope_inside(e: Engine, r: Reader, outer: int, f: int)
+  let flags = r.functions[f].flags
+  let parent = outer
+  if bit_and(flags, has_name_scope) != 0
+    parent = new_scope(r, outer, Holds.names, f)
+    r.scopes[parent].function = f
+    add_variable(r, parent, r.functions[f].name, Declared.own_name, 0)
+  let loose = bit_and(flags, uses_eval) != 0 and bit_and(flags, is_strict_code) == 0
+  let s = new_scope(r, parent, Holds.function, f)
+  r.functions[f].scope = s
+  if bit_and(flags, uses_eval) != 0 and has_own_this(flags) or bit_and(flags, holds_eval) != 0 and has_own_this(flags)
+    add_variable(r, s, this_name, Declared.special, 0)
+    add_variable(r, s, target_name, Declared.special, 0)
+    add_variable(r, s, callee_name, Declared.special, 0)
+  let first = r.functions[f].params
+  let k = first
+  while k >= 0
+    for name in names_in(r, k)
+      let v = add_variable(r, s, name, Declared.param, 0)
+      if bit_and(flags, has_simple_params) == 0
+        r.variables[v].at = r.nodes[k].end
+    k = r.nodes[k].next
+  let has_values = bit_and(flags, has_simple_params) == 0 and has_values_in_params(r, first)
+  if bit_and(flags, holds_eval) != 0 and has_own_this(flags) and bit_and(flags, is_field_code + is_static_code) == 0
+    note_arguments(e, r, s, f)
+  if loose and has_values
+    # An `eval` in what it gets has a place for new names too.
+    r.scopes[s].is_loose = true
+    add_variable(r, s, added_name, Declared.special, 0)
+  k = first
+  while k >= 0
+    r.declaring = true
+    scope_pattern(e, r, s, k)
+    r.declaring = false
+    k = r.nodes[k].next
+  for v in r.scopes[s].order
+    r.variables[v].is_set = false
+  let names: [int] = []
+  let places: [int] = []
+  let body = r.functions[f].body
+  if bit_and(flags, gives_expression) != 0
+    r.scopes[s].is_loose = loose
+    if loose
+      add_variable(r, s, added_name, Declared.special, 0)
+    scope_value(e, r, s, r.nodes[body].a)
+    return
+  var_names(r, body, names, places)
+  let inner = s
+  if has_values
+    r.scopes[s].kind = Holds.params
+    r.functions[f].flags = bit_or(flags, has_param_scope)
+    inner = new_scope(r, s, Holds.function, f)
+  if loose
+    r.scopes[inner].is_loose = true
+    add_variable(r, inner, added_name, Declared.special, 0)
+  for i in 0..length(names)
+    if names[i] == e.built[int(Built.word_arguments)] and has_own_this(flags) and not is_param(r, s, names[i])
+      note_arguments(e, r, s, f)
+    add_variable(r, inner, names[i], Declared.var, places[i])
+  # Functions of the outermost block are variables of the whole function.
+  k = body
+  while k >= 0
+    let line = k
+    while is_kind(r, line, Kind.label)
+      line = r.nodes[line].a
+    if is_kind(r, line, Kind.declare_function)
+      let v = add_variable(r, inner, r.nodes[r.nodes[line].b].value, Declared.function, r.nodes[line].at)
+      r.variables[v].is_set = true
+    k = r.nodes[k].next
+  let lines = new_scope(r, inner, Holds.block, f)
+  declare_lines(e, r, lines, body, false)
+  for name, v in r.scopes[lines].names
+    if name < -10
+      let same = contains(r.scopes[inner].names, name) and is_script_kind(r, get(r.scopes[inner].names, name, -1))
+      if same or inner != s and is_param(r, s, name) or inner == s and is_param(r, s, name)
+        fail_at(r, r.variables[v].at, "`" + text_from(e, name) + "` is declared twice")
+  if bit_and(flags, is_strict_code) == 0
+    loosen_functions(e, r, inner, lines, body, true, s)
+  scope_lines(e, r, lines, body)
+
+fn is_script_kind(r: Reader, v: int) -> bool
+  if v < 0
+    return false
+  let kind = r.variables[v].kind
+  return kind != Declared.special
+
+fn is_param(r: Reader, scope: int, name: int) -> bool
+  let v = get(r.scopes[scope].names, name, -1)
+  return v >= 0 and r.variables[v].kind == Declared.param
+
+# `arguments` is a variable that every function has, unless something else has this name.
+fn note_arguments(e: Engine, r: Reader, s: int, f: int)
+  let name = e.built[int(Built.word_arguments)]
+  if not contains(r.scopes[s].names, name)
+    add_variable(r, s, name, Declared.special, 0)
+    r.functions[f].flags = bit_or(r.functions[f].flags, uses_arguments)
+
+# In old scripts, a function in a block is also a variable of the whole function, from the line on where it stands. That is so unless
+# a `let` with the same name is in between.
+fn loosen_functions(e: Engine, r: Reader, target: int, scope: int, first: int, outermost: bool, params: int)
+  let taken = block_names(r, first)
+  let k = first
+  while k >= 0
+    loosen(e, r, target, k, taken, outermost, params)
+    k = r.nodes[k].next
+
+fn block_names(r: Reader, first: int) -> [int]
+  let out: [int] = []
+  let k = first
+  while k >= 0
+    let line = k
+    while is_kind(r, line, Kind.label)
+      line = r.nodes[line].a
+    if is_kind(r, line, Kind.variables) and r.nodes[line].flags != var_kind
+      let d = r.nodes[line].a
+      while d >= 0
+        add_names(r, r.nodes[d].a, out)
+        d = r.nodes[d].next
+    else if is_kind(r, line, Kind.declare_class)
+      push(out, r.nodes[r.nodes[line].b].value)
+    k = r.nodes[k].next
+  return out
+
+fn loosen_block(e: Engine, r: Reader, target: int, first: int, taken: [int], params: int)
+  let mine = copy(taken)
+  push_all(mine, block_names(r, first))
+  let own: [int] = []
+  let k = first
+  while k >= 0
+    let line = k
+    while is_kind(r, line, Kind.label)
+      line = r.nodes[line].a
+    if is_kind(r, line, Kind.declare_function)
+      let name = r.nodes[r.nodes[line].b].value
+      push(own, name)
+      let plain = bit_and(r.functions[r.nodes[line].a].flags, is_async_function + is_generator_function) == 0
+      if plain and not contains(mine, name) and can_loosen(e, r, target, name, params)
+        r.nodes[line].flags = bit_or(r.nodes[line].flags, 1)
+    k = r.nodes[k].next
+  push_all(mine, own)
+  k = first
+  while k >= 0
+    loosen(e, r, target, k, mine, false, params)
+    k = r.nodes[k].next
+
+# Makes the variable of the function, when there is none that would be in the way.
+fn can_loosen(e: Engine, r: Reader, target: int, name: int, params: int) -> bool
+  if target < 0
+    push(r.loose_functions, name)
+    return true
+  if is_param(r, params, name)
+    return false
+  let there = get(r.scopes[target].names, name, -1)
+  if there >= 0
+    let kind = r.variables[there].kind
+    return kind == Declared.var or kind == Declared.function or kind == Declared.special
+  add_variable(r, target, name, Declared.var, 0)
+  return true
+
+fn loosen(e: Engine, r: Reader, target: int, k: int, taken: [int], outermost: bool, params: int)
+  if k < 0
+    return
+  match r.nodes[k].kind
+    Kind.block
+      loosen_block(e, r, target, r.nodes[k].a, taken, params)
+    Kind.if_line
+      loosen(e, r, target, r.nodes[k].b, taken, false, params)
+      loosen(e, r, target, r.nodes[k].c, taken, false, params)
+    Kind.for_line
+      let mine = copy(taken)
+      if is_kind(r, r.nodes[k].a, Kind.variables) and r.nodes[r.nodes[k].a].flags != var_kind
+        push_all(mine, block_names(r, r.nodes[k].a))
+      loosen(e, r, target, r.nodes[k].d, mine, false, params)
+    Kind.for_in, Kind.for_of
+      let mine = copy(taken)
+      if is_kind(r, r.nodes[k].a, Kind.variables) and r.nodes[r.nodes[k].a].flags != var_kind
+        push_all(mine, block_names(r, r.nodes[k].a))
+      loosen(e, r, target, r.nodes[k].c, mine, false, params)
+    Kind.while_line, Kind.do, Kind.with
+      loosen(e, r, target, r.nodes[k].b, taken, false, params)
+    Kind.label
+      loosen(e, r, target, r.nodes[k].a, taken, outermost, params)
+    Kind.try
+      loosen(e, r, target, r.nodes[k].a, taken, false, params)
+      let mine = copy(taken)
+      # The name of a plain `catch (e)` isn't in the way.
+      if r.nodes[k].b >= 0 and not is_kind(r, r.nodes[k].b, Kind.name)
+        add_names(r, r.nodes[k].b, mine)
+      loosen(e, r, target, r.nodes[k].c, mine, false, params)
+      loosen(e, r, target, r.nodes[k].d, taken, false, params)
+    Kind.switch
+      let all = copy(taken)
+      let c = r.nodes[k].b
+      while c >= 0
+        push_all(all, block_names(r, r.nodes[c].b))
+        c = r.nodes[c].next
+      c = r.nodes[k].b
+      while c >= 0
+        loosen_block(e, r, target, r.nodes[c].b, all, params)
+        c = r.nodes[c].next
+    else
+      return
+
+# A scope for a block, or the same one when nothing is declared in it.
+fn block_scope(e: Engine, r: Reader, scope: int, node: int, first: int) -> int
+  let k = first
+  let needs = false
+  while k >= 0 and not needs
+    let line = k
+    while is_kind(r, line, Kind.label)
+      line = r.nodes[line].a
+    let kind = r.nodes[line].kind
+    needs = kind == Kind.declare_function or kind == Kind.declare_class or kind == Kind.variables and r.nodes[line].flags != var_kind
+    k = r.nodes[k].next
+  if not needs
+    return scope
+  let s = new_scope(r, scope, Holds.block, r.scopes[scope].function)
+  r.nodes[node].scope = s
+  declare_lines(e, r, s, first, true)
+  return s
+
+fn check_vars_below(e: Engine, r: Reader, s: int, first: int)
+  let names: [int] = []
+  let places: [int] = []
+  var_names(r, first, names, places)
+  for i in 0..length(names)
+    if contains(r.scopes[s].names, names[i])
+      fail_at(r, places[i], "`" + text_from(e, names[i]) + "` is declared twice")
+
+fn scope_lines(e: Engine, r: Reader, scope: int, first: int)
+  let k = first
+  while k >= 0 and not failed(r)
+    scope_line(e, r, scope, k)
+    k = r.nodes[k].next
+
+fn scope_line(e: Engine, r: Reader, scope: int, k: int)
+  if k < 0
+    return
+  let n = r.nodes[k]
+  let a = n.a
+  let b = n.b
+  let c = n.c
+  let d = n.d
+  match n.kind
+    Kind.variables
+      let one = a
+      while one >= 0
+        r.declaring = n.flags != var_kind
+        scope_pattern(e, r, scope, r.nodes[one].a)
+        r.declaring = false
+        scope_value(e, r, scope, r.nodes[one].b)
+        one = r.nodes[one].next
+    Kind.expression, Kind.return_line, Kind.throw
+      scope_value(e, r, scope, a)
+    Kind.declare_function
+      if b >= 0
+        r.nodes[b].scope = find_name_in(e, r, scope, r.nodes[b].value)
+        if bit_and(r.nodes[k].flags, 1) != 0
+          # The variable of the whole function, which gets the same value on this line.
+          let outer = scope
+          while outer >= 0 and r.scopes[outer].kind != Holds.function and r.scopes[outer].kind != Holds.eval and r.scopes[outer].kind != Holds.program
+            outer = r.scopes[outer].parent
+          r.nodes[k].c = find_name_in(e, r, outer, r.nodes[b].value)
+      scope_function(e, r, scope, a)
+    Kind.declare_class
+      if b >= 0
+        r.nodes[b].scope = find_name_in(e, r, scope, r.nodes[b].value)
+      scope_class(e, r, scope, a)
+    Kind.block
+      let s = block_scope(e, r, scope, k, a)
+      if s != scope
+        check_vars_below(e, r, s, a)
+      scope_lines(e, r, s, a)
+    Kind.if_line
+      scope_value(e, r, scope, a)
+      scope_line(e, r, scope, b)
+      scope_line(e, r, scope, c)
+    Kind.for_line
+      let s = scope
+      if is_kind(r, a, Kind.variables) and r.nodes[a].flags != var_kind
+        s = new_scope(r, scope, Holds.block, r.scopes[scope].function)
+        r.nodes[k].scope = s
+        declare_line(e, r, s, a, false)
+        check_vars_below(e, r, s, d)
+      if is_kind(r, a, Kind.variables)
+        scope_line(e, r, s, a)
+      else
+        scope_value(e, r, s, a)
+      scope_value(e, r, s, b)
+      scope_value(e, r, s, c)
+      scope_line(e, r, s, d)
+    Kind.for_in, Kind.for_of
+      let s = scope
+      if is_kind(r, a, Kind.variables) and r.nodes[a].flags != var_kind
+        s = new_scope(r, scope, Holds.block, r.scopes[scope].function)
+        r.nodes[k].scope = s
+        declare_line(e, r, s, a, false)
+        check_vars_below(e, r, s, c)
+        # What the loop goes through can't use them yet.
+        for v in r.scopes[s].order
+          r.variables[v].at = r.nodes[c].at
+      scope_value(e, r, s, b)
+      if is_kind(r, a, Kind.variables)
+        scope_line(e, r, s, a)
+      else
+        scope_pattern(e, r, s, a)
+      scope_line(e, r, s, c)
+    Kind.while_line, Kind.do
+      scope_value(e, r, scope, a)
+      scope_line(e, r, scope, b)
+    Kind.with
+      scope_value(e, r, scope, a)
+      let s = new_scope(r, scope, Holds.with, r.scopes[scope].function)
+      r.scopes[s].has_block = true
+      r.nodes[k].scope = s
+      scope_line(e, r, s, b)
+    Kind.label, Kind.export_line
+      scope_line(e, r, scope, a)
+    Kind.export_default
+      if a >= 0
+        scope_line(e, r, scope, a)
+      scope_value(e, r, scope, b)
+      if a < 0 or r.nodes[a].b < 0
+        add_variable(r, r.functions[r.scopes[scope].function].scope, default_name, Declared.lets, r.nodes[k].at)
+    Kind.try
+      scope_line(e, r, scope, a)
+      if c >= 0
+        let s = scope
+        if b >= 0
+          s = new_scope(r, scope, Holds.caught, r.scopes[scope].function)
+          r.nodes[k].scope = s
+          let simple = is_kind(r, b, Kind.name)
+          for name in names_in(r, b)
+            if contains(r.scopes[s].names, name)
+              fail_at(r, r.nodes[b].at, "`" + text_from(e, name) + "` is declared twice")
+            let v = add_variable(r, s, name, Declared.caught, 0)
+            if not simple
+              r.variables[v].at = r.nodes[b].end
+          r.declaring = true
+          scope_pattern(e, r, s, b)
+          r.declaring = false
+          let names: [int] = block_names(r, r.nodes[c].a)
+          let line = r.nodes[c].a
+          while line >= 0
+            if is_kind(r, line, Kind.declare_function)
+              push(names, r.nodes[r.nodes[line].b].value)
+            line = r.nodes[line].next
+          for name in names
+            if contains(r.scopes[s].names, name)
+              fail_at(r, r.nodes[c].at, "`" + text_from(e, name) + "` is declared twice")
+          let vars: [int] = []
+          let places: [int] = []
+          var_names(r, r.nodes[c].a, vars, places)
+          for i in 0..length(vars)
+            if contains(r.scopes[s].names, vars[i]) and (not simple or is_loop_var(r, r.nodes[c].a, vars[i]))
+              fail_at(r, places[i], "`" + text_from(e, vars[i]) + "` is declared twice")
+        scope_line(e, r, s, c)
+      scope_line(e, r, scope, d)
+    Kind.switch
+      scope_value(e, r, scope, a)
+      let s = new_scope(r, scope, Holds.block, r.scopes[scope].function)
+      r.nodes[k].scope = s
+      r.scopes[s].is_switch = true
+      let one = b
+      while one >= 0
+        declare_lines(e, r, s, r.nodes[one].b, true)
+        one = r.nodes[one].next
+      one = b
+      while one >= 0
+        check_vars_below(e, r, s, r.nodes[one].b)
+        scope_value(e, r, s, r.nodes[one].a)
+        scope_lines(e, r, s, r.nodes[one].b)
+        one = r.nodes[one].next
+    else
+      return
+
+# `catch (e) { for (var e of ...) }` is a mistake, where `var e` alone isn't.
+fn is_loop_var(r: Reader, first: int, name: int) -> bool
+  let k = first
+  while k >= 0
+    if is_kind(r, k, Kind.for_of) and is_kind(r, r.nodes[k].a, Kind.variables) and r.nodes[r.nodes[k].a].flags == var_kind
+      if contains(names_in(r, r.nodes[r.nodes[k].a].a), name) or contains(names_in(r, r.nodes[r.nodes[r.nodes[k].a].a].a), name)
+        return true
+    if is_kind(r, k, Kind.block) and is_loop_var(r, r.nodes[k].a, name)
+      return true
+    k = r.nodes[k].next
+  return false
+
+fn scope_class(e: Engine, r: Reader, scope: int, k: int)
+  let s = new_scope(r, scope, Holds.class, r.scopes[scope].function)
+  r.scopes[s].strict = true
+  r.nodes[k].scope = s
+  if r.nodes[k].a >= 0
+    add_variable(r, s, r.nodes[r.nodes[k].a].value, Declared.constant, r.nodes[k].end)
+    r.nodes[r.nodes[k].a].scope = get(r.scopes[s].names, r.nodes[r.nodes[k].a].value, -1)
+  # Private names are variables with symbols in them. Theirs are below -10 as all names, so the bit for `#` keeps them apart.
+  let m = r.nodes[k].c
+  while m >= 0
+    if is_kind(r, r.nodes[m].a, Kind.private_member) and bit_and(r.nodes[m].flags, computed_flag) == 0
+      add_variable(r, s, private_key(r.nodes[r.nodes[m].a].value), Declared.special, 0)
+    m = r.nodes[m].next
+  scope_value(e, r, s, r.nodes[k].b)
+  if r.nodes[k].d >= 0
+    scope_function(e, r, s, r.nodes[k].d)
+  m = r.nodes[k].c
+  while m >= 0
+    let kind = r.nodes[m].kind
+    if kind == Kind.static_block
+      scope_function(e, r, s, r.nodes[m].a)
+    else
+      if is_kind(r, r.nodes[m].a, Kind.private_member) and bit_and(r.nodes[m].flags, computed_flag) == 0
+        r.nodes[r.nodes[m].a].scope = find_private(r, s, r.nodes[r.nodes[m].a].value)
+      else if bit_and(r.nodes[m].flags, computed_flag) != 0
+        scope_value(e, r, s, r.nodes[m].a)
+        if kind == Kind.field
+          # The name is worked out once, and every object needs it.
+          let v = add_variable(r, s, 100 + m, Declared.special, 0)
+          r.variables[v].is_kept = true
+          r.nodes[m].scope = v
+      if kind == Kind.field
+        if r.nodes[m].b >= 0
+          scope_function(e, r, s, r.nodes[m].b)
+      else
+        scope_value(e, r, s, r.nodes[m].b)
+    m = r.nodes[m].next
+
+const private_0 = 1000000000000000
+
+fn private_key(name: int) -> int
+  return name - text_0 + private_0
+
+fn find_private(r: Reader, scope: int, name: int) -> int
+  let key = private_key(name)
+  let s = scope
+  while s >= 0
+    let v = get(r.scopes[s].names, key, -1)
+    if v >= 0
+      if r.scopes[s].function != r.scopes[scope].function
+        r.variables[v].is_kept = true
+      return v
+    s = r.scopes[s].parent
+  return -2
+
+fn scope_pattern(e: Engine, r: Reader, scope: int, k: int)
+  if k < 0
+    return
+  match r.nodes[k].kind
+    Kind.name
+      r.nodes[k].scope = find_name_in(e, r, scope, r.nodes[k].value)
+      if is_arguments(e, r, k) and not r.declaring
+        find_arguments(e, r, scope)
+        r.nodes[k].scope = find_name_in(e, r, scope, r.nodes[k].value)
+      note_set(r, k)
+      if not r.declaring
+        note_early(r, scope, r.nodes[k].scope, r.nodes[k].at)
+    Kind.default
+      scope_pattern(e, r, scope, r.nodes[k].a)
+      scope_value(e, r, scope, r.nodes[k].b)
+    Kind.rest
+      scope_pattern(e, r, scope, r.nodes[k].a)
+    Kind.list
+      let one = r.nodes[k].a
+      while one >= 0
+        scope_pattern(e, r, scope, one)
+        one = r.nodes[one].next
+    Kind.object
+      let one = r.nodes[k].a
+      while one >= 0
+        if is_kind(r, one, Kind.rest)
+          scope_pattern(e, r, scope, r.nodes[one].a)
+        else
+          if bit_and(r.nodes[one].flags, computed_flag) != 0
+            scope_value(e, r, scope, r.nodes[one].a)
+          scope_pattern(e, r, scope, r.nodes[one].b)
+        one = r.nodes[one].next
+    Kind.hole
+      return
+    else
+      scope_value(e, r, scope, k)
+      note_arguments_set(e, r, scope, k)
+
+fn scope_values(e: Engine, r: Reader, scope: int, first: int)
+  let k = first
+  while k >= 0
+    scope_value(e, r, scope, k)
+    k = r.nodes[k].next
+
+fn scope_value(e: Engine, r: Reader, scope: int, k: int)
+  let declaring = r.declaring
+  r.declaring = false
+  scope_spine(e, r, scope, k)
+  r.declaring = declaring
+
+fn scope_spine(e: Engine, r: Reader, scope: int, k: int)
+  while k >= 0
+    let kind = r.nodes[k].kind
+    # Long sums lean to the left, so this goes on there instead of calling itself.
+    if kind == Kind.binary or kind == Kind.logical
+      scope_value(e, r, scope, r.nodes[k].b)
+      k = r.nodes[k].a
+    else if kind == Kind.member or kind == Kind.unary or kind == Kind.update or kind == Kind.spread or kind == Kind.chain or kind == Kind.await or kind == Kind.give or kind == Kind.give_all
+      if kind == Kind.member and is_arguments(e, r, r.nodes[k].a)
+        r.quiet = r.nodes[k].a
+      if kind == Kind.update
+        note_target(e, r, scope, r.nodes[k].a)
+        return
+      k = r.nodes[k].a
+    else
+      scope_one(e, r, scope, k)
+      return
+
+fn scope_one(e: Engine, r: Reader, scope: int, k: int)
+  let a = r.nodes[k].a
+  let b = r.nodes[k].b
+  match r.nodes[k].kind
+    Kind.name
+      let name = r.nodes[k].value
+      if name == e.built[int(Built.word_arguments)]
+        let s = find_arguments(e, r, scope)
+        if s >= 0 and r.quiet != k
+          r.scopes[s].arguments_leave = true
+      r.nodes[k].scope = find_name_in(e, r, scope, name)
+      note_early(r, scope, r.nodes[k].scope, r.nodes[k].at)
+    Kind.this
+      r.nodes[k].scope = special_variable(r, scope, this_name)
+    Kind.new_target
+      r.nodes[k].scope = special_variable(r, scope, target_name)
+    Kind.super
+      r.nodes[k].scope = special_variable(r, scope, callee_name)
+      # Both are used together, so both have to be there.
+      r.nodes[k].a = special_variable(r, scope, this_name)
+      r.nodes[k].b = special_variable(r, scope, target_name)
+    Kind.function
+      scope_function(e, r, scope, a)
+    Kind.class
+      scope_class(e, r, scope, k)
+    Kind.list, Kind.sequence
+      scope_values(e, r, scope, a)
+    Kind.object
+      let one = a
+      while one >= 0
+        if is_kind(r, one, Kind.spread)
+          scope_value(e, r, scope, r.nodes[one].a)
+        else
+          if bit_and(r.nodes[one].flags, computed_flag) != 0
+            scope_value(e, r, scope, r.nodes[one].a)
+          scope_value(e, r, scope, r.nodes[one].b)
+        one = r.nodes[one].next
+    Kind.assign
+      if r.nodes[k].sign == Sign.set
+        scope_pattern(e, r, scope, a)
+      else
+        note_target(e, r, scope, a)
+      scope_value(e, r, scope, b)
+    Kind.choose
+      scope_value(e, r, scope, a)
+      scope_value(e, r, scope, b)
+      scope_value(e, r, scope, r.nodes[k].c)
+    Kind.call, Kind.make
+      scope_value(e, r, scope, a)
+      if is_kind(r, a, Kind.member) and r.nodes[a].value == e.built[int(Built.key_apply)] and b >= 0 and r.nodes[b].next >= 0 and is_arguments(e, r, r.nodes[b].next)
+        # `f.apply(this, arguments)` only reads them.
+        scope_value(e, r, scope, b)
+        r.quiet = r.nodes[b].next
+        scope_values(e, r, scope, r.nodes[b].next)
+      else
+        scope_values(e, r, scope, b)
+      if is_kind(r, a, Kind.super)
+        r.nodes[k].scope = r.nodes[a].scope
+      else
+        r.nodes[k].scope = scope
+    Kind.place, Kind.import_call
+      if is_arguments(e, r, a)
+        r.quiet = a
+      scope_value(e, r, scope, a)
+      scope_value(e, r, scope, b)
+    Kind.private_member
+      scope_value(e, r, scope, a)
+      r.nodes[k].scope = find_private(r, scope, r.nodes[k].value)
+    Kind.private_in
+      scope_value(e, r, scope, a)
+      r.nodes[k].scope = find_private(r, scope, r.nodes[k].value)
+    Kind.template
+      scope_values(e, r, scope, b)
+    Kind.tagged
+      scope_value(e, r, scope, a)
+      scope_value(e, r, scope, b)
+    Kind.default
+      scope_pattern(e, r, scope, k)
+    else
+      return
+
+fn is_arguments(e: Engine, r: Reader, k: int) -> bool
+  return is_kind(r, k, Kind.name) and r.nodes[k].value == e.built[int(Built.word_arguments)]
+
+fn note_set(r: Reader, k: int)
+  if is_kind(r, k, Kind.name) and r.nodes[k].scope >= 0
+    r.variables[r.nodes[k].scope].is_set = true
+
+# What gets a value with `+=` or `++`.
+fn note_target(e: Engine, r: Reader, scope: int, k: int)
+  scope_value(e, r, scope, k)
+  note_set(r, k)
+  note_arguments_set(e, r, scope, k)
+
+# `arguments[0] = 1` also changes the variable for the first value.
+fn note_arguments_set(e: Engine, r: Reader, scope: int, k: int)
+  if is_kind(r, k, Kind.place) and is_arguments(e, r, r.nodes[k].a)
+    let s = find_arguments(e, r, scope)
+    if s >= 0
+      r.scopes[s].arguments_leave = true
+
+# The function around this gets its `arguments`, unless a variable has that name. Gives back the scope that they belong to, or -1.
+fn find_arguments(e: Engine, r: Reader, scope: int) -> int
+  let name = e.built[int(Built.word_arguments)]
+  let s = scope
+  while s >= 0
+    let one = r.scopes[s]
+    let there = get(one.names, name, -1)
+    if there >= 0
+      if r.variables[there].kind == Declared.special
+        return s
+      return -1
+    let flags = r.functions[one.function].flags
+    if (one.kind == Holds.function or one.kind == Holds.params) and has_own_this(flags) and bit_and(flags, is_field_code + is_static_code) == 0
+      let parent = one.parent
+      if parent >= 0 and r.scopes[parent].kind == Holds.params and r.scopes[parent].function == one.function
+        s = parent
+      note_arguments(e, r, s, one.function)
+      return s
+    s = one.parent
+  return -1
+
+# Decides where each variable is, once all names were looked at.
+fn place_variables(e: Engine, r: Reader)
+  # In old scripts, `arguments` and the variables of a function are the same values. Those that change need a place that both can use.
+  for s in r.scopes
+    if s.kind == Holds.function and get(s.names, e.built[int(Built.word_arguments)], -1) >= 0
+      let flags = r.functions[s.function].flags
+      if bit_and(flags, uses_arguments) != 0 and bit_and(flags, is_strict_code) == 0 and bit_and(flags, has_simple_params) != 0
+        for v in s.order
+          if r.variables[v].kind == Declared.param and (s.arguments_leave or r.variables[v].is_set)
+            r.variables[v].is_kept = true
+  for s in r.scopes
+    if s.kind == Holds.with
+      s.slots = 1
+      s.has_block = true
+    else
+      if length(s.order) > most_places // 2
+        # Too many for a frame.
+        for v in s.order
+          if r.variables[v].kind != Declared.special or r.variables[v].name > 10
+            r.variables[v].is_kept = true
+      # Those that can't be used before their line come first, so that one step makes the whole block.
+      for v in s.order
+        let one = r.variables[v]
+        if one.is_kept and not starts_undefined(one.kind) and (one.at > 0 or is_once(one.kind))
+          one.place = s.slots
+          s.slots += 1
+      s.early = s.slots
+      for v in s.order
+        let one = r.variables[v]
+        if one.is_kept and one.place < 0
+          one.place = s.slots
+          s.slots += 1
+      s.has_block = s.slots > 0
+    if s.keeps_all and s.has_block and s.kind != Holds.with
+      let names = Names(strict=s.strict)
+      if s.kind == Holds.function or s.kind == Holds.params
+        names.kind = 2
+        names.function_flags = r.functions[s.function].flags
+      if s.kind == Holds.params
+        names.kind = 4
+      if s.kind == Holds.module
+        names.kind = 3
+      for v in s.order
+        push(names.keys, r.variables[v].name)
+        push(names.kinds, int(r.variables[v].kind))
+        push(names.places, r.variables[v].place)
+      push(e.scopes, names)
+      s.names_id = length(e.scopes) - 1

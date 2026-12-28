@@ -1,0 +1,913 @@
+# `Array`. All of its functions work for anything with a `length`, as the language wants, and are quicker for real lists.
+
+enum ListDo
+  maker from is_list of species
+  at concat copy_within every fill filter find find_place find_last find_last_place flat flat_map for_each includes place_of_value join keys
+  last_place_of map pop push reduce reduce_right reverse shift slice some sort splice locale_text reversed sorted spliced to_text unshift with
+  entries values
+
+const longest_list = 4294967295
+const most_items = 9007199254740991
+
+fn set_up_lists(e: Engine)
+  let proto = new_object(e, built(e, Built.object_proto), list_class)
+  set_own_cell(e, proto, 0, 0)
+  set_own_cell(e, proto, 1, 1)
+  set_built(e, Built.list_proto, proto)
+  let maker = add_maker(e, Group.list, 0, "Array", 1, proto)
+  set_built(e, Built.list_maker, maker)
+  install(e, maker, Group.list, 1, "from:1 isArray:1 of:0 get=@species:0")
+  install(e, proto, Group.list, int(ListDo.at), "at:1 concat:1 copyWithin:2 every:1 fill:1 filter:1 find:1 findIndex:1 findLast:1 findLastIndex:1 flat:0 flatMap:1 forEach:1 includes:1 indexOf:1 join:1 keys:0 lastIndexOf:1 map:1 pop:0 push:1 reduce:1 reduceRight:1 reverse:0 shift:0 slice:2 some:1 sort:1 splice:2 toLocaleString:0 toReversed:0 toSorted:1 toSpliced:2 toString:0 unshift:1 with:2 entries:0 values:0")
+  let values = get_named_text(e, proto, "values")
+  put(e, proto, built(e, Built.sym_iterator), values, hidden_flags)
+  set_built(e, Built.list_values, values)
+  set_built(e, Built.list_join, get_named(e, proto, Built.key_join))
+  let without = new_object(e, null_value, plain_class)
+  for name in split("at copyWithin entries fill find findIndex findLast findLastIndex flat flatMap includes keys toReversed toSorted toSpliced values")
+    put_named(e, without, name, true_value, all_flags)
+  put(e, proto, built(e, Built.sym_unscopables), without, can_change)
+
+fn new_list_of_length(e: Engine, count: int) -> int
+  if count > longest_list
+    throw_range(e, "a list can't be this long")
+    return undefined
+  let o = new_list_with(e, 0)
+  set_own_cell(e, o, 0, count)
+  return o
+
+# A list that has all of its items, and nothing unusual about it.
+fn is_quick(e: Engine, o: int) -> bool
+  let at = o - object_0
+  let head = e.cells[at]
+  if bit_and(shift_right(head, 40), 255) != list_class or bit_and(head, is_strange + is_sparse + is_closed) != 0 or e.cells[at + 5] != 1
+    return false
+  return e.cells[at + 4] == item_count(e, at)
+
+fn set_place(e: Engine, o: int, i: int, v: int)
+  set_or_throw(e, o, place_key(e, i), v)
+
+fn set_length(e: Engine, o: int, count: int)
+  set_or_throw(e, o, built(e, Built.key_length), int_value(count))
+
+fn has_place(e: Engine, o: int, i: int) -> bool
+  if bit_and(e.cells[o - object_0], is_strange) == 0 and quick_item(e, o - object_0, i) != absent
+    return true
+  return has_key(e, o, place_key(e, i))
+
+# A new list of the same kind as `o`.
+fn list_like(e: Engine, o: int, count: int) -> int
+  if not is_list(e, o)
+    if e.thrown
+      return undefined
+    return new_list_of_length(e, count)
+  let maker = get_named(e, o, Built.key_constructor)
+  if e.thrown
+    return undefined
+  if is_object(maker)
+    maker = get_from(e, maker, built(e, Built.sym_species), maker)
+    if e.thrown
+      return undefined
+    if maker == null_value
+      maker = undefined
+  if maker == undefined or maker == built(e, Built.list_maker)
+    return new_list_of_length(e, count)
+  if not is_maker(e, maker)
+    throw_type(e, "`Symbol.species` can't make lists")
+    return undefined
+  return construct(e, maker, [int_value(count)], maker)
+
+fn list_call(e: Engine, i: int, f: int) -> int
+  let v = arg(e, f, 0)
+  match ListDo(i)
+    ListDo.maker
+      return make_list(e, f)
+    ListDo.from
+      return list_from(e, f)
+    ListDo.is_list
+      return truth(is_list(e, v))
+    ListDo.of
+      return list_of(e, f)
+    ListDo.species
+      return this_of(e, f)
+    else
+      let o = to_object(e, this_of(e, f))
+      if e.thrown
+        return undefined
+      return list_method(e, ListDo(i), o, f)
+
+fn make_list(e: Engine, f: int) -> int
+  let proto = built(e, Built.list_proto)
+  if is_new(e, f) and e.stack[f + 3] != e.stack[f]
+    proto = proto_from(e, e.stack[f + 3], Built.list_proto)
+    if e.thrown
+      return undefined
+  let count = arg_count(e, f)
+  let o = undefined
+  if count == 1 and is_numeric(arg(e, f, 0))
+    let n = arg(e, f, 0)
+    if not is_whole(n) or whole_of(n) < 0 or whole_of(n) > longest_list
+      throw_range(e, "a list can't have this length")
+      return undefined
+    o = new_list_of_length(e, whole_of(n))
+  else
+    o = new_list_object(e, args_from(e, f, 0))
+  if proto != built(e, Built.list_proto)
+    set_shape(e, o - object_0, first_shape(e, proto))
+  return o
+
+fn list_of(e: Engine, f: int) -> int
+  let maker = this_of(e, f)
+  let count = arg_count(e, f)
+  if maker == built(e, Built.list_maker) or not is_maker(e, maker)
+    return new_list_object(e, args_from(e, f, 0))
+  let o = construct(e, maker, [whole_0 + count], maker)
+  if not e.thrown and not need_object(e, o, "`Array.of`")
+    return undefined
+  for i in 0..count
+    create_or_throw(e, o, whole_0 + i, arg(e, f, i))
+  if not e.thrown
+    set_length(e, o, count)
+  return o
+
+fn list_from(e: Engine, f: int) -> int
+  let maker = this_of(e, f)
+  let from = arg(e, f, 0)
+  let how = arg(e, f, 1)
+  let this = arg(e, f, 2)
+  if how != undefined and not need_function(e, how, "`Array.from`")
+    return undefined
+  let walks = undefined
+  if is_nullish(from)
+    throw_type(e, "`Array.from` needs something with items")
+    return undefined
+  walks = method_of(e, from, built(e, Built.sym_iterator))
+  if e.thrown
+    return undefined
+  let own = is_maker(e, maker) and maker != built(e, Built.list_maker)
+  let i = 0
+  if walks != undefined
+    return list_from_walks(e, from, walks, own, maker, how, this)
+  let source = to_object(e, from)
+  let count = length_of(e, source)
+  if e.thrown
+    return undefined
+  let o = undefined
+  if own
+    o = construct(e, maker, [int_value(count)], maker)
+  else
+    o = new_list_of_length(e, count)
+  if e.thrown
+    return undefined
+  while i < count
+    let v = get_place(e, source, i)
+    if how != undefined and not e.thrown
+      v = call(e, how, this, [v, int_value(i)])
+    create_or_throw(e, o, place_key(e, i), v)
+    if e.thrown
+      return undefined
+    i += 1
+  set_length(e, o, count)
+  return o
+
+fn list_from_walks(e: Engine, from: int, walks: int, own: bool, maker: int, how: int, this: int) -> int
+  let o = undefined
+  if own
+    o = construct(e, maker, [], maker)
+  else
+    o = new_list_with(e, 0)
+  let w = Walk()
+  if e.thrown
+    return undefined
+  if walks == built(e, Built.list_values) and is_plain_list(e, from)
+    begin_walk(e, from, w)
+  else if not walk_with(e, from, walks, w)
+    return undefined
+  let i = 0
+  while true
+    let v = next_of(e, w)
+    if e.thrown
+      return undefined
+    if v == absent
+      break
+    if how != undefined
+      v = call(e, how, this, [v, int_value(i)])
+    if own
+      create_or_throw(e, o, place_key(e, i), v)
+    else if not e.thrown
+      push_to_list(e, o, v)
+    if e.thrown
+      end_walk(e, w)
+      return undefined
+    i += 1
+  if own
+    set_length(e, o, i)
+  return o
+
+fn list_method(e: Engine, what: ListDo, o: int, f: int) -> int
+  let v = arg(e, f, 0)
+  let w = arg(e, f, 1)
+  match what
+    ListDo.push
+      if is_quick(e, o)
+        for i in 0..arg_count(e, f)
+          push_to_list(e, o, arg(e, f, i))
+        return whole_0 + own_cell(e, o, 0)
+      let count = length_of(e, o)
+      if e.thrown
+        return undefined
+      if count + arg_count(e, f) > most_items
+        throw_type(e, "a list can't be this long")
+        return undefined
+      for i in 0..arg_count(e, f)
+        set_place(e, o, count + i, arg(e, f, i))
+      count += arg_count(e, f)
+      set_length(e, o, count)
+      return int_value(count)
+    ListDo.pop
+      if is_quick(e, o) and own_cell(e, o, 0) > 0
+        let at = o - object_0
+        let last = e.cells[at + 4] - 1
+        let out = quick_item(e, at, last)
+        if out != absent
+          e.cells[e.cells[at + 3] + 2 + last] = nothing
+          e.cells[e.cells[at + 3] + 1] = last
+          e.cells[at + 4] = last
+          return out
+      let count = length_of(e, o)
+      if e.thrown
+        return undefined
+      if count == 0
+        set_length(e, o, 0)
+        return undefined
+      let out = get_place(e, o, count - 1)
+      delete_or_throw(e, o, place_key(e, count - 1))
+      set_length(e, o, count - 1)
+      return out
+    ListDo.shift
+      return shift_list(e, o)
+    ListDo.unshift
+      return unshift_list(e, o, f)
+    ListDo.at
+      let count = length_of(e, o)
+      let i = to_int(e, v)
+      if i < 0
+        i += count
+      if e.thrown or i < 0 or i >= count
+        return undefined
+      return get_place(e, o, i)
+    ListDo.concat
+      return concat_lists(e, o, f)
+    ListDo.slice
+      let count = length_of(e, o)
+      let from = place_from(e, v, count, 0)
+      let to = place_from(e, w, count, count)
+      if e.thrown
+        return undefined
+      return part_of_list(e, o, from, max(to, from))
+    ListDo.splice
+      return splice_list(e, o, f)
+    ListDo.join
+      return join_list(e, o, v, false)
+    ListDo.to_text
+      let how = get_named(e, o, Built.key_join)
+      if e.thrown
+        return undefined
+      if how == built(e, Built.list_join) or not is_function(e, how)
+        if is_function(e, how)
+          return join_list(e, o, undefined, false)
+        return tag_of(e, o)
+      return call(e, how, o, [])
+    ListDo.locale_text
+      return join_list(e, o, undefined, true)
+    ListDo.keys
+      return new_list_walk(e, o, 0)
+    ListDo.values
+      return new_list_walk(e, o, 1)
+    ListDo.entries
+      return new_list_walk(e, o, 2)
+    ListDo.includes, ListDo.place_of_value
+      let count = length_of(e, o)
+      if e.thrown or count == 0
+        if what == ListDo.includes
+          return false_value
+        return whole_0 - 1
+      let i = place_from(e, w, count, 0)
+      while i < count and not e.thrown
+        if what == ListDo.includes
+          if same_or_zero(e, get_place(e, o, i), v)
+            return true_value
+        else if has_place(e, o, i) and same_strictly(e, get_place(e, o, i), v)
+          return int_value(i)
+        i += 1
+      if what == ListDo.includes
+        return false_value
+      return whole_0 - 1
+    ListDo.last_place_of
+      let count = length_of(e, o)
+      if e.thrown or count == 0
+        return whole_0 - 1
+      let i = count - 1
+      if arg_count(e, f) > 1
+        let n = to_int(e, w)
+        if n < 0
+          i = count + n
+        else
+          i = min(n, count - 1)
+      while i >= 0 and not e.thrown
+        if has_place(e, o, i) and same_strictly(e, get_place(e, o, i), v)
+          return int_value(i)
+        i -= 1
+      return whole_0 - 1
+    ListDo.reverse
+      return reverse_list(e, o)
+    ListDo.reversed
+      let count = length_of(e, o)
+      let out = new_list_of_length(e, count)
+      if e.thrown
+        return undefined
+      for i in 0..count
+        put_item(e, out - object_0, i, get_place(e, o, count - 1 - i), all_flags)
+        if e.thrown
+          return undefined
+      return out
+    ListDo.fill
+      let count = length_of(e, o)
+      let from = place_from(e, w, count, 0)
+      let to = place_from(e, arg(e, f, 2), count, count)
+      for i in from..to
+        set_place(e, o, i, v)
+        if e.thrown
+          return undefined
+      return o
+    ListDo.copy_within
+      let count = length_of(e, o)
+      let to = place_from(e, v, count, 0)
+      let from = place_from(e, w, count, 0)
+      let end = place_from(e, arg(e, f, 2), count, count)
+      let some = min(end - from, count - to)
+      if not e.thrown and some > 0
+        move_items(e, o, from, to, some)
+      return o
+    ListDo.sort
+      if v != undefined and not need_function(e, v, "`sort`")
+        return undefined
+      let count = length_of(e, o)
+      if e.thrown
+        return undefined
+      let values: [int] = []
+      for i in 0..count
+        if has_place(e, o, i)
+          push(values, get_place(e, o, i))
+        if e.thrown
+          return undefined
+      sort_values(e, values, v)
+      if e.thrown
+        return undefined
+      for i in 0..length(values)
+        set_place(e, o, i, values[i])
+      for i in length(values)..count
+        if e.thrown
+          return undefined
+        if has_place(e, o, i)
+          delete_or_throw(e, o, place_key(e, i))
+      return o
+    ListDo.sorted
+      if v != undefined and not need_function(e, v, "`toSorted`")
+        return undefined
+      let count = length_of(e, o)
+      new_list_of_length(e, count)
+      if e.thrown
+        return undefined
+      let values: [int] = []
+      for i in 0..count
+        push(values, get_place(e, o, i))
+        if e.thrown
+          return undefined
+      sort_values(e, values, v)
+      if e.thrown
+        return undefined
+      return new_list_object(e, values)
+    ListDo.spliced
+      let count = length_of(e, o)
+      let from = place_from(e, v, count, 0)
+      let without = 0
+      if arg_count(e, f) == 1
+        without = count - from
+      else if arg_count(e, f) > 1
+        without = clamp(to_int(e, w), 0, count - from)
+      let more = max(arg_count(e, f) - 2, 0)
+      if e.thrown
+        return undefined
+      if count + more - without > most_items
+        throw_type(e, "a list can't be this long")
+        return undefined
+      let out = new_list_of_length(e, count + more - without)
+      if e.thrown
+        return undefined
+      let at = 0
+      for i in 0..from
+        put_item(e, out - object_0, at, get_place(e, o, i), all_flags)
+        at += 1
+        if e.thrown
+          return undefined
+      for i in 0..more
+        put_item(e, out - object_0, at, arg(e, f, i + 2), all_flags)
+        at += 1
+      for i in from + without..count
+        put_item(e, out - object_0, at, get_place(e, o, i), all_flags)
+        at += 1
+        if e.thrown
+          return undefined
+      return out
+    ListDo.with
+      let count = length_of(e, o)
+      let n = to_int(e, v)
+      if n < 0
+        n += count
+      if e.thrown
+        return undefined
+      if n < 0 or n >= count
+        throw_range(e, "the list has no such place")
+        return undefined
+      let out = new_list_of_length(e, count)
+      if e.thrown
+        return undefined
+      for i in 0..count
+        let x = w
+        if i != n
+          x = get_place(e, o, i)
+        if e.thrown
+          return undefined
+        put_item(e, out - object_0, i, x, all_flags)
+      return out
+    ListDo.flat
+      let count = length_of(e, o)
+      let depth = 1
+      if v != undefined
+        depth = to_int(e, v)
+      if e.thrown
+        return undefined
+      let out = list_like(e, o, 0)
+      flatten_into(e, out, 0, o, count, depth, undefined, undefined)
+      return out
+    ListDo.flat_map
+      let count = length_of(e, o)
+      if e.thrown or not need_function(e, v, "`flatMap`")
+        return undefined
+      let out = list_like(e, o, 0)
+      flatten_into(e, out, 0, o, count, 1, v, w)
+      return out
+    ListDo.reduce, ListDo.reduce_right
+      return reduce_list(e, o, f, what == ListDo.reduce)
+    else
+      return each_item(e, what, o, v, w)
+
+# The functions that call another one for each item.
+fn each_item(e: Engine, what: ListDo, o: int, how: int, this: int) -> int
+  let count = length_of(e, o)
+  if e.thrown or not need_function(e, how, "this")
+    return undefined
+  let out = undefined
+  if what == ListDo.map
+    out = list_like(e, o, count)
+  else if what == ListDo.filter
+    out = list_like(e, o, 0)
+  if e.thrown
+    return undefined
+  let backwards = what == ListDo.find_last or what == ListDo.find_last_place
+  let searches = backwards or what == ListDo.find or what == ListDo.find_place
+  let to = 0
+  let mark = e.fresh_at
+  for k in 0..count
+    let i = k
+    if backwards
+      i = count - 1 - k
+    if not searches and not has_place(e, o, i)
+      if e.thrown
+        return undefined
+      continue
+    let v = get_place(e, o, i)
+    if e.thrown
+      return undefined
+    let answer = call(e, how, this, [v, int_value(i), o])
+    if e.thrown
+      return undefined
+    if what == ListDo.map
+      create_or_throw(e, out, place_key(e, i), answer)
+      if e.thrown
+        return undefined
+    else if what != ListDo.for_each
+      let yes = to_bool(e, answer)
+      if what == ListDo.filter
+        if yes
+          create_or_throw(e, out, place_key(e, to), v)
+          to += 1
+          if e.thrown
+            return undefined
+      else if what == ListDo.every
+        if not yes
+          return false_value
+      else if yes
+        if what == ListDo.some
+          return true_value
+        if what == ListDo.find or what == ListDo.find_last
+          return v
+        return int_value(i)
+    # Whatever this round made is in the list now, or nobody needs it.
+    e.fresh_at = mark
+  if what == ListDo.map or what == ListDo.filter
+    return out
+  if what == ListDo.every
+    return true_value
+  if what == ListDo.some
+    return false_value
+  if what == ListDo.find_place or what == ListDo.find_last_place
+    return whole_0 - 1
+  return undefined
+
+fn reduce_list(e: Engine, o: int, f: int, forwards: bool) -> int
+  let count = length_of(e, o)
+  let how = arg(e, f, 0)
+  if e.thrown or not need_function(e, how, "`reduce`")
+    return undefined
+  let k = 0
+  let sum = arg(e, f, 1)
+  if arg_count(e, f) < 2
+    let there = false
+    while k < count and not there and not e.thrown
+      let i = k
+      if not forwards
+        i = count - 1 - k
+      if has_place(e, o, i)
+        there = true
+        sum = get_place(e, o, i)
+      k += 1
+    if e.thrown
+      return undefined
+    if not there
+      throw_type(e, "an empty list needs a first value")
+      return undefined
+  let mark = e.fresh_at
+  while k < count
+    let i = k
+    if not forwards
+      i = count - 1 - k
+    if has_place(e, o, i)
+      let v = get_place(e, o, i)
+      if not e.thrown
+        sum = call(e, how, undefined, [sum, v, int_value(i), o])
+    if e.thrown
+      return undefined
+    e.fresh_at = mark
+    keep(e, sum)
+    k += 1
+  return sum
+
+fn move_items(e: Engine, o: int, from: int, to: int, count: int)
+  for k in 0..count
+    let i = k
+    if from < to
+      i = count - 1 - k
+    if has_place(e, o, from + i)
+      let v = get_place(e, o, from + i)
+      set_place(e, o, to + i, v)
+    else if not e.thrown
+      delete_or_throw(e, o, place_key(e, to + i))
+    if e.thrown
+      return
+
+fn shift_list(e: Engine, o: int) -> int
+  if is_quick(e, o) and own_cell(e, o, 0) > 0 and quick_item(e, o - object_0, 0) != absent and has_no_holes(e, o)
+    let at = o - object_0
+    let out = quick_item(e, at, 0)
+    let items = e.cells[at + 3]
+    let count = e.cells[at + 4]
+    for i in 1..count
+      e.cells[items + 1 + i] = e.cells[items + 2 + i]
+    e.cells[items + 1 + count] = nothing
+    e.cells[items + 1] = count - 1
+    e.cells[at + 4] = count - 1
+    return out
+  let count = length_of(e, o)
+  if e.thrown
+    return undefined
+  if count == 0
+    set_length(e, o, 0)
+    return undefined
+  let out = get_place(e, o, 0)
+  if not e.thrown
+    move_items(e, o, 1, 0, count - 1)
+  delete_or_throw(e, o, place_key(e, count - 1))
+  set_length(e, o, count - 1)
+  return out
+
+fn has_no_holes(e: Engine, o: int) -> bool
+  let items = e.cells[o - object_0 + 3]
+  for i in items + 2..items + 2 + e.cells[items + 1]
+    if e.cells[i] == nothing
+      return false
+  return true
+
+fn unshift_list(e: Engine, o: int, f: int) -> int
+  let count = length_of(e, o)
+  let more = arg_count(e, f)
+  if e.thrown
+    return undefined
+  if more > 0
+    if count + more > most_items
+      throw_type(e, "a list can't be this long")
+      return undefined
+    if is_quick(e, o) and count > 0 and has_no_holes(e, o)
+      let at = o - object_0
+      put_near(e, at, count + more - 1, undefined)
+      let items = e.cells[at + 3]
+      for k in 0..count
+        e.cells[items + 1 + count + more - k] = e.cells[items + 1 + count - k]
+      for i in 0..more
+        e.cells[items + 2 + i] = arg(e, f, i)
+      e.cells[at + 4] = count + more
+      return whole_0 + count + more
+    move_items(e, o, 0, more, count)
+    for i in 0..more
+      set_place(e, o, i, arg(e, f, i))
+  set_length(e, o, count + more)
+  return int_value(count + more)
+
+fn part_of_list(e: Engine, o: int, from: int, to: int) -> int
+  let out = list_like(e, o, to - from)
+  if e.thrown
+    return undefined
+  if is_class(e, out, list_class) and is_quick(e, o) and to <= own_cell(e, o, 0) and own_cell(e, out, 0) == to - from and item_count(e, out - object_0) == 0 and is_open(e, out)
+    let at = o - object_0
+    for i in from..to
+      let v = quick_item(e, at, i)
+      if v == absent and has_place(e, o, i)
+        v = get_place(e, o, i)
+      if v != absent
+        put_item(e, out - object_0, i - from, v, all_flags)
+    return out
+  for i in from..to
+    if has_place(e, o, i)
+      let v = get_place(e, o, i)
+      create_or_throw(e, out, place_key(e, i - from), v)
+    if e.thrown
+      return undefined
+  set_length(e, out, to - from)
+  return out
+
+fn splice_list(e: Engine, o: int, f: int) -> int
+  let count = length_of(e, o)
+  let from = place_from(e, arg(e, f, 0), count, 0)
+  let without = 0
+  if arg_count(e, f) == 1
+    without = count - from
+  else if arg_count(e, f) > 1
+    without = clamp(to_int(e, arg(e, f, 1)), 0, count - from)
+  let more = max(arg_count(e, f) - 2, 0)
+  if e.thrown
+    return undefined
+  if count + more - without > most_items
+    throw_type(e, "a list can't be this long")
+    return undefined
+  let out = part_of_list(e, o, from, from + without)
+  if e.thrown
+    return undefined
+  if more != without
+    move_items(e, o, from + without, from + more, count - from - without)
+    let i = count
+    while i > count + more - without and not e.thrown
+      delete_or_throw(e, o, place_key(e, i - 1))
+      i -= 1
+  for i in 0..more
+    set_place(e, o, from + i, arg(e, f, i + 2))
+  set_length(e, o, count + more - without)
+  return out
+
+fn concat_lists(e: Engine, o: int, f: int) -> int
+  let out = list_like(e, o, 0)
+  if e.thrown
+    return undefined
+  let to = 0
+  for k in 0..arg_count(e, f) + 1
+    let v = o
+    if k > 0
+      v = arg(e, f, k - 1)
+    let spreads = false
+    if is_object(v)
+      let says = get_from(e, v, built(e, Built.sym_is_concat_spreadable), v)
+      if e.thrown
+        return undefined
+      if says != undefined
+        spreads = to_bool(e, says)
+      else
+        spreads = is_list(e, v)
+    if e.thrown
+      return undefined
+    if spreads
+      let count = length_of(e, v)
+      if e.thrown
+        return undefined
+      if to + count > most_items
+        throw_type(e, "a list can't be this long")
+        return undefined
+      if is_class(e, v, list_class) and bit_and(e.cells[v - object_0], is_sparse) != 0
+        # Far more places than items.
+        for key in own_keys(e, v)
+          if is_whole(key)
+            let x = get_key(e, v, key)
+            create_or_throw(e, out, place_key(e, to + whole_of(key)), x)
+      else
+        for i in 0..count
+          if has_place(e, v, i)
+            let x = get_place(e, v, i)
+            create_or_throw(e, out, place_key(e, to + i), x)
+          if e.thrown
+            return undefined
+      to += count
+    else
+      if to >= most_items
+        throw_type(e, "a list can't be this long")
+        return undefined
+      create_or_throw(e, out, place_key(e, to), v)
+      to += 1
+    if e.thrown
+      return undefined
+  set_length(e, out, to)
+  return out
+
+fn reverse_list(e: Engine, o: int) -> int
+  let count = length_of(e, o)
+  if e.thrown
+    return undefined
+  let i = 0
+  while i < count // 2
+    let k = count - 1 - i
+    let has_low = has_place(e, o, i)
+    let low = undefined
+    if has_low and not e.thrown
+      low = get_place(e, o, i)
+    if e.thrown
+      return undefined
+    let has_high = has_place(e, o, k)
+    let high = undefined
+    if has_high and not e.thrown
+      high = get_place(e, o, k)
+    if e.thrown
+      return undefined
+    if has_high
+      set_place(e, o, i, high)
+    else if has_low
+      delete_or_throw(e, o, place_key(e, i))
+    if has_low
+      set_place(e, o, k, low)
+    else if has_high
+      delete_or_throw(e, o, place_key(e, k))
+    if e.thrown
+      return undefined
+    i += 1
+  return o
+
+fn join_list(e: Engine, o: int, by: int, is_local: bool) -> int
+  let count = length_of(e, o)
+  if e.thrown
+    return undefined
+  let between = text_value(e, ",")
+  if by != undefined
+    between = to_text(e, by)
+    if e.thrown
+      return undefined
+  # A list inside of itself is nothing.
+  if contains(e.joining, o)
+    return built(e, Built.word_empty)
+  if length(e.joining) > deepest
+    throw_range(e, "too many lists are inside each other")
+    return undefined
+  push(e.joining, o)
+  let out = built(e, Built.word_empty)
+  for i in 0..count
+    if i > 0
+      out = add_texts(e, out, between)
+    let v = get_place(e, o, i)
+    if not e.thrown and not is_nullish(v)
+      if is_local
+        v = invoke_text(e, v, "toLocaleString")
+      if not e.thrown
+        v = to_text(e, v)
+      if not e.thrown
+        out = add_texts(e, out, v)
+    if e.thrown
+      break
+  pop(e.joining)
+  if e.thrown
+    return undefined
+  return out
+
+fn invoke_text(e: Engine, o: int, name: text) -> int
+  let f = get_any(e, o, named(e, name))
+  if e.thrown
+    return undefined
+  return call(e, f, o, [])
+
+fn flatten_into(e: Engine, out: int, first: int, o: int, count: int, depth: int, how: int, this: int) -> int
+  let to = first
+  if e.depth > deepest
+    throw_range(e, "too many lists are inside each other")
+  for i in 0..count
+    if e.thrown
+      return to
+    if not has_place(e, o, i)
+      continue
+    let v = get_place(e, o, i)
+    if how != undefined and not e.thrown
+      v = call(e, how, this, [v, int_value(i), o])
+    if e.thrown
+      return to
+    if depth > 0 and is_list(e, v)
+      let some = length_of(e, v)
+      if e.thrown
+        return to
+      e.depth += 1
+      to = flatten_into(e, out, to, v, some, depth - 1, undefined, undefined)
+      e.depth -= 1
+    else
+      create_or_throw(e, out, place_key(e, to), v)
+      to += 1
+  return to
+
+# Puts values in order, and `undefined` at the end. Equal ones stay as they were.
+fn sort_values(e: Engine, values: [int], how: int)
+  let rest = 0
+  let some: [int] = []
+  for v in values
+    if v == undefined
+      rest += 1
+    else
+      push(some, v)
+      keep(e, v)
+  let keys: [int] = []
+  if how == undefined
+    let small = true
+    for v in some
+      if not is_string(v)
+        small = false
+    if small
+      keys = copy(some)
+    else
+      for v in some
+        let s = to_text(e, v)
+        if e.thrown
+          return
+        push(keys, s)
+        keep(e, s)
+  let order: [int] = []
+  for i in 0..length(some)
+    push(order, i)
+  let other = copy(order)
+  let width = 1
+  let count = length(some)
+  # Short pieces first, then two at a time become one.
+  while width < count
+    let from = 0
+    while from < count
+      let middle = min(from + width, count)
+      let end = min(from + width * 2, count)
+      let i = from
+      let k = middle
+      let to = from
+      while i < middle and k < end
+        let second = false
+        if how == undefined
+          second = compare_letters(e, keys[order[k]], keys[order[i]]) < 0
+        else
+          let answer = call(e, how, undefined, [some[order[i]], some[order[k]]])
+          if e.thrown
+            return
+          if is_whole(answer)
+            second = answer > whole_0
+          else
+            second = to_number(e, answer) > 0.0
+            if e.thrown
+              return
+        if second
+          other[to] = order[k]
+          k += 1
+        else
+          other[to] = order[i]
+          i += 1
+        to += 1
+      while i < middle
+        other[to] = order[i]
+        i += 1
+        to += 1
+      while k < end
+        other[to] = order[k]
+        k += 1
+        to += 1
+      from = end
+    for i in 0..count
+      order[i] = other[i]
+    width *= 2
+  for i in 0..count
+    values[i] = some[order[i]]
+  for i in 0..rest
+    values[count + i] = undefined

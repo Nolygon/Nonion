@@ -1,0 +1,293 @@
+# Memory for scripts, in blocks of `Engine.cells`.
+#
+# The first cell of a block has its size in the lowest 32 bits, then 8 bits for its kind, 8 for its class and 16 for flags. New blocks come
+# one after the other, first into free places and then at the end. `clean_up` follows everything that is still used and marks it. What
+# has no mark afterwards is free. That only happens between two steps of a script, so functions here can hold on to what they make until
+# they let a script run. Before that, it has to be somewhere that `clean_up` looks: on the stack below `top`, or in something else.
+
+const free_kind = 0
+# Nothing in it leads anywhere: texts, bytes and digits.
+const plain_kind = 1
+# Every cell can be a value.
+const values_kind = 2
+# As `objects.na` says. The first three cells are places: the shape, the first of its values, and its items.
+const object_kind = 3
+# A text that is two others, until somebody reads it.
+const joined_kind = 4
+# Values that only count while what stands before them is used by somebody else.
+const weak_kind = 5
+
+const mark_bit = 4611686018427387904
+
+fn header(kind: int, size: int) -> int
+  return size + shift_left(kind, 32)
+
+fn size_at(e: Engine, at: int) -> int
+  return bit_and(e.cells[at], 4294967295)
+
+fn kind_at(e: Engine, at: int) -> int
+  return bit_and(shift_right(e.cells[at], 32), 255)
+
+fn class_at(e: Engine, at: int) -> int
+  return bit_and(shift_right(e.cells[at], 40), 255)
+
+# A block whose other cells can have anything in them, so whoever asked has to write them all.
+fn new_block(e: Engine, kind: int, size: int) -> int
+  let at = e.next
+  if at + size > e.end
+    at = other_place(e, size)
+  e.next = at + size
+  e.used += size
+  e.cells[at] = size + shift_left(kind, 32)
+  keep_place(e, at)
+  return at
+
+# Remembers a block until the step that made it is done. See `Engine.fresh`.
+fn keep_place(e: Engine, at: int)
+  let i = e.fresh_at
+  if i < length(e.fresh)
+    e.fresh[i] = at
+  else
+    push(e.fresh, at)
+  e.fresh_at = i + 1
+
+fn keep(e: Engine, v: int)
+  let kind = shift_right(v, 48)
+  if v < 0 and kind != -1 and kind != -5 and kind != -6 and kind >= -8 and v != block_0
+    keep_place(e, bit_and(v, 281474976710655))
+
+fn other_place(e: Engine, size: int) -> int
+  if e.next < e.end
+    e.cells[e.next] = e.end - e.next
+  while e.run_at < length(e.runs)
+    let from = e.runs[e.run_at]
+    let end = e.runs[e.run_at + 1]
+    e.run_at += 2
+    if end - from >= size
+      e.next = from
+      e.end = end
+      return from
+  # Behind everything else.
+  let from = length(e.cells)
+  let more = max(size, max(4096, min(from // 4, 1048576)))
+  grow_cells(e.cells, from + more)
+  e.next = from
+  e.end = from + more
+  return from
+
+fn grow_cells(cells: [int], count: int)
+  let some = filled(4096, 0)
+  while length(cells) + 4096 <= count
+    push_all(cells, some)
+  while length(cells) < count
+    push(cells, 0)
+
+# A block of values that are all `v`.
+fn new_values(e: Engine, size: int, v: int) -> int
+  let at = new_block(e, values_kind, size)
+  let cells = e.cells
+  for i in at + 1..at + size
+    cells[i] = v
+  return at
+
+fn wants_cleaning(e: Engine) -> bool
+  return e.used > e.used_most
+
+fn mark_value(e: Engine, v: int)
+  let kind = shift_right(v, 48)
+  if v < 0 and kind != -1 and kind != -5 and kind != -6 and kind >= -8 and v != block_0
+    mark_place(e, bit_and(v, 281474976710655))
+
+fn mark_place(e: Engine, at: int)
+  let head = e.cells[at]
+  if bit_and(head, mark_bit) != 0
+    return
+  e.cells[at] = bit_or(head, mark_bit)
+  if bit_and(shift_right(head, 32), 255) != plain_kind
+    push(e.marking, at)
+
+fn is_marked(e: Engine, at: int) -> bool
+  return bit_and(e.cells[at], mark_bit) != 0
+
+# Whether something that is only remembered loosely is still used.
+fn is_alive(e: Engine, v: int) -> bool
+  let kind = shift_right(v, 48)
+  if v >= 0 or kind == -1 or kind == -5 or kind == -6 or kind < -8 or v == block_0
+    return true
+  return is_marked(e, bit_and(v, 281474976710655))
+
+fn follow_marks(e: Engine)
+  while length(e.marking) > 0
+    let at = pop(e.marking)
+    let head = e.cells[at]
+    if e.has_waits
+      let i = get(e.waits, at, -1)
+      while i >= 0
+        mark_value(e, e.waiting[i])
+        i = e.waiting[i + 1]
+    let size = bit_and(head, 4294967295)
+    let kind = bit_and(shift_right(head, 32), 255)
+    let from = at + 1
+    if kind == object_kind
+      mark_place(e, e.cells[at + 1])
+      let slots = e.cells[at + 2]
+      if slots < at or slots >= at + size + 1
+        mark_place(e, slots - 1)
+      if e.cells[at + 3] != 0
+        mark_place(e, e.cells[at + 3])
+      from = at + 4
+    else if kind == weak_kind
+      push(e.weak, at)
+      from = at + size
+    for i in from..at + size
+      let v = e.cells[i]
+      if v < 0
+        mark_value(e, v)
+
+fn clean_up(e: Engine)
+  if e.next < e.end
+    e.cells[e.next] = e.end - e.next
+  clear(e.weak)
+  for v in e.kept
+    mark_value(e, v)
+  for v, word in e.words
+    mark_value(e, v)
+  for v in e.built
+    mark_value(e, v)
+  for v in e.constants
+    mark_value(e, v)
+  for v in e.letters
+    mark_value(e, v)
+  for i in 0..e.top
+    mark_value(e, e.stack[i])
+  for i in 0..e.fresh_at
+    mark_place(e, e.fresh[i])
+  mark_value(e, e.result)
+  for v in e.jobs
+    mark_value(e, v)
+  for v in e.rejected
+    mark_value(e, v)
+  for name, v in e.symbols
+    mark_value(e, v)
+  for c in e.codes
+    mark_value(e, c.name)
+  for s in e.scopes
+    for v in s.keys
+      if v >= private_0
+        mark_value(e, v - private_0 + text_0)
+      else
+        mark_value(e, v)
+  for m in e.modules
+    mark_value(e, m.scope)
+    mark_value(e, m.space)
+    mark_value(e, m.error)
+    mark_value(e, m.frame)
+    mark_value(e, m.later_space)
+    mark_value(e, m.meta)
+    mark_value(e, m.promise)
+    for v in m.imports
+      mark_value(e, v)
+    for v in m.exports
+      mark_value(e, v)
+    for v in m.names
+      mark_value(e, v)
+  for one in e.asks
+    mark_value(e, one.promise)
+  for one in e.loads
+    mark_value(e, one.promise)
+  mark_value(e, e.error)
+  mark_value(e, e.global)
+  mark_value(e, e.global_this)
+  mark_value(e, e.global_names)
+  mark_value(e, e.old_input)
+  for p in e.programs
+    mark_value(e, p.source)
+    for v in p.names
+      mark_value(e, v)
+  mark_value(e, e.new_target)
+  for i in 0..length(e.caches) // 6
+    mark_value(e, e.caches[i * 6])
+  follow_marks(e)
+  follow_weak(e)
+  forget_caches(e)
+  forget_atoms(e)
+  let gone: [int] = []
+  for proto, shape in e.roots
+    if not is_marked(e, shape)
+      push(gone, proto)
+  for proto in gone
+    remove(e.roots, proto)
+  sweep(e)
+  e.used = 0
+  # As much again as is used now, so that cleaning takes about the same part of the time in small and in large scripts.
+  e.used_most = max(4000000, length(e.cells) - free_cells(e))
+
+fn free_cells(e: Engine) -> int
+  let out = 0
+  for i in 0..length(e.runs) // 2
+    out += e.runs[i * 2 + 1] - e.runs[i * 2]
+  return out
+
+# Takes the marks away, and puts free blocks that are next to each other together.
+fn sweep(e: Engine)
+  let cells = e.cells
+  clear(e.runs)
+  let at = 1
+  let end = length(cells)
+  while at < end
+    let head = cells[at]
+    let size = bit_and(head, 4294967295)
+    if bit_and(head, mark_bit) != 0
+      cells[at] = bit_xor(head, mark_bit)
+      at += size
+    else
+      let from = at
+      while at < end and bit_and(cells[at], mark_bit) == 0
+        at += bit_and(cells[at], 4294967295)
+      cells[from] = at - from
+      if at - from >= 8
+        push(e.runs, from, at)
+  e.run_at = 0
+  e.next = 0
+  e.end = 0
+
+fn forget_caches(e: Engine)
+  let caches = e.caches
+  for i in 0..length(caches) // 6
+    let shape = caches[i * 6 + 1]
+    if shape != 0 and not is_marked(e, shape)
+      caches[i * 6 + 1] = 0
+
+# Maps and sets that hold on to nothing. `maps.na` says what is in such a block: a count, then pairs of a key and a value. A value
+# counts while its key does. So the values wait until their key turns up, and each of them can bring more.
+fn follow_weak(e: Engine)
+  let i = 0
+  while i < length(e.weak)
+    let at = e.weak[i]
+    i += 1
+    let size = size_at(e, at)
+    let k = at + 2
+    while k + 1 < at + size
+      let key = e.cells[k]
+      if key != nothing
+        if is_alive(e, key)
+          mark_value(e, e.cells[k + 1])
+        else
+          let place = bit_and(key, 281474976710655)
+          push(e.waiting, e.cells[k + 1], get(e.waits, place, -1))
+          e.waits[place] = length(e.waiting) - 2
+          e.has_waits = true
+      k += 2
+    follow_marks(e)
+  e.has_waits = false
+  clear(e.waiting)
+  e.waits = {}
+  for at in e.weak
+    let size = size_at(e, at)
+    let k = at + 2
+    while k + 1 < at + size
+      let key = e.cells[k]
+      if key != nothing and not is_alive(e, key)
+        e.cells[k] = nothing
+        e.cells[k + 1] = undefined
+      k += 2

@@ -1,0 +1,1372 @@
+# Reads regular expressions and turns them into steps for `matching.na`.
+
+const finds_places = 1
+const goes_on = 2
+const ignores_case = 4
+const by_line = 8
+const dot_is_all = 16
+const by_letter = 32
+const has_sets = 64
+const stays_put = 128
+
+enum Part nothing letter set many either group loop again look text_start line_start text_end line_end edge no_edge
+
+# One part of a pattern.
+#   letter: `a` is its number               set: `a` is its place in `sets`
+#   group: `a` is its number, or 0          loop: from `a` to `b` times (-1 has no end), `c` is 1 when it takes as many as it can,
+#   look: `a` is 1 ahead, 0 behind,               and it has the groups from `d` up to `e`
+#         `b` is 1 when nothing should be there
+record PartNode
+  part = Part.nothing
+  a = 0
+  b = 0
+  c = 0
+  d = 0
+  e = 0
+  folds = false
+  kids: [int]
+
+# Letters, as places where the list begins and where it ends, in turns.
+record Ranges bounds:[int]
+
+record Spelling codes:[int]
+
+# What is inside of `[]`: single letters, and in newer patterns also whole texts.
+record Class
+  bounds: [int]
+  texts: [Spelling]
+
+record PatternReader
+  codes: [int]
+  i = 0
+  flags = 0
+  mode = 0
+  nodes: [PartNode]
+  sets: [Ranges]
+  groups = 0
+  all_groups = 0
+  has_names = false
+  # The names of groups, their numbers, and which way through the pattern leads to each.
+  names: [int]
+  numbers: [int]
+  ways: [Spelling]
+  way: [int]
+  choices = 0
+  depth = 0
+  wrong = ""
+  # Places of `\k<name>`, which can come before the group.
+  asked: [int]
+  asked_names: [int]
+
+record Program
+  source = -1
+  flags = 0
+  steps: [int]
+  sets: [int]
+  groups = 0
+  places = 0
+  names: [int]
+  numbers: [int]
+  # Where the letters are that a match can begin with, or -1 when it can begin with anything.
+  start = -1
+  at_start = false
+
+# `\d` and its friends.
+fn digits_set() -> [int]
+  return [48, 58]
+
+fn blanks_set() -> [int]
+  return [9, 14, 32, 33, 160, 161, 5760, 5761, 8192, 8203, 8232, 8234, 8239, 8240, 8287, 8288, 12288, 12289, 65279, 65280]
+
+fn words_set() -> [int]
+  return [48, 58, 65, 91, 95, 96, 97, 123]
+
+# Sorts pairs of a first and a last letter, and joins those that touch.
+fn joined_ranges(pairs: [int]) -> [int]
+  let order: [int] = []
+  for i in 0..length(pairs) // 2
+    push(order, pairs[i * 2] * 2097152 + pairs[i * 2 + 1])
+  sort(order)
+  let out: [int] = []
+  for one in order
+    let first = shift_right(one, 21)
+    let end = bit_and(one, 2097151) + 1
+    if length(out) > 0 and out[length(out) - 1] >= first
+      if out[length(out) - 1] < end
+        out[length(out) - 1] = end
+    else
+      push(out, first, end)
+  return out
+
+fn all_others(bounds: [int]) -> [int]
+  let out: [int] = []
+  let from = 0
+  if length(bounds) > 0 and bounds[0] == 0
+    from = 1
+  else
+    push(out, 0)
+  for i in from..length(bounds)
+    push(out, bounds[i])
+  if length(out) > 0 and out[length(out) - 1] == 1114112
+    pop(out)
+  else
+    push(out, 1114112)
+  return out
+
+# Letters that are in one of two sets (1), in both (2), or only in the first (3).
+fn mix_ranges(a: [int], b: [int], how: int) -> [int]
+  let out: [int] = []
+  let i = 0
+  let k = 0
+  let on = false
+  while i < length(a) or k < length(b)
+    let at = 1114113
+    if i < length(a)
+      at = a[i]
+    if k < length(b)
+      at = min(at, b[k])
+    while i < length(a) and a[i] == at
+      i += 1
+    while k < length(b) and b[k] == at
+      k += 1
+    let in_a = i % 2 == 1
+    let in_b = k % 2 == 1
+    let now = in_a or in_b
+    if how == 2
+      now = in_a and in_b
+    else if how == 3
+      now = in_a and not in_b
+    if now != on
+      push(out, at)
+      on = now
+  return out
+
+fn in_ranges(bounds: [int], c: int) -> bool
+  let low = 0
+  let high = length(bounds)
+  while low < high
+    let middle = (low + high) // 2
+    if bounds[middle] <= c
+      low = middle + 1
+    else
+      high = middle
+  return low % 2 == 1
+
+# Letters that count as the same when a pattern ignores case. Patterns with `u` or `v` go by other rules than the old ones.
+record Mates
+  groups: [Spelling]
+  place: {int: int}
+
+fn plain_case(c: int, new: bool) -> int
+  if new
+    return folded_letter(c)
+  if c > 65535
+    return c
+  let up = large_letter(c)
+  if c >= 128 and up < 128
+    return c
+  return up
+
+fn need_mates(e: Engine) -> bool
+  if length(e.mates) == 0
+    let some: {int: int} = {}
+    for table in [u_lower(), u_upper(), u_fold()]
+      for c in list_of_fours(table)
+        some[c] = 1
+    for new in 0..2
+      let mates = Mates()
+      let by: {int: int} = {}
+      for c, one in some
+        let base = plain_case(c, new == 1)
+        let at = get(by, base, -1)
+        if at < 0
+          at = length(mates.groups)
+          by[base] = at
+          push(mates.groups, Spelling())
+        push(mates.groups[at].codes, c)
+        mates.place[c] = at
+      push(e.mates, mates)
+  return true
+
+fn mates_of(e: Engine, c: int, new: bool) -> [int]
+  need_mates(e)
+  let i = 0
+  if new
+    i = 1
+  let at = get(e.mates[i].place, c, -1)
+  if at < 0
+    return [c]
+  return copy(e.mates[i].groups[at].codes)
+
+# Adds everything that is the same as something in a set.
+fn with_mates(e: Engine, bounds: [int], new: bool) -> [int]
+  need_mates(e)
+  let i = 0
+  if new
+    i = 1
+  let more: [int] = []
+  for g in e.mates[i].groups
+    if length(g.codes) < 2
+      continue
+    let any = false
+    let all = true
+    for c in g.codes
+      if in_ranges(bounds, c)
+        any = true
+      else
+        all = false
+    if any and not all
+      for c in g.codes
+        push(more, c, c)
+  if length(more) == 0
+    return copy(bounds)
+  return mix_ranges(bounds, joined_ranges(more), 1)
+
+fn alias_in(names: text, name: text) -> text
+  if name == "" or contains(name, ";") or contains(name, "=")
+    return ""
+  let i = find(names, ";" + name + "=")
+  if i < 0
+    return ""
+  let from = i + length(name) + 2
+  let end = from
+  while names[end] != 59
+    end += 1
+  return slice(names, from, end)
+
+fn ranges_named(name: text) -> [int]
+  return list_of_fours(set_letters(name))
+
+# The letters of `\p{name=value}`, or [-1] when Unicode has nothing like that.
+fn property_ranges(name: text, what: text) -> [int]
+  if what == ""
+    if name == "Any"
+      return [0, 1114112]
+    if name == "ASCII"
+      return [0, 128]
+    if name == "Assigned"
+      return all_others(ranges_named("gc_Cn"))
+    let known = alias_in(u_binary_names(), name)
+    if known != ""
+      return ranges_named(known)
+    return kind_ranges(name)
+  if name == "General_Category" or name == "gc"
+    return kind_ranges(what)
+  let script = alias_in(u_script_names(), what)
+  if script != "" and (name == "Script" or name == "sc")
+    return ranges_named("sc_" + script)
+  if script != "" and (name == "Script_Extensions" or name == "scx")
+    let out = ranges_named("scx_" + script)
+    if length(out) == 0
+      return ranges_named("sc_" + script)
+    return out
+  return [-1]
+
+fn kind_ranges(name: text) -> [int]
+  let kinds = alias_in(u_kind_names(), name)
+  if kinds == ""
+    return [-1]
+  let out: [int] = []
+  for one in split(kinds, " ")
+    out = mix_ranges(out, ranges_named("gc_" + one), 1)
+  return out
+
+fn fail_pattern(r: PatternReader, why: text)
+  if r.wrong == ""
+    r.wrong = why
+    r.i = length(r.codes)
+
+fn is_new_kind(r: PatternReader) -> bool
+  return bit_and(r.flags, by_letter + has_sets) != 0
+
+fn peek_at(r: PatternReader, more: int) -> int
+  if r.i + more < length(r.codes)
+    return r.codes[r.i + more]
+  return -1
+
+fn eat_code(r: PatternReader, c: int) -> bool
+  if peek_at(r, 0) == c
+    r.i += 1
+    return true
+  return false
+
+fn add_part(r: PatternReader, take n: PartNode) -> int
+  push(r.nodes, n)
+  return length(r.nodes) - 1
+
+fn add_set(r: PatternReader, bounds: [int]) -> int
+  push(r.sets, Ranges(bounds=copy(bounds)))
+  return length(r.sets) - 1
+
+fn read_flags(e: Engine, v: int) -> int
+  let out = 0
+  for u in units_of(e, v)
+    let at = -1
+    for k, c in [100, 103, 105, 109, 115, 117, 118, 121]
+      if c == u
+        at = k
+    if at < 0 or bit_and(out, shift_left(1, at)) != 0
+      return -1
+    out += shift_left(1, at)
+  if bit_and(out, by_letter) != 0 and bit_and(out, has_sets) != 0
+    return -1
+  return out
+
+fn read_whole(e: Engine, source: int, flags: int, r: PatternReader) -> int
+  r.flags = flags
+  r.mode = bit_and(flags, ignores_case + by_line + dot_is_all)
+  let at = flat(e, source)
+  let i = 0
+  while i < e.cells[at + 1]
+    let c = unit_at(e, at, i)
+    if is_new_kind(r)
+      c = code_at(e, at, i)
+      i += units_in(c) - 1
+    push(r.codes, c)
+    i += 1
+  count_groups(r)
+  let out = read_choices(e, r)
+  if r.i < length(r.codes)
+    fail_pattern(r, "there is a `)` without a `(`")
+  for k, n in r.asked
+    for m, name in r.names
+      if name == r.asked_names[k]
+        push(r.nodes[n].kids, r.numbers[m])
+    if length(r.nodes[n].kids) == 0
+      fail_pattern(r, "no group has the name after `\\k`")
+  return out
+
+# Numbers after `\` can mean groups that come later.
+fn count_groups(r: PatternReader)
+  let i = 0
+  let in_set = false
+  while i < length(r.codes)
+    let c = r.codes[i]
+    if c == 92
+      i += 1
+    else if c == 91
+      in_set = true
+    else if c == 93
+      in_set = false
+    else if c == 40 and not in_set
+      if i + 1 >= length(r.codes) or r.codes[i + 1] != 63
+        r.all_groups += 1
+      else if i + 3 < length(r.codes) and r.codes[i + 2] == 60 and r.codes[i + 3] != 61 and r.codes[i + 3] != 33
+        r.all_groups += 1
+        r.has_names = true
+    i += 1
+
+fn read_choices(e: Engine, r: PatternReader) -> int
+  r.depth += 1
+  if r.depth > 500
+    fail_pattern(r, "it is nested too deeply")
+    r.depth -= 1
+    return 0
+  let id = r.choices
+  r.choices += 1
+  let kids: [int] = []
+  let k = 0
+  while true
+    push(r.way, id, k)
+    push(kids, read_row(e, r))
+    pop(r.way)
+    pop(r.way)
+    k += 1
+    if not eat_code(r, 124)
+      break
+  r.depth -= 1
+  if length(kids) == 1
+    return kids[0]
+  return add_part(r, PartNode(part=Part.either, kids=take kids))
+
+fn read_row(e: Engine, r: PatternReader) -> int
+  let kids: [int] = []
+  while r.i < length(r.codes)
+    let c = r.codes[r.i]
+    if c == 124 or c == 41
+      break
+    push(kids, read_part(e, r))
+  if length(kids) == 1
+    return kids[0]
+  if length(kids) == 0
+    return add_part(r, PartNode())
+  return add_part(r, PartNode(part=Part.many, kids=take kids))
+
+fn letter_part(r: PatternReader, c: int) -> int
+  return add_part(r, PartNode(part=Part.letter, a=c, folds=bit_and(r.mode, ignores_case) != 0))
+
+fn set_part(e: Engine, r: PatternReader, bounds: [int]) -> int
+  return add_part(r, PartNode(part=Part.set, a=add_set(r, bounds)))
+
+fn read_part(e: Engine, r: PatternReader) -> int
+  let c = r.codes[r.i]
+  let first = r.groups
+  let out = 0
+  let can_repeat = true
+  r.i += 1
+  if c == 94
+    if bit_and(r.mode, by_line) != 0
+      return add_part(r, PartNode(part=Part.line_start))
+    return add_part(r, PartNode(part=Part.text_start))
+  else if c == 36
+    if bit_and(r.mode, by_line) != 0
+      return add_part(r, PartNode(part=Part.line_end))
+    return add_part(r, PartNode(part=Part.text_end))
+  else if c == 46
+    if bit_and(r.mode, dot_is_all) != 0
+      out = set_part(e, r, [0, 1114112])
+    else
+      out = set_part(e, r, [0, 10, 11, 13, 14, 8232, 8234, 1114112])
+  else if c == 40
+    out = read_bracket(e, r)
+    if r.wrong != ""
+      return 0
+    let n = r.nodes[out]
+    if n.part == Part.look and (n.a == 0 or is_new_kind(r))
+      can_repeat = false
+  else if c == 91
+    out = read_letter_class(e, r)
+  else if c == 92
+    out = read_after_slash(e, r)
+    if r.wrong != ""
+      return 0
+    let part = r.nodes[out].part
+    if part == Part.edge or part == Part.no_edge
+      can_repeat = false
+  else if c == 42 or c == 43 or c == 63
+    fail_pattern(r, "there is nothing to repeat")
+    return 0
+  else if c == 123
+    r.i -= 1
+    if is_new_kind(r) or read_counts(r, [0, 0])
+      fail_pattern(r, "there is nothing to repeat")
+      return 0
+    r.i += 1
+    out = letter_part(r, c)
+  else
+    if (c == 125 or c == 93) and is_new_kind(r)
+      fail_pattern(r, "a bracket here needs a `\\` in front")
+      return 0
+    out = letter_part(r, c)
+  if r.wrong != ""
+    return 0
+  # How often?
+  let counts = [0, -1]
+  let next = peek_at(r, 0)
+  if next == 42
+    r.i += 1
+  else if next == 43
+    counts[0] = 1
+    r.i += 1
+  else if next == 63
+    counts[1] = 1
+    r.i += 1
+  else if next == 123
+    if not read_counts(r, counts)
+      if is_new_kind(r)
+        fail_pattern(r, "the numbers in `{}` aren't complete")
+      return out
+  else
+    return out
+  if not can_repeat
+    fail_pattern(r, "there is nothing to repeat")
+    return 0
+  if counts[1] >= 0 and counts[1] < counts[0]
+    fail_pattern(r, "the numbers in `{}` are the wrong way around")
+    return 0
+  let most = 1
+  if eat_code(r, 63)
+    most = 0
+  return add_part(r, PartNode(part=Part.loop, a=counts[0], b=counts[1], c=most, d=first + 1, e=r.groups, kids=[out]))
+
+# `{2,5}`. False, and nothing read, when it is something else.
+fn read_counts(r: PatternReader, out: [int]) -> bool
+  let from = r.i
+  r.i += 1
+  let start = r.i
+  out[0] = read_count(r)
+  if r.i > start
+    out[1] = out[0]
+    if eat_code(r, 44)
+      let second = r.i
+      out[1] = read_count(r)
+      if r.i == second
+        out[1] = -1
+    if eat_code(r, 125)
+      return true
+  r.i = from
+  return false
+
+fn read_count(r: PatternReader) -> int
+  let n = 0
+  while peek_at(r, 0) >= 48 and peek_at(r, 0) <= 57
+    n = min(n * 10 + peek_at(r, 0) - 48, 1000000000000)
+    r.i += 1
+  return n
+
+fn read_bracket(e: Engine, r: PatternReader) -> int
+  let out = 0
+  if peek_at(r, 0) != 63
+    r.groups += 1
+    let number = r.groups
+    let kid = read_choices(e, r)
+    out = add_part(r, PartNode(part=Part.group, a=number, kids=[kid]))
+  else
+    r.i += 1
+    let c = peek_at(r, 0)
+    r.i += 1
+    let next = peek_at(r, 0)
+    if c == 58
+      out = read_choices(e, r)
+      # A group of its own, so that what repeats it repeats all of it.
+      out = add_part(r, PartNode(part=Part.group, kids=[out]))
+    else if c == 61 or c == 33
+      out = read_choices(e, r)
+      out = add_part(r, PartNode(part=Part.look, a=1, b=as_int(c == 33), kids=[out]))
+    else if c == 60 and (next == 61 or next == 33)
+      r.i += 1
+      out = read_choices(e, r)
+      out = add_part(r, PartNode(part=Part.look, b=as_int(next == 33), kids=[out]))
+    else if c == 60
+      let name = read_group_name(e, r)
+      if r.wrong != ""
+        return 0
+      r.groups += 1
+      let number = r.groups
+      for k, other in r.names
+        if other == name and not are_apart(r.ways[k].codes, r.way)
+          fail_pattern(r, "two groups have the same name")
+          return 0
+      push(r.names, name)
+      push(r.numbers, number)
+      push(r.ways, Spelling(codes=copy(r.way)))
+      let kid = read_choices(e, r)
+      out = add_part(r, PartNode(part=Part.group, a=number, kids=[kid]))
+    else
+      r.i -= 1
+      let was = r.mode
+      let on = read_modes(r)
+      let off = 0
+      if eat_code(r, 45)
+        off = read_modes(r)
+        if on == 0 and off == 0
+          fail_pattern(r, "`(?-:` changes nothing")
+      if bit_and(on, off) != 0 or not eat_code(r, 58)
+        fail_pattern(r, "this group begins with something unknown")
+        return 0
+      r.mode = bit_and(bit_or(was, on), -1 - off)
+      let kid = read_choices(e, r)
+      r.mode = was
+      out = add_part(r, PartNode(part=Part.group, kids=[kid]))
+  if not eat_code(r, 41)
+    fail_pattern(r, "a `(` has no `)`")
+    return 0
+  return out
+
+fn as_int(yes: bool) -> int
+  if yes
+    return 1
+  return 0
+
+fn read_modes(r: PatternReader) -> int
+  let out = 0
+  while true
+    let c = peek_at(r, 0)
+    let one = 0
+    if c == 105
+      one = ignores_case
+    else if c == 109
+      one = by_line
+    else if c == 115
+      one = dot_is_all
+    else
+      return out
+    if bit_and(out, one) != 0
+      fail_pattern(r, "a letter is there twice in the beginning of a group")
+      return out
+    out += one
+    r.i += 1
+  return out
+
+# Whether two groups are in different choices, so that only one of them can match.
+fn are_apart(a: [int], b: [int]) -> bool
+  for i in 0..min(length(a), length(b)) // 2
+    if a[i * 2] != b[i * 2]
+      return false
+    if a[i * 2 + 1] != b[i * 2 + 1]
+      return true
+  return false
+
+# The name up to `>`.
+fn read_group_name(e: Engine, r: PatternReader) -> int
+  let units: [int] = []
+  let any = false
+  while r.i < length(r.codes)
+    let c = r.codes[r.i]
+    r.i += 1
+    if c == 62
+      if any
+        return atom(e, letters_from(e, units))
+      break
+    if c == 92
+      if not eat_code(r, 117)
+        break
+      c = read_unicode(r, true)
+      if c < 0
+        break
+    else if c >= 55296 and c < 56320 and peek_at(r, 0) >= 56320 and peek_at(r, 0) < 57344
+      c = 65536 + (c - 55296) * 1024 + peek_at(r, 0) - 56320
+      r.i += 1
+    if c != 36 and c != 95 and not has_property(c, "ID_Start") and not (any and (c == 8204 or c == 8205 or has_property(c, "ID_Continue")))
+      break
+    any = true
+    add_code(units, c)
+  fail_pattern(r, "the name of a group isn't valid")
+  return -1
+
+# After `\u`. -1 when it is none.
+fn read_unicode(r: PatternReader, new: bool) -> int
+  if new and peek_at(r, 0) == 123
+    let i = r.i + 1
+    let n = 0
+    let from = i
+    while i < length(r.codes) and r.codes[i] < 128 and hex_digit(r.codes[i]) >= 0
+      n = min(n * 16 + hex_digit(r.codes[i]), 2000000)
+      i += 1
+    if i == from or i >= length(r.codes) or r.codes[i] != 125 or n > 1114111
+      return -1
+    r.i = i + 1
+    return n
+  let out = read_hex(r, 4)
+  if new and out >= 55296 and out < 56320 and peek_at(r, 0) == 92 and peek_at(r, 1) == 117
+    let from = r.i
+    r.i += 2
+    let low = read_hex(r, 4)
+    if low >= 56320 and low < 57344
+      return 65536 + (out - 55296) * 1024 + low - 56320
+    r.i = from
+  return out
+
+fn read_hex(r: PatternReader, count: int) -> int
+  let n = 0
+  for k in 0..count
+    let c = peek_at(r, k)
+    if c < 0 or c > 127 or hex_digit(c) < 0
+      return -1
+    n = n * 16 + hex_digit(c)
+  r.i += count
+  return n
+
+fn read_after_slash(e: Engine, r: PatternReader) -> int
+  let c = peek_at(r, 0)
+  let new = is_new_kind(r)
+  if c < 0
+    fail_pattern(r, "it ends with a `\\`")
+    return 0
+  if c == 98
+    r.i += 1
+    return add_part(r, PartNode(part=Part.edge, folds=new and bit_and(r.mode, ignores_case) != 0))
+  if c == 66
+    r.i += 1
+    return add_part(r, PartNode(part=Part.no_edge, folds=new and bit_and(r.mode, ignores_case) != 0))
+  if c == 107 and (new or r.has_names)
+    r.i += 1
+    if not eat_code(r, 60)
+      fail_pattern(r, "`\\k` needs the name of a group")
+      return 0
+    let name = read_group_name(e, r)
+    let out = add_part(r, PartNode(part=Part.again, folds=bit_and(r.mode, ignores_case) != 0))
+    push(r.asked, out)
+    push(r.asked_names, name)
+    return out
+  if c >= 49 and c <= 57
+    let from = r.i
+    let n = read_count(r)
+    if n <= r.all_groups
+      return add_part(r, PartNode(part=Part.again, folds=bit_and(r.mode, ignores_case) != 0, kids=[n]))
+    if new
+      fail_pattern(r, "there is no group with this number")
+      return 0
+    r.i = from
+  let class = Class()
+  if read_class_escape(e, r, class)
+    return class_part(e, r, class)
+  if r.wrong != ""
+    return 0
+  return letter_part(r, read_letter_escape(r, false))
+
+# `\d`, `\p{...}` and the like. False when it is a single letter.
+fn read_class_escape(e: Engine, r: PatternReader, out: Class) -> bool
+  let c = peek_at(r, 0)
+  let folds = bit_and(r.mode, ignores_case) != 0
+  let small = bit_or(c, 32)
+  if small == 100
+    out.bounds = digits_set()
+  else if small == 115
+    out.bounds = blanks_set()
+  else if small == 119
+    out.bounds = words_set()
+    if folds and is_new_kind(r)
+      out.bounds = with_mates(e, out.bounds, true)
+  else if small == 112 and is_new_kind(r)
+    r.i += 1
+    let name = ""
+    let what = ""
+    let has_value = false
+    let good = eat_code(r, 123)
+    while good and peek_at(r, 0) != 125
+      let u = peek_at(r, 0)
+      r.i += 1
+      if u == 61 and not has_value
+        has_value = true
+      else if u > 0 and u < 128 and (is_word_code(u))
+        if has_value
+          what += from_bytes([u])
+        else
+          name += from_bytes([u])
+      else
+        good = false
+    if good
+      r.i += 1
+      if has_value and what == ""
+        good = false
+    if good
+      out.bounds = property_ranges(name, what)
+      if length(out.bounds) > 0 and out.bounds[0] == -1
+        good = false
+        clear(out.bounds)
+        if bit_and(r.flags, has_sets) != 0 and not has_value and c == 112
+          read_sequences(r, out, name)
+          good = length(out.texts) > 0
+    if not good
+      fail_pattern(r, "Unicode has no such property")
+      return false
+    if folds and bit_and(r.flags, has_sets) != 0
+      out.bounds = with_mates(e, out.bounds, true)
+    if c == 80
+      out.bounds = all_others(out.bounds)
+    return true
+  else
+    return false
+  r.i += 1
+  if c < 97
+    out.bounds = all_others(out.bounds)
+  return true
+
+fn is_word_code(u: int) -> bool
+  return u >= 48 and u <= 57 or u >= 65 and u <= 90 or u == 95 or u >= 97 and u <= 122
+
+# Emoji that are more than one letter.
+fn read_sequences(r: PatternReader, out: Class, name: text)
+  let tables = [name]
+  if name == "RGI_Emoji"
+    tables = ["Basic_Emoji", "Emoji_Keycap_Sequence", "RGI_Emoji_Modifier_Sequence", "RGI_Emoji_Flag_Sequence", "RGI_Emoji_Tag_Sequence", "RGI_Emoji_ZWJ_Sequence"]
+  let singles: [int] = []
+  for one in tables
+    let table = sequence_letters(one)
+    let i = 0
+    while i < length(table)
+      let count = four_at("AAA" + slice(table, i, i + 1), 0)
+      let codes: [int] = []
+      for k in 0..count
+        push(codes, four_at(table, i + 1 + k * 4))
+      i += 1 + count * 4
+      if count == 1
+        push(singles, codes[0], codes[0])
+      else
+        push(out.texts, Spelling(codes=take codes))
+  out.bounds = joined_ranges(singles)
+
+# A `\` and one letter.
+fn read_letter_escape(r: PatternReader, in_class: bool) -> int
+  let c = peek_at(r, 0)
+  let new = is_new_kind(r)
+  r.i += 1
+  if c == 116
+    return 9
+  if c == 110
+    return 10
+  if c == 118
+    return 11
+  if c == 102
+    return 12
+  if c == 114
+    return 13
+  if c == 98 and in_class
+    return 8
+  if c == 45 and in_class and new
+    return 45
+  if c == 99
+    let next = peek_at(r, 0)
+    if next > 0 and next < 128 and bit_or(next, 32) >= 97 and bit_or(next, 32) <= 122
+      r.i += 1
+      return next % 32
+    if not new
+      if in_class and (next >= 48 and next <= 57 or next == 95)
+        r.i += 1
+        return next % 32
+      r.i -= 1
+      return 92
+  if c == 48 and not (peek_at(r, 0) >= 48 and peek_at(r, 0) <= 57)
+    return 0
+  if c == 120
+    let n = read_hex(r, 2)
+    if n >= 0
+      return n
+    if not new
+      return c
+  if c == 117
+    let n = read_unicode(r, new)
+    if n >= 0
+      return n
+    if not new
+      return c
+  if new
+    if c == 94 or c == 36 or c == 92 or c == 46 or c == 42 or c == 43 or c == 63 or c == 40 or c == 41 or c == 91 or c == 93 or c == 123 or c == 125 or c == 124 or c == 47
+      return c
+    if in_class and bit_and(r.flags, has_sets) != 0 and c > 0 and c < 128 and contains("&-!#%,:;<=>@`~", from_bytes([c]))
+      return c
+    fail_pattern(r, "there is a `\\` in front of a letter that doesn't need it")
+    return 0
+  if c >= 48 and c <= 55
+    let n = c - 48
+    if peek_at(r, 0) >= 48 and peek_at(r, 0) <= 55
+      n = n * 8 + peek_at(r, 0) - 48
+      r.i += 1
+      if n < 32 and peek_at(r, 0) >= 48 and peek_at(r, 0) <= 55
+        n = n * 8 + peek_at(r, 0) - 48
+        r.i += 1
+    return n
+  if c == 107 and r.has_names
+    fail_pattern(r, "`\\k` needs the name of a group")
+  return c
+
+# Everything that a class stands for, as a part of the pattern.
+fn class_part(e: Engine, r: PatternReader, class: Class) -> int
+  let bounds = copy(class.bounds)
+  if bit_and(r.mode, ignores_case) != 0
+    bounds = with_mates(e, bounds, is_new_kind(r))
+  if length(class.texts) == 0
+    return set_part(e, r, bounds)
+  # Longer ones first.
+  let most = 0
+  for t in class.texts
+    most = max(most, length(t.codes))
+  let kids: [int] = []
+  let size = most
+  while size >= 0
+    if size == 1
+      push(kids, set_part(e, r, bounds))
+    else
+      for t in class.texts
+        if length(t.codes) == size
+          let row: [int] = []
+          for c in t.codes
+            push(row, letter_part(r, c))
+          push(kids, add_part(r, PartNode(part=Part.many, kids=take row)))
+    size -= 1
+  return add_part(r, PartNode(part=Part.group, kids=[add_part(r, PartNode(part=Part.either, kids=take kids))]))
+
+fn read_letter_class(e: Engine, r: PatternReader) -> int
+  if bit_and(r.flags, has_sets) != 0
+    let class = Class()
+    read_set_class(e, r, class)
+    if r.wrong != ""
+      return 0
+    return class_part(e, r, class)
+  let turned = eat_code(r, 94)
+  let pairs: [int] = []
+  while true
+    if r.i >= length(r.codes)
+      fail_pattern(r, "a `[` has no `]`")
+      return 0
+    if eat_code(r, 93)
+      break
+    let more = Class()
+    let from = read_class_letter(e, r, more)
+    if r.wrong != ""
+      return 0
+    if from < 0
+      add_pairs(pairs, more.bounds)
+    if peek_at(r, 0) == 45 and peek_at(r, 1) >= 0 and peek_at(r, 1) != 93
+      r.i += 1
+      let last = Class()
+      let to = read_class_letter(e, r, last)
+      if r.wrong != ""
+        return 0
+      if from >= 0 and to >= 0
+        if to < from
+          fail_pattern(r, "a range in `[]` is the wrong way around")
+          return 0
+        push(pairs, from, to)
+      else
+        if is_new_kind(r)
+          fail_pattern(r, "a range in `[]` needs a letter on both sides")
+          return 0
+        push(pairs, 45, 45)
+        if from >= 0
+          push(pairs, from, from)
+        if to >= 0
+          push(pairs, to, to)
+        else
+          add_pairs(pairs, last.bounds)
+    else if from >= 0
+      push(pairs, from, from)
+  let bounds = joined_ranges(pairs)
+  if bit_and(r.mode, ignores_case) != 0
+    bounds = with_mates(e, bounds, is_new_kind(r))
+  if turned
+    bounds = all_others(bounds)
+  return set_part(e, r, bounds)
+
+fn add_pairs(pairs: [int], bounds: [int])
+  for i in 0..length(bounds) // 2
+    push(pairs, bounds[i * 2], bounds[i * 2 + 1] - 1)
+
+# A letter in `[]`, or -1 and a set.
+fn read_class_letter(e: Engine, r: PatternReader, out: Class) -> int
+  let c = r.codes[r.i]
+  r.i += 1
+  if c != 92
+    return c
+  if r.i >= length(r.codes)
+    fail_pattern(r, "it ends with a `\\`")
+    return 0
+  if read_class_escape(e, r, out)
+    return -1
+  if r.wrong != ""
+    return 0
+  return read_letter_escape(r, true)
+
+# `[]` with the flag `v`, which can have others inside: `[a-z--[aeiou]]`, `[\w&&\d]` and `[\q{abc|d}]`.
+fn read_set_class(e: Engine, r: PatternReader, out: Class)
+  r.depth += 1
+  if r.depth > 500
+    fail_pattern(r, "it is nested too deeply")
+    return
+  let turned = eat_code(r, 94)
+  let how = 0
+  let first = true
+  while r.wrong == "" and not eat_code(r, 93)
+    if r.i >= length(r.codes)
+      fail_pattern(r, "a `[` has no `]`")
+      return
+    let sign = 0
+    if peek_at(r, 0) == 38 and peek_at(r, 1) == 38
+      sign = 2
+    else if peek_at(r, 0) == 45 and peek_at(r, 1) == 45
+      sign = 3
+    if sign > 0
+      if first or how > 0 and how != sign
+        fail_pattern(r, "`&&` and `--` stand between two sets, and only one kind of them")
+        return
+      how = sign
+      r.i += 2
+      if sign == 2 and peek_at(r, 0) == 38
+        fail_pattern(r, "there is one `&` too many")
+        return
+    else if how > 0
+      fail_pattern(r, "`&&` and `--` stand between all sets, or between none")
+      return
+    let one = Class()
+    let from = read_operand(e, r, one)
+    if r.wrong != ""
+      return
+    if from >= 0
+      let to = from
+      if peek_at(r, 0) == 45 and peek_at(r, 1) != 45
+        r.i += 1
+        let last = Class()
+        to = -1
+        if r.i < length(r.codes)
+          to = read_operand(e, r, last)
+        if r.wrong != ""
+          return
+        if to < from or how > 0
+          fail_pattern(r, "a range in `[]` isn't valid")
+          return
+        # `a-z--b` is no range that something is taken from.
+        if peek_at(r, 0) == 45 and peek_at(r, 1) == 45 or peek_at(r, 0) == 38 and peek_at(r, 1) == 38
+          fail_pattern(r, "a range needs `[]` of its own here")
+          return
+        if how == 0
+          first = false
+      one.bounds = [from, to + 1]
+      if bit_and(r.mode, ignores_case) != 0
+        one.bounds = with_mates(e, one.bounds, true)
+    if how == 0
+      # What stands before the first `&&` or `--` has to be alone.
+      if not first
+        let next_sign = peek_at(r, 0) == 38 and peek_at(r, 1) == 38 or peek_at(r, 0) == 45 and peek_at(r, 1) == 45
+        if next_sign
+          fail_pattern(r, "`&&` and `--` stand between all sets, or between none")
+          return
+      out.bounds = mix_ranges(out.bounds, one.bounds, 1)
+      for take t in one.texts
+        if not has_spelling(out.texts, t.codes)
+          push(out.texts, t)
+    else
+      out.bounds = mix_ranges(out.bounds, one.bounds, how)
+      let left: [Spelling] = []
+      for t in out.texts
+        if has_spelling(one.texts, t.codes) == (how == 2)
+          push(left, copy(t))
+      out.texts = take left
+    first = false
+  if turned
+    if length(out.texts) > 0
+      fail_pattern(r, "`[^` can't have whole texts in it")
+      return
+    out.bounds = all_others(out.bounds)
+  r.depth -= 1
+
+fn has_spelling(texts: [Spelling], codes: [int]) -> bool
+  for t in texts
+    if t.codes == codes
+      return true
+  return false
+
+# One thing in such a set: a letter, or -1 and more.
+fn read_operand(e: Engine, r: PatternReader, out: Class) -> int
+  let c = r.codes[r.i]
+  if c == 91
+    r.i += 1
+    read_set_class(e, r, out)
+    return -1
+  if c == 92
+    r.i += 1
+    if r.i >= length(r.codes)
+      fail_pattern(r, "it ends with a `\\`")
+      return 0
+    if peek_at(r, 0) == 113
+      r.i += 1
+      if not eat_code(r, 123)
+        fail_pattern(r, "`\\q` needs `{}`")
+        return 0
+      read_spellings(e, r, out)
+      return -1
+    if read_class_escape(e, r, out)
+      return -1
+    if r.wrong != ""
+      return 0
+    return read_letter_escape(r, true)
+  if c == 40 or c == 41 or c == 93 or c == 123 or c == 125 or c == 47 or c == 45 or c == 124
+    fail_pattern(r, "this sign needs a `\\` in front inside of `[]`")
+    return 0
+  if c < 128 and peek_at(r, 1) == c and contains("&!#$%*+,.:;<=>?@^`~", from_bytes([c]))
+    fail_pattern(r, "two of these signs can't stand next to each other in `[]`")
+    return 0
+  r.i += 1
+  return c
+
+fn read_spellings(e: Engine, r: PatternReader, out: Class)
+  let folds = bit_and(r.mode, ignores_case) != 0
+  let singles: [int] = []
+  let codes: [int] = []
+  while true
+    if r.i >= length(r.codes)
+      fail_pattern(r, "`\\q{` has no `}`")
+      return
+    let c = r.codes[r.i]
+    if c == 125 or c == 124
+      r.i += 1
+      if length(codes) == 1
+        push(singles, codes[0], codes[0])
+      else if not has_spelling(out.texts, codes)
+        push(out.texts, Spelling(codes=copy(codes)))
+      clear(codes)
+      if c == 125
+        break
+      continue
+    let one = read_operand(e, r, out)
+    if r.wrong != ""
+      return
+    if one < 0
+      fail_pattern(r, "`\\q{}` only has letters")
+      return
+    if folds
+      one = folded_letter(one)
+    push(codes, one)
+  let bounds = joined_ranges(singles)
+  if folds
+    bounds = with_mates(e, bounds, true)
+  out.bounds = mix_ranges(out.bounds, bounds, 1)
+
+# From here on: steps.
+
+enum PatternOp
+  fail one two set one_back two_back set_back run fork fork_late jump save loop_new loop loop_enter loop_end look look_end again
+  text_start line_start text_end line_end edge no_edge done
+
+# Whether a part can match without any letter.
+fn can_be_empty(r: PatternReader, i: int) -> bool
+  let n = r.nodes[i]
+  match n.part
+    Part.letter, Part.set
+      return false
+    Part.many
+      for k in n.kids
+        if not can_be_empty(r, k)
+          return false
+      return true
+    Part.either
+      for k in n.kids
+        if can_be_empty(r, k)
+          return true
+      return false
+    Part.group
+      return can_be_empty(r, n.kids[0])
+    Part.loop
+      return n.a == 0 or can_be_empty(r, n.kids[0])
+    else
+      return true
+
+# Letters that a part can begin with, added to `pairs`. True when something behind it can come first too. `pairs` gets -1 when it
+# isn't known.
+fn first_letters(e: Engine, r: PatternReader, i: int, pairs: [int]) -> bool
+  let n = r.nodes[i]
+  match n.part
+    Part.letter
+      if n.folds
+        for c in mates_of(e, n.a, is_new_kind(r))
+          push(pairs, c, c)
+      else
+        push(pairs, n.a, n.a)
+      return false
+    Part.set
+      add_pairs(pairs, r.sets[n.a].bounds)
+      return false
+    Part.many
+      for k in n.kids
+        if not first_letters(e, r, k, pairs)
+          return false
+      return true
+    Part.either
+      let out = false
+      for k in n.kids
+        if first_letters(e, r, k, pairs)
+          out = true
+      return out
+    Part.group
+      return first_letters(e, r, n.kids[0], pairs)
+    Part.loop
+      if n.b == 0
+        return true
+      return first_letters(e, r, n.kids[0], pairs) or n.a == 0
+    Part.again
+      push(pairs, 0, 1114111)
+      return true
+    else
+      return true
+
+fn begins_at_start(r: PatternReader, i: int) -> bool
+  let n = r.nodes[i]
+  match n.part
+    Part.text_start
+      return true
+    Part.many, Part.group
+      return begins_at_start(r, n.kids[0])
+    Part.either
+      for k in n.kids
+        if not begins_at_start(r, k)
+          return false
+      return true
+    else
+      return false
+
+# A set as the program has it: 256 bits for the first letters, how many numbers follow, and those.
+fn add_program_set(p: Program, bounds: [int]) -> int
+  let at = length(p.sets)
+  for k in 0..4
+    push(p.sets, 0)
+  for i in 0..length(bounds) // 2
+    for c in bounds[i * 2]..min(bounds[i * 2 + 1], 256)
+      p.sets[at + c // 64] = bit_or(p.sets[at + c // 64], shift_left(1, c % 64))
+  push(p.sets, length(bounds))
+  push_all(p.sets, bounds)
+  return at
+
+fn compile_pattern(e: Engine, source: int, flags: int, r: PatternReader) -> Program
+  let p = Program(source=source, flags=flags)
+  let root = read_whole(e, source, flags, r)
+  if r.wrong != ""
+    return p
+  p.groups = r.groups
+  p.places = r.groups * 2 + 2
+  p.names = copy(r.names)
+  p.numbers = copy(r.numbers)
+  push(p.steps, int(PatternOp.fail))
+  add_steps(e, r, p, root, false)
+  push(p.steps, int(PatternOp.done))
+  let pairs: [int] = []
+  if not first_letters(e, r, root, pairs)
+    let bounds = joined_ranges(pairs)
+    if length(bounds) != 2 or bounds[0] != 0 or bounds[1] != 1114112
+      p.start = add_program_set(p, bounds)
+  p.at_start = begins_at_start(r, root)
+  return p
+
+fn set_of_part(e: Engine, r: PatternReader, i: int) -> [int]
+  let n = r.nodes[i]
+  if n.part == Part.set
+    return copy(r.sets[n.a].bounds)
+  if not n.folds
+    return [n.a, n.a + 1]
+  let pairs: [int] = []
+  for c in mates_of(e, n.a, is_new_kind(r))
+    push(pairs, c, c)
+  return joined_ranges(pairs)
+
+fn add_steps(e: Engine, r: PatternReader, p: Program, i: int, back: bool)
+  let n = r.nodes[i]
+  let steps = p.steps
+  match n.part
+    Part.nothing
+      return
+    Part.letter
+      add_letter(e, r, p, i, back)
+    Part.set
+      push_op(steps, PatternOp.set, PatternOp.set_back, back)
+      push(steps, add_program_set(p, r.sets[n.a].bounds))
+    Part.many
+      for k in 0..length(n.kids)
+        if back
+          add_steps(e, r, p, n.kids[length(n.kids) - 1 - k], back)
+        else
+          add_steps(e, r, p, n.kids[k], back)
+    Part.either
+      let ends: [int] = []
+      for k, kid in n.kids
+        if k < length(n.kids) - 1
+          push(steps, int(PatternOp.fork), 0)
+          let at = length(steps) - 1
+          add_steps(e, r, p, kid, back)
+          push(steps, int(PatternOp.jump), 0)
+          push(ends, length(steps) - 1)
+          steps[at] = length(steps)
+        else
+          add_steps(e, r, p, kid, back)
+      for at in ends
+        steps[at] = length(steps)
+    Part.group
+      let first = n.a * 2
+      let last = n.a * 2 + 1
+      if back
+        first = last
+        last = n.a * 2
+      if n.a > 0
+        push(steps, int(PatternOp.save), first)
+      add_steps(e, r, p, n.kids[0], back)
+      if n.a > 0
+        push(steps, int(PatternOp.save), last)
+    Part.loop
+      add_loop(e, r, p, i, back)
+    Part.again
+      push(steps, int(PatternOp.again), as_int(back), as_int(n.folds), length(n.kids))
+      push_all(steps, n.kids)
+    Part.look
+      let place = p.places
+      p.places += 2
+      push(steps, int(PatternOp.look), place, n.b, 0)
+      let at = length(steps) - 1
+      add_steps(e, r, p, n.kids[0], n.a == 0)
+      push(steps, int(PatternOp.look_end), place, n.b)
+      steps[at] = length(steps)
+    Part.text_start
+      push(steps, int(PatternOp.text_start))
+    Part.line_start
+      push(steps, int(PatternOp.line_start))
+    Part.text_end
+      push(steps, int(PatternOp.text_end))
+    Part.line_end
+      push(steps, int(PatternOp.line_end))
+    Part.edge
+      push(steps, int(PatternOp.edge), as_int(n.folds))
+    Part.no_edge
+      push(steps, int(PatternOp.no_edge), as_int(n.folds))
+
+fn push_op(steps: [int], op: PatternOp, other: PatternOp, back: bool)
+  if back
+    push(steps, int(other))
+  else
+    push(steps, int(op))
+
+fn add_letter(e: Engine, r: PatternReader, p: Program, i: int, back: bool)
+  let n = r.nodes[i]
+  let c = n.a
+  let steps = p.steps
+  if n.folds
+    let mates = mates_of(e, c, is_new_kind(r))
+    if length(mates) == 2 and mates[0] < 55296 and mates[1] < 55296
+      push_op(steps, PatternOp.two, PatternOp.two_back, back)
+      push_all(steps, mates)
+      return
+    if length(mates) > 1
+      push_op(steps, PatternOp.set, PatternOp.set_back, back)
+      push(steps, add_program_set(p, set_of_part(e, r, i)))
+      return
+  if is_new_kind(r) and c >= 55296 and c < 57344
+    # Half a letter only matches where it isn't part of a whole one.
+    push_op(steps, PatternOp.set, PatternOp.set_back, back)
+    push(steps, add_program_set(p, [c, c + 1]))
+    return
+  if c < 65536
+    push_op(steps, PatternOp.one, PatternOp.one_back, back)
+    push(steps, c)
+    return
+  let high = 55296 + shift_right(c - 65536, 10)
+  let low = 56320 + bit_and(c - 65536, 1023)
+  if back
+    push(steps, int(PatternOp.one_back), low, int(PatternOp.one_back), high)
+  else
+    push(steps, int(PatternOp.one), high, int(PatternOp.one), low)
+
+fn add_loop(e: Engine, r: PatternReader, p: Program, i: int, back: bool)
+  let n = r.nodes[i]
+  let kid = n.kids[0]
+  let steps = p.steps
+  if n.b == 0
+    return
+  # A group that only holds things together doesn't matter here.
+  while r.nodes[kid].part == Part.group and r.nodes[kid].a == 0
+    kid = r.nodes[kid].kids[0]
+  let part = r.nodes[kid].part
+  let has_groups = n.d <= n.e
+  let is_single = part == Part.set or part == Part.letter
+  if is_single and not back and (n.c == 1 or n.a == n.b)
+    push(steps, int(PatternOp.run), add_program_set(p, set_of_part(e, r, kid)), n.a, n.b)
+    return
+  let simple = is_single or not can_be_empty(r, kid)
+  if simple and n.a == 0 and n.b == 1
+    push_op(steps, PatternOp.fork, PatternOp.fork_late, n.c == 0)
+    push(steps, 0)
+    let at = length(steps) - 1
+    add_steps(e, r, p, kid, back)
+    steps[at] = length(steps)
+    return
+  if simple and not has_groups and n.b == -1 and n.a <= 1
+    if n.a == 1 and not is_single
+      # Once, and then a fork that goes back to the beginning.
+      let top = length(steps)
+      add_steps(e, r, p, kid, back)
+      push_op(steps, PatternOp.fork, PatternOp.fork_late, n.c == 0)
+      push(steps, length(steps) + 3, int(PatternOp.jump), top)
+      return
+    if n.a == 1
+      add_steps(e, r, p, kid, back)
+    let top = length(steps)
+    push_op(steps, PatternOp.fork, PatternOp.fork_late, n.c == 0)
+    push(steps, 0)
+    add_steps(e, r, p, kid, back)
+    push(steps, int(PatternOp.jump), top)
+    steps[top + 1] = length(steps)
+    return
+  let place = p.places
+  p.places += 2
+  push(steps, int(PatternOp.loop_new), place)
+  let top = length(steps)
+  push(steps, int(PatternOp.loop), place, n.a, n.b, n.c, 0)
+  push(steps, int(PatternOp.loop_enter), place, n.d * 2, n.e * 2 + 1)
+  add_steps(e, r, p, kid, back)
+  push(steps, int(PatternOp.loop_end), place, n.a, top)
+  steps[top + 5] = length(steps)

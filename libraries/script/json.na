@@ -1,0 +1,603 @@
+# `JSON`.
+
+enum JsonDo parse text raw is_raw
+
+fn set_up_json(e: Engine)
+  let o = plain_object(e)
+  put_named(e, e.global, "JSON", o, hidden_flags)
+  install(e, o, Group.json, 0, "parse:2 stringify:3 rawJSON:1 isRawJSON:1")
+  set_tag(e, o, "JSON")
+
+fn json_call(e: Engine, i: int, f: int) -> int
+  let v = arg(e, f, 0)
+  match JsonDo(i)
+    JsonDo.parse
+      return parse_json(e, v, arg(e, f, 1))
+    JsonDo.text
+      return json_text(e, v, arg(e, f, 1), arg(e, f, 2))
+    JsonDo.raw
+      let s = to_text(e, v)
+      if e.thrown
+        return undefined
+      let count = letter_count(e, s)
+      let bad = count == 0
+      if not bad
+        let at = flat(e, s)
+        let first = unit_at(e, at, 0)
+        bad = is_json_blank(first) or is_json_blank(unit_at(e, at, count - 1)) or first == 91 or first == 123
+      if bad
+        throw_syntax(e, "`JSON.rawJSON` takes one value, without blanks around it")
+        return undefined
+      read_json(e, s, [])
+      if e.thrown
+        return undefined
+      let o = new_object(e, null_value, raw_json_class)
+      put(e, o, built(e, Built.key_raw_json), s, can_see)
+      close(e, o)
+      return o
+    JsonDo.is_raw
+      return truth(is_class(e, v, raw_json_class))
+
+fn is_json_blank(u: int) -> bool
+  return u == 32 or u == 10 or u == 13 or u == 9
+
+# Where a value came from, for functions that look at each value after reading. `kids` are places in the list of all notes.
+record Note
+  value = -1
+  from = 0
+  to = 0
+  keys: [int]
+  kids: [int]
+
+fn parse_json(e: Engine, v: int, how: int) -> int
+  let s = to_text(e, v)
+  if e.thrown
+    return undefined
+  if not is_function(e, how)
+    return read_json(e, s, [])
+  let notes = [Note()]
+  let out = read_json(e, s, notes)
+  if e.thrown
+    return undefined
+  let root = plain_object(e)
+  put(e, root, built(e, Built.word_empty), out, visible_flags)
+  return look_again(e, root, built(e, Built.word_empty), how, s, notes, 0, 0)
+
+fn json_mistake(e: Engine, at: int, i: int)
+  if i >= e.cells[at + 1]
+    throw_syntax(e, "this JSON ends too early")
+  else
+    let u = unit_at(e, at, i)
+    let shown = "a letter with the number " + text(u)
+    if u >= 32 and u <= 126
+      shown = "`" + from_bytes([u]) + "`"
+    throw_syntax(e, shown + f" at place {i} doesn't belong into this JSON")
+
+# Reads a value without calling itself, because JSON can be nested deeply. When `notes` has one, it gets to know where all came from.
+fn read_json(e: Engine, s: int, notes: [Note]) -> int
+  let at = flat(e, s)
+  let count = e.cells[at + 1]
+  let i = 0
+  # Lists and objects around this place, and the name that each object waits for a value with.
+  let around: [int] = []
+  let names: [int] = []
+  let noted: [int] = []
+  let has_notes = length(notes) > 0
+  if has_notes
+    clear(notes)
+  let out = undefined
+  while true
+    while i < count and is_json_blank(unit_at(e, at, i))
+      i += 1
+    # A value begins here.
+    if i >= count
+      json_mistake(e, at, i)
+      return undefined
+    let u = unit_at(e, at, i)
+    let from = i
+    let v = undefined
+    let opens = false
+    if u == 123
+      v = plain_object(e)
+      opens = true
+      i += 1
+    else if u == 91
+      v = new_list_with(e, 0)
+      opens = true
+      i += 1
+    else if u == 34
+      let end = json_text_end(e, at, i)
+      if end < 0
+        return undefined
+      v = json_letters(e, s, at, i, end)
+      i = end
+    else if u == 45 or u >= 48 and u <= 57
+      let end = json_number_end(e, at, i)
+      if end < 0
+        return undefined
+      if end - i < 15 and u != 45
+        let n = 0
+        let k = i
+        while k < end and unit_at(e, at, k) >= 48
+          let digit = unit_at(e, at, k) - 48
+          if digit > 9
+            break
+          n = n * 10 + digit
+          k += 1
+        if k == end
+          v = whole_0 + n
+      if v == undefined
+        v = number_of_text(e, slice_letters(e, s, i, end))
+      i = end
+    else
+      let word = ""
+      if u == 116
+        word = "true"
+        v = true_value
+      else if u == 102
+        word = "false"
+        v = false_value
+      else if u == 110
+        word = "null"
+        v = null_value
+      else
+        json_mistake(e, at, i)
+        return undefined
+      for k in 0..length(word)
+        if i >= count or unit_at(e, at, i) != word[k]
+          json_mistake(e, at, i)
+          return undefined
+        i += 1
+    if has_notes
+      let its = length(notes)
+      push(notes, Note(value=v, from=from, to=i))
+      if length(noted) > 0
+        push(notes[noted[length(noted) - 1]].kids, its)
+      if opens
+        push(noted, its)
+    if opens
+      # An empty one ends at once.
+      while i < count and is_json_blank(unit_at(e, at, i))
+        i += 1
+      let end = 93
+      if u == 123
+        end = 125
+      if i < count and unit_at(e, at, i) == end
+        i += 1
+        opens = false
+        if has_notes
+          pop(noted)
+      else
+        push(around, v)
+        push(names, undefined)
+        if u == 123
+          i = json_name(e, s, at, i, names, notes, noted)
+          if i < 0
+            return undefined
+        continue
+    # A value ends here, and maybe the ones around it.
+    while true
+      if length(around) == 0
+        out = v
+        break
+      let o = around[length(around) - 1]
+      let name = names[length(names) - 1]
+      if name == undefined
+        push_to_list(e, o, v)
+      else
+        put(e, o, name, v, visible_flags)
+      while i < count and is_json_blank(unit_at(e, at, i))
+        i += 1
+      if i >= count
+        json_mistake(e, at, i)
+        return undefined
+      let next = unit_at(e, at, i)
+      if next == 44
+        i += 1
+        if name != undefined
+          i = json_name(e, s, at, i, names, notes, noted)
+          if i < 0
+            return undefined
+        break
+      if next == 93 and name == undefined or next == 125 and name != undefined
+        i += 1
+        v = o
+        pop(around)
+        pop(names)
+        if has_notes
+          pop(noted)
+        continue
+      json_mistake(e, at, i)
+      return undefined
+    if length(around) == 0
+      while i < count and is_json_blank(unit_at(e, at, i))
+        i += 1
+      if i < count
+        json_mistake(e, at, i)
+        return undefined
+      return out
+  return undefined
+
+# Reads `"name":` and gives back where it ends, or -1.
+fn json_name(e: Engine, s: int, at: int, from: int, names: [int], notes: [Note], noted: [int]) -> int
+  let count = e.cells[at + 1]
+  let i = from
+  while i < count and is_json_blank(unit_at(e, at, i))
+    i += 1
+  if i >= count or unit_at(e, at, i) != 34
+    json_mistake(e, at, i)
+    return -1
+  let end = json_text_end(e, at, i)
+  if end < 0
+    return -1
+  let key = key_of_text(e, json_letters(e, s, at, i, end))
+  names[length(names) - 1] = key
+  if length(noted) > 0
+    push(notes[noted[length(noted) - 1]].keys, key)
+  i = end
+  while i < count and is_json_blank(unit_at(e, at, i))
+    i += 1
+  if i >= count or unit_at(e, at, i) != 58
+    json_mistake(e, at, i)
+    return -1
+  return i + 1
+
+fn json_text_end(e: Engine, at: int, from: int) -> int
+  let count = e.cells[at + 1]
+  let i = from + 1
+  while i < count
+    let u = unit_at(e, at, i)
+    if u == 34
+      return i + 1
+    if u < 32
+      break
+    if u == 92
+      i += 1
+      if i >= count
+        break
+      u = unit_at(e, at, i)
+      if u == 117
+        for k in 1..5
+          if i + k >= count or hex_digit(unit_at(e, at, i + k)) < 0
+            json_mistake(e, at, i + k)
+            return -1
+        i += 4
+      else if u != 34 and u != 92 and u != 47 and u != 98 and u != 102 and u != 110 and u != 114 and u != 116
+        break
+    i += 1
+  json_mistake(e, at, i)
+  return -1
+
+# The text between two quotes.
+fn json_letters(e: Engine, s: int, at: int, from: int, end: int) -> int
+  let i = from + 1
+  while i < end - 1 and unit_at(e, at, i) != 92
+    i += 1
+  if i == end - 1
+    return slice_letters(e, s, from + 1, end - 1)
+  let out: [int] = []
+  i = from + 1
+  while i < end - 1
+    let u = unit_at(e, at, i)
+    if u == 92
+      i += 1
+      u = unit_at(e, at, i)
+      if u == 117
+        u = 0
+        for k in 1..5
+          u = u * 16 + hex_digit(unit_at(e, at, i + k))
+        i += 4
+      else if u == 98
+        u = 8
+      else if u == 102
+        u = 12
+      else if u == 110
+        u = 10
+      else if u == 114
+        u = 13
+      else if u == 116
+        u = 9
+    push(out, u)
+    i += 1
+  return letters_from(e, out)
+
+fn json_number_end(e: Engine, at: int, from: int) -> int
+  let count = e.cells[at + 1]
+  let i = from
+  if unit_at(e, at, i) == 45
+    i += 1
+  let first = i
+  i = after_digits(e, at, i)
+  if i == first or unit_at(e, at, first) == 48 and i > first + 1
+    if i > first
+      i = first + 1
+    json_mistake(e, at, i)
+    return -1
+  if i < count and unit_at(e, at, i) == 46
+    let start = i + 1
+    i = after_digits(e, at, start)
+    if i == start
+      json_mistake(e, at, i)
+      return -1
+  if i < count and bit_or(unit_at(e, at, i), 32) == 101
+    let start = i + 1
+    if start < count and (unit_at(e, at, start) == 43 or unit_at(e, at, start) == 45)
+      start += 1
+    i = after_digits(e, at, start)
+    if i == start
+      json_mistake(e, at, i)
+      return -1
+  return i
+
+fn after_digits(e: Engine, at: int, from: int) -> int
+  let i = from
+  while i < e.cells[at + 1] and unit_at(e, at, i) >= 48 and unit_at(e, at, i) <= 57
+    i += 1
+  return i
+
+# Gives each value to a function, from the inside out. `here` is the note of this one, or -1 when it is another by now.
+fn look_again(e: Engine, holder: int, key: int, how: int, s: int, notes: [Note], here: int, depth: int) -> int
+  let v = get_key(e, holder, key)
+  if e.thrown
+    return undefined
+  if depth > 2500
+    throw_range(e, "this JSON is nested too deeply")
+    return undefined
+  let known = here >= 0 and same_value(e, notes[here].value, v)
+  let more = plain_object(e)
+  if is_object(v)
+    let as_list = is_list(e, v)
+    if e.thrown
+      return undefined
+    let keys: [int] = []
+    if as_list
+      let count = length_of(e, v)
+      for i in 0..count
+        push(keys, place_key(e, i))
+    else
+      keys = seen_keys(e, v)
+    if e.thrown
+      return undefined
+    for i, k in keys
+      let its = -1
+      if known
+        if as_list and i < length(notes[here].kids) and length(notes[here].keys) == 0
+          its = notes[here].kids[i]
+        else if not as_list
+          for n, other in notes[here].keys
+            if other == k
+              its = notes[here].kids[n]
+      let new = look_again(e, v, k, how, s, notes, its, depth + 1)
+      if e.thrown
+        return undefined
+      if new == undefined
+        delete_key(e, v, k)
+      else
+        create(e, v, k, new)
+      if e.thrown
+        return undefined
+  else if known
+    put_named(e, more, "source", slice_letters(e, s, notes[here].from, notes[here].to), visible_flags)
+  return call(e, how, holder, [key_value(e, key), v, more])
+
+# The names of an object that loops see.
+fn seen_keys(e: Engine, o: int) -> [int]
+  let out: [int] = []
+  for key in own_keys(e, o)
+    if is_symbol(key)
+      continue
+    let one = Found()
+    if not e.thrown and find_own(e, o, key, one) and bit_and(one.flags, can_see) != 0
+      push(out, key)
+  return out
+
+record JsonOut
+  units: [int]
+  how = -1
+  # The only names that are wanted, when there is such a list.
+  names: [int]
+  has_names = false
+  gap: [int]
+  around: [int]
+
+fn json_text(e: Engine, v: int, how: int, space: int) -> int
+  let out = JsonOut()
+  if is_function(e, how)
+    out.how = how
+  else if is_object(how)
+    let as_list = is_list(e, how)
+    if e.thrown
+      return undefined
+    if as_list
+      out.has_names = true
+      let count = length_of(e, how)
+      for i in 0..count
+        if e.thrown
+          return undefined
+        let one = get_place(e, how, i)
+        if e.thrown
+          return undefined
+        if is_string(one) or is_numeric(one) or is_class(e, one, text_class) or is_class(e, one, number_class)
+          let key = key_of_text(e, to_text(e, one))
+          if not e.thrown and not contains(out.names, key)
+            push(out.names, key)
+  if e.thrown
+    return undefined
+  if is_class(e, space, number_class)
+    space = to_number_value(e, space)
+  else if is_class(e, space, text_class)
+    space = to_text(e, space)
+  if e.thrown
+    return undefined
+  if is_numeric(space)
+    out.gap = filled(clamp(to_int(e, space), 0, 10), 32)
+  else if is_string(space)
+    out.gap = units_of(e, slice_letters(e, space, 0, min(10, letter_count(e, space))))
+  let holder = undefined
+  if out.how != undefined
+    holder = plain_object(e)
+    put(e, holder, built(e, Built.word_empty), v, visible_flags)
+  if not write_json(e, out, holder, built(e, Built.word_empty), v)
+    return undefined
+  return letters_from(e, out.units)
+
+# Writes a value. False when there is nothing to write for it, such as for a function, and after a mistake.
+fn write_json(e: Engine, out: JsonOut, holder: int, key: int, given: int) -> bool
+  let v = given
+  if is_object(v) or is_big(v)
+    let how = get_any(e, v, built(e, Built.key_to_json))
+    if e.thrown
+      return false
+    if is_function(e, how)
+      v = call(e, how, v, [key_value(e, key)])
+      if e.thrown
+        return false
+  if out.how != undefined
+    v = call(e, out.how, holder, [key_value(e, key), v])
+    if e.thrown
+      return false
+  if is_object(v)
+    let class = class_of(e, v)
+    if class == number_class
+      v = to_number_value(e, v)
+    else if class == text_class
+      v = to_text(e, v)
+    else if class == bool_class or class == big_class
+      v = own_cell(e, v, 0)
+    else if class == raw_json_class
+      push_all(out.units, units_of(e, get_named(e, v, Built.key_raw_json)))
+      return true
+    if e.thrown
+      return false
+  if is_string(v)
+    write_quoted(e, out.units, v)
+    return true
+  if is_numeric(v)
+    let n = as_number64(v)
+    if n != n or is_infinite(n)
+      add_units(out.units, "null", 0, 4)
+    else if is_whole(v)
+      write_int(out.units, whole_of(v))
+    else
+      let shown = shown_number(n)
+      add_units(out.units, shown, 0, length(shown))
+    return true
+  if v == null_value or v == true_value or v == false_value
+    let word = text_from(e, to_text(e, v))
+    add_units(out.units, word, 0, length(word))
+    return true
+  if is_big(v)
+    throw_type(e, "a bigint can't be in JSON")
+    return false
+  if not is_object(v) or is_function(e, v)
+    return false
+  if contains(out.around, v)
+    throw_type(e, "an object that is inside of itself can't become JSON")
+    return false
+  if length(out.around) > 4000
+    throw_range(e, "this is nested too deeply for JSON")
+    return false
+  let as_list = is_list(e, v)
+  if e.thrown
+    return false
+  push(out.around, v)
+  if as_list
+    push(out.units, 91)
+    let count = length_of(e, v)
+    for i in 0..count
+      if e.thrown
+        return false
+      if i > 0
+        push(out.units, 44)
+      json_line(out)
+      let one = get_place(e, v, i)
+      if e.thrown
+        return false
+      if not write_json(e, out, v, place_key(e, i), one)
+        if e.thrown
+          return false
+        add_units(out.units, "null", 0, 4)
+    pop(out.around)
+    if count > 0
+      json_line(out)
+    push(out.units, 93)
+    return not e.thrown
+  push(out.units, 123)
+  let names = copy(out.names)
+  if not out.has_names
+    names = seen_keys(e, v)
+  let any = false
+  for name in names
+    if e.thrown
+      return false
+    let one = get_key(e, v, name)
+    if e.thrown
+      return false
+    let was = length(out.units)
+    if any
+      push(out.units, 44)
+    json_line(out)
+    write_quoted(e, out.units, key_value(e, name))
+    push(out.units, 58)
+    if length(out.gap) > 0
+      push(out.units, 32)
+    if write_json(e, out, v, name, one)
+      any = true
+    else
+      resize_down(out.units, was)
+  pop(out.around)
+  if any
+    json_line(out)
+  push(out.units, 125)
+  return not e.thrown
+
+fn resize_down(units: [int], count: int)
+  while length(units) > count
+    pop(units)
+
+fn json_line(out: JsonOut)
+  if length(out.gap) == 0
+    return
+  push(out.units, 10)
+  for i in 0..length(out.around)
+    push_all(out.units, out.gap)
+
+fn write_int(units: [int], n: int)
+  if n < 0
+    push(units, 45)
+    write_int(units, -n)
+    return
+  if n >= 10
+    write_int(units, n // 10)
+  push(units, n % 10 + 48)
+
+fn write_quoted(e: Engine, units: [int], v: int)
+  let at = flat(e, v)
+  let count = e.cells[at + 1]
+  push(units, 34)
+  let i = 0
+  while i < count
+    let u = unit_at(e, at, i)
+    if u == 34 or u == 92
+      push(units, 92, u)
+    else if u >= 32 and (u < 55296 or u >= 57344)
+      push(units, u)
+    else if u == 8
+      push(units, 92, 98)
+    else if u == 12
+      push(units, 92, 102)
+    else if u == 10
+      push(units, 92, 110)
+    else if u == 13
+      push(units, 92, 114)
+    else if u == 9
+      push(units, 92, 116)
+    else if u >= 55296 and u < 56320 and i + 1 < count and unit_at(e, at, i + 1) >= 56320 and unit_at(e, at, i + 1) < 57344
+      push(units, u, unit_at(e, at, i + 1))
+      i += 1
+    else
+      push(units, 92, 117)
+      for k in 0..4
+        push(units, digit_letter(bit_and(shift_right(u, 12 - k * 4), 15)))
+    i += 1
+  push(units, 34)

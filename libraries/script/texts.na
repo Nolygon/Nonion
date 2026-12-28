@@ -1,0 +1,618 @@
+# `String`.
+
+enum TextDo
+  maker from_units from_codes raw
+  at letter unit code concat ends includes place well_formed last_place compare matches match_all normal pad_end pad_start repeat replace
+  replace_all search slice split starts substr substring small_local large_local small text large to_well_formed trim trim_end trim_start value
+  walk anchor big blink bold fixed fontcolor fontsize italics link little strike sub sup
+
+fn set_up_texts(e: Engine)
+  let proto = new_object(e, built(e, Built.object_proto), text_class)
+  set_own_cell(e, proto, 0, built(e, Built.word_empty))
+  add_flag(e, proto, is_strange)
+  set_built(e, Built.text_proto, proto)
+  let maker = add_maker(e, Group.text, 0, "String", 1, proto)
+  install(e, maker, Group.text, 1, "fromCharCode:1 fromCodePoint:1 raw:1")
+  install(e, proto, Group.text, int(TextDo.at), "at:1 charAt:1 charCodeAt:1 codePointAt:1 concat:1 endsWith:1 includes:1 indexOf:1 isWellFormed:0 lastIndexOf:1 localeCompare:1 match:1 matchAll:1 normalize:0 padEnd:1 padStart:1 repeat:1 replace:2 replaceAll:2 search:1 slice:2 split:2 startsWith:1 substr:2 substring:2 toLocaleLowerCase:0 toLocaleUpperCase:0 toLowerCase:0 toString:0 toUpperCase:0 toWellFormed:0 trim:0 trimEnd:0 trimStart:0 valueOf:0 @iterator:0 anchor:1 big:0 blink:0 bold:0 fixed:0 fontcolor:1 fontsize:1 italics:0 link:1 small:0 strike:0 sub:0 sup:0")
+  put_named(e, proto, "trimLeft", get_named_text(e, proto, "trimStart"), hidden_flags)
+  put_named(e, proto, "trimRight", get_named_text(e, proto, "trimEnd"), hidden_flags)
+
+fn text_call(e: Engine, i: int, f: int) -> int
+  let v = arg(e, f, 0)
+  let what = TextDo(i)
+  match what
+    TextDo.maker
+      let s = built(e, Built.word_empty)
+      if arg_count(e, f) > 0
+        if is_symbol(v) and not is_new(e, f)
+          return symbol_text(e, v)
+        s = to_text(e, v)
+      if e.thrown or not is_new(e, f)
+        return s
+      let o = made_object(e, f, Built.text_proto, text_class)
+      if not e.thrown
+        set_own_cell(e, o, 0, s)
+        add_flag(e, o, is_strange)
+      return o
+    TextDo.from_units
+      let units: [int] = []
+      for k in 0..arg_count(e, f)
+        push(units, bit_and(to_int32(e, arg(e, f, k)), 65535))
+        if e.thrown
+          return undefined
+      return letters_from(e, units)
+    TextDo.from_codes
+      let units: [int] = []
+      for k in 0..arg_count(e, f)
+        let n = to_number(e, arg(e, f, k))
+        if e.thrown
+          return undefined
+        if n != cut_off(n) or n < 0.0 or n > 1114111.0
+          throw_range(e, "there is no letter with this number")
+          return undefined
+        add_code(units, int(n))
+      return letters_from(e, units)
+    TextDo.raw
+      let cooked = to_object(e, v)
+      if e.thrown
+        return undefined
+      let raw = to_object(e, get_named(e, cooked, Built.key_raw))
+      if e.thrown
+        return undefined
+      let count = length_of(e, raw)
+      let out = built(e, Built.word_empty)
+      for k in 0..count
+        let part = to_text(e, get_place(e, raw, k))
+        if e.thrown
+          return undefined
+        out = add_texts(e, out, part)
+        if k + 1 < count and k + 1 < arg_count(e, f)
+          let more = to_text(e, arg(e, f, k + 1))
+          if e.thrown
+            return undefined
+          out = add_texts(e, out, more)
+      return out
+    TextDo.text, TextDo.value
+      let this = this_of(e, f)
+      if is_string(this)
+        return this
+      if is_class(e, this, text_class)
+        return own_cell(e, this, 0)
+      throw_type(e, "this only works for a text")
+      return undefined
+    else
+      let this = this_of(e, f)
+      if is_nullish(this)
+        throw_type(e, "a function of texts was called on " + shown_simple(e, this))
+        return undefined
+      if what == TextDo.matches or what == TextDo.match_all or what == TextDo.search or what == TextDo.replace or what == TextDo.replace_all or what == TextDo.split
+        return ask_pattern(e, what, this, f)
+      let s = to_text(e, this)
+      if e.thrown
+        return undefined
+      return text_method(e, what, s, f)
+
+fn text_method(e: Engine, what: TextDo, s: int, f: int) -> int
+  let v = arg(e, f, 0)
+  let count = letter_count(e, s)
+  match what
+    TextDo.at, TextDo.letter, TextDo.unit, TextDo.code
+      let i = to_int(e, v)
+      if e.thrown
+        return undefined
+      if what == TextDo.at and i < 0
+        i += count
+      if i < 0 or i >= count
+        if what == TextDo.letter
+          return built(e, Built.word_empty)
+        if what == TextDo.unit
+          return not_a_number_value()
+        return undefined
+      let at = flat(e, s)
+      if what == TextDo.unit
+        return whole_0 + unit_at(e, at, i)
+      if what == TextDo.code
+        return whole_0 + code_at(e, at, i)
+      return one_letter(e, unit_at(e, at, i))
+    TextDo.concat
+      for k in 0..arg_count(e, f)
+        let more = to_text(e, arg(e, f, k))
+        if e.thrown
+          return undefined
+        s = add_texts(e, s, more)
+      return s
+    TextDo.starts, TextDo.ends, TextDo.includes
+      let is_one = is_pattern(e, v)
+      if e.thrown
+        return undefined
+      if is_one
+        throw_type(e, "this needs a text and not a pattern")
+        return undefined
+      let part = to_text(e, v)
+      let from = 0
+      if what == TextDo.ends
+        from = count
+      if arg(e, f, 1) != undefined and not e.thrown
+        from = clamp(to_int(e, arg(e, f, 1)), 0, count)
+      if e.thrown
+        return undefined
+      let size = letter_count(e, part)
+      if what == TextDo.includes
+        return truth(find_letters(e, s, part, from) >= 0)
+      if what == TextDo.ends
+        from -= size
+      return truth(from >= 0 and letters_at(e, flat(e, s), from, flat(e, part)))
+    TextDo.place
+      let part = to_text(e, v)
+      let from = clamp(to_int(e, arg(e, f, 1)), 0, count)
+      if e.thrown
+        return undefined
+      return whole_0 + find_letters(e, s, part, from)
+    TextDo.last_place
+      let part = to_text(e, v)
+      if e.thrown
+        return undefined
+      let n = to_number(e, arg(e, f, 1))
+      if e.thrown
+        return undefined
+      let size = letter_count(e, part)
+      let from = count - size
+      if n == n
+        from = min(max(int_of(cut_off(n)), 0), from)
+      while from >= 0
+        if letters_at(e, flat(e, s), from, flat(e, part))
+          return whole_0 + from
+        from -= 1
+      return whole_0 - 1
+    TextDo.well_formed, TextDo.to_well_formed
+      let units = units_of(e, s)
+      let good = true
+      for k in 0..length(units)
+        let u = units[k]
+        if u >= 55296 and u < 57344
+          let paired = u < 56320 and k + 1 < length(units) and units[k + 1] >= 56320 and units[k + 1] < 57344 or u >= 56320 and k > 0 and units[k - 1] >= 55296 and units[k - 1] < 56320
+          if not paired
+            good = false
+            units[k] = 65533
+      if what == TextDo.well_formed
+        return truth(good)
+      if good
+        return s
+      return letters_from(e, units)
+    TextDo.compare
+      let other = to_text(e, v)
+      if e.thrown
+        return undefined
+      return whole_0 + compare_as_people(e, normal_text(e, s, false, true), normal_text(e, other, false, true))
+    TextDo.normal
+      let form = "NFC"
+      if v != undefined
+        form = text_from(e, to_text(e, v))
+        if e.thrown
+          return undefined
+      if form != "NFC" and form != "NFD" and form != "NFKC" and form != "NFKD"
+        throw_range(e, "`normalize` knows NFC, NFD, NFKC and NFKD")
+        return undefined
+      return normal_text(e, s, contains(form, "K"), ends_with(form, "C"))
+    TextDo.pad_end, TextDo.pad_start
+      let wanted = to_length(e, v)
+      if e.thrown or wanted <= count
+        return s
+      let by = one_letter(e, 32)
+      if arg(e, f, 1) != undefined
+        by = to_text(e, arg(e, f, 1))
+        if e.thrown
+          return undefined
+      let size = letter_count(e, by)
+      if size == 0
+        return s
+      if wanted > longest_text
+        throw_range(e, "a text can't be this long")
+        return undefined
+      let more = repeat_text(e, by, (wanted - count) // size + 1)
+      more = slice_letters(e, more, 0, wanted - count)
+      if what == TextDo.pad_end
+        return join_letters(e, s, more)
+      return join_letters(e, more, s)
+    TextDo.repeat
+      let n = to_integer(e, v)
+      if e.thrown
+        return undefined
+      if n < 0.0 or is_infinite(n) or number64(count) * n > 536870888.0
+        throw_range(e, "a text can't be repeated this often")
+        return undefined
+      if count == 0
+        return s
+      return repeat_text(e, s, int(n))
+    TextDo.slice
+      let from = place_from(e, v, count, 0)
+      let to = place_from(e, arg(e, f, 1), count, count)
+      if e.thrown
+        return undefined
+      return slice_letters(e, s, from, max(from, to))
+    TextDo.substring
+      let from = clamp(to_int(e, v), 0, count)
+      let to = count
+      if arg(e, f, 1) != undefined
+        to = clamp(to_int(e, arg(e, f, 1)), 0, count)
+      if e.thrown
+        return undefined
+      return slice_letters(e, s, min(from, to), max(from, to))
+    TextDo.substr
+      let from = place_from(e, v, count, 0)
+      let some = count - from
+      if arg(e, f, 1) != undefined
+        some = clamp(to_int(e, arg(e, f, 1)), 0, count - from)
+      if e.thrown
+        return undefined
+      return slice_letters(e, s, from, from + some)
+    TextDo.small, TextDo.small_local
+      return small_text(e, s)
+    TextDo.large, TextDo.large_local
+      return large_text(e, s)
+    TextDo.trim
+      return trimmed(e, s, true, true)
+    TextDo.trim_start
+      return trimmed(e, s, true, false)
+    TextDo.trim_end
+      return trimmed(e, s, false, true)
+    TextDo.walk
+      return new_walk(e, Built.text_walk_proto, s, 1)
+    TextDo.anchor
+      return tagged_text(e, s, "a", "name", v)
+    TextDo.big
+      return tagged_text(e, s, "big", "", v)
+    TextDo.blink
+      return tagged_text(e, s, "blink", "", v)
+    TextDo.bold
+      return tagged_text(e, s, "b", "", v)
+    TextDo.fixed
+      return tagged_text(e, s, "tt", "", v)
+    TextDo.fontcolor
+      return tagged_text(e, s, "font", "color", v)
+    TextDo.fontsize
+      return tagged_text(e, s, "font", "size", v)
+    TextDo.italics
+      return tagged_text(e, s, "i", "", v)
+    TextDo.link
+      return tagged_text(e, s, "a", "href", v)
+    TextDo.little
+      return tagged_text(e, s, "small", "", v)
+    TextDo.strike
+      return tagged_text(e, s, "strike", "", v)
+    TextDo.sub
+      return tagged_text(e, s, "sub", "", v)
+    TextDo.sup
+      return tagged_text(e, s, "sup", "", v)
+    else
+      return undefined
+
+fn repeat_text(e: Engine, s: int, count: int) -> int
+  let out = built(e, Built.word_empty)
+  let part = s
+  let n = count
+  while n > 0
+    if n % 2 == 1
+      out = join_letters(e, out, part)
+    n = n // 2
+    if n > 0
+      part = join_letters(e, part, part)
+  return out
+
+fn tagged_text(e: Engine, s: int, tag: text, name: text, v: int) -> int
+  let out = text_value(e, "<" + tag)
+  if name != ""
+    let its = to_text(e, v)
+    if e.thrown
+      return undefined
+    let units: [int] = []
+    for u in units_of(e, its)
+      if u == 34
+        push(units, 38, 113, 117, 111, 116, 59)
+      else
+        push(units, u)
+    out = join_letters(e, out, text_value(e, " " + name + "=\""))
+    out = join_letters(e, join_letters(e, out, letters_from(e, units)), text_value(e, "\""))
+  out = join_letters(e, join_letters(e, out, text_value(e, ">")), s)
+  return join_letters(e, out, text_value(e, "</" + tag + ">"))
+
+fn letters_at(e: Engine, at: int, from: int, part: int) -> bool
+  let size = e.cells[part + 1]
+  if from + size > e.cells[at + 1]
+    return false
+  for k in 0..size
+    if unit_at(e, at, from + k) != unit_at(e, part, k)
+      return false
+  return true
+
+# Where a part first is, from a place on. -1 when it isn't there.
+fn find_letters(e: Engine, s: int, part: int, from: int) -> int
+  let at = flat(e, s)
+  let other = flat(e, part)
+  let size = e.cells[other + 1]
+  let last = e.cells[at + 1] - size
+  if size == 0
+    if from <= last
+      return from
+    return -1
+  let first = unit_at(e, other, 0)
+  if first > 255 and not is_wide(e, at)
+    return -1
+  let i = from
+  if is_wide(e, at)
+    while i <= last
+      if unit_at(e, at, i) == first and letters_at(e, at, i, other)
+        return i
+      i += 1
+    return -1
+  while i <= last
+    if bit_and(shift_right(e.cells[at + 3 + shift_right(i, 3)], shift_left(bit_and(i, 7), 3)), 255) == first and letters_at(e, at, i, other)
+      return i
+    i += 1
+  return -1
+
+# Small letters and large ones next to each other, as in a list of words.
+fn compare_as_people(e: Engine, a: int, b: int) -> int
+  let x = units_of(e, a)
+  let y = units_of(e, b)
+  for k in 0..3
+    let i = 0
+    while i < length(x) and i < length(y)
+      let m = sort_weight(x[i], k)
+      let n = sort_weight(y[i], k)
+      if m < n
+        return -1
+      if m > n
+        return 1
+      i += 1
+    if length(x) != length(y)
+      if length(x) < length(y)
+        return -1
+      return 1
+  return clamp(compare_letters(e, a, b), -1, 1)
+
+fn sort_weight(u: int, round: int) -> int
+  let base = u
+  if u >= 192 and u < 384
+    base = plain_letter(u)
+  let small = small_letter(base)
+  if round == 0
+    if digit_of(small) >= 0
+      return 1000 + small
+    if small < 128
+      return small
+    return 2000 + small
+  if round == 1
+    if base == u
+      return 0
+    return small_letter(u)
+  if u == small_letter(u)
+    return 0
+  return 1
+
+fn plain_letter(u: int) -> int
+  let i = entry_in_apart(u)
+  if i < 0
+    return u
+  return i
+
+# The letter below the marks of `é` and the like.
+fn entry_in_apart(u: int) -> int
+  let table = u_apart()
+  let i = 0
+  while i < length(table) and i < 4000
+    let c = four_at(table, i)
+    if c == u
+      return four_at(table, i + 5)
+    if c > u
+      return -1
+    i += 5 + four_at("AAA" + slice(table, i + 4, i + 5), 0) * 4
+  return -1
+
+fn is_pattern(e: Engine, v: int) -> bool
+  if not is_object(v)
+    return false
+  let says = get_from(e, v, built(e, Built.sym_match), v)
+  if says != undefined
+    return to_bool(e, says)
+  return is_class(e, v, pattern_class)
+
+# `match`, `replace` and the like first ask what they are given, which mostly is a pattern.
+fn ask_pattern(e: Engine, what: TextDo, this: int, f: int) -> int
+  let v = arg(e, f, 0)
+  let symbol = Built.sym_match
+  if what == TextDo.match_all
+    symbol = Built.sym_match_all
+  else if what == TextDo.search
+    symbol = Built.sym_search
+  else if what == TextDo.replace or what == TextDo.replace_all
+    symbol = Built.sym_replace
+  else if what == TextDo.split
+    symbol = Built.sym_split
+  if is_object(v)
+    if what == TextDo.match_all or what == TextDo.replace_all
+      let is_one = is_pattern(e, v)
+      if e.thrown
+        return undefined
+      if is_one
+        let flags = get_named(e, v, Built.key_flags)
+        if e.thrown
+          return undefined
+        if is_nullish(flags)
+          throw_type(e, "the pattern has no flags")
+          return undefined
+        flags = to_text(e, flags)
+        if e.thrown
+          return undefined
+        if find_letters(e, flags, one_letter(e, 103), 0) < 0
+          throw_type(e, "this needs a pattern with the flag `g`")
+          return undefined
+    let how = method_of(e, v, built(e, symbol))
+    if e.thrown
+      return undefined
+    if how != undefined
+      if what == TextDo.replace or what == TextDo.replace_all or what == TextDo.split
+        return call(e, how, v, [this, arg(e, f, 1)])
+      return call(e, how, v, [this])
+  let s = to_text(e, this)
+  if e.thrown
+    return undefined
+  if what == TextDo.replace or what == TextDo.replace_all
+    return replace_plain(e, s, v, arg(e, f, 1), what == TextDo.replace_all)
+  if what == TextDo.split
+    return split_plain(e, s, v, arg(e, f, 1))
+  let flags = undefined
+  if what == TextDo.match_all
+    flags = one_letter(e, 103)
+  let source = v
+  if v == undefined
+    source = built(e, Built.word_empty)
+  else
+    source = to_text(e, v)
+  if e.thrown
+    return undefined
+  let p = new_pattern(e, source, flags)
+  if e.thrown
+    return undefined
+  let how = get_from(e, p, built(e, symbol), p)
+  if e.thrown
+    return undefined
+  return call(e, how, p, [s])
+
+fn replace_plain(e: Engine, s: int, v: int, by: int, all: bool) -> int
+  let part = to_text(e, v)
+  if e.thrown
+    return undefined
+  let calls = is_function(e, by)
+  if not calls
+    by = to_text(e, by)
+    if e.thrown
+      return undefined
+  let size = letter_count(e, part)
+  let places: [int] = []
+  let at = find_letters(e, s, part, 0)
+  while at >= 0
+    push(places, at)
+    if not all
+      break
+    at = find_letters(e, s, part, at + max(size, 1))
+  let out = built(e, Built.word_empty)
+  let last = 0
+  for place in places
+    let new = by
+    if calls
+      let answer = call(e, by, undefined, [part, whole_0 + place, s])
+      if e.thrown
+        return undefined
+      new = to_text(e, answer)
+      if e.thrown
+        return undefined
+    else
+      new = fill_in(e, by, s, place, part, [], undefined)
+    out = add_texts(e, out, slice_letters(e, s, last, place))
+    if e.thrown
+      return undefined
+    out = add_texts(e, out, new)
+    if e.thrown
+      return undefined
+    last = place + size
+  return add_texts(e, out, slice_letters(e, s, last, letter_count(e, s)))
+
+fn split_plain(e: Engine, s: int, v: int, limit: int) -> int
+  let most = 4294967295
+  if limit != undefined
+    most = bit_and(to_int32(e, limit), 4294967295)
+  if e.thrown
+    return undefined
+  let part = to_text(e, v)
+  if e.thrown
+    return undefined
+  let out = new_list_with(e, 0)
+  if most == 0
+    return out
+  if v == undefined
+    push_to_list(e, out, s)
+    return out
+  let count = letter_count(e, s)
+  let size = letter_count(e, part)
+  if size == 0
+    let at = flat(e, s)
+    for i in 0..min(count, most)
+      push_to_list(e, out, one_letter(e, unit_at(e, at, i)))
+    return out
+  let from = 0
+  while true
+    let at = find_letters(e, s, part, from)
+    if at < 0
+      break
+    push_to_list(e, out, slice_letters(e, s, from, at))
+    if own_cell(e, out, 0) >= most
+      return out
+    from = at + size
+  push_to_list(e, out, slice_letters(e, s, from, count))
+  return out
+
+# Puts what was found into `$1`, `$&` and the like. `groups` are the values of the brackets, and `names` an object with those that have
+# a name.
+fn fill_in(e: Engine, by: int, s: int, place: int, found: int, groups: [int], names: int) -> int
+  let at = flat(e, by)
+  let count = e.cells[at + 1]
+  if find_letters(e, by, one_letter(e, 36), 0) < 0
+    return by
+  let out: [int] = []
+  let i = 0
+  while i < count
+    let u = unit_at(e, at, i)
+    if u != 36 or i + 1 >= count
+      push(out, u)
+      i += 1
+      continue
+    let next = unit_at(e, at, i + 1)
+    if next == 36
+      push(out, 36)
+      i += 2
+    else if next == 38
+      push_all(out, units_of(e, found))
+      i += 2
+    else if next == 96
+      push_all(out, units_of(e, slice_letters(e, s, 0, place)))
+      i += 2
+    else if next == 39
+      push_all(out, units_of(e, slice_letters(e, s, min(place + letter_count(e, found), letter_count(e, s)), letter_count(e, s))))
+      i += 2
+    else if next >= 48 and next <= 57
+      let n = next - 48
+      let size = 2
+      if i + 2 < count
+        let more = unit_at(e, at, i + 2)
+        if more >= 48 and more <= 57 and n * 10 + more - 48 <= length(groups) and n * 10 + more - 48 > 0
+          n = n * 10 + more - 48
+          size = 3
+      if n < 1 or n > length(groups)
+        push(out, 36)
+        i += 1
+      else
+        if groups[n - 1] != undefined
+          push_all(out, units_of(e, groups[n - 1]))
+        i += size
+    else if next == 60 and names != undefined
+      let end = i + 2
+      while end < count and unit_at(e, at, end) != 62
+        end += 1
+      if end >= count
+        push(out, 36)
+        i += 1
+      else
+        let v = get_any(e, names, key_of_text(e, slice_letters(e, by, i + 2, end)))
+        if e.thrown
+          return undefined
+        if v != undefined
+          v = to_text(e, v)
+          if e.thrown
+            return undefined
+          push_all(out, units_of(e, v))
+        i = end + 1
+    else
+      push(out, 36)
+      i += 1
+  return letters_from(e, out)

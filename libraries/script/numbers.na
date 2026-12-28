@@ -1,0 +1,664 @@
+# `Number` and `Math`.
+
+enum NumberDo
+  maker is_finite is_whole is_nan is_safe
+  exponent fixed locale precision text value
+
+fn set_up_numbers(e: Engine)
+  let proto = new_object(e, built(e, Built.object_proto), number_class)
+  set_own_cell(e, proto, 0, whole_0)
+  set_built(e, Built.number_proto, proto)
+  let maker = add_maker(e, Group.number, 0, "Number", 1, proto)
+  install(e, maker, Group.number, 1, "isFinite:1 isInteger:1 isNaN:1 isSafeInteger:1")
+  install(e, proto, Group.number, int(NumberDo.exponent), "toExponential:1 toFixed:1 toLocaleString:0 toPrecision:1 toString:1 valueOf:0")
+  put_named(e, maker, "parseFloat", get_named_text(e, e.global, "parseFloat"), hidden_flags)
+  put_named(e, maker, "parseInt", get_named_text(e, e.global, "parseInt"), hidden_flags)
+  put_named(e, maker, "MAX_SAFE_INTEGER", int_value(9007199254740991), 0)
+  put_named(e, maker, "MIN_SAFE_INTEGER", int_value(-9007199254740991), 0)
+  put_named(e, maker, "MAX_VALUE", 9218868437227405311, 0)
+  put_named(e, maker, "MIN_VALUE", 1, 0)
+  put_named(e, maker, "EPSILON", 4372995238176751616, 0)
+  put_named(e, maker, "NaN", not_a_number_value(), 0)
+  put_named(e, maker, "POSITIVE_INFINITY", number64_bits(infinity()), 0)
+  put_named(e, maker, "NEGATIVE_INFINITY", number64_bits(-infinity()), 0)
+  let math = plain_object(e)
+  put_named(e, e.global, "Math", math, hidden_flags)
+  set_tag(e, math, "Math")
+  install(e, math, Group.math, 0, "abs:1 acos:1 acosh:1 asin:1 asinh:1 atan:1 atanh:1 atan2:2 cbrt:1 ceil:1 clz32:1 cos:1 cosh:1 exp:1 expm1:1 f16round:1 floor:1 fround:1 hypot:2 imul:2 log:1 log1p:1 log10:1 log2:1 max:2 min:2 pow:2 random:0 round:1 sign:1 sin:1 sinh:1 sqrt:1 sumPrecise:1 tan:1 tanh:1 trunc:1")
+  put_named(e, math, "E", number64_bits(2.718281828459045), 0)
+  put_named(e, math, "LN10", number64_bits(2.302585092994046), 0)
+  put_named(e, math, "LN2", number64_bits(0.6931471805599453), 0)
+  put_named(e, math, "LOG10E", number64_bits(0.4342944819032518), 0)
+  put_named(e, math, "LOG2E", number64_bits(1.4426950408889634), 0)
+  put_named(e, math, "PI", number64_bits(3.141592653589793), 0)
+  put_named(e, math, "SQRT1_2", number64_bits(0.7071067811865476), 0)
+  put_named(e, math, "SQRT2", number64_bits(1.4142135623730951), 0)
+
+fn number_call(e: Engine, i: int, f: int) -> int
+  let v = arg(e, f, 0)
+  let what = NumberDo(i)
+  match what
+    NumberDo.maker
+      let n = whole_0
+      if arg_count(e, f) > 0
+        n = to_numeric(e, v)
+        if is_big(n) and not e.thrown
+          n = number_value(number_of_big(e, n))
+      if e.thrown or not is_new(e, f)
+        return n
+      let o = made_object(e, f, Built.number_proto, number_class)
+      if not e.thrown
+        set_own_cell(e, o, 0, n)
+      return o
+    NumberDo.is_finite, NumberDo.is_whole, NumberDo.is_nan, NumberDo.is_safe
+      if not is_numeric(v)
+        return false_value
+      let n = as_number64(v)
+      if what == NumberDo.is_nan
+        return truth(n != n)
+      if n != n or is_infinite(n)
+        return false_value
+      if what == NumberDo.is_finite
+        return true_value
+      if cut_off(n) != n
+        return false_value
+      return truth(what == NumberDo.is_whole or abs(n) <= 9007199254740991.0)
+    else
+      let this = this_of(e, f)
+      if is_class(e, this, number_class)
+        this = own_cell(e, this, 0)
+      if not is_numeric(this)
+        throw_type(e, "this only works for a number")
+        return undefined
+      let n = as_number64(this)
+      if what == NumberDo.value
+        return this
+      if what == NumberDo.locale
+        return text_value(e, number_for_people(n))
+      if what == NumberDo.text
+        let base = 10
+        if v != undefined
+          base = to_int(e, v)
+        if e.thrown
+          return undefined
+        if base < 2 or base > 36
+          throw_range(e, "a base is between 2 and 36")
+          return undefined
+        if base == 10
+          return text_of_number(e, this)
+        return text_value(e, number_in_base(n, base))
+      let digits = to_int(e, v)
+      if e.thrown
+        return undefined
+      if what == NumberDo.fixed
+        if digits < 0 or digits > 100
+          throw_range(e, "`toFixed` takes 0 to 100 digits")
+          return undefined
+        if n != n or abs(n) >= number64_of_bits(4921056587992461136)
+          return text_of_number(e, this)
+        return text_value(e, fixed_number(n, digits))
+      if n != n or is_infinite(n)
+        return text_of_number(e, this)
+      if what == NumberDo.precision
+        if v == undefined
+          return text_of_number(e, this)
+        if digits < 1 or digits > 100
+          throw_range(e, "`toPrecision` takes 1 to 100 digits")
+          return undefined
+        return text_value(e, precise_number(n, digits))
+      if digits < 0 or digits > 100
+        throw_range(e, "`toExponential` takes 0 to 100 digits")
+        return undefined
+      return text_value(e, exponent_number(n, digits, v == undefined))
+
+# 1,234.568, as in English.
+fn number_for_people(n: number64) -> text
+  if n != n
+    return "NaN"
+  if is_infinite(n)
+    if n < 0.0
+      return "-∞"
+    return "∞"
+  let what = fixed_number(n, 3)
+  let sign = ""
+  if starts_with(what, "-")
+    sign = "-"
+    what = slice(what, 1, length(what))
+  let parts = split(what, ".")
+  let whole_part = parts[0]
+  let out = ""
+  for i in 0..length(whole_part)
+    if i > 0 and (length(whole_part) - i) % 3 == 0
+      out += ","
+    out += slice(whole_part, i, i + 1)
+  let rest = parts[1]
+  while ends_with(rest, "0")
+    rest = slice(rest, 0, length(rest) - 1)
+  if rest != ""
+    out += "." + rest
+  if n == 0.0 and number64_bits(n) < 0
+    sign = "-"
+  return sign + out
+
+# All digits of a number, exactly. The dot is behind `dot` of them. Digits are in pieces of nine, the highest first.
+record Exact digits:[int] dot=0
+
+fn exact_digits(n: number64) -> Exact
+  let bits = number64_bits(n)
+  let power = bit_and(unsigned_shift_right(bits, 52), 2047)
+  let part = bit_and(bits, 4503599627370495)
+  if power == 0
+    power = 1
+  else
+    part += 4503599627370496
+  power -= 1075
+  # A long number, the lowest piece first.
+  let pieces = [part % 1000000000, part // 1000000000]
+  let zeros = 0
+  let by = power
+  while by > 0
+    let some = min(by, 29)
+    multiply_pieces(pieces, shift_left(1, some))
+    by -= some
+  while by < 0
+    # Half is five tenths.
+    let some = min(-by, 12)
+    let times = 1
+    for k in 0..some
+      times *= 5
+    multiply_pieces(pieces, times)
+    zeros += some
+    by += some
+  let out = Exact()
+  let i = length(pieces) - 1
+  while i >= 0
+    let piece = pieces[i]
+    let scale = 100000000
+    while scale > 0
+      push(out.digits, piece // scale % 10)
+      scale = scale // 10
+    i -= 1
+  out.dot = length(out.digits) - zeros
+  while out.dot < 1
+    insert(out.digits, 0, 0)
+    out.dot += 1
+  # Without zeros in front, but one digit always stays.
+  let first = 0
+  while first < out.dot - 1 and out.digits[first] == 0
+    first += 1
+  out.digits = slice(out.digits, first, length(out.digits))
+  out.dot -= first
+  return out
+
+fn multiply_pieces(pieces: [int], by: int)
+  let carry = 0
+  for i in 0..length(pieces)
+    let n = pieces[i] * by + carry
+    pieces[i] = n % 1000000000
+    carry = n // 1000000000
+  while carry > 0
+    push(pieces, carry % 1000000000)
+    carry = carry // 1000000000
+
+# Cuts digits off behind `count` of them, and rounds up from a half on. True when there is one digit more in front.
+fn round_digits(digits: [int], count: int) -> bool
+  while length(digits) < count
+    push(digits, 0)
+  if length(digits) == count
+    return false
+  let up = digits[count] >= 5
+  while length(digits) > count
+    pop(digits)
+  if not up
+    return false
+  let i = count - 1
+  while i >= 0
+    if digits[i] < 9
+      digits[i] += 1
+      return false
+    digits[i] = 0
+    i -= 1
+  insert(digits, 0, 1)
+  return true
+
+fn digits_text(digits: [int], from: int, to: int) -> text
+  let out: [int] = []
+  for i in from..to
+    push(out, digits[i] + 48)
+  return from_bytes(out)
+
+fn fixed_number(n: number64, count: int) -> text
+  if n < 0.0
+    let out = fixed_number(-n, count)
+    return "-" + out
+  let x = exact_digits(n)
+  if round_digits(x.digits, x.dot + count)
+    x.dot += 1
+  let out = digits_text(x.digits, 0, x.dot)
+  if count > 0
+    out += "." + digits_text(x.digits, x.dot, x.dot + count)
+  return out
+
+# The first `count` digits that aren't zeros in front, and the power of 10 of the first of them.
+fn first_digits(n: number64, count: int, out: [int]) -> int
+  let x = exact_digits(n)
+  let first = 0
+  while first < length(x.digits) - 1 and x.digits[first] == 0
+    first += 1
+  let power = x.dot - 1 - first
+  push_all(out, slice(x.digits, first, length(x.digits)))
+  if round_digits(out, count)
+    power += 1
+    pop(out)
+  if n == 0.0
+    return 0
+  return power
+
+fn exponent_number(n: number64, count: int, shortest: bool) -> text
+  if n < 0.0
+    return "-" + exponent_number(-n, count, shortest)
+  let digits: [int] = []
+  let power = 0
+  if shortest
+    power = digits_of(n, digits) - 1
+    if n == 0.0
+      digits = [0]
+      power = 0
+  else
+    power = first_digits(n, count + 1, digits)
+  let out = digits_text(digits, 0, 1)
+  if length(digits) > 1
+    out += "." + digits_text(digits, 1, length(digits))
+  let sign = "+"
+  if power < 0
+    sign = ""
+  return out + "e" + sign + text(power)
+
+fn precise_number(n: number64, count: int) -> text
+  if n < 0.0
+    return "-" + precise_number(-n, count)
+  let digits: [int] = []
+  let power = first_digits(n, count, digits)
+  if power < -6 or power >= count
+    let out = digits_text(digits, 0, 1)
+    if count > 1
+      out += "." + digits_text(digits, 1, count)
+    let sign = "+"
+    if power < 0
+      sign = ""
+    return out + "e" + sign + text(power)
+  if power == count - 1
+    return digits_text(digits, 0, count)
+  if power >= 0
+    return digits_text(digits, 0, power + 1) + "." + digits_text(digits, power + 1, count)
+  let out = "0."
+  for i in 0..-power - 1
+    out += "0"
+  return out + digits_text(digits, 0, count)
+
+fn digit_letter(d: int) -> int
+  if d < 10
+    return d + 48
+  return d + 87
+
+fn number_in_base(n: number64, base: int) -> text
+  if n != n
+    return "NaN"
+  if n < 0.0
+    return "-" + number_in_base(-n, base)
+  if is_infinite(n)
+    return "Infinity"
+  let by = number64(base)
+  let whole_part = cut_off(n)
+  let rest = n - whole_part
+  let front: [int] = []
+  if whole_part == 0.0
+    push(front, 48)
+  while whole_part / by >= 9007199254740992.0
+    # Too large to be exact in every base. Other engines write zeros for what is lost, so this does too.
+    push(front, 48)
+    whole_part = whole_part / by
+  while whole_part > 0.0
+    let left = rest_of(whole_part, by)
+    push(front, digit_letter(int(left)))
+    whole_part = (whole_part - left) / by
+  reverse(front)
+  if rest > 0.0
+    push(front, 46)
+    # As many digits as it takes to know the number again.
+    let gap = max((number64_of_bits(number64_bits(n) + 1) - n) / 2.0, number64_of_bits(1))
+    let digits: [int] = []
+    while true
+      rest = rest * by
+      gap = gap * by
+      let d = int(rest)
+      rest -= number64(d)
+      push(digits, d)
+      if rest > 0.5 or rest == 0.5 and d % 2 == 1
+        if rest + gap > 1.0
+          let k = length(digits) - 1
+          while k >= 0
+            digits[k] += 1
+            if digits[k] < base
+              break
+            digits[k] = 0
+            pop(digits)
+            k -= 1
+          if k < 0
+            return number_in_base(cut_off(n) + 1.0, base)
+          break
+      if rest < gap
+        break
+    for d in digits
+      push(front, digit_letter(d))
+  return from_bytes(front)
+
+# `Math`.
+
+fn math_call(e: Engine, i: int, f: int) -> int
+  let v = arg(e, f, 0)
+  if i == 24 or i == 25
+    return most_or_least(e, f, i == 24)
+  if i == 27
+    return number_value(next_random(e))
+  if i == 33
+    return precise_sum(e, v)
+  if i == 18
+    return length_of_many(e, f)
+  if is_whole(v) and (i == 9 or i == 16 or i == 28 or i == 36 or i == 0 and v >= whole_0)
+    return v
+  let x = to_number(e, v)
+  if e.thrown
+    return undefined
+  if i == 7 or i == 19 or i == 26
+    let y = to_number(e, arg(e, f, 1))
+    if e.thrown
+      return undefined
+    if i == 19
+      return whole_0 + wrap32(wrapping_mul(int32_of(x), int32_of(y)))
+    if i == 26
+      return number_value(power_of(x, y))
+    return number_value(angle_of(x, y))
+  if i == 10
+    let n = bit_and(int32_of(x), 4294967295)
+    let count = 32
+    while n > 0
+      n = n // 2
+      count -= 1
+    return whole_0 + count
+  return number_value(math_of(i, x))
+
+fn math_of(i: int, x: number64) -> number64
+  match MathDo(i)
+    MathDo.abs_
+      return abs(x)
+    MathDo.ceil_
+      if x != x or is_infinite(x) or x == 0.0
+        return x
+      return -floor_of(-x)
+    MathDo.floor_
+      return floor_of(x)
+    MathDo.round_
+      return round_up(x)
+    MathDo.trunc_
+      return cut_with_sign(x)
+    MathDo.sign_
+      if x != x or x == 0.0
+        return x
+      if x < 0.0
+        return -1.0
+      return 1.0
+    MathDo.sqrt_
+      return sqrt(x)
+    MathDo.fround_
+      return as_float32(x)
+    MathDo.f16round_
+      return as_float16(x)
+    else
+      return other_math(MathDo(i), x)
+
+enum MathDo
+  abs_ acos_ acosh_ asin_ asinh_ atan_ atanh_ atan2_ cbrt_ ceil_ clz32_ cos_ cosh_ exp_ expm1_ f16round_ floor_ fround_ hypot_ imul_ log_ log1p_
+  log10_ log2_ max_ min_ pow_ random_ round_ sign_ sin_ sinh_ sqrt_ sum_ tan_ tanh_ trunc_
+
+fn floor_of(x: number64) -> number64
+  if x != x or x == 0.0 or x >= 4503599627370496.0 or x <= -4503599627370496.0
+    return x
+  return floor(x)
+
+fn cut_with_sign(x: number64) -> number64
+  if x < 0.0 and x > -1.0
+    return -0.0
+  if x == 0.0
+    return x
+  return cut_off(x)
+
+fn round_up(x: number64) -> number64
+  if x != x or x == 0.0 or x >= 4503599627370496.0 or x <= -4503599627370496.0
+    return x
+  if x < 0.0 and x >= -0.5
+    return -0.0
+  let low = floor(x)
+  if x - low >= 0.5
+    return low + 1.0
+  return low
+
+# The closest number with 32 bits.
+fn as_float32(x: number64) -> number64
+  return rounded_to(x, 24, -149, 128)
+
+fn as_float16(x: number64) -> number64
+  return rounded_to(x, 11, -24, 16)
+
+# Rounds to `size` bits, where nothing is below 2 to the power of `least` and from 2 to `most` on it is infinite. A half goes to the
+# even side.
+fn rounded_to(x: number64, size: int, least: int, most: int) -> number64
+  if x != x or x == 0.0 or is_infinite(x)
+    return x
+  let bits = number64_bits(x)
+  let power = bit_and(unsigned_shift_right(bits, 52), 2047) - 1023
+  let part = bit_and(bits, 4503599627370495)
+  if power == -1023
+    if bits < 0
+      return -0.0
+    return 0.0
+  part += 4503599627370496
+  # How many of the lowest bits go away.
+  let drop = 53 - size
+  if power - size + 1 < least
+    drop += least - (power - size + 1)
+  let out: number64 = 0.0
+  if drop <= 54
+    let rest = 0
+    let kept = 0
+    if drop < 54
+      kept = shift_right(part, drop)
+      rest = bit_and(part, shift_left(1, drop) - 1)
+      let half = shift_left(1, drop - 1)
+      if rest > half or rest == half and kept % 2 == 1
+        kept += 1
+    out = scaled(number64(kept), power - 52 + drop)
+  if out >= scaled(1.0, most)
+    out = infinity()
+  if bits < 0
+    return -out
+  return out
+
+# `x` times 2 to the power of `by`.
+fn scaled(x: number64, by: int) -> number64
+  while by > 1000
+    x = x * number64_of_bits(shift_left(2023, 52))
+    by -= 1000
+  while by < -1000
+    x = x * number64_of_bits(shift_left(23, 52))
+    by += 1000
+  return x * number64_of_bits(shift_left(by + 1023, 52))
+
+fn most_or_least(e: Engine, f: int, most: bool) -> int
+  let out = -infinity()
+  if not most
+    out = infinity()
+  for k in 0..arg_count(e, f)
+    let x = to_number(e, arg(e, f, k))
+    if e.thrown
+      return undefined
+    if out != out
+      continue
+    if x != x
+      out = x
+    else if x == 0.0 and out == 0.0
+      if (number64_bits(x) < 0) != most
+        out = x
+    else if most and x > out or not most and x < out
+      out = x
+  return number_value(out)
+
+# Quick and different each time, but nothing that keeps a secret.
+fn next_random(e: Engine) -> number64
+  let a = e.random_1
+  let b = e.random_2
+  e.random_1 = b
+  a = bit_xor(a, shift_left(a, 23))
+  a = bit_xor(bit_xor(a, unsigned_shift_right(a, 17)), bit_xor(b, unsigned_shift_right(b, 26)))
+  e.random_2 = a
+  return number64(unsigned_shift_right(wrapping_add(a, b), 11)) / 9007199254740992.0
+
+fn length_of_many(e: Engine, f: int) -> int
+  let values: [number64] = []
+  for k in 0..arg_count(e, f)
+    push(values, to_number(e, arg(e, f, k)))
+    if e.thrown
+      return undefined
+  let most: number64 = 0.0
+  let unknown = false
+  for x in values
+    if is_infinite(x)
+      return number64_bits(infinity())
+    if x != x
+      unknown = true
+    most = max(most, abs(x))
+  if unknown
+    return not_a_number_value()
+  if most == 0.0
+    return whole_0
+  let sum: number64 = 0.0
+  let lost: number64 = 0.0
+  for x in values
+    let part = x / most
+    let one = part * part - lost
+    let next = sum + one
+    lost = next - sum - one
+    sum = next
+  return number_value(sqrt(sum) * most)
+
+# Adds numbers without losing anything on the way: as one very long whole number.
+fn precise_sum(e: Engine, v: int) -> int
+  if is_nullish(v)
+    throw_type(e, "`Math.sumPrecise` needs something to go through")
+    return undefined
+  let w = Walk()
+  if not begin_walk(e, v, w)
+    return undefined
+  let limbs = filled(72, 0)
+  let plus = false
+  let minus = false
+  let unknown = false
+  let only_minus_zero = true
+  while true
+    let one = next_of(e, w)
+    if e.thrown
+      return undefined
+    if one == absent
+      break
+    if not is_numeric(one)
+      throw_type(e, "`Math.sumPrecise` only adds numbers")
+      end_walk(e, w)
+      return undefined
+    let x = as_number64(one)
+    let bits = number64_bits(x)
+    if x != x
+      unknown = true
+    else if is_infinite(x)
+      if x > 0.0
+        plus = true
+      else
+        minus = true
+    else
+      if x != 0.0 or bits >= 0
+        only_minus_zero = false
+      let power = bit_and(unsigned_shift_right(bits, 52), 2047)
+      let part = bit_and(bits, 4503599627370495)
+      if power == 0
+        power = 1
+      else
+        part += 4503599627370496
+      let place = power // 32
+      let by = power % 32
+      if bits < 0
+        part = -part
+      let low = bit_and(part, 4294967295)
+      let high = shift_right(part, 32)
+      limbs[place] += bit_and(shift_left(low, by), 4294967295)
+      limbs[place + 1] += shift_right(shift_left(low, by), 32) + bit_and(shift_left(high, by), 4294967295)
+      limbs[place + 2] += shift_right(shift_left(high, by), 32)
+  if unknown or plus and minus
+    return not_a_number_value()
+  if plus
+    return number64_bits(infinity())
+  if minus
+    return number64_bits(-infinity())
+  if only_minus_zero
+    return number64_bits(-0.0)
+  carry_over(limbs)
+  let negative = limbs[71] < 0
+  if negative
+    for k in 0..72
+      limbs[k] = -limbs[k]
+    carry_over(limbs)
+  let top = 71
+  while top > 0 and limbs[top] == 0
+    top -= 1
+  if limbs[top] == 0
+    return whole_0
+  # The highest 64 bits, with a last bit that says whether anything is below.
+  let part = 0
+  let count = 0
+  let bit = 31
+  while shift_right(limbs[top], bit) == 0
+    bit -= 1
+  let first = top * 32 + bit
+  let place = first
+  while count < 55 and place >= 0
+    part = part * 2 + bit_and(shift_right(limbs[place // 32], place % 32), 1)
+    place -= 1
+    count += 1
+  let rest = false
+  while place >= 0 and not rest
+    if limbs[place // 32] != 0 and bit_and(shift_right(limbs[place // 32], place % 32), 1) != 0
+      rest = true
+    place -= 1
+  let lowest = first - count + 1
+  # Below 2^-1074 there is nothing, and such small numbers were exact anyway.
+  if count == 55
+    let half = bit_and(part, 3)
+    part = shift_right(part, 2)
+    if half == 3 or half == 2 and (rest or part % 2 == 1)
+      part += 1
+    lowest += 2
+  let out = number64(part)
+  let by = lowest - 1075
+  if by > 971 or by == 971 and part >= 9007199254740992
+    out = infinity()
+  else
+    out = scaled(out, by)
+  if negative
+    out = -out
+  return number_value(out)
+
+fn carry_over(limbs: [int])
+  let carry = 0
+  for k in 0..71
+    let n = limbs[k] + carry
+    limbs[k] = bit_and(n, 4294967295)
+    carry = shift_right(n, 32)
+  limbs[71] += carry

@@ -1,0 +1,847 @@
+# `RegExp`. An object has 0 its source, 1 its flags, and 2 which of `Engine.programs` it is. `lastIndex` always is its first property.
+
+enum PatternDo
+  maker species escape
+  exec test text compile
+  source flags dot_all global has_indices ignore_case multiline sticky unicode unicode_sets
+  matches match_all replace search split
+  old_1 old_2 old_3 old_4 old_5 old_6 old_7 old_8 old_9
+  get_input set_input get_input_short set_input_short get_match get_match_short get_bracket get_bracket_short
+  get_left get_left_short get_right get_right_short
+
+fn set_up_patterns(e: Engine)
+  let proto = new_proto(e, Built.pattern_proto, Built.object_proto)
+  let maker = add_maker(e, Group.pattern, 0, "RegExp", 2, proto)
+  set_built(e, Built.pattern_maker, maker)
+  install(e, maker, Group.pattern, 1, "get=@species:0 escape:1")
+  install(e, proto, Group.pattern, int(PatternDo.exec), "exec:1 test:1 toString:0 compile:2 get=source:0 get=flags:0 get=dotAll:0 get=global:0 get=hasIndices:0 get=ignoreCase:0 get=multiline:0 get=sticky:0 get=unicode:0 get=unicodeSets:0 @match:1 @matchAll:1 @replace:2 @search:1 @split:2")
+  install(e, maker, Group.pattern, int(PatternDo.old_1), "get=$1:0 get=$2:0 get=$3:0 get=$4:0 get=$5:0 get=$6:0 get=$7:0 get=$8:0 get=$9:0 get=input:0 set=input:1 get=$_:0 set=$_:1 get=lastMatch:0 get=$&:0 get=lastParen:0 get=$+:0 get=leftContext:0 get=$`:0 get=rightContext:0 get=$':0")
+  set_built(e, Built.pattern_exec, get_named(e, proto, Built.key_exec))
+  let f = Found()
+  usual_find(e, proto - object_0, built(e, Built.key_flags), f)
+  set_built(e, Built.pattern_flags, f.getter)
+  set_built(e, Built.last_matched, built(e, Built.word_empty))
+
+fn pattern_mistake(e: Engine, source: int, flags: int) -> text
+  let bits = read_flags(e, flags)
+  if bits < 0
+    return "the flags of this pattern aren't valid"
+  let r = PatternReader()
+  program_for(e, source, bits, r)
+  if r.wrong != ""
+    return "this pattern isn't valid: " + r.wrong
+  return ""
+
+# Which program a source and flags have. The same ones share it.
+fn program_for(e: Engine, source: int, bits: int, r: PatternReader) -> int
+  let key = (atom(e, source) - text_0) * 256 + bits
+  let known = get(e.program_places, key, -1)
+  if known >= 0
+    return known
+  let p = compile_pattern(e, atom(e, source), bits, r)
+  if r.wrong != ""
+    return -1
+  push(e.programs, p)
+  e.program_places[key] = length(e.programs) - 1
+  return length(e.programs) - 1
+
+fn program_of(e: Engine, o: int) -> Program
+  return e.programs[whole_of(own_cell(e, o, 2))]
+
+fn new_pattern(e: Engine, source: int, flags: int) -> int
+  let o = new_object(e, built(e, Built.pattern_proto), pattern_class)
+  put(e, o, built(e, Built.key_last_index), whole_0, can_write)
+  set_pattern(e, o, source, flags)
+  return o
+
+fn set_pattern(e: Engine, o: int, source: int, flags: int)
+  let s = built(e, Built.word_empty)
+  if source != undefined
+    s = to_text(e, source)
+  let f = built(e, Built.word_empty)
+  if flags != undefined and not e.thrown
+    f = to_text(e, flags)
+  if e.thrown
+    return
+  let bits = read_flags(e, f)
+  if bits < 0
+    throw_syntax(e, "the flags of this pattern aren't valid: " + text_from(e, f))
+    return
+  let r = PatternReader()
+  let at = program_for(e, s, bits, r)
+  if at < 0
+    throw_syntax(e, "this pattern isn't valid: " + r.wrong)
+    return
+  set_own_cell(e, o, 0, s)
+  set_own_cell(e, o, 1, flags_text(e, bits))
+  set_own_cell(e, o, 2, whole_0 + at)
+  set_last_index(e, o, 0)
+
+fn flags_text(e: Engine, bits: int) -> int
+  let out: [int] = []
+  for k, c in [100, 103, 105, 109, 115, 117, 118, 121]
+    if bit_and(bits, shift_left(1, k)) != 0
+      push(out, c)
+  return letters_from(e, out)
+
+fn set_last_index(e: Engine, o: int, i: int)
+  set_or_throw(e, o, built(e, Built.key_last_index), whole_0 + i)
+
+fn last_index_of(e: Engine, o: int) -> int
+  let v = e.cells[e.cells[o - object_0 + 2]]
+  if is_whole(v) and is_class(e, o, pattern_class)
+    return clamp(v - whole_0, 0, 9007199254740991)
+  return to_length(e, get_named(e, o, Built.key_last_index))
+
+# Looks for the next match as `exec` does. False when there is none, or after a mistake. `Engine.marks` has the places.
+fn search_on(e: Engine, o: int, s: int) -> bool
+  let last = last_index_of(e, o)
+  if e.thrown
+    return false
+  let p = program_of(e, o)
+  let moves = bit_and(p.flags, goes_on + stays_put) != 0
+  if not moves
+    last = 0
+  if last > letter_count(e, s)
+    set_last_index(e, o, 0)
+    return false
+  let found = find_match(e, p, flat(e, s), last, bit_and(p.flags, stays_put) != 0)
+  if e.thrown
+    return false
+  if moves
+    if found
+      set_last_index(e, o, e.marks[1])
+    else
+      set_last_index(e, o, 0)
+  if found
+    remember_match(e, p, s)
+  return found and not e.thrown
+
+# For `RegExp.$1` and the like.
+fn remember_match(e: Engine, p: Program, s: int)
+  set_built(e, Built.last_matched, s)
+  let count = min(p.groups, 9) * 2 + 2
+  while length(e.last_marks) < 20
+    push(e.last_marks, -1)
+  for i in 0..20
+    if i < count
+      e.last_marks[i] = e.marks[i]
+    else
+      e.last_marks[i] = -1
+  e.last_groups = p.groups
+
+fn group_text(e: Engine, s: int, marks: [int], at: int, k: int) -> int
+  if marks[at + k * 2] < 0 or marks[at + k * 2 + 1] < 0
+    return undefined
+  return slice_letters(e, s, marks[at + k * 2], marks[at + k * 2 + 1])
+
+# The list that `exec` gives back.
+fn match_list(e: Engine, p: Program, s: int) -> int
+  let marks = slice(e.marks, 0, p.groups * 2 + 2)
+  let values: [int] = []
+  for k in 0..p.groups + 1
+    push(values, group_text(e, s, marks, 0, k))
+  let out = new_list_object(e, values)
+  put(e, out, built(e, Built.key_index), whole_0 + marks[0], visible_flags)
+  put(e, out, built(e, Built.key_input), s, visible_flags)
+  put(e, out, built(e, Built.key_groups), named_groups(e, p, values), visible_flags)
+  if bit_and(p.flags, finds_places) != 0
+    let places: [int] = []
+    for k in 0..p.groups + 1
+      if marks[k * 2] < 0 or marks[k * 2 + 1] < 0
+        push(places, undefined)
+      else
+        push(places, new_list_object(e, [whole_0 + marks[k * 2], whole_0 + marks[k * 2 + 1]]))
+    let list = new_list_object(e, places)
+    put(e, list, built(e, Built.key_groups), named_groups(e, p, places), visible_flags)
+    put(e, out, built(e, Built.key_indices), list, visible_flags)
+  return out
+
+fn named_groups(e: Engine, p: Program, values: [int]) -> int
+  if length(p.names) == 0
+    return undefined
+  let o = new_object(e, null_value, plain_class)
+  for i, name in p.names
+    let key = key_of_text(e, name)
+    let v = values[p.numbers[i]]
+    let old = undefined
+    if has_own(e, o, key)
+      old = get_key(e, o, key)
+    if v == undefined
+      v = old
+    put(e, o, key, v, visible_flags)
+  return o
+
+fn built_in_exec(e: Engine, o: int, s: int) -> int
+  if not search_on(e, o, s)
+    if e.thrown
+      return undefined
+    return null_value
+  return match_list(e, program_of(e, o), s)
+
+# `exec`, which scripts can replace.
+fn any_exec(e: Engine, o: int, s: int) -> int
+  let how = get_named(e, o, Built.key_exec)
+  if e.thrown
+    return undefined
+  if how == built(e, Built.pattern_exec) and is_class(e, o, pattern_class)
+    return built_in_exec(e, o, s)
+  if is_function(e, how)
+    let out = call(e, how, o, [s])
+    if not e.thrown and not is_object(out) and out != null_value
+      throw_type(e, "`exec` gives back an object or null")
+    return out
+  if not is_class(e, o, pattern_class)
+    throw_type(e, "this only works for a pattern")
+    return undefined
+  return built_in_exec(e, o, s)
+
+# Whether nobody changed how a pattern works, so that it can go the short way.
+fn is_plain_pattern(e: Engine, o: int) -> bool
+  if not is_class(e, o, pattern_class)
+    return false
+  let at = o - object_0
+  let shape = e.cells[at + 1]
+  if e.cells[shape + 5] != 1 or plain_proto(e, at) != built(e, Built.pattern_proto) or not is_whole(e.cells[e.cells[at + 2]])
+    return false
+  let proto = built(e, Built.pattern_proto)
+  if get_named(e, proto, Built.key_exec) != built(e, Built.pattern_exec) or get_named(e, proto, Built.key_constructor) != built(e, Built.pattern_maker)
+    return false
+  let f = Found()
+  usual_find(e, proto - object_0, built(e, Built.key_flags), f)
+  return f.getter == built(e, Built.pattern_flags)
+
+fn step_on(e: Engine, s: int, i: int, new: bool) -> int
+  if new and i < letter_count(e, s)
+    return i + units_in(code_at(e, flat(e, s), i))
+  return i + 1
+
+fn pattern_call(e: Engine, i: int, f: int) -> int
+  let what = PatternDo(i)
+  let v = arg(e, f, 0)
+  let this = this_of(e, f)
+  match what
+    PatternDo.maker
+      return pattern_as_asked(e, f)
+    PatternDo.species
+      return this
+    PatternDo.escape
+      if not is_string(v)
+        throw_type(e, "`RegExp.escape` needs a text")
+        return undefined
+      return escaped_for_pattern(e, v)
+    PatternDo.exec
+      if not this_is(e, f, pattern_class, "pattern")
+        return undefined
+      let s = to_text(e, v)
+      if e.thrown
+        return undefined
+      return built_in_exec(e, this, s)
+    PatternDo.compile
+      if not this_is(e, f, pattern_class, "pattern")
+        return undefined
+      if is_class(e, v, pattern_class)
+        if arg(e, f, 1) != undefined
+          throw_type(e, "`compile` takes flags only with a text")
+          return undefined
+        set_pattern(e, this, own_cell(e, v, 0), own_cell(e, v, 1))
+      else
+        set_pattern(e, this, v, arg(e, f, 1))
+      return this
+    else
+      if i >= int(PatternDo.old_1)
+        return old_property(e, what, this, v)
+  if not need_object(e, this, "a function of patterns")
+    return undefined
+  match what
+    PatternDo.source
+      if not is_class(e, this, pattern_class)
+        if this == built(e, Built.pattern_proto)
+          return text_value(e, "(?:)")
+        throw_type(e, "this only works for a pattern")
+        return undefined
+      return shown_source(e, own_cell(e, this, 0))
+    PatternDo.flags
+      let out: [int] = []
+      let names = ["hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"]
+      for k, c in [100, 103, 105, 109, 115, 117, 118, 121]
+        let one = get_named_text(e, this, names[k])
+        if e.thrown
+          return undefined
+        if to_bool(e, one)
+          push(out, c)
+      return letters_from(e, out)
+    PatternDo.dot_all
+      return flag_of(e, this, dot_is_all)
+    PatternDo.global
+      return flag_of(e, this, goes_on)
+    PatternDo.has_indices
+      return flag_of(e, this, finds_places)
+    PatternDo.ignore_case
+      return flag_of(e, this, ignores_case)
+    PatternDo.multiline
+      return flag_of(e, this, by_line)
+    PatternDo.sticky
+      return flag_of(e, this, stays_put)
+    PatternDo.unicode
+      return flag_of(e, this, by_letter)
+    PatternDo.unicode_sets
+      return flag_of(e, this, has_sets)
+    PatternDo.text
+      let source = to_text(e, get_named(e, this, Built.key_source))
+      if e.thrown
+        return undefined
+      let flags = to_text(e, get_named(e, this, Built.key_flags))
+      if e.thrown
+        return undefined
+      let slash = one_letter(e, 47)
+      return add_texts(e, add_texts(e, add_texts(e, slash, source), slash), flags)
+    else
+      let s = to_text(e, v)
+      if e.thrown
+        return undefined
+      match what
+        PatternDo.test
+          if is_plain_pattern(e, this)
+            return truth(search_on(e, this, s))
+          let out = any_exec(e, this, s)
+          return truth(not e.thrown and out != null_value)
+        PatternDo.matches
+          return match_with(e, this, s)
+        PatternDo.match_all
+          return match_all_with(e, this, s)
+        PatternDo.replace
+          return replace_with(e, this, s, arg(e, f, 1))
+        PatternDo.search
+          return search_with(e, this, s)
+        else
+          return split_with(e, this, s, arg(e, f, 1))
+
+fn flag_of(e: Engine, this: int, bit: int) -> int
+  if is_class(e, this, pattern_class)
+    return truth(bit_and(program_of(e, this).flags, bit) != 0)
+  if this != built(e, Built.pattern_proto)
+    throw_type(e, "this only works for a pattern")
+  return undefined
+
+fn pattern_as_asked(e: Engine, f: int) -> int
+  let v = arg(e, f, 0)
+  let flags = arg(e, f, 1)
+  let is_one = is_pattern(e, v)
+  if e.thrown
+    return undefined
+  if not is_new(e, f) and is_one and flags == undefined
+    let maker = get_named(e, v, Built.key_constructor)
+    if e.thrown or maker == e.stack[f]
+      return v
+  let source = v
+  if is_class(e, v, pattern_class)
+    source = own_cell(e, v, 0)
+    if flags == undefined
+      flags = own_cell(e, v, 1)
+  else if is_one
+    source = get_named(e, v, Built.key_source)
+    if flags == undefined and not e.thrown
+      flags = get_named(e, v, Built.key_flags)
+  if e.thrown
+    return undefined
+  let o = made_object(e, f, Built.pattern_proto, pattern_class)
+  if e.thrown
+    return undefined
+  put(e, o, built(e, Built.key_last_index), whole_0, can_write)
+  set_pattern(e, o, source, flags)
+  return o
+
+# The source as it can stand between two slashes.
+fn shown_source(e: Engine, s: int) -> int
+  let units = units_of(e, s)
+  if length(units) == 0
+    return text_value(e, "(?:)")
+  let out: [int] = []
+  let in_class = false
+  let i = 0
+  while i < length(units)
+    let u = units[i]
+    if u == 92 and i + 1 < length(units)
+      push(out, u)
+      i += 1
+      u = units[i]
+      if u == 10 or u == 13 or u == 8232 or u == 8233
+        pop(out)
+    else if u == 91
+      in_class = true
+    else if u == 93
+      in_class = false
+    else if u == 47 and not in_class
+      push(out, 92)
+    if u == 10
+      push(out, 92, 110)
+    else if u == 13
+      push(out, 92, 114)
+    else if u == 8232 or u == 8233
+      push(out, 92, 117, 50, 48, 50, 48 + u - 8224)
+    else
+      push(out, u)
+    i += 1
+  return letters_from(e, out)
+
+fn escaped_for_pattern(e: Engine, s: int) -> int
+  let at = flat(e, s)
+  let out: [int] = []
+  let i = 0
+  while i < e.cells[at + 1]
+    let c = code_at(e, at, i)
+    let is_plain = c < 128 and is_word_code(c) and c != 95
+    if i == 0 and is_plain
+      push(out, 92, 120, digit_letter(c // 16), digit_letter(c % 16))
+    else if c < 128 and contains("^$\\.*+?()[]{}|/", from_bytes([c]))
+      push(out, 92, c)
+    else if c >= 9 and c <= 13
+      push(out, 92)
+      if c == 9
+        push(out, 116)
+      else if c == 10
+        push(out, 110)
+      else if c == 11
+        push(out, 118)
+      else if c == 12
+        push(out, 102)
+      else
+        push(out, 114)
+    else if c < 128 and c > 32 and contains(",-=<>#&!%:;@~'`\"", from_bytes([c])) or is_blank_unit(c) or c >= 55296 and c < 57344
+      if c < 256
+        push(out, 92, 120, digit_letter(c // 16), digit_letter(c % 16))
+      else
+        push(out, 92, 117)
+        for k in 0..4
+          push(out, digit_letter(bit_and(shift_right(c, 12 - k * 4), 15)))
+    else
+      add_code(out, c)
+    i += units_in(c)
+  return letters_from(e, out)
+
+fn old_property(e: Engine, what: PatternDo, this: int, v: int) -> int
+  if this != built(e, Built.pattern_maker)
+    throw_type(e, "this only works for `RegExp` itself")
+    return undefined
+  let s = built(e, Built.last_matched)
+  if what == PatternDo.set_input or what == PatternDo.set_input_short
+    let new = to_text(e, v)
+    if not e.thrown
+      e.old_input = new
+    return undefined
+  if what == PatternDo.get_input or what == PatternDo.get_input_short
+    if e.old_input != undefined
+      return e.old_input
+    return s
+  if length(e.last_marks) == 0
+    return s
+  let k = int(what) - int(PatternDo.old_1) + 1
+  if what == PatternDo.get_match or what == PatternDo.get_match_short
+    k = 0
+  else if what == PatternDo.get_bracket or what == PatternDo.get_bracket_short
+    k = min(e.last_groups, 9)
+    if k == 0
+      return built(e, Built.word_empty)
+  else if what == PatternDo.get_left or what == PatternDo.get_left_short
+    return slice_letters(e, s, 0, e.last_marks[0])
+  else if what == PatternDo.get_right or what == PatternDo.get_right_short
+    return slice_letters(e, s, e.last_marks[1], letter_count(e, s))
+  let out = group_text(e, s, e.last_marks, 0, k)
+  if out == undefined
+    return built(e, Built.word_empty)
+  return out
+
+# All matches of a plain pattern that goes on, as the places in `marks` one after the other.
+fn all_matches(e: Engine, o: int, s: int, out: [int])
+  let p = program_of(e, o)
+  let stays = bit_and(p.flags, stays_put) != 0
+  let new = bit_and(p.flags, by_letter + has_sets) != 0
+  let size = p.groups * 2 + 2
+  let at = flat(e, s)
+  let count = letter_count(e, s)
+  let i = 0
+  while i <= count and find_match(e, p, at, i, stays)
+    for k in 0..size
+      push(out, e.marks[k])
+    if e.marks[1] == e.marks[0]
+      i = step_on(e, s, e.marks[1], new)
+    else
+      i = e.marks[1]
+  if length(out) > 0 and not e.thrown
+    for k in 0..size
+      e.marks[k] = out[length(out) - size + k]
+    remember_match(e, p, s)
+  if not e.thrown
+    set_last_index(e, o, 0)
+
+fn flags_from(e: Engine, o: int) -> text
+  let flags = to_text(e, get_named(e, o, Built.key_flags))
+  if e.thrown
+    return ""
+  return text_from(e, flags)
+
+fn match_with(e: Engine, this: int, s: int) -> int
+  if is_plain_pattern(e, this)
+    let p = program_of(e, this)
+    if bit_and(p.flags, goes_on) == 0
+      return built_in_exec(e, this, s)
+    let hits: [int] = []
+    all_matches(e, this, s, hits)
+    if e.thrown
+      return undefined
+    if length(hits) == 0
+      return null_value
+    let size = p.groups * 2 + 2
+    let out = new_list_with(e, 0)
+    for k in 0..length(hits) // size
+      push_to_list(e, out, slice_letters(e, s, hits[k * size], hits[k * size + 1]))
+    return out
+  let flags = flags_from(e, this)
+  if e.thrown
+    return undefined
+  if not contains(flags, "g")
+    return any_exec(e, this, s)
+  let new = contains(flags, "u") or contains(flags, "v")
+  set_last_index(e, this, 0)
+  let out = new_list_with(e, 0)
+  while not e.thrown
+    let one = any_exec(e, this, s)
+    if e.thrown
+      return undefined
+    if one == null_value
+      if own_cell(e, out, 0) == 0
+        return null_value
+      return out
+    let found = to_text(e, get_place(e, one, 0))
+    if e.thrown
+      return undefined
+    push_to_list(e, out, found)
+    if letter_count(e, found) == 0
+      move_on(e, this, s, new)
+  return undefined
+
+fn move_on(e: Engine, this: int, s: int, new: bool)
+  let last = to_length(e, get_named(e, this, Built.key_last_index))
+  if not e.thrown
+    set_last_index(e, this, step_on(e, s, last, new))
+
+fn match_all_with(e: Engine, this: int, s: int) -> int
+  let maker = maker_for(e, this, built(e, Built.pattern_maker))
+  if e.thrown
+    return undefined
+  let flags = to_text(e, get_named(e, this, Built.key_flags))
+  if e.thrown
+    return undefined
+  let copied = construct(e, maker, [this, flags], maker)
+  if e.thrown
+    return undefined
+  let last = to_length(e, get_named(e, this, Built.key_last_index))
+  if e.thrown
+    return undefined
+  set_last_index(e, copied, last)
+  if e.thrown
+    return undefined
+  let known = text_from(e, flags)
+  let kind = 0
+  if contains(known, "g")
+    kind = 1
+  if contains(known, "u") or contains(known, "v")
+    kind += 2
+  let it = new_walk(e, Built.pattern_walk_proto, copied, kind)
+  set_own_cell(e, it, 1, s)
+  return it
+
+fn next_match(e: Engine, this: int) -> int
+  let o = own_cell(e, this, 0)
+  if o == undefined
+    return iter_result(e, undefined, true)
+  let s = own_cell(e, this, 1)
+  let kind = whole_of(own_cell(e, this, 2))
+  let one = any_exec(e, o, s)
+  if e.thrown
+    return undefined
+  if one == null_value
+    set_own_cell(e, this, 0, undefined)
+    return iter_result(e, undefined, true)
+  if bit_and(kind, 1) == 0
+    set_own_cell(e, this, 0, undefined)
+    return iter_result(e, one, false)
+  let found = to_text(e, get_place(e, one, 0))
+  if not e.thrown and letter_count(e, found) == 0
+    move_on(e, o, s, kind >= 2)
+  if e.thrown
+    return undefined
+  return iter_result(e, one, false)
+
+fn search_with(e: Engine, this: int, s: int) -> int
+  let before = get_named(e, this, Built.key_last_index)
+  if e.thrown
+    return undefined
+  if not same_value(e, before, whole_0)
+    set_last_index(e, this, 0)
+    if e.thrown
+      return undefined
+  let out = any_exec(e, this, s)
+  if e.thrown
+    return undefined
+  let now = get_named(e, this, Built.key_last_index)
+  if e.thrown
+    return undefined
+  if not same_value(e, now, before)
+    set_or_throw(e, this, built(e, Built.key_last_index), before)
+    if e.thrown
+      return undefined
+  if out == null_value
+    return whole_0 - 1
+  return get_named(e, out, Built.key_index)
+
+fn replace_with(e: Engine, this: int, s: int, given: int) -> int
+  let by = given
+  let calls = is_function(e, by)
+  if not calls
+    by = to_text(e, by)
+    if e.thrown
+      return undefined
+  if is_plain_pattern(e, this)
+    return replace_quickly(e, this, s, by, calls)
+  let flags = flags_from(e, this)
+  if e.thrown
+    return undefined
+  let all = contains(flags, "g")
+  let new = contains(flags, "u") or contains(flags, "v")
+  if all
+    set_last_index(e, this, 0)
+  let hits = new_list_with(e, 0)
+  while not e.thrown
+    let one = any_exec(e, this, s)
+    if e.thrown
+      return undefined
+    if one == null_value
+      break
+    push_to_list(e, hits, one)
+    if not all
+      break
+    let found = to_text(e, get_place(e, one, 0))
+    if e.thrown
+      return undefined
+    if letter_count(e, found) == 0
+      move_on(e, this, s, new)
+  if e.thrown
+    return undefined
+  let out = built(e, Built.word_empty)
+  let next = 0
+  for i in 0..own_cell(e, hits, 0)
+    let one = get_place(e, hits, i)
+    let count = max(length_of(e, one) - 1, 0)
+    if e.thrown
+      return undefined
+    let found = to_text(e, get_place(e, one, 0))
+    if e.thrown
+      return undefined
+    let place = to_int(e, get_named(e, one, Built.key_index))
+    if e.thrown
+      return undefined
+    place = clamp(place, 0, letter_count(e, s))
+    let groups: [int] = []
+    for k in 0..count
+      let v = get_place(e, one, k + 1)
+      if v != undefined and not e.thrown
+        v = to_text(e, v)
+      if e.thrown
+        return undefined
+      push(groups, v)
+    let names = get_named(e, one, Built.key_groups)
+    if e.thrown
+      return undefined
+    let new_text = text_instead(e, by, calls, s, place, found, groups, names)
+    if e.thrown
+      return undefined
+    if place >= next
+      out = add_texts(e, out, slice_letters(e, s, next, place))
+      if not e.thrown
+        out = add_texts(e, out, new_text)
+      if e.thrown
+        return undefined
+      next = place + letter_count(e, found)
+  if next >= letter_count(e, s)
+    return out
+  return add_texts(e, out, slice_letters(e, s, next, letter_count(e, s)))
+
+fn text_instead(e: Engine, by: int, calls: bool, s: int, place: int, found: int, groups: [int], names: int) -> int
+  if calls
+    let args = [found]
+    push_all(args, groups)
+    push(args, whole_0 + place, s)
+    if names != undefined
+      push(args, names)
+    let out = call(e, by, undefined, args)
+    if e.thrown
+      return undefined
+    return to_text(e, out)
+  let from = names
+  if names != undefined
+    from = to_object(e, names)
+    if e.thrown
+      return undefined
+  return fill_in(e, by, s, place, found, groups, from)
+
+fn replace_quickly(e: Engine, this: int, s: int, by: int, calls: bool) -> int
+  let p = program_of(e, this)
+  let size = p.groups * 2 + 2
+  let hits: [int] = []
+  if bit_and(p.flags, goes_on) != 0
+    all_matches(e, this, s, hits)
+  else if search_on(e, this, s)
+    for k in 0..size
+      push(hits, e.marks[k])
+  if e.thrown
+    return undefined
+  if length(hits) == 0
+    return s
+  let is_plain = not calls and find_letters(e, by, one_letter(e, 36), 0) < 0
+  let out: [int] = []
+  let at = flat(e, s)
+  let next = 0
+  let by_units: [int] = []
+  if is_plain
+    by_units = units_of(e, by)
+  let mark = e.fresh_at
+  for i in 0..length(hits) // size
+    let from = hits[i * size]
+    let to = hits[i * size + 1]
+    for k in next..from
+      push(out, unit_at(e, at, k))
+    next = to
+    if is_plain
+      push_all(out, by_units)
+      continue
+    e.fresh_at = mark
+    let groups: [int] = []
+    for k in 1..p.groups + 1
+      push(groups, group_text(e, s, hits, i * size, k))
+    let found = slice_letters(e, s, from, to)
+    let names = undefined
+    if length(p.names) > 0
+      names = named_groups(e, p, concat([found], groups))
+    let new_text = text_instead(e, by, calls, s, from, found, groups, names)
+    if e.thrown
+      return undefined
+    push_all(out, units_of(e, new_text))
+  for k in next..letter_count(e, s)
+    push(out, unit_at(e, at, k))
+  if length(out) > longest_text
+    throw_range(e, "a text can't be this long")
+    return undefined
+  return letters_from(e, out)
+
+fn concat(a: [int], b: [int]) -> [int]
+  let out = copy(a)
+  push_all(out, b)
+  return out
+
+fn split_with(e: Engine, this: int, s: int, limit: int) -> int
+  let count = letter_count(e, s)
+  let out = new_list_with(e, 0)
+  if is_plain_pattern(e, this)
+    let most = 4294967295
+    if limit != undefined
+      most = bit_and(to_int32(e, limit), 4294967295)
+    if e.thrown
+      return undefined
+    if most == 0
+      return out
+    let p = program_of(e, this)
+    let new = bit_and(p.flags, by_letter + has_sets) != 0
+    let at = flat(e, s)
+    if count == 0
+      if not find_match(e, p, at, 0, true)
+        push_to_list(e, out, s)
+      return out
+    let from = 0
+    let i = 0
+    while i < count and find_match(e, p, at, i, false)
+      let place = e.marks[0]
+      let end = e.marks[1]
+      if place >= count
+        break
+      if end == from
+        i = step_on(e, s, max(i, place), new)
+        continue
+      if end == place and place == from
+        i = step_on(e, s, place, new)
+        continue
+      push_to_list(e, out, slice_letters(e, s, from, place))
+      if own_cell(e, out, 0) >= most
+        return out
+      for k in 1..p.groups + 1
+        push_to_list(e, out, group_text(e, s, e.marks, 0, k))
+        if own_cell(e, out, 0) >= most
+          return out
+      from = end
+      i = end
+      if end == place
+        i = step_on(e, s, place, new)
+    push_to_list(e, out, slice_letters(e, s, from, count))
+    return out
+  let maker = maker_for(e, this, built(e, Built.pattern_maker))
+  if e.thrown
+    return undefined
+  let flags = to_text(e, get_named(e, this, Built.key_flags))
+  if e.thrown
+    return undefined
+  let known = text_from(e, flags)
+  let new = contains(known, "u") or contains(known, "v")
+  if not contains(known, "y")
+    flags = add_texts(e, flags, one_letter(e, 121))
+  let splitter = construct(e, maker, [this, flags], maker)
+  if e.thrown
+    return undefined
+  let most = 4294967295
+  if limit != undefined
+    most = bit_and(to_int32(e, limit), 4294967295)
+  if e.thrown
+    return undefined
+  if most == 0
+    return out
+  if count == 0
+    let one = any_exec(e, splitter, s)
+    if e.thrown
+      return undefined
+    if one == null_value
+      push_to_list(e, out, s)
+    return out
+  let from = 0
+  let i = 0
+  while i < count
+    set_last_index(e, splitter, i)
+    if e.thrown
+      return undefined
+    let one = any_exec(e, splitter, s)
+    if e.thrown
+      return undefined
+    if one == null_value
+      i = step_on(e, s, i, new)
+      continue
+    let end = min(to_length(e, get_named(e, splitter, Built.key_last_index)), count)
+    if e.thrown
+      return undefined
+    if end == from
+      i = step_on(e, s, i, new)
+      continue
+    push_to_list(e, out, slice_letters(e, s, from, i))
+    if own_cell(e, out, 0) >= most
+      return out
+    from = end
+    let groups = max(length_of(e, one) - 1, 0)
+    for k in 0..groups
+      if e.thrown
+        return undefined
+      push_to_list(e, out, get_place(e, one, k + 1))
+      if own_cell(e, out, 0) >= most
+        return out
+    if e.thrown
+      return undefined
+    i = from
+  push_to_list(e, out, slice_letters(e, s, from, count))
+  return out

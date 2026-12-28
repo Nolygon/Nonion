@@ -1,0 +1,2491 @@
+# Turns the tree of a script into steps, which `running.na` takes one after the other.
+#
+# A step is one int: what to do in the lowest 8 bits, then `a` and `b` with 12 bits each and `c` with 32. `a` mostly says where the result
+# goes. Those places are in the frame of a function:
+#
+#   0 the function itself     1 `this`     2 the block of the scope     3 `new.target`     4 where the frame of the caller is
+#   5 the step that comes after the call     6 how many values it was called with     7 its place in `Engine.codes`
+#   8 and on: what it was called with, its variables, and what it is working out
+#
+# Whoever calls puts the function, `this` and the values into new places at the end of its own frame, and that is where the frame of the
+# function begins. The result comes back to the place of the function.
+
+enum Op
+  # The ones that run the most stand first.
+  move load_int load add add_int subtract less jump jump_true jump_false jump_less jump_not_less get_property get_item get_slot set_slot
+  set_item set_property call leave increase decrease multiply
+  bit_and bit_or bit_xor shift_left shift_right shift_right_plain divide rest power
+  equal unequal same unlike up_to more from is_in is_kind_of
+  jump_same jump_unlike jump_nullish jump_undefined jump_given
+  negate plus flip invert typeof to_numeric to_text to_key to_property_key
+  check_early get_global typeof_global set_global get_name typeof_name set_name delete_name get_name_this get_name_at set_name_at private_name
+  get_length get_place init_property init_item init_getter init_setter init_method spread_object set_prototype
+  delete_item delete_property get_super set_super super_function
+  new_object new_list push_item push_hole push_spread closure pattern_value template_list
+  make make_spread call_spread super_call super_spread call_eval
+  throw catch fail_const
+  push_scope push_wide_scope pop_scope renew_scope push_with
+  walk_start walk_next walk_step walk_rest walk_close walk_close_quiet walk_async walk_result
+  names_start names_next
+  give await jump_normal give_start delegate delegate_done give_raw
+  arguments rest_values fix_this check_this return_maker
+  class_start class_fields class_method class_private get_private set_private has_private symbol_private name_value
+  global_this need_object copy_rest declare_global declare_function declare_loose
+  import_value import_meta import_call
+  using_start using_add using_end using_wait
+  done
+
+const most_places = 4000
+# The call has to keep everything that the function gets, for `arguments` and `...rest`.
+const wants_all = 8388608
+
+record Exit
+  kind = Leaves.loop
+  label = 0
+  labels: [int]
+  # Where steps are that have to jump to the end or to the next round.
+  ends: [int]
+  nexts: [int]
+  # The scope around it while its lines are written.
+  scope = 0
+  place = 0
+  # For `finally`: what comes after it, one for each way out. 0 is a `return`, and others are pairs of an exit and 1 for `continue`.
+  ways: [int]
+  starts: [int]
+
+enum Leaves loop switch label finally walk using
+
+record Maker
+  function = -1
+  flags = 0
+  steps: [int]
+  next = 8
+  most = 8
+  scope = -1
+  exits: [Exit]
+  handlers: [int]
+  lines: [int]
+  # Where the value of a script goes, or -1.
+  result = -1
+  # The jumps out of a chain with `?.`.
+  chains: [int]
+
+fn step_of(op: Op, a: int, b: int, c: int) -> int
+  return int(op) + shift_left(a, 8) + shift_left(b, 20) + shift_left(c, 32)
+
+fn emit(m: Maker, op: Op, a: int, b: int, c: int) -> int
+  push(m.steps, step_of(op, a, b, c))
+  return length(m.steps) - 1
+
+fn mark_line(m: Maker, at: int)
+  let count = length(m.lines)
+  if count >= 2 and m.lines[count - 2] == length(m.steps)
+    m.lines[count - 1] = at
+  else if count < 2 or m.lines[count - 1] != at
+    push(m.lines, length(m.steps))
+    push(m.lines, at)
+
+# Puts the end of the steps so far into a jump.
+fn land_here(m: Maker, i: int)
+  set_jump(m, i, length(m.steps))
+
+fn set_jump(m: Maker, i: int, target: int)
+  m.steps[i] = bit_and(m.steps[i], 4294967295) + shift_left(target - i - 1, 32)
+
+fn land_all(m: Maker, jumps: [int])
+  for i in jumps
+    land_here(m, i)
+
+fn jump_back(m: Maker, target: int)
+  let i = emit(m, Op.jump, 0, 0, 0)
+  set_jump(m, i, target)
+
+fn take_places(r: Reader, m: Maker, count: int) -> int
+  let out = m.next
+  m.next += count
+  if m.next > m.most
+    m.most = m.next
+  if m.next > most_places
+    fail_at(r, r.functions[m.function].at, "this function is too large")
+    m.next = 100
+  return out
+
+fn new_cache(e: Engine, key: int) -> int
+  push(e.caches, key)
+  push(e.caches, 0)
+  push(e.caches, 0)
+  push(e.caches, 0)
+  push(e.caches, 0)
+  push(e.caches, 0)
+  return length(e.caches) - 6
+
+fn constant_place(e: Engine, v: int) -> int
+  push(e.constants, v)
+  return length(e.constants) - 1
+
+fn load_value(e: Engine, m: Maker, to: int, v: int)
+  if is_whole(v) and whole_of(v) >= -2147483648 and whole_of(v) <= 2147483647
+    emit(m, Op.load_int, to, 0, whole_of(v))
+  else
+    emit(m, Op.load, to, 0, constant_place(e, v))
+
+fn fail_later(e: Engine, m: Maker, kind: int, message: text)
+  emit(m, Op.fail_const, kind, 0, constant_place(e, text_value(e, message)))
+
+# Scopes.
+
+# How many blocks are between the one that is there now and that of `scope`.
+fn blocks_to(r: Reader, m: Maker, scope: int) -> int
+  let out = 0
+  let s = m.scope
+  while s >= 0 and s != scope
+    if r.scopes[s].has_block
+      out += 1
+    s = r.scopes[s].parent
+  return out
+
+fn enter_scope(e: Engine, r: Reader, m: Maker, s: int)
+  m.scope = s
+  let one = r.scopes[s]
+  if one.has_block
+    if one.slots < 4000
+      emit(m, Op.push_scope, one.slots, one.early, one.names_id)
+    else
+      let place = constant_place(e, whole_0 + one.slots)
+      constant_place(e, whole_0 + one.early)
+      emit(m, Op.push_wide_scope, 0, 0, place)
+      constant_place(e, whole_0 + one.names_id)
+  for v in one.order
+    let mine = r.variables[v]
+    if not mine.is_kept
+      if mine.kind == Declared.special and mine.name > 0 and mine.name <= callee_name
+        if mine.name == this_name
+          mine.place = 1
+        else if mine.name == target_name
+          mine.place = 3
+        else if mine.name == callee_name
+          mine.place = 0
+      else if mine.place < 0
+        mine.place = take_places(r, m, 1)
+      if mine.is_early
+        load_value(e, m, mine.place, nothing)
+
+fn starts_undefined(kind: Declared) -> bool
+  return kind == Declared.var or kind == Declared.function
+
+fn leave_scope(r: Reader, m: Maker, s: int)
+  if r.scopes[s].has_block
+    emit(m, Op.pop_scope, 1, 0, 0)
+  m.scope = r.scopes[s].parent
+
+# Goes back to the block that was there around `scope`, without changing what comes next in the text.
+fn drop_scopes(r: Reader, m: Maker, scope: int)
+  let count = blocks_to(r, m, scope)
+  if count > 0
+    emit(m, Op.pop_scope, count, 0, 0)
+
+# Variables.
+
+fn read_variable(e: Engine, r: Reader, m: Maker, v: int, to: int, check: bool)
+  let one = r.variables[v]
+  if one.is_kept
+    emit(m, Op.get_slot, to, blocks_to(r, m, one.scope), one.place + 3)
+  else if one.place != to
+    emit(m, Op.move, to, one.place, 0)
+  if check
+    emit(m, Op.check_early, to, 0, constant_place(e, shown_name(e, one)))
+  if one.kind == Declared.import
+    emit(m, Op.import_value, to, 0, constant_place(e, shown_name(e, one)))
+
+fn shown_name(e: Engine, v: Variable) -> int
+  if v.name == this_name
+    return absent
+  if v.name < -10
+    return v.name
+  return undefined
+
+fn can_be_early(r: Reader, m: Maker, v: int, at: int) -> bool
+  let one = r.variables[v]
+  if one.at == 0 or starts_undefined(one.kind)
+    return false
+  return one.is_early and (at < one.at or r.scopes[one.scope].function != m.function or r.scopes[one.scope].is_switch)
+
+fn write_variable(e: Engine, r: Reader, m: Maker, v: int, from: int)
+  let one = r.variables[v]
+  if one.is_kept
+    emit(m, Op.set_slot, from, blocks_to(r, m, one.scope), one.place + 3)
+  else if one.place != from
+    emit(m, Op.move, one.place, from, 0)
+
+# Gives a name its value. With `first`, it is the line that declares it.
+fn write_name(e: Engine, r: Reader, m: Maker, k: int, from: int, first: bool)
+  let v = r.nodes[k].scope
+  let name = r.nodes[k].value
+  mark_line(m, r.nodes[k].at)
+  let strict = is_strict_maker(m)
+  if v == -2
+    emit(m, Op.set_name, from, strict, constant_place(e, name))
+    return
+  if v == -1
+    if first
+      emit(m, Op.declare_global, from, 1, constant_place(e, name))
+    else
+      emit(m, Op.set_global, from, strict, new_cache(e, name))
+    return
+  let one = r.variables[v]
+  if not first
+    if can_be_early(r, m, v, r.nodes[k].at)
+      let t = take_places(r, m, 1)
+      read_variable(e, r, m, v, t, true)
+      m.next = t
+    if one.kind == Declared.constant or one.kind == Declared.import
+      fail_later(e, m, 1, "can't set `" + text_from(e, name) + "`, because it is a constant")
+      return
+    if one.kind == Declared.own_name
+      if strict == 1
+        fail_later(e, m, 1, "a function can't change its own name")
+      return
+  write_variable(e, r, m, v, from)
+
+fn is_strict_maker(m: Maker) -> int
+  if bit_and(m.flags, is_strict_code) != 0
+    return 1
+  return 0
+
+fn read_special(e: Engine, r: Reader, m: Maker, v: int, name: int, to: int)
+  if v == -2
+    emit(m, Op.get_name, to, 0, constant_place(e, name))
+  else if v == -1
+    if name == this_name
+      emit(m, Op.global_this, to, 0, 0)
+    else
+      load_value(e, m, to, undefined)
+  else
+    read_variable(e, r, m, v, to, false)
+  if name == this_name and (v == -2 or v >= 0 and bit_and(r.functions[r.scopes[r.variables[v].scope].function].flags, is_child_maker) != 0)
+    emit(m, Op.check_this, to, 0, 0)
+
+# Whether something between two places of the text gives a value to a name.
+fn sets_between(r: Reader, from: int, to: int) -> bool
+  let low = 0
+  let high = length(r.sets)
+  while low < high
+    let middle = (low + high) // 2
+    if r.sets[middle] < from
+      low = middle + 1
+    else
+      high = middle
+  return low < length(r.sets) and r.sets[low] < to
+
+# Values.
+
+# Works out a value and says where it is. That can be the place of a variable, so nobody may write there. `until` is the end of the text
+# that runs before the value is used, because a variable could change in it.
+fn value_somewhere(e: Engine, r: Reader, m: Maker, k: int, until: int) -> int
+  if is_kind(r, k, Kind.name) and r.nodes[k].scope >= 0
+    let v = r.nodes[k].scope
+    let one = r.variables[v]
+    if not one.is_kept and one.kind != Declared.import and not can_be_early(r, m, v, r.nodes[k].at) and (until <= r.nodes[k].end or not sets_between(r, r.nodes[k].end, until))
+      return one.place
+  let to = take_places(r, m, 1)
+  value_to(e, r, m, k, to)
+  return to
+
+fn value_anew(e: Engine, r: Reader, m: Maker, k: int) -> int
+  let to = take_places(r, m, 1)
+  value_to(e, r, m, k, to)
+  return to
+
+# Works out a value into a place. Places from `m.next` on are free, and are free again afterwards.
+fn value_to(e: Engine, r: Reader, m: Maker, k: int, to: int)
+  let kept = m.next
+  let n = r.nodes[k]
+  let a = n.a
+  let b = n.b
+  let v = n.value
+  let at = n.at
+  match n.kind
+    Kind.number, Kind.text, Kind.big, Kind.constant
+      load_value(e, m, to, v)
+    Kind.name
+      name_to(e, r, m, k, to)
+    Kind.this
+      mark_line(m, at)
+      read_special(e, r, m, r.nodes[k].scope, this_name, to)
+    Kind.new_target
+      read_special(e, r, m, r.nodes[k].scope, target_name, to)
+    Kind.template
+      template_to(e, r, m, k, to)
+    Kind.pattern
+      emit(m, Op.pattern_value, to, 0, constant_place(e, v))
+      constant_place(e, r.nodes[a].value)
+    Kind.list
+      list_to(e, r, m, a, to)
+    Kind.object
+      object_to(e, r, m, k, to)
+    Kind.function
+      function_to(e, r, m, a, to)
+    Kind.class
+      class_to(e, r, m, k, to)
+    Kind.unary
+      unary_to(e, r, m, k, to)
+    Kind.update
+      update_to(e, r, m, k, to)
+    Kind.binary
+      binary_to(e, r, m, k, to)
+    Kind.logical
+      value_to(e, r, m, a, to)
+      let sign = r.nodes[k].sign
+      let jump = 0
+      if sign == Sign.both
+        jump = emit(m, Op.jump_false, to, 0, 0)
+      else if sign == Sign.any
+        jump = emit(m, Op.jump_true, to, 0, 0)
+      else
+        jump = emit(m, Op.jump_given, to, 0, 0)
+      value_to(e, r, m, b, to)
+      land_here(m, jump)
+    Kind.choose
+      let c = r.nodes[k].c
+      let no: [int] = []
+      jump_unless(e, r, m, a, no)
+      value_to(e, r, m, b, to)
+      let end = emit(m, Op.jump, 0, 0, 0)
+      land_all(m, no)
+      value_to(e, r, m, c, to)
+      land_here(m, end)
+    Kind.assign
+      assign_to(e, r, m, k, to)
+    Kind.sequence
+      let one = a
+      while one >= 0
+        if r.nodes[one].next < 0
+          value_to(e, r, m, one, to)
+        else
+          run_value(e, r, m, one)
+        one = r.nodes[one].next
+    Kind.call
+      call_to(e, r, m, k, to, false)
+    Kind.make
+      make_to(e, r, m, k, to)
+    Kind.member, Kind.place, Kind.private_member
+      member_to(e, r, m, k, to, -1)
+    Kind.chain
+      let outer = take m.chains
+      m.chains = []
+      value_to(e, r, m, a, to)
+      let end = emit(m, Op.jump, 0, 0, 0)
+      land_all(m, m.chains)
+      load_value(e, m, to, undefined)
+      land_here(m, end)
+      m.chains = outer
+    Kind.private_in
+      let o = value_somewhere(e, r, m, a, 0)
+      let s = take_places(r, m, 1)
+      private_to(e, r, m, r.nodes[k].scope, v, s)
+      mark_line(m, at)
+      emit(m, Op.has_private, to, o, s)
+    Kind.give
+      give_to(e, r, m, k, to)
+    Kind.give_all
+      give_all_to(e, r, m, k, to)
+    Kind.await
+      value_to(e, r, m, a, to)
+      mark_line(m, at)
+      emit(m, Op.await, to, 0, 0)
+    Kind.tagged
+      tagged_to(e, r, m, k, to)
+    Kind.import_meta
+      emit(m, Op.import_meta, to, 0, r.source_index)
+    Kind.import_call
+      let base = take_places(r, m, 2)
+      value_to(e, r, m, a, base)
+      if b >= 0
+        value_to(e, r, m, b, base + 1)
+      else
+        load_value(e, m, base + 1, undefined)
+      mark_line(m, at)
+      emit(m, Op.import_call, to, base, r.source_index * 4 + v)
+    else
+      fail_at(r, at, "this isn't a value")
+  m.next = kept
+
+# The same for a value that nobody needs.
+fn run_value(e: Engine, r: Reader, m: Maker, k: int)
+  let kept = m.next
+  if is_kind(r, k, Kind.update) and is_kind(r, r.nodes[k].a, Kind.name)
+    # `i++` alone is `++i`, which takes fewer steps.
+    r.nodes[k].flags = bit_or(r.nodes[k].flags, prefix_flag)
+  if is_kind(r, k, Kind.assign) and is_kind(r, r.nodes[k].a, Kind.name) and r.nodes[r.nodes[k].a].scope >= 0
+    let v = r.nodes[r.nodes[k].a].scope
+    let one = r.variables[v]
+    if not one.is_kept and not is_locked(one.kind) and not can_be_early(r, m, v, r.nodes[r.nodes[k].a].at) and int(r.nodes[k].sign) < int(Sign.set_both)
+      if r.nodes[k].sign != Sign.set or not reads_while_set(r, r.nodes[k].b)
+        assign_to(e, r, m, k, one.place)
+        m.next = kept
+        return
+  if is_kind(r, k, Kind.update) and is_kind(r, r.nodes[k].a, Kind.name) and r.nodes[r.nodes[k].a].scope >= 0
+    let v = r.nodes[r.nodes[k].a].scope
+    let one = r.variables[v]
+    if not one.is_kept and not is_locked(one.kind) and not can_be_early(r, m, v, r.nodes[r.nodes[k].a].at)
+      update_to(e, r, m, k, one.place)
+      m.next = kept
+      return
+  value_to(e, r, m, k, take_places(r, m, 1))
+  m.next = kept
+
+# Whether working out a value could leave a half-done one in the place of the variable that gets it, where the same line still reads it
+# or a `catch` sees it.
+fn reads_while_set(r: Reader, k: int) -> bool
+  let kind = r.nodes[k].kind
+  if kind == Kind.number or kind == Kind.text or kind == Kind.constant or kind == Kind.name or kind == Kind.function
+    return false
+  if kind == Kind.binary
+    return is_kind(r, r.nodes[k].a, Kind.binary) and reads_while_set(r, r.nodes[k].a) or reads_simple(r, r.nodes[k].b)
+  if kind == Kind.member or kind == Kind.place
+    return false
+  return true
+
+fn reads_simple(r: Reader, k: int) -> bool
+  return false
+
+fn is_locked(kind: Declared) -> bool
+  return kind == Declared.constant or kind == Declared.import or kind == Declared.own_name
+
+fn name_to(e: Engine, r: Reader, m: Maker, k: int, to: int)
+  let v = r.nodes[k].scope
+  let name = r.nodes[k].value
+  if v >= 0
+    if can_be_early(r, m, v, r.nodes[k].at)
+      mark_line(m, r.nodes[k].at)
+      read_variable(e, r, m, v, to, true)
+    else
+      read_variable(e, r, m, v, to, false)
+    return
+  mark_line(m, r.nodes[k].at)
+  if v == -2
+    emit(m, Op.get_name, to, 0, constant_place(e, name))
+  else if name == e.built[int(Built.word_undefined)]
+    load_value(e, m, to, undefined)
+  else
+    emit(m, Op.get_global, to, 0, new_cache(e, name))
+
+fn template_to(e: Engine, r: Reader, m: Maker, k: int, to: int)
+  let part = r.nodes[k].a
+  let v = r.nodes[k].b
+  let sum = take_places(r, m, 1)
+  load_value(e, m, sum, r.nodes[part].value)
+  while v >= 0
+    part = r.nodes[part].next
+    let t = value_anew(e, r, m, v)
+    emit(m, Op.to_text, t, t, 0)
+    emit(m, Op.add, sum, sum, t)
+    if letter_count(e, r.nodes[part].value) > 0
+      load_value(e, m, t, r.nodes[part].value)
+      emit(m, Op.add, sum, sum, t)
+    m.next = t
+    v = r.nodes[v].next
+  emit(m, Op.move, to, sum, 0)
+
+fn list_to(e: Engine, r: Reader, m: Maker, first: int, to: int)
+  let list = take_places(r, m, 1)
+  let count = 0
+  let k = first
+  while k >= 0
+    count += 1
+    k = r.nodes[k].next
+  emit(m, Op.new_list, list, 0, count)
+  k = first
+  while k >= 0
+    let kept = m.next
+    if is_kind(r, k, Kind.hole)
+      emit(m, Op.push_hole, list, 0, 0)
+    else if is_kind(r, k, Kind.spread)
+      let v = value_somewhere(e, r, m, r.nodes[k].a, 0)
+      mark_line(m, r.nodes[k].at)
+      emit(m, Op.push_spread, list, v, 0)
+    else
+      let v = value_somewhere(e, r, m, k, 0)
+      emit(m, Op.push_item, list, v, 0)
+    m.next = kept
+    k = r.nodes[k].next
+  emit(m, Op.move, to, list, 0)
+
+fn object_to(e: Engine, r: Reader, m: Maker, k: int, to: int)
+  let object = take_places(r, m, 1)
+  emit(m, Op.new_object, object, 0, 0)
+  let one = r.nodes[k].a
+  while one >= 0
+    let kept = m.next
+    let flags = r.nodes[one].flags
+    let key = r.nodes[one].a
+    let v = r.nodes[one].b
+    if is_kind(r, one, Kind.spread)
+      let from = value_somewhere(e, r, m, key, 0)
+      emit(m, Op.spread_object, object, from, 0)
+    else if bit_and(flags, computed_flag) != 0
+      let name = value_anew(e, r, m, key)
+      mark_line(m, r.nodes[key].at)
+      emit(m, Op.to_property_key, name, name, 0)
+      let what = value_anew(e, r, m, v)
+      if bit_and(flags, getter_flag) != 0
+        emit(m, Op.init_getter, object, name, what)
+      else if bit_and(flags, setter_flag) != 0
+        emit(m, Op.init_setter, object, name, what)
+      else if bit_and(flags, method_flag) != 0
+        emit(m, Op.init_method, object, name, what)
+      else
+        if needs_name(r, v)
+          emit(m, Op.name_value, what, name, 0)
+        emit(m, Op.init_item, object, name, what)
+    else
+      let name = key_of_text(e, r.nodes[key].value)
+      if bit_and(flags, getter_flag + setter_flag + method_flag) != 0
+        let there = take_places(r, m, 1)
+        load_value(e, m, there, name)
+        let what = value_anew(e, r, m, v)
+        if bit_and(flags, getter_flag) != 0
+          emit(m, Op.init_getter, object, there, what)
+        else if bit_and(flags, setter_flag) != 0
+          emit(m, Op.init_setter, object, there, what)
+        else
+          emit(m, Op.init_method, object, there, what)
+      else
+        let what = value_somewhere(e, r, m, v, 0)
+        if name == e.built[int(Built.key_proto)] and bit_and(flags, short_flag) == 0
+          emit(m, Op.set_prototype, object, what, 0)
+        else if is_whole(name)
+          let there = take_places(r, m, 1)
+          load_value(e, m, there, name)
+          emit(m, Op.init_item, object, there, what)
+        else
+          emit(m, Op.init_property, object, what, new_cache(e, name))
+    m.next = kept
+    one = r.nodes[one].next
+  emit(m, Op.move, to, object, 0)
+
+# Whether a function or class has no name yet, so that it gets the one of its property.
+fn needs_name(r: Reader, v: int) -> bool
+  if bit_and(r.nodes[v].flags, comma_flag) != 0
+    return false
+  return is_kind(r, v, Kind.function) and r.functions[r.nodes[v].a].name == -1 or is_kind(r, v, Kind.class) and r.nodes[v].a < 0 and r.nodes[v].value == 0
+
+fn function_to(e: Engine, r: Reader, m: Maker, f: int, to: int)
+  let code = make_code(e, r, m.scope, f)
+  emit(m, Op.closure, to, 0, code)
+
+fn unary_to(e: Engine, r: Reader, m: Maker, k: int, to: int)
+  let a = r.nodes[k].a
+  let sign = r.nodes[k].sign
+  let at = r.nodes[k].at
+  if sign != Sign.plain
+    if sign == Sign.subtract and is_kind(r, a, Kind.number) and r.nodes[a].value != whole_0
+      load_value(e, m, to, number_value(-as_number64(r.nodes[a].value)))
+      return
+    let v = value_somewhere(e, r, m, a, 0)
+    mark_line(m, at)
+    let op = Op.invert
+    if sign == Sign.subtract
+      op = Op.negate
+    else if sign == Sign.add
+      op = Op.plus
+    else if sign == Sign.flip
+      op = Op.flip
+    emit(m, op, to, v, 0)
+    return
+  let word = Word(r.nodes[k].value)
+  if word == Word.w_void
+    run_value(e, r, m, a)
+    load_value(e, m, to, undefined)
+  else if word == Word.w_typeof
+    if is_kind(r, a, Kind.name) and r.nodes[a].scope < 0
+      let name = r.nodes[a].value
+      if r.nodes[a].scope == -2
+        emit(m, Op.typeof_name, to, 0, constant_place(e, name))
+      else
+        emit(m, Op.typeof_global, to, 0, new_cache(e, name))
+    else
+      let v = value_somewhere(e, r, m, a, 0)
+      emit(m, Op.typeof, to, v, 0)
+  else
+    delete_to(e, r, m, a, to, at)
+
+fn delete_to(e: Engine, r: Reader, m: Maker, a: int, to: int, at: int)
+  let strict = is_strict_maker(m)
+  let kind = r.nodes[a].kind
+  if kind == Kind.name
+    if r.nodes[a].scope >= 0
+      load_value(e, m, to, false_value)
+    else
+      emit(m, Op.delete_name, to, 0, constant_place(e, r.nodes[a].value))
+  else if kind == Kind.member or kind == Kind.place
+    if is_kind(r, r.nodes[a].a, Kind.super)
+      let t = take_places(r, m, 1)
+      read_special(e, r, m, r.nodes[r.nodes[a].a].a, this_name, t)
+      if kind == Kind.place
+        run_value(e, r, m, r.nodes[a].b)
+      fail_later(e, m, 2, "a property of `super` can't be deleted")
+      return
+    let o = value_anew(e, r, m, r.nodes[a].a)
+    if bit_and(r.nodes[a].flags, maybe_flag) != 0
+      push(m.chains, emit(m, Op.jump_nullish, o, 0, 0))
+    let key = take_places(r, m, 1)
+    if kind == Kind.member
+      load_value(e, m, key, r.nodes[a].value)
+    else
+      value_to(e, r, m, r.nodes[a].b, key)
+    mark_line(m, at)
+    emit(m, Op.delete_item, to, o, key + strict * 65536)
+  else if kind == Kind.chain
+    let outer = take m.chains
+    m.chains = []
+    delete_to(e, r, m, r.nodes[a].a, to, at)
+    let end = emit(m, Op.jump, 0, 0, 0)
+    land_all(m, m.chains)
+    load_value(e, m, to, true_value)
+    land_here(m, end)
+    m.chains = outer
+  else
+    run_value(e, r, m, a)
+    load_value(e, m, to, true_value)
+
+fn operator(sign: Sign, word: int) -> Op
+  if word == int(Word.w_in)
+    return Op.is_in
+  if word == int(Word.w_instanceof)
+    return Op.is_kind_of
+  match sign
+    Sign.add, Sign.set_add
+      return Op.add
+    Sign.subtract, Sign.set_subtract
+      return Op.subtract
+    Sign.multiply, Sign.set_multiply
+      return Op.multiply
+    Sign.divide, Sign.set_divide
+      return Op.divide
+    Sign.rest, Sign.set_rest
+      return Op.rest
+    Sign.power, Sign.set_power
+      return Op.power
+    Sign.ampersand, Sign.set_and
+      return Op.bit_and
+    Sign.bar, Sign.set_or
+      return Op.bit_or
+    Sign.xor, Sign.set_xor
+      return Op.bit_xor
+    Sign.left, Sign.set_left
+      return Op.shift_left
+    Sign.right, Sign.set_right
+      return Op.shift_right
+    Sign.right_plain, Sign.set_right_plain
+      return Op.shift_right_plain
+    Sign.equal
+      return Op.equal
+    Sign.different
+      return Op.unequal
+    Sign.same
+      return Op.same
+    Sign.unlike
+      return Op.unlike
+    Sign.less
+      return Op.less
+    Sign.up_to
+      return Op.up_to
+    Sign.more
+      return Op.more
+    Sign.from
+      return Op.from
+    else
+      return Op.add
+
+fn is_small_number(r: Reader, k: int) -> bool
+  if not is_kind(r, k, Kind.number)
+    return false
+  let v = r.nodes[k].value
+  return is_whole(v) and whole_of(v) >= -1000000000 and whole_of(v) <= 1000000000
+
+fn binary_to(e: Engine, r: Reader, m: Maker, k: int, to: int)
+  # Down the left side of a long sum, and back up again.
+  let spine: [int] = []
+  let one = k
+  while is_kind(r, one, Kind.binary)
+    push(spine, one)
+    one = r.nodes[one].a
+  let first = spine[length(spine) - 1]
+  let left = value_somewhere(e, r, m, one, r.nodes[first].end)
+  let mine = take_places(r, m, 1)
+  while length(spine) > 0
+    let node = pop(spine)
+    let b = r.nodes[node].b
+    let sign = r.nodes[node].sign
+    let word = r.nodes[node].value
+    let goal = mine
+    if length(spine) == 0
+      goal = to
+    if (sign == Sign.add or sign == Sign.subtract and r.nodes[b].value != whole_0) and word == 0 and is_small_number(r, b)
+      let by = whole_of(r.nodes[b].value)
+      mark_line(m, r.nodes[node].at)
+      if sign == Sign.add
+        emit(m, Op.add_int, goal, left, by)
+      else
+        emit(m, Op.add_int, goal, left, by)
+        let last = length(m.steps) - 1
+        m.steps[last] = step_of(Op.add_int, goal, left, -by)
+        # `"3" - 1` is 2 and `"3" + 1` is "31", so what isn't a number has to be made one.
+        m.steps[last] = step_of(Op.plus, goal, left, 0)
+        emit(m, Op.add_int, goal, goal, -by)
+    else
+      let kept = m.next
+      let right = value_somewhere(e, r, m, b, 0)
+      mark_line(m, r.nodes[node].at)
+      emit(m, operator(sign, word), goal, left, right)
+      m.next = kept
+    left = goal
+
+# Jumps that are taken when `k` isn't true.
+fn jump_unless(e: Engine, r: Reader, m: Maker, k: int, no: [int])
+  let kept = m.next
+  let kind = r.nodes[k].kind
+  let sign = r.nodes[k].sign
+  let a = r.nodes[k].a
+  let b = r.nodes[k].b
+  if kind == Kind.logical and sign == Sign.both
+    jump_unless(e, r, m, a, no)
+    jump_unless(e, r, m, b, no)
+  else if kind == Kind.logical and sign == Sign.any
+    let yes: [int] = []
+    jump_if(e, r, m, a, yes)
+    jump_unless(e, r, m, b, no)
+    land_all(m, yes)
+  else if kind == Kind.unary and sign == Sign.bang
+    jump_if(e, r, m, a, no)
+  else if kind == Kind.binary and r.nodes[k].value == 0 and (sign == Sign.less or sign == Sign.more or sign == Sign.same or sign == Sign.unlike)
+    let left = value_somewhere(e, r, m, a, r.nodes[k].end)
+    let right = value_somewhere(e, r, m, b, 0)
+    mark_line(m, r.nodes[k].at)
+    if sign == Sign.less
+      push(no, emit(m, Op.jump_not_less, left, right, 0))
+    else if sign == Sign.same
+      push(no, emit(m, Op.jump_unlike, left, right, 0))
+    else if sign == Sign.unlike
+      push(no, emit(m, Op.jump_same, left, right, 0))
+    else
+      let t = take_places(r, m, 1)
+      emit(m, Op.more, t, left, right)
+      push(no, emit(m, Op.jump_false, t, 0, 0))
+  else
+    let v = value_somewhere(e, r, m, k, 0)
+    push(no, emit(m, Op.jump_false, v, 0, 0))
+  m.next = kept
+
+fn jump_if(e: Engine, r: Reader, m: Maker, k: int, yes: [int])
+  let kept = m.next
+  let kind = r.nodes[k].kind
+  let sign = r.nodes[k].sign
+  let a = r.nodes[k].a
+  let b = r.nodes[k].b
+  if kind == Kind.logical and sign == Sign.any
+    jump_if(e, r, m, a, yes)
+    jump_if(e, r, m, b, yes)
+  else if kind == Kind.logical and sign == Sign.both
+    let no: [int] = []
+    jump_unless(e, r, m, a, no)
+    jump_if(e, r, m, b, yes)
+    land_all(m, no)
+  else if kind == Kind.unary and sign == Sign.bang
+    jump_unless(e, r, m, a, yes)
+  else if kind == Kind.binary and r.nodes[k].value == 0 and (sign == Sign.less or sign == Sign.same or sign == Sign.unlike)
+    let left = value_somewhere(e, r, m, a, r.nodes[k].end)
+    let right = value_somewhere(e, r, m, b, 0)
+    mark_line(m, r.nodes[k].at)
+    if sign == Sign.less
+      push(yes, emit(m, Op.jump_less, left, right, 0))
+    else if sign == Sign.same
+      push(yes, emit(m, Op.jump_same, left, right, 0))
+    else
+      push(yes, emit(m, Op.jump_unlike, left, right, 0))
+  else
+    let v = value_somewhere(e, r, m, k, 0)
+    push(yes, emit(m, Op.jump_true, v, 0, 0))
+  m.next = kept
+
+# Properties. `place` is where the object goes when a call needs it as `this`, or -1.
+fn member_to(e: Engine, r: Reader, m: Maker, k: int, to: int, place: int)
+  let a = r.nodes[k].a
+  let b = r.nodes[k].b
+  let kind = r.nodes[k].kind
+  let v = r.nodes[k].value
+  if is_kind(r, a, Kind.super)
+    let base = take_places(r, m, 3)
+    read_special(e, r, m, r.nodes[a].a, this_name, base)
+    if place >= 0
+      emit(m, Op.move, place, base, 0)
+    if kind == Kind.member
+      load_value(e, m, base + 1, v)
+    else
+      value_to(e, r, m, b, base + 1)
+    read_special(e, r, m, r.nodes[a].scope, callee_name, base + 2)
+    mark_line(m, r.nodes[k].at)
+    emit(m, Op.get_super, to, base, 0)
+    return
+  let o = 0
+  if place >= 0
+    value_to(e, r, m, a, place)
+    o = place
+  else if kind == Kind.place
+    o = value_somewhere(e, r, m, a, r.nodes[k].end)
+  else
+    o = value_somewhere(e, r, m, a, 0)
+  if bit_and(r.nodes[k].flags, maybe_flag) != 0
+    push(m.chains, emit(m, Op.jump_nullish, o, 0, 0))
+  if kind == Kind.member
+    mark_line(m, r.nodes[k].end)
+    if v == e.built[int(Built.key_length)]
+      emit(m, Op.get_length, to, o, new_cache(e, v))
+    else
+      emit(m, Op.get_property, to, o, new_cache(e, v))
+  else if kind == Kind.private_member
+    let s = take_places(r, m, 1)
+    private_to(e, r, m, r.nodes[k].scope, v, s)
+    mark_line(m, r.nodes[k].end)
+    emit(m, Op.get_private, to, o, s)
+  else if is_kind(r, b, Kind.text)
+    let key = key_of_text(e, r.nodes[b].value)
+    mark_line(m, r.nodes[k].end)
+    if is_whole(key)
+      let t = take_places(r, m, 1)
+      load_value(e, m, t, key)
+      emit(m, Op.get_item, to, o, t)
+    else if key == e.built[int(Built.key_length)]
+      emit(m, Op.get_length, to, o, new_cache(e, key))
+    else
+      emit(m, Op.get_property, to, o, new_cache(e, key))
+  else
+    let i = value_somewhere(e, r, m, b, 0)
+    mark_line(m, r.nodes[k].end)
+    emit(m, Op.get_item, to, o, i)
+
+# The symbol of a private name.
+fn private_to(e: Engine, r: Reader, m: Maker, v: int, name: int, to: int)
+  if v >= 0
+    read_variable(e, r, m, v, to, false)
+  else
+    emit(m, Op.private_name, to, 0, constant_place(e, name))
+
+# Where a value goes. For properties, `base` has the object and the name behind it.
+record Target kind=0 node=-1 base=0
+
+# Works out where a value will go, before the value itself.
+fn target_of(e: Engine, r: Reader, m: Maker, k: int) -> Target
+  let kind = r.nodes[k].kind
+  if kind == Kind.name
+    if r.nodes[k].scope == -2
+      # The place is found before the value is worked out, which could change what the name means.
+      let base = take_places(r, m, 2)
+      mark_line(m, r.nodes[k].at)
+      emit(m, Op.get_name_this, base, 1, constant_place(e, r.nodes[k].value))
+      return Target(kind=5, node=k, base=base)
+    return Target(kind=0, node=k)
+  if kind == Kind.call
+    run_value(e, r, m, k)
+    fail_later(e, m, 2, "a call can't get a value")
+    return Target(kind=9, node=k)
+  let a = r.nodes[k].a
+  if is_kind(r, a, Kind.super)
+    let base = take_places(r, m, 4)
+    read_special(e, r, m, r.nodes[a].a, this_name, base)
+    if kind == Kind.member
+      load_value(e, m, base + 1, r.nodes[k].value)
+    else
+      value_to(e, r, m, r.nodes[k].b, base + 1)
+    read_special(e, r, m, r.nodes[a].scope, callee_name, base + 2)
+    return Target(kind=3, node=k, base=base)
+  let base = take_places(r, m, 2)
+  value_to(e, r, m, a, base)
+  if kind == Kind.member
+    return Target(kind=1, node=k, base=base)
+  if kind == Kind.private_member
+    private_to(e, r, m, r.nodes[k].scope, r.nodes[k].value, base + 1)
+    return Target(kind=4, node=k, base=base)
+  value_to(e, r, m, r.nodes[k].b, base + 1)
+  return Target(kind=2, node=k, base=base)
+
+fn write_target(e: Engine, r: Reader, m: Maker, t: Target, from: int, first: bool)
+  let strict = is_strict_maker(m)
+  if t.kind == 0
+    write_name(e, r, m, t.node, from, first)
+    return
+  if t.kind == 9
+    return
+  if t.kind == 5
+    mark_line(m, r.nodes[t.node].at)
+    emit(m, Op.set_name_at, from, t.base, constant_place(e, r.nodes[t.node].value) * 2 + strict)
+    return
+  mark_line(m, r.nodes[t.node].end)
+  if t.kind == 1
+    let key = r.nodes[t.node].value
+    let cache = new_cache(e, key)
+    e.caches[cache + 5] = strict
+    emit(m, Op.set_property, t.base, from, cache)
+  else if t.kind == 2
+    emit(m, Op.set_item, t.base, t.base + 1, from + strict * 65536)
+  else if t.kind == 3
+    emit(m, Op.move, t.base + 3, from, 0)
+    emit(m, Op.set_super, t.base, strict, 0)
+  else
+    emit(m, Op.set_private, t.base, t.base + 1, from)
+
+fn read_target_value(e: Engine, r: Reader, m: Maker, t: Target, to: int)
+  if t.kind == 0
+    name_to(e, r, m, t.node, to)
+    return
+  if t.kind == 9
+    return
+  if t.kind == 5
+    mark_line(m, r.nodes[t.node].at)
+    emit(m, Op.get_name_at, to, t.base, constant_place(e, r.nodes[t.node].value) * 2 + is_strict_maker(m))
+    return
+  mark_line(m, r.nodes[t.node].end)
+  if t.kind == 1
+    emit(m, Op.get_property, to, t.base, new_cache(e, r.nodes[t.node].value))
+  else if t.kind == 2
+    # Both reading and writing need the name, and it is made one only once.
+    emit(m, Op.need_object, t.base, 0, 0)
+    emit(m, Op.to_property_key, t.base + 1, t.base + 1, 0)
+    emit(m, Op.get_item, to, t.base, t.base + 1)
+  else if t.kind == 3
+    emit(m, Op.to_property_key, t.base + 1, t.base + 1, 0)
+    emit(m, Op.get_super, to, t.base, 0)
+  else
+    emit(m, Op.get_private, to, t.base, t.base + 1)
+
+fn assign_to(e: Engine, r: Reader, m: Maker, k: int, to: int)
+  let a = r.nodes[k].a
+  let b = r.nodes[k].b
+  let sign = r.nodes[k].sign
+  if sign == Sign.set
+    if is_kind(r, a, Kind.list) or is_kind(r, a, Kind.object)
+      let v = value_anew(e, r, m, b)
+      pattern_from(e, r, m, a, v, false)
+      emit(m, Op.move, to, v, 0)
+      return
+    if is_kind(r, a, Kind.name) and r.nodes[a].scope == -1 and is_strict_maker(m) == 1
+      # Strict code can't make a global variable, also when the value makes one.
+      let t = take_places(r, m, 1)
+      emit(m, Op.typeof_global, t, 1, new_cache(e, r.nodes[a].value))
+      let v = value_anew(e, r, m, b)
+      mark_line(m, r.nodes[a].at)
+      emit(m, Op.jump_true, t, 0, 1)
+      emit(m, Op.get_global, t, 0, new_cache(e, r.nodes[a].value))
+      emit(m, Op.set_global, v, 1, new_cache(e, r.nodes[a].value))
+      emit(m, Op.move, to, v, 0)
+      return
+    let t = target_of(e, r, m, a)
+    let v = 0
+    if t.kind == 0
+      value_to(e, r, m, b, to)
+      v = to
+    else
+      v = value_somewhere(e, r, m, b, 0)
+    write_target(e, r, m, t, v, false)
+    if v != to
+      emit(m, Op.move, to, v, 0)
+    return
+  let t = target_of(e, r, m, a)
+  if int(sign) >= int(Sign.set_both)
+    let v = take_places(r, m, 1)
+    read_target_value(e, r, m, t, v)
+    let jump = 0
+    if sign == Sign.set_both
+      jump = emit(m, Op.jump_false, v, 0, 0)
+    else if sign == Sign.set_any
+      jump = emit(m, Op.jump_true, v, 0, 0)
+    else
+      jump = emit(m, Op.jump_given, v, 0, 0)
+    value_to(e, r, m, b, v)
+    write_target(e, r, m, t, v, false)
+    land_here(m, jump)
+    emit(m, Op.move, to, v, 0)
+    return
+  if t.kind == 0 and r.nodes[a].scope >= 0
+    let v = r.nodes[a].scope
+    let one = r.variables[v]
+    if not one.is_kept and not is_locked(one.kind) and not can_be_early(r, m, v, r.nodes[a].at)
+      let left = one.place
+      if sets_between(r, r.nodes[a].end + 3, r.nodes[k].end)
+        left = take_places(r, m, 1)
+        emit(m, Op.move, left, one.place, 0)
+      if sign == Sign.set_add and is_small_number(r, b)
+        emit(m, Op.add_int, one.place, left, whole_of(r.nodes[b].value))
+      else
+        let right = value_somewhere(e, r, m, b, 0)
+        mark_line(m, r.nodes[k].at)
+        emit(m, operator(sign, 0), one.place, left, right)
+      if to != one.place
+        emit(m, Op.move, to, one.place, 0)
+      return
+  let v = take_places(r, m, 1)
+  read_target_value(e, r, m, t, v)
+  let right = value_somewhere(e, r, m, b, 0)
+  mark_line(m, r.nodes[k].at)
+  emit(m, operator(sign, 0), v, v, right)
+  write_target(e, r, m, t, v, false)
+  emit(m, Op.move, to, v, 0)
+
+fn update_to(e: Engine, r: Reader, m: Maker, k: int, to: int)
+  let a = r.nodes[k].a
+  let op = Op.increase
+  if r.nodes[k].sign == Sign.shrink
+    op = Op.decrease
+  let is_first = bit_and(r.nodes[k].flags, prefix_flag) != 0
+  mark_line(m, r.nodes[k].at)
+  if is_kind(r, a, Kind.name) and r.nodes[a].scope >= 0
+    let v = r.nodes[a].scope
+    let one = r.variables[v]
+    if not one.is_kept and not is_locked(one.kind) and not can_be_early(r, m, v, r.nodes[a].at)
+      if is_first
+        emit(m, op, one.place, one.place, 0)
+        if to != one.place
+          emit(m, Op.move, to, one.place, 0)
+      else
+        let old = take_places(r, m, 1)
+        emit(m, Op.to_numeric, old, one.place, 0)
+        emit(m, op, one.place, old, 0)
+        emit(m, Op.move, to, old, 0)
+      return
+  let t = target_of(e, r, m, a)
+  let v = take_places(r, m, 2)
+  read_target_value(e, r, m, t, v)
+  emit(m, Op.to_numeric, v, v, 0)
+  emit(m, op, v + 1, v, 0)
+  write_target(e, r, m, t, v + 1, false)
+  if is_first
+    emit(m, Op.move, to, v + 1, 0)
+  else
+    emit(m, Op.move, to, v, 0)
+
+# Calls.
+
+fn has_spread(r: Reader, first: int) -> bool
+  let k = first
+  let count = 0
+  while k >= 0
+    count += 1
+    if is_kind(r, k, Kind.spread)
+      return true
+    k = r.nodes[k].next
+  return count > 1000
+
+# Puts what a function is called with behind each other, and gives back how many there are.
+fn args_to(e: Engine, r: Reader, m: Maker, first: int) -> int
+  let count = 0
+  let k = first
+  while k >= 0
+    let to = take_places(r, m, 1)
+    value_to(e, r, m, k, to)
+    count += 1
+    k = r.nodes[k].next
+  return count
+
+fn call_to(e: Engine, r: Reader, m: Maker, k: int, to: int, last: bool)
+  let a = r.nodes[k].a
+  let b = r.nodes[k].b
+  let base = take_places(r, m, 8)
+  let maybe = bit_and(r.nodes[k].flags, maybe_flag) != 0
+  if is_kind(r, a, Kind.super)
+    # `super(...)`, where the function comes from the class.
+    read_special(e, r, m, r.nodes[a].scope, callee_name, base)
+    emit(m, Op.super_function, base, base, 0)
+    if r.nodes[a].b == -2
+      emit(m, Op.get_name, base + 3, 0, constant_place(e, target_name))
+    else
+      read_special(e, r, m, r.nodes[a].b, target_name, base + 3)
+    if has_spread(r, b)
+      list_to(e, r, m, b, base + 8)
+      mark_line(m, r.nodes[k].at)
+      emit(m, Op.super_spread, base, 0, 0)
+    else
+      let count = args_to(e, r, m, b)
+      mark_line(m, r.nodes[k].at)
+      emit(m, Op.super_call, base, count, 0)
+    # Now there is a `this`, unless there was one already.
+    let v = r.nodes[a].a
+    let t = take_places(r, m, 1)
+    if v == -2
+      emit(m, Op.get_name, t, 0, constant_place(e, this_name))
+    else
+      read_variable(e, r, m, v, t, false)
+    emit(m, Op.check_this, t, 1, 0)
+    if v == -2
+      emit(m, Op.set_name, base, 0, constant_place(e, this_name))
+    else
+      write_variable(e, r, m, v, base)
+    read_special(e, r, m, r.nodes[a].scope, callee_name, t)
+    emit(m, Op.class_fields, base, t, 0)
+    if to != base
+      emit(m, Op.move, to, base, 0)
+    return
+  let is_eval = false
+  if is_kind(r, a, Kind.member) or is_kind(r, a, Kind.place) or is_kind(r, a, Kind.private_member)
+    let kept = m.next
+    member_to(e, r, m, a, base, base + 1)
+    m.next = kept
+  else if is_kind(r, a, Kind.chain) and (is_kind(r, r.nodes[a].a, Kind.member) or is_kind(r, r.nodes[a].a, Kind.place) or is_kind(r, r.nodes[a].a, Kind.private_member))
+    # `(a?.b)()` still has `a` as its `this`.
+    let kept = m.next
+    let outer = take m.chains
+    m.chains = []
+    member_to(e, r, m, r.nodes[a].a, base, base + 1)
+    let end = emit(m, Op.jump, 0, 0, 0)
+    land_all(m, m.chains)
+    load_value(e, m, base, undefined)
+    land_here(m, end)
+    m.chains = outer
+    m.next = kept
+  else if is_kind(r, a, Kind.name) and r.nodes[a].scope == -2
+    mark_line(m, r.nodes[a].at)
+    emit(m, Op.get_name_this, base, 0, constant_place(e, r.nodes[a].value))
+    is_eval = r.nodes[a].value == e.built[int(Built.word_eval)]
+  else
+    value_to(e, r, m, a, base)
+    load_value(e, m, base + 1, undefined)
+    is_eval = is_kind(r, a, Kind.name) and r.nodes[a].value == e.built[int(Built.word_eval)] and r.nodes[a].scope == -1
+  if maybe
+    is_eval = false
+    push(m.chains, emit(m, Op.jump_nullish, base, 0, 0))
+  if has_spread(r, b)
+    let list = take_places(r, m, 1)
+    list_to(e, r, m, b, list)
+    mark_line(m, r.nodes[k].at)
+    emit(m, Op.call_spread, base, 0, 0)
+    if is_eval and bit_and(r.nodes[a].flags, paren_flag) == 0
+      m.steps[length(m.steps) - 1] = step_of(Op.call_eval, base, 4095, is_strict_maker(m))
+  else
+    let count = args_to(e, r, m, b)
+    mark_line(m, r.nodes[k].at)
+    if is_eval and bit_and(r.nodes[a].flags, paren_flag) == 0
+      emit(m, Op.call_eval, base, count, is_strict_maker(m))
+    else
+      emit(m, Op.call, base, count, 0)
+  if to != base
+    emit(m, Op.move, to, base, 0)
+
+fn make_to(e: Engine, r: Reader, m: Maker, k: int, to: int)
+  let base = take_places(r, m, 8)
+  let b = r.nodes[k].b
+  value_to(e, r, m, r.nodes[k].a, base)
+  if has_spread(r, b)
+    let list = take_places(r, m, 1)
+    list_to(e, r, m, b, list)
+    mark_line(m, r.nodes[k].at)
+    emit(m, Op.make_spread, base, 0, 0)
+  else
+    let count = args_to(e, r, m, b)
+    mark_line(m, r.nodes[k].at)
+    emit(m, Op.make, base, count, 0)
+  emit(m, Op.move, to, base, 0)
+
+fn tagged_to(e: Engine, r: Reader, m: Maker, k: int, to: int)
+  let a = r.nodes[k].a
+  let quasi = r.nodes[k].b
+  let base = take_places(r, m, 8)
+  if is_kind(r, a, Kind.member) or is_kind(r, a, Kind.place) or is_kind(r, a, Kind.private_member)
+    let kept = m.next
+    member_to(e, r, m, a, base, base + 1)
+    m.next = kept
+  else if is_kind(r, a, Kind.name) and r.nodes[a].scope == -2
+    emit(m, Op.get_name_this, base, 0, constant_place(e, r.nodes[a].value))
+  else
+    value_to(e, r, m, a, base)
+    load_value(e, m, base + 1, undefined)
+  # The list of the parts is the same each time this runs. It stands in the constants once it was made.
+  let count = 0
+  let part = r.nodes[quasi].a
+  let first = length(e.constants)
+  push(e.constants, undefined)
+  push(e.constants, 0)
+  while part >= 0
+    push(e.constants, r.nodes[part].value)
+    push(e.constants, r.nodes[r.nodes[part].a].value)
+    count += 1
+    part = r.nodes[part].next
+  e.constants[first + 1] = count
+  let list = take_places(r, m, 1)
+  emit(m, Op.template_list, list, 0, first)
+  let some = args_to(e, r, m, r.nodes[quasi].b)
+  mark_line(m, r.nodes[k].at)
+  emit(m, Op.call, base, some + 1, 0)
+  emit(m, Op.move, to, base, 0)
+
+# Classes.
+
+fn class_to(e: Engine, r: Reader, m: Maker, k: int, to: int)
+  let s = r.nodes[k].scope
+  let outer = m.scope
+  let was = m.flags
+  m.flags = bit_or(m.flags, is_strict_code)
+  take_places(r, m, 1)
+  enter_scope(e, r, m, s)
+  # 0 the class, 1 its prototype, 2 what it extends, 3 a list of its fields and 4 one of those that it has itself.
+  let base = take_places(r, m, 5)
+  let member = r.nodes[k].c
+  let privates: [int] = []
+  while member >= 0
+    if is_kind(r, r.nodes[member].a, Kind.private_member) and bit_and(r.nodes[member].flags, computed_flag) == 0
+      let v = r.nodes[r.nodes[member].a].scope
+      if v >= 0 and not contains(privates, v)
+        push(privates, v)
+        let t = take_places(r, m, 1)
+        emit(m, Op.symbol_private, t, 0, constant_place(e, r.nodes[r.nodes[member].a].value))
+        write_variable(e, r, m, v, t)
+        m.next = t
+    member = r.nodes[member].next
+  let parent = r.nodes[k].b
+  if parent >= 0
+    value_to(e, r, m, parent, base + 2)
+  else
+    load_value(e, m, base + 2, absent)
+  let maker = r.nodes[k].d
+  let name = r.nodes[k].value
+  if r.nodes[k].a >= 0
+    name = r.nodes[r.nodes[k].a].value
+  let code = 0
+  if maker >= 0
+    r.functions[maker].name = name
+    r.functions[maker].at = r.nodes[k].at
+    r.functions[maker].end = r.nodes[k].end
+    code = make_code(e, r, m.scope, maker)
+  else
+    code = plain_maker(e, r, k, name, parent >= 0)
+  mark_line(m, r.nodes[k].at)
+  emit(m, Op.class_start, base, 0, code)
+  # Members in their order. Fields only note their names and what works out their values.
+  member = r.nodes[k].c
+  while member >= 0
+    let kept = m.next
+    class_member(e, r, m, member, base)
+    m.next = kept
+    member = r.nodes[member].next
+  if r.nodes[k].a >= 0
+    write_variable(e, r, m, r.nodes[r.nodes[k].a].scope, base)
+  emit(m, Op.class_method, base, 9, 0)
+  emit(m, Op.move, to, base, 0)
+  leave_scope(r, m, s)
+  m.scope = outer
+  m.flags = was
+
+# `class_method` puts something into a class. `b` says what: 0 a method, 1 a getter, 2 a setter, 3 a field, 5 a block that runs at the
+# end, 9 the end. 16 more is for the class itself, and 32 more for a private name. The name and the value are at `c` and behind it.
+fn class_member(e: Engine, r: Reader, m: Maker, k: int, base: int)
+  let flags = r.nodes[k].flags
+  let how = 0
+  if bit_and(flags, static_flag) != 0
+    how = 16
+  let t = take_places(r, m, 2)
+  if is_kind(r, k, Kind.static_block)
+    function_to(e, r, m, r.nodes[k].a, t + 1)
+    emit(m, Op.class_method, base, 21, t)
+    return
+  let key = r.nodes[k].a
+  if is_kind(r, key, Kind.private_member) and bit_and(flags, computed_flag) == 0
+    how += 32
+    private_to(e, r, m, r.nodes[key].scope, r.nodes[key].value, t)
+  else if bit_and(flags, computed_flag) != 0
+    value_to(e, r, m, key, t)
+    mark_line(m, r.nodes[key].at)
+    emit(m, Op.to_property_key, t, t, 0)
+  else
+    load_value(e, m, t, key_of_text(e, r.nodes[key].value))
+  if is_kind(r, k, Kind.field)
+    if r.nodes[k].b >= 0
+      function_to(e, r, m, r.nodes[k].b, t + 1)
+      let body = r.functions[r.nodes[k].b].body
+      if needs_name(r, r.nodes[body].a)
+        emit(m, Op.name_value, t + 1, t, 1)
+    else
+      load_value(e, m, t + 1, undefined)
+    if bit_and(flags, accessor_flag) != 0
+      emit(m, Op.class_method, base, how + 6, t)
+    else
+      emit(m, Op.class_method, base, how + 3, t)
+    return
+  value_to(e, r, m, r.nodes[k].b, t + 1)
+  if bit_and(flags, getter_flag) != 0
+    how += 1
+  else if bit_and(flags, setter_flag) != 0
+    how += 2
+  mark_line(m, r.nodes[k].at)
+  emit(m, Op.class_method, base, how, t)
+
+# The constructor of a class that has none.
+fn plain_maker(e: Engine, r: Reader, k: int, name: int, is_child: bool) -> int
+  let flags = is_class_maker + is_strict_code + has_simple_params + is_method
+  if is_child
+    flags += is_child_maker + wants_all
+  let from = length(e.steps)
+  if is_child
+    # Hands everything on, without a look at the iterator of lists.
+    push(e.steps, step_of(Op.super_call, 0, 4095, 0))
+  push(e.steps, step_of(Op.class_fields, 1, 0, 0))
+  push(e.steps, step_of(Op.leave, 1, 0, 0))
+  push(e.codes, Code(name=name, from=from, end=length(e.steps), places=10, flags=flags, source=r.source_index, text_from=r.nodes[k].at, text_end=r.nodes[k].end))
+  return length(e.codes) - 1
+
+# Patterns.
+
+# Gives the names of a pattern their values from what is in `from`.
+fn pattern_from(e: Engine, r: Reader, m: Maker, k: int, from: int, first: bool)
+  let kept = m.next
+  let kind = r.nodes[k].kind
+  if kind == Kind.name
+    write_name(e, r, m, k, from, first)
+  else if kind == Kind.default
+    let v = take_places(r, m, 1)
+    emit(m, Op.move, v, from, 0)
+    let given = emit(m, Op.jump_undefined, v, 1, 0)
+    value_to(e, r, m, r.nodes[k].b, v)
+    land_here(m, given)
+    pattern_from(e, r, m, r.nodes[k].a, v, first)
+  else if kind == Kind.list
+    list_pattern(e, r, m, k, from, first)
+  else if kind == Kind.object
+    object_pattern(e, r, m, k, from, first)
+  else
+    let t = target_of(e, r, m, k)
+    write_target(e, r, m, t, from, first)
+  m.next = kept
+
+fn is_plain_name(r: Reader, k: int) -> bool
+  return is_kind(r, k, Kind.name) or is_kind(r, k, Kind.default) and is_kind(r, r.nodes[k].a, Kind.name) or is_kind(r, k, Kind.list) or is_kind(r, k, Kind.object) or is_kind(r, k, Kind.default) and (is_kind(r, r.nodes[k].a, Kind.list) or is_kind(r, r.nodes[k].a, Kind.object))
+
+fn list_pattern(e: Engine, r: Reader, m: Maker, k: int, from: int, first: bool)
+  let walk = take_places(r, m, 3)
+  mark_line(m, r.nodes[k].at)
+  emit(m, Op.walk_start, walk, from, 0)
+  let begin = length(m.steps)
+  push(m.exits, Exit(kind=Leaves.walk, scope=m.scope, place=walk))
+  let one = r.nodes[k].a
+  while one >= 0
+    let kept = m.next
+    if is_kind(r, one, Kind.hole)
+      let t = take_places(r, m, 1)
+      emit(m, Op.walk_step, t, walk, 0)
+    else
+      let target = one
+      let default = -1
+      let is_rest = is_kind(r, one, Kind.rest)
+      if is_rest
+        target = r.nodes[one].a
+      if is_kind(r, target, Kind.default)
+        default = r.nodes[target].b
+        target = r.nodes[target].a
+      let inner = is_kind(r, target, Kind.name) and (first or r.nodes[target].scope != -2) or is_kind(r, target, Kind.list) or is_kind(r, target, Kind.object)
+      let t = Target(kind=0, node=target)
+      if not inner
+        t = target_of(e, r, m, target)
+      let v = take_places(r, m, 1)
+      mark_line(m, r.nodes[one].at)
+      if is_rest
+        emit(m, Op.walk_rest, v, walk, 0)
+      else
+        emit(m, Op.walk_step, v, walk, 0)
+      if default >= 0
+        let given = emit(m, Op.jump_undefined, v, 1, 0)
+        value_to(e, r, m, default, v)
+        land_here(m, given)
+      if inner
+        pattern_from(e, r, m, target, v, first)
+      else
+        write_target(e, r, m, t, v, first)
+    m.next = kept
+    one = r.nodes[one].next
+  let gaps = take m.exits[length(m.exits) - 1].starts
+  pop(m.exits)
+  let end = length(m.steps)
+  emit(m, Op.walk_close, walk, 0, 0)
+  if end > begin
+    let over = emit(m, Op.jump, 0, 0, 0)
+    guard_walk(m, begin, end, gaps)
+    close_quietly(e, r, m, walk, false)
+    land_here(m, over)
+
+fn add_handler(m: Maker, from: int, to: int)
+  push(m.handlers, from)
+  push(m.handlers, to)
+  push(m.handlers, length(m.steps))
+
+# After a mistake: lets the iterator know that nobody wants more, and goes on with the mistake.
+fn close_quietly(e: Engine, r: Reader, m: Maker, walk: int, waits: bool)
+  let t = take_places(r, m, 2)
+  emit(m, Op.catch, t, 0, 0)
+  emit(m, Op.walk_close_quiet, walk, t + 1, 0)
+  if waits
+    let jump = emit(m, Op.jump_undefined, t + 1, 0, 0)
+    let begin = length(m.steps)
+    emit(m, Op.await, t + 1, 0, 0)
+    add_handler(m, begin, length(m.steps))
+    land_here(m, jump)
+  emit(m, Op.throw, t, 0, 0)
+
+fn object_pattern(e: Engine, r: Reader, m: Maker, k: int, from: int, first: bool)
+  mark_line(m, r.nodes[k].at)
+  emit(m, Op.need_object, from, 0, 0)
+  # The names that were taken, for the rest. They stay behind each other.
+  let has_rest = false
+  let one = r.nodes[k].a
+  let count = 0
+  while one >= 0
+    if is_kind(r, one, Kind.rest)
+      has_rest = true
+    else
+      count += 1
+    one = r.nodes[one].next
+  let taken = m.next
+  if has_rest
+    taken = take_places(r, m, count)
+  one = r.nodes[k].a
+  let i = 0
+  while one >= 0
+    let kept = m.next
+    if is_kind(r, one, Kind.rest)
+      let t = target_of(e, r, m, r.nodes[one].a)
+      let v = take_places(r, m, 1)
+      emit(m, Op.copy_rest, v, from, taken + count * 65536)
+      write_target(e, r, m, t, v, first)
+    else
+      let key = r.nodes[one].a
+      let target = r.nodes[one].b
+      let default = -1
+      let name = 0
+      let is_computed = bit_and(r.nodes[one].flags, computed_flag) != 0
+      if is_computed
+        name = value_anew(e, r, m, key)
+        emit(m, Op.to_property_key, name, name, 0)
+      if has_rest
+        if is_computed
+          emit(m, Op.move, taken + i, name, 0)
+        else
+          load_value(e, m, taken + i, key_of_text(e, r.nodes[key].value))
+      if is_kind(r, target, Kind.default)
+        default = r.nodes[target].b
+        target = r.nodes[target].a
+      let inner = is_kind(r, target, Kind.name) and (first or r.nodes[target].scope != -2) or is_kind(r, target, Kind.list) or is_kind(r, target, Kind.object)
+      let t = Target(kind=0, node=target)
+      if not inner
+        t = target_of(e, r, m, target)
+      let v = take_places(r, m, 1)
+      mark_line(m, r.nodes[one].at)
+      if is_computed
+        emit(m, Op.get_item, v, from, name)
+      else
+        let what = key_of_text(e, r.nodes[key].value)
+        if is_whole(what)
+          load_value(e, m, v, what)
+          emit(m, Op.get_item, v, from, v)
+        else if what == e.built[int(Built.key_length)]
+          emit(m, Op.get_length, v, from, new_cache(e, what))
+        else
+          emit(m, Op.get_property, v, from, new_cache(e, what))
+      if default >= 0
+        let given = emit(m, Op.jump_undefined, v, 1, 0)
+        value_to(e, r, m, default, v)
+        land_here(m, given)
+      if inner
+        pattern_from(e, r, m, target, v, first)
+      else
+        write_target(e, r, m, t, v, first)
+      i += 1
+    m.next = kept
+    one = r.nodes[one].next
+
+# Functions that stop in the middle.
+
+fn give_to(e: Engine, r: Reader, m: Maker, k: int, to: int)
+  let v = take_places(r, m, 1)
+  if r.nodes[k].a >= 0
+    value_to(e, r, m, r.nodes[k].a, v)
+  else
+    load_value(e, m, v, undefined)
+  if bit_and(m.flags, is_async_function) != 0
+    mark_line(m, r.nodes[k].at)
+    emit(m, Op.await, v, 0, 0)
+  emit(m, Op.give, v, 0, 0)
+  # Whoever asks for the next value can also ask for the end.
+  let normal = emit(m, Op.jump_normal, 0, 0, 0)
+  if bit_and(m.flags, is_async_function) != 0
+    emit(m, Op.await, v, 0, 0)
+  return_from(e, r, m, v)
+  land_here(m, normal)
+  emit(m, Op.move, to, v, 0)
+
+# `yield* a` hands on everything that `a` gives, and what comes back.
+fn give_all_to(e: Engine, r: Reader, m: Maker, k: int, to: int)
+  let waits = 0
+  if bit_and(m.flags, is_async_function) != 0
+    waits = 1
+  let walk = take_places(r, m, 3)
+  # What came back, how it did, and the answer.
+  let v = take_places(r, m, 4)
+  value_to(e, r, m, r.nodes[k].a, v)
+  mark_line(m, r.nodes[k].at)
+  if waits == 1
+    emit(m, Op.walk_async, walk, v, 0)
+  else
+    emit(m, Op.walk_start, walk, v, 1)
+  load_value(e, m, v, undefined)
+  load_value(e, m, v + 1, whole_0)
+  let again = length(m.steps)
+  emit(m, Op.delegate, walk, v, waits)
+  # The last place is true for a `return` that the iterator doesn't have.
+  let plain = emit(m, Op.jump_true, v + 3, 0, 0)
+  if waits == 1
+    emit(m, Op.await, v + 2, 0, 0)
+  let going = emit(m, Op.delegate_done, v, 0, 0)
+  # Done: the value is the result, or what is returned.
+  let normal = emit(m, Op.jump_false, v + 1, 0, 0)
+  let over = emit(m, Op.jump, 0, 0, 0)
+  land_here(m, plain)
+  if waits == 1
+    emit(m, Op.await, v, 0, 0)
+  land_here(m, over)
+  return_from(e, r, m, v)
+  land_here(m, going)
+  emit(m, Op.give_raw, v, waits, 0)
+  if waits == 1
+    # What a `return` brings is waited for, and that can turn it into a mistake.
+    let t = take_places(r, m, 1)
+    load_value(e, m, t, whole_0 + 2)
+    let calm = emit(m, Op.jump_unlike, v + 1, t, 0)
+    let begin = length(m.steps)
+    emit(m, Op.await, v, 0, 0)
+    let end = length(m.steps)
+    jump_back(m, again)
+    add_handler(m, begin, end)
+    emit(m, Op.catch, v, 0, 0)
+    load_value(e, m, v + 1, whole_0 + 1)
+    land_here(m, calm)
+  jump_back(m, again)
+  land_here(m, normal)
+  emit(m, Op.move, to, v, 0)
+
+# Statements.
+
+fn lines_to(e: Engine, r: Reader, m: Maker, first: int)
+  let k = first
+  while k >= 0 and not failed(r)
+    line_to(e, r, m, k)
+    k = r.nodes[k].next
+
+# Functions get their values at the start of their block.
+fn functions_first(e: Engine, r: Reader, m: Maker, first: int)
+  let k = first
+  while k >= 0
+    let line = k
+    while is_kind(r, line, Kind.label)
+      line = r.nodes[line].a
+    if is_kind(r, line, Kind.export_line) or is_kind(r, line, Kind.export_default) and r.nodes[line].a >= 0
+      line = r.nodes[line].a
+    if is_kind(r, line, Kind.declare_function)
+      let name = r.nodes[line].b
+      let t = take_places(r, m, 1)
+      function_to(e, r, m, r.nodes[line].a, t)
+      if name < 0
+        write_variable(e, r, m, get(r.scopes[r.functions[m.function].scope].names, default_name, -1), t)
+      else if r.nodes[name].scope >= 0
+        write_variable(e, r, m, r.nodes[name].scope, t)
+      else
+        emit(m, Op.declare_function, t, 0, constant_place(e, r.nodes[name].value))
+      m.next = t
+    k = r.nodes[k].next
+
+fn block_lines(e: Engine, r: Reader, m: Maker, first: int)
+  functions_first(e, r, m, first)
+  let using = using_in(r, first)
+  if using == 0
+    lines_to(e, r, m, first)
+    return
+  using_lines(e, r, m, first, using == 2)
+
+fn using_in(r: Reader, first: int) -> int
+  let out = 0
+  let k = first
+  while k >= 0
+    if is_kind(r, k, Kind.variables)
+      if r.nodes[k].flags == await_using_kind
+        return 2
+      if r.nodes[k].flags == using_kind
+        out = 1
+    k = r.nodes[k].next
+  return out
+
+# Lines with `using`: whatever happens in them, what they use is let go at the end.
+fn using_lines(e: Engine, r: Reader, m: Maker, first: int, waits: bool)
+  let mine = begin_finally(e, r, m, Leaves.using)
+  emit(m, Op.using_start, mine + 3, 0, 0)
+  lines_to(e, r, m, first)
+  let exit = length(m.exits) - 1
+  let from = m.exits[exit].starts[0]
+  end_body(e, r, m, mine, from)
+  emit(m, Op.using_end, mine, 0, 0)
+  if waits
+    let again = length(m.steps) - 1
+    let done = emit(m, Op.jump_undefined, mine + 4, 0, 0)
+    let begin = length(m.steps)
+    emit(m, Op.await, mine + 4, 0, 0)
+    let end = length(m.steps)
+    jump_back(m, again)
+    add_handler(m, begin, end)
+    emit(m, Op.using_wait, mine, 0, 0)
+    jump_back(m, again)
+    land_here(m, done)
+  end_finally(e, r, m, mine)
+
+fn no_result(e: Engine, m: Maker)
+  if m.result >= 0
+    load_value(e, m, m.result, undefined)
+
+fn line_to(e: Engine, r: Reader, m: Maker, k: int)
+  let kept = m.next
+  let n = r.nodes[k]
+  let a = n.a
+  let b = n.b
+  let c = n.c
+  let at = n.at
+  match n.kind
+    Kind.expression
+      if m.result >= 0
+        value_to(e, r, m, a, m.result)
+      else
+        run_value(e, r, m, a)
+    Kind.variables
+      variables_to(e, r, m, k)
+    Kind.block
+      let s = r.nodes[k].scope
+      if s >= 0
+        enter_scope(e, r, m, s)
+        block_lines(e, r, m, a)
+        leave_scope(r, m, s)
+      else
+        block_lines(e, r, m, a)
+    Kind.if_line
+      no_result(e, m)
+      let no: [int] = []
+      jump_unless(e, r, m, a, no)
+      line_to(e, r, m, b)
+      if c >= 0
+        let end = emit(m, Op.jump, 0, 0, 0)
+        land_all(m, no)
+        line_to(e, r, m, c)
+        land_here(m, end)
+      else
+        land_all(m, no)
+    Kind.for_line
+      for_to(e, r, m, k)
+    Kind.for_in, Kind.for_of
+      for_each_to(e, r, m, k)
+    Kind.while_line
+      no_result(e, m)
+      let x = begin_exit(r, m, Leaves.loop)
+      let first = emit(m, Op.jump, 0, 0, 0)
+      let again = length(m.steps)
+      line_to(e, r, m, b)
+      land_all(m, m.exits[x].nexts)
+      land_here(m, first)
+      let yes: [int] = []
+      jump_if(e, r, m, a, yes)
+      for i in yes
+        set_jump(m, i, again)
+      end_exit(m)
+    Kind.do
+      no_result(e, m)
+      let x = begin_exit(r, m, Leaves.loop)
+      let again = length(m.steps)
+      line_to(e, r, m, b)
+      land_all(m, m.exits[x].nexts)
+      let yes: [int] = []
+      jump_if(e, r, m, a, yes)
+      for i in yes
+        set_jump(m, i, again)
+      end_exit(m)
+    Kind.return_line
+      let v = take_places(r, m, 1)
+      if a >= 0
+        value_to(e, r, m, a, v)
+      else
+        load_value(e, m, v, undefined)
+      mark_line(m, at)
+      if a >= 0 and bit_and(m.flags, is_async_function) != 0 and bit_and(m.flags, is_generator_function) != 0
+        emit(m, Op.await, v, 0, 0)
+      return_from(e, r, m, v)
+    Kind.break_line, Kind.continue_line
+      jump_out(e, r, m, r.nodes[k].value, n.kind == Kind.continue_line)
+    Kind.throw
+      let v = value_somewhere(e, r, m, a, 0)
+      mark_line(m, at)
+      emit(m, Op.throw, v, 0, 0)
+    Kind.try
+      try_to(e, r, m, k)
+    Kind.switch
+      switch_to(e, r, m, k)
+    Kind.label
+      label_to(e, r, m, k)
+    Kind.with
+      no_result(e, m)
+      let v = value_somewhere(e, r, m, a, 0)
+      mark_line(m, at)
+      emit(m, Op.push_with, v, 0, 0)
+      m.scope = r.nodes[k].scope
+      line_to(e, r, m, b)
+      leave_scope(r, m, r.nodes[k].scope)
+    Kind.declare_function
+      # In old scripts, the variable of the whole function gets the function now.
+      if bit_and(n.flags, 1) != 0
+        let t = take_places(r, m, 1)
+        read_variable(e, r, m, r.nodes[b].scope, t, false)
+        let v = r.nodes[k].c
+        if v >= 0
+          write_variable(e, r, m, v, t)
+        else
+          emit(m, Op.declare_loose, t, 0, constant_place(e, r.nodes[b].value))
+    Kind.declare_class
+      let t = take_places(r, m, 1)
+      class_to(e, r, m, a, t)
+      if b >= 0
+        write_name(e, r, m, b, t, true)
+      else
+        write_variable(e, r, m, get(r.scopes[r.functions[m.function].scope].names, default_name, -1), t)
+    Kind.export_line
+      line_to(e, r, m, a)
+    Kind.export_default
+      if a >= 0
+        line_to(e, r, m, a)
+      else
+        let t = value_anew(e, r, m, b)
+        write_variable(e, r, m, get(r.scopes[r.functions[m.function].scope].names, default_name, -1), t)
+    else
+      m.next = kept
+  m.next = kept
+
+fn variables_to(e: Engine, r: Reader, m: Maker, k: int)
+  let kind = r.nodes[k].flags
+  let one = r.nodes[k].a
+  while one >= 0
+    let kept = m.next
+    let target = r.nodes[one].a
+    let v = r.nodes[one].b
+    if v < 0
+      if kind != var_kind
+        let t = take_places(r, m, 1)
+        load_value(e, m, t, undefined)
+        write_name(e, r, m, target, t, true)
+    else if is_kind(r, target, Kind.name)
+      let there = r.nodes[target].scope
+      if there >= 0 and not r.variables[there].is_kept and kind != using_kind and kind != await_using_kind and not r.variables[there].is_early and (kind != var_kind or not reads_while_set(r, v))
+        value_to(e, r, m, v, r.variables[there].place)
+      else
+        if there == -2 and kind == var_kind
+          let place = target_of(e, r, m, target)
+          write_target(e, r, m, place, value_anew(e, r, m, v), false)
+          m.next = kept
+          one = r.nodes[one].next
+          continue
+        let t = value_anew(e, r, m, v)
+        if kind == using_kind or kind == await_using_kind
+          let i = length(m.exits) - 1
+          while i >= 0 and m.exits[i].kind != Leaves.using
+            i -= 1
+          mark_line(m, r.nodes[one].at)
+          emit(m, Op.using_add, m.exits[i].place + 3, t, kind - using_kind)
+        write_name(e, r, m, target, t, kind != var_kind)
+    else
+      let t = value_somewhere(e, r, m, v, 0)
+      pattern_from(e, r, m, target, t, kind != var_kind)
+    m.next = kept
+    one = r.nodes[one].next
+
+# Ways out.
+
+fn begin_exit(r: Reader, m: Maker, kind: Leaves) -> int
+  let x = Exit(kind=kind, scope=m.scope)
+  # Labels right in front of it are its own.
+  let i = length(m.exits) - 1
+  if kind == Leaves.loop
+    while i >= 0 and m.exits[i].kind == Leaves.label and m.exits[i].place == length(m.steps)
+      push(x.labels, m.exits[i].label)
+      i -= 1
+  push(m.exits, x)
+  return length(m.exits) - 1
+
+fn end_exit(m: Maker)
+  land_all(m, m.exits[length(m.exits) - 1].ends)
+  pop(m.exits)
+
+fn label_to(e: Engine, r: Reader, m: Maker, k: int)
+  push(m.exits, Exit(kind=Leaves.label, label=r.nodes[k].value, scope=m.scope, place=length(m.steps)))
+  let i = length(m.exits) - 1
+  # The value of a script begins anew in a loop, and that step comes before the loop.
+  let line = r.nodes[k].a
+  if m.result >= 0
+    let inner = line
+    while is_kind(r, inner, Kind.label)
+      inner = r.nodes[inner].a
+    if not is_kind(r, inner, Kind.expression)
+      m.exits[i].place = length(m.steps) + 1
+  line_to(e, r, m, line)
+  end_exit(m)
+
+fn jump_out(e: Engine, r: Reader, m: Maker, name: int, again: bool)
+  let i = length(m.exits) - 1
+  let target = -1
+  while i >= 0 and target < 0
+    let x = m.exits[i]
+    if name == 0
+      if x.kind == Leaves.loop or x.kind == Leaves.switch and not again
+        target = i
+    else if again
+      if x.kind == Leaves.loop and contains(x.labels, name)
+        target = i
+    else if x.kind == Leaves.label and x.label == name
+      target = i
+    i -= 1
+  if target < 0
+    return
+  way_out(e, r, m, length(m.exits) - 1, target, again)
+
+# Leaves everything between `from` and `target`, from the inside out.
+fn way_out(e: Engine, r: Reader, m: Maker, from: int, target: int, again: bool)
+  let i = from
+  while i > target
+    let x = m.exits[i]
+    if x.kind == Leaves.finally or x.kind == Leaves.using
+      # The rest of the way comes after its lines.
+      drop_scopes(r, m, x.scope)
+      let way = target * 2 + 2
+      if again
+        way += 1
+      let place = note_way(m, i, way)
+      load_value(e, m, x.place, whole_0 + place)
+      push(m.exits[i].ends, emit(m, Op.jump, 0, 0, 0))
+      return
+    if x.kind == Leaves.walk
+      emit(m, Op.walk_close, x.place, x.label, 0)
+      if x.label == 1
+        wait_for_close(e, r, m, x.place)
+      note_gap(m, i)
+    i -= 1
+  let last = m.exits[target]
+  drop_scopes(r, m, last.scope)
+  let jump = emit(m, Op.jump, 0, 0, 0)
+  if again
+    push(m.exits[target].nexts, jump)
+  else
+    push(m.exits[target].ends, jump)
+
+# What follows isn't under the care of the loop any more, although it stands between its lines.
+fn note_gap(m: Maker, i: int)
+  push(m.exits[i].starts, length(m.steps))
+
+# An async iterator says when it is closed.
+fn wait_for_close(e: Engine, r: Reader, m: Maker, walk: int)
+  let t = take_places(r, m, 1)
+  emit(m, Op.walk_result, t, walk, 0)
+  let jump = emit(m, Op.jump_undefined, t, 0, 0)
+  emit(m, Op.await, t, 0, 0)
+  emit(m, Op.walk_result, t, walk, 1)
+  land_here(m, jump)
+  m.next = t
+
+fn note_way(m: Maker, i: int, way: int) -> int
+  for k in 0..length(m.exits[i].ways)
+    if m.exits[i].ways[k] == way
+      return k + 2
+  push(m.exits[i].ways, way)
+  return length(m.exits[i].ways) + 1
+
+fn return_from(e: Engine, r: Reader, m: Maker, v: int)
+  leave_function(e, r, m, length(m.exits) - 1, v)
+
+fn leave_function(e: Engine, r: Reader, m: Maker, from: int, v: int)
+  let i = from
+  while i >= 0
+    let x = m.exits[i]
+    if x.kind == Leaves.finally or x.kind == Leaves.using
+      drop_scopes(r, m, x.scope)
+      if v != x.place + 1
+        emit(m, Op.move, x.place + 1, v, 0)
+      let place = note_way(m, i, 0)
+      load_value(e, m, x.place, whole_0 + place)
+      push(m.exits[i].ends, emit(m, Op.jump, 0, 0, 0))
+      return
+    if x.kind == Leaves.walk
+      emit(m, Op.walk_close, x.place, x.label, 0)
+      if x.label == 1
+        wait_for_close(e, r, m, x.place)
+      note_gap(m, i)
+    i -= 1
+  if bit_and(m.flags, is_child_maker) != 0
+    let t = take_places(r, m, 1)
+    let this = get(r.scopes[outermost_scope(r, m.function)].names, this_name, -1)
+    if this >= 0
+      read_variable(e, r, m, this, t, false)
+    else
+      emit(m, Op.move, t, 1, 0)
+    emit(m, Op.return_maker, v, t, 0)
+    emit(m, Op.leave, v, 0, 0)
+  else if bit_and(m.flags, is_class_maker) != 0
+    emit(m, Op.return_maker, v, 1, 1)
+    emit(m, Op.leave, v, 0, 0)
+  else
+    emit(m, Op.leave, v, 0, 0)
+
+fn outermost_scope(r: Reader, f: int) -> int
+  return r.functions[f].scope
+
+# Loops.
+
+fn for_to(e: Engine, r: Reader, m: Maker, k: int)
+  let a = r.nodes[k].a
+  let b = r.nodes[k].b
+  let c = r.nodes[k].c
+  let d = r.nodes[k].d
+  let s = r.nodes[k].scope
+  let outer = m.scope
+  no_result(e, m)
+  let labels: [int] = []
+  let i = length(m.exits) - 1
+  while i >= 0 and m.exits[i].kind == Leaves.label and m.exits[i].place == length(m.steps)
+    push(labels, m.exits[i].label)
+    i -= 1
+  if s >= 0
+    enter_scope(e, r, m, s)
+  let is_using = is_kind(r, a, Kind.variables) and r.nodes[a].flags >= using_kind
+  let mine = 0
+  if is_using
+    mine = begin_finally(e, r, m, Leaves.using)
+    emit(m, Op.using_start, mine + 3, 0, 0)
+  if a >= 0
+    if is_kind(r, a, Kind.variables)
+      line_to(e, r, m, a)
+    else
+      run_value(e, r, m, a)
+  let renews = s >= 0 and r.scopes[s].has_block and r.nodes[a].flags == let_kind
+  if renews
+    emit(m, Op.renew_scope, 0, 0, 0)
+  let x = begin_exit(r, m, Leaves.loop)
+  push_all(m.exits[x].labels, labels)
+  # The question is asked once before the loop and then at its end, so that each round has one jump.
+  let no: [int] = []
+  if b >= 0
+    jump_unless(e, r, m, b, no)
+  let again = length(m.steps)
+  line_to(e, r, m, d)
+  land_all(m, m.exits[x].nexts)
+  if renews
+    emit(m, Op.renew_scope, 0, 0, 0)
+  if c >= 0
+    run_value(e, r, m, c)
+  if b >= 0
+    let yes: [int] = []
+    jump_if(e, r, m, b, yes)
+    for one in yes
+      set_jump(m, one, again)
+  else
+    jump_back(m, again)
+  land_all(m, no)
+  end_exit(m)
+  if is_using
+    let exit = length(m.exits) - 1
+    let from = m.exits[exit].starts[0]
+    finish_using(e, r, m, mine, from, r.nodes[a].flags == await_using_kind)
+  if s >= 0
+    leave_scope(r, m, s)
+  m.scope = outer
+
+fn finish_using(e: Engine, r: Reader, m: Maker, mine: int, from: int, waits: bool)
+  end_body(e, r, m, mine, from)
+  emit(m, Op.using_end, mine, 0, 0)
+  if waits
+    let again = length(m.steps) - 1
+    let done = emit(m, Op.jump_undefined, mine + 4, 0, 0)
+    let begin = length(m.steps)
+    emit(m, Op.await, mine + 4, 0, 0)
+    let end = length(m.steps)
+    jump_back(m, again)
+    add_handler(m, begin, end)
+    emit(m, Op.using_wait, mine, 0, 0)
+    jump_back(m, again)
+    land_here(m, done)
+  end_finally(e, r, m, mine)
+
+fn for_each_to(e: Engine, r: Reader, m: Maker, k: int)
+  let a = r.nodes[k].a
+  let b = r.nodes[k].b
+  let c = r.nodes[k].c
+  let s = r.nodes[k].scope
+  let is_of = r.nodes[k].kind == Kind.for_of
+  let waits = bit_and(r.nodes[k].flags, await_flag) != 0
+  let labels: [int] = []
+  let i = length(m.exits) - 1
+  no_result(e, m)
+  while i >= 0 and m.exits[i].kind == Leaves.label and m.exits[i].place == length(m.steps)
+    push(labels, m.exits[i].label)
+    i -= 1
+  let is_declared = is_kind(r, a, Kind.variables)
+  if is_declared and r.nodes[r.nodes[a].a].b >= 0
+    # `for (var i = 0 in x)`, which only old scripts have.
+    variables_to(e, r, m, a)
+  let walk = take_places(r, m, 4)
+  # The names of the loop can't be used in what it goes through, but they are there.
+  if s >= 0
+    enter_scope(e, r, m, s)
+    value_to(e, r, m, b, walk + 3)
+    leave_scope(r, m, s)
+  else
+    value_to(e, r, m, b, walk + 3)
+  mark_line(m, r.nodes[b].at)
+  if not is_of
+    emit(m, Op.names_start, walk, walk + 3, 0)
+  else if waits
+    emit(m, Op.walk_async, walk, walk + 3, 0)
+  else
+    emit(m, Op.walk_start, walk, walk + 3, 0)
+  let v = take_places(r, m, 1)
+  let saved = take_places(r, m, 1)
+  emit(m, Op.move, saved, 2, 0)
+  # Leaving the loop leaves its iterator too, but a new round doesn't.
+  let outer_exit = begin_exit(r, m, Leaves.loop)
+  push_all(m.exits[outer_exit].labels, labels)
+  let again = length(m.steps)
+  let done = 0
+  if not is_of
+    done = emit(m, Op.names_next, v, walk, 0)
+  else if waits
+    mark_line(m, r.nodes[b].at)
+    emit(m, Op.walk_result, v, walk, 2)
+    emit(m, Op.await, v, 0, 0)
+    done = emit(m, Op.walk_result, v, walk, 3)
+    # The jump needs `c`, so the kind of question is the sign of `b` here.
+    m.steps[done] = step_of(Op.delegate_done, v, walk, 0)
+    done = length(m.steps) - 1
+  else
+    mark_line(m, r.nodes[b].at)
+    done = emit(m, Op.walk_next, v, walk, 0)
+  let begin = length(m.steps)
+  if is_of
+    let w = Exit(kind=Leaves.walk, scope=m.scope, place=walk)
+    if waits
+      w.label = 1
+    push(m.exits, w)
+  if s >= 0
+    enter_scope(e, r, m, s)
+  let is_using = is_declared and r.nodes[a].flags >= using_kind
+  let mine = 0
+  if is_using
+    mine = begin_finally(e, r, m, Leaves.using)
+    emit(m, Op.using_start, mine + 3, 0, 0)
+    emit(m, Op.using_add, mine + 3, v, r.nodes[a].flags - using_kind)
+  if is_declared
+    pattern_from(e, r, m, r.nodes[r.nodes[a].a].a, v, r.nodes[a].flags != var_kind)
+  else
+    pattern_from(e, r, m, a, v, false)
+  # A `continue` stays inside of the iterator.
+  let round = begin_exit(r, m, Leaves.loop)
+  push_all(m.exits[round].labels, labels)
+  line_to(e, r, m, c)
+  land_all(m, m.exits[round].nexts)
+  let breaks = take m.exits[round].ends
+  pop(m.exits)
+  let over: [int] = []
+  if length(breaks) > 0
+    push(over, emit(m, Op.jump, 0, 0, 0))
+    land_all(m, breaks)
+    let target = outer_exit
+    way_out(e, r, m, length(m.exits) - 1, target, false)
+    land_all(m, over)
+  if is_using
+    let exit = length(m.exits) - 1
+    let from = m.exits[exit].starts[0]
+    finish_using(e, r, m, mine, from, r.nodes[a].flags == await_using_kind)
+  if s >= 0
+    leave_scope(r, m, s)
+  if is_of
+    let gaps = take m.exits[length(m.exits) - 1].starts
+    pop(m.exits)
+    let end = length(m.steps)
+    jump_back(m, again)
+    guard_walk(m, begin, end, gaps)
+    let kept = m.next
+    emit(m, Op.move, 2, saved, 0)
+    close_quietly(e, r, m, walk, waits)
+    m.next = kept
+  else
+    jump_back(m, again)
+  land_here(m, done)
+  end_exit(m)
+
+# Mistakes between `begin` and `end` close the iterator with the steps that come next, but not mistakes that closing it made.
+fn guard_walk(m: Maker, begin: int, end: int, gaps: [int])
+  let from = begin
+  for g in gaps
+    # The step before the gap is the one that closes.
+    let stop = gap_start(m, g)
+    if stop > from
+      push(m.handlers, from)
+      push(m.handlers, stop)
+      push(m.handlers, length(m.steps))
+    from = after_gap(m, g)
+  if end > from
+    push(m.handlers, from)
+    push(m.handlers, end)
+    push(m.handlers, length(m.steps))
+
+# Where the steps that close an iterator begin, before the place where they end.
+fn gap_start(m: Maker, end: int) -> int
+  let i = end - 1
+  while i > 0 and bit_and(m.steps[i], 255) != int(Op.walk_close)
+    i -= 1
+  return i
+
+# The steps after a gap leave the loop, so they stay outside too, up to the jump or return.
+fn after_gap(m: Maker, g: int) -> int
+  let i = g
+  while i < length(m.steps)
+    let op = Op(bit_and(m.steps[i], 255))
+    if op == Op.jump or op == Op.leave or op == Op.return_maker
+      return i + 1
+    i += 1
+  return i
+
+fn switch_to(e: Engine, r: Reader, m: Maker, k: int)
+  no_result(e, m)
+  let v = value_anew(e, r, m, r.nodes[k].a)
+  let s = r.nodes[k].scope
+  begin_exit(r, m, Leaves.switch)
+  enter_scope(e, r, m, s)
+  let one = r.nodes[k].b
+  while one >= 0
+    functions_first(e, r, m, r.nodes[one].b)
+    one = r.nodes[one].next
+  let jumps: [int] = []
+  one = r.nodes[k].b
+  while one >= 0
+    if r.nodes[one].a >= 0
+      let kept = m.next
+      let t = value_somewhere(e, r, m, r.nodes[one].a, 0)
+      push(jumps, emit(m, Op.jump_same, v, t, 0))
+      m.next = kept
+    one = r.nodes[one].next
+  let other = emit(m, Op.jump, 0, 0, 0)
+  let has_default = false
+  let i = 0
+  one = r.nodes[k].b
+  while one >= 0
+    if r.nodes[one].a >= 0
+      land_here(m, jumps[i])
+      i += 1
+    else
+      land_here(m, other)
+      has_default = true
+    lines_to(e, r, m, r.nodes[one].b)
+    one = r.nodes[one].next
+  if not has_default
+    land_here(m, other)
+  leave_scope(r, m, s)
+  end_exit(m)
+
+# `finally` keeps how its lines were reached in the first of its places: 0 when nothing happened, 1 for a mistake, and a number for each
+# way out from 2 on. The second has the value that goes with it, and the third the scope.
+fn begin_finally(e: Engine, r: Reader, m: Maker, kind: Leaves) -> int
+  let mine = take_places(r, m, 6)
+  emit(m, Op.move, mine + 2, 2, 0)
+  let x = Exit(kind=kind, scope=m.scope, place=mine)
+  push(x.starts, length(m.steps))
+  push(m.exits, x)
+  return mine
+
+fn end_body(e: Engine, r: Reader, m: Maker, mine: int, from: int)
+  let i = length(m.exits) - 1
+  load_value(e, m, mine, whole_0)
+  let normal = emit(m, Op.jump, 0, 0, 0)
+  add_handler(m, from, length(m.steps))
+  emit(m, Op.catch, mine + 1, 0, 0)
+  load_value(e, m, mine, whole_0 + 1)
+  emit(m, Op.move, 2, mine + 2, 0)
+  land_here(m, normal)
+  land_all(m, m.exits[i].ends)
+
+fn end_finally(e: Engine, r: Reader, m: Maker, mine: int)
+  let x = pop(m.exits)
+  let t = take_places(r, m, 1)
+  load_value(e, m, t, whole_0 + 1)
+  let calm = emit(m, Op.jump_unlike, mine, t, 0)
+  emit(m, Op.throw, mine + 1, 0, 0)
+  land_here(m, calm)
+  for i in 0..length(x.ways)
+    load_value(e, m, t, whole_0 + i + 2)
+    let next = emit(m, Op.jump_unlike, mine, t, 0)
+    let way = x.ways[i]
+    if way == 0
+      leave_function(e, r, m, length(m.exits) - 1, mine + 1)
+    else
+      way_out(e, r, m, length(m.exits) - 1, way // 2 - 1, way % 2 == 1)
+    land_here(m, next)
+  m.next = t
+
+fn try_to(e: Engine, r: Reader, m: Maker, k: int)
+  let a = r.nodes[k].a
+  let b = r.nodes[k].b
+  let c = r.nodes[k].c
+  let d = r.nodes[k].d
+  no_result(e, m)
+  let mine = 0
+  let from = 0
+  if d >= 0
+    mine = begin_finally(e, r, m, Leaves.finally)
+    from = m.exits[length(m.exits) - 1].starts[0]
+  if c >= 0
+    let saved = take_places(r, m, 1)
+    emit(m, Op.move, saved, 2, 0)
+    let begin = length(m.steps)
+    line_to(e, r, m, a)
+    let end = length(m.steps)
+    let over = emit(m, Op.jump, 0, 0, 0)
+    if end > begin
+      add_handler(m, begin, end)
+      let v = take_places(r, m, 1)
+      emit(m, Op.catch, v, 0, 0)
+      emit(m, Op.move, 2, saved, 0)
+      no_result(e, m)
+      let s = r.nodes[k].scope
+      if b >= 0
+        enter_scope(e, r, m, s)
+        pattern_from(e, r, m, b, v, true)
+      line_to(e, r, m, c)
+      if b >= 0
+        leave_scope(r, m, s)
+    land_here(m, over)
+  else
+    line_to(e, r, m, a)
+  if d >= 0
+    end_body(e, r, m, mine, from)
+    # The lines of `finally` don't change the value of a script, unless they leave.
+    let result = -1
+    if m.result >= 0
+      result = take_places(r, m, 1)
+      emit(m, Op.move, result, m.result, 0)
+      no_result(e, m)
+    # Leaving these lines doesn't come back to them.
+    let exit = pop(m.exits)
+    line_to(e, r, m, d)
+    push(m.exits, exit)
+    if result >= 0
+      emit(m, Op.move, m.result, result, 0)
+    end_finally(e, r, m, mine)
+
+# Codes.
+
+# Turns one function into steps, and gives back its place in `Engine.codes`.
+fn make_code(e: Engine, r: Reader, outer: int, f: int) -> int
+  let w = r.functions[f]
+  let flags = w.flags
+  let m = Maker(function=f, flags=flags, scope=outer)
+  let params = w.params
+  let count = 0
+  let k = params
+  while k >= 0
+    count += 1
+    k = r.nodes[k].next
+  m.next = 8 + count
+  m.most = m.next
+  let s = w.scope
+  let parent = r.scopes[s].parent
+  if bit_and(flags, has_name_scope) != 0
+    let v = r.scopes[parent].order[0]
+    enter_scope(e, r, m, parent)
+    write_variable(e, r, m, v, 0)
+  if bit_and(flags, is_strict_code) == 0 and (contains(r.scopes[s].names, this_name)) and has_own_this(flags)
+    emit(m, Op.fix_this, 0, 0, 0)
+  # What it is called with is in its places already.
+  let simple = bit_and(flags, has_simple_params) != 0
+  if simple
+    let i = 0
+    k = params
+    while k >= 0
+      let v = get(r.scopes[s].names, r.nodes[k].value, -1)
+      if v >= 0 and not r.variables[v].is_kept
+        # When two have the same name, the last one counts.
+        r.variables[v].place = 8 + i
+      i += 1
+      k = r.nodes[k].next
+  enter_scope(e, r, m, s)
+  if simple
+    let i = 0
+    k = params
+    while k >= 0
+      let v = get(r.scopes[s].names, r.nodes[k].value, -1)
+      if v >= 0 and r.variables[v].is_kept
+        write_variable(e, r, m, v, 8 + i)
+      i += 1
+      k = r.nodes[k].next
+  specials_to(e, r, m, s, f, count)
+  if bit_and(flags, is_async_function + is_generator_function) != 0 and bit_and(flags, is_generator_function) == 0
+    # Mistakes in what an async function is called with are for its promise.
+    emit(m, Op.give_start, 0, 0, 0)
+  if not simple
+    let i = 0
+    k = params
+    while k >= 0
+      if is_kind(r, k, Kind.rest)
+        let t = take_places(r, m, 1)
+        emit(m, Op.rest_values, t, 0, i)
+        m.flags = bit_or(m.flags, wants_all)
+        pattern_from(e, r, m, r.nodes[k].a, t, true)
+        m.next = t
+      else
+        pattern_from(e, r, m, k, 8 + i, true)
+      i += 1
+      k = r.nodes[k].next
+  if bit_and(flags, is_generator_function) != 0
+    emit(m, Op.give_start, 0, 0, 0)
+  if bit_and(flags, is_class_maker) != 0 and bit_and(flags, is_child_maker) == 0
+    emit(m, Op.class_fields, 1, 0, 0)
+  let body = w.body
+  if bit_and(flags, gives_expression) != 0
+    line_to(e, r, m, body)
+  else
+    body_to(e, r, m, f, s, body)
+  let v = take_places(r, m, 1)
+  load_value(e, m, v, undefined)
+  return_from(e, r, m, v)
+  return finish_code(e, r, m, f, count)
+
+fn body_to(e: Engine, r: Reader, m: Maker, f: int, s: int, body: int)
+  let inner = s
+  # The scopes were made in this order: the function, its variables when it has values in its parameters, and its lines.
+  if bit_and(r.functions[f].flags, has_param_scope) != 0
+    inner = next_scope(r, s, f, Holds.function)
+    enter_scope(e, r, m, inner)
+    for v in r.scopes[inner].order
+      let name = r.variables[v].name
+      let t = take_places(r, m, 1)
+      if name < -10
+        let from = get(r.scopes[s].names, name, -1)
+        if from >= 0
+          read_variable(e, r, m, from, t, false)
+        else
+          load_value(e, m, t, undefined)
+        write_variable(e, r, m, v, t)
+      m.next = t
+  let lines = next_scope(r, inner, f, Holds.block)
+  functions_of_body(e, r, m, body)
+  enter_scope(e, r, m, lines)
+  functions_first_loose(e, r, m, body)
+  let using = using_in(r, body)
+  if using == 0
+    lines_to(e, r, m, body)
+  else
+    using_lines(e, r, m, body, using == 2)
+
+fn next_scope(r: Reader, parent: int, f: int, kind: Holds) -> int
+  let i = parent + 1
+  while i < length(r.scopes)
+    if r.scopes[i].parent == parent and r.scopes[i].kind == kind and r.scopes[i].function == f
+      return i
+    i += 1
+  return parent
+
+# Functions of the outermost lines are variables of the function, and need its lines around them.
+fn functions_of_body(e: Engine, r: Reader, m: Maker, body: int)
+  return
+
+fn functions_first_loose(e: Engine, r: Reader, m: Maker, body: int)
+  functions_first(e, r, m, body)
+
+# `this`, `arguments` and what else a function has without saying so.
+fn specials_to(e: Engine, r: Reader, m: Maker, s: int, f: int, count: int)
+  for v in r.scopes[s].order
+    let one = r.variables[v]
+    if one.kind == Declared.special
+      if one.name == this_name and one.is_kept
+        write_variable(e, r, m, v, 1)
+      else if one.name == target_name and one.is_kept
+        write_variable(e, r, m, v, 3)
+      else if one.name == callee_name and one.is_kept
+        write_variable(e, r, m, v, 0)
+      else if one.name == e.built[int(Built.word_arguments)]
+        let flags = r.functions[f].flags
+        let t = take_places(r, m, 1)
+        let linked = 0
+        if bit_and(flags, is_strict_code) == 0 and bit_and(flags, has_simple_params) != 0
+          linked = 1
+        emit(m, Op.arguments, t, linked, count)
+        m.flags = bit_or(m.flags, wants_all)
+        if linked == 1
+          # The values are the variables themselves, so the list has to know where those are.
+          let k = r.functions[f].params
+          while k >= 0
+            let p = get(r.scopes[s].names, r.nodes[k].value, -1)
+            let place = -1
+            if p >= 0 and r.variables[p].is_kept and is_last_param(r, k)
+              place = r.variables[p].place + 3
+            push(m.steps, place)
+            k = r.nodes[k].next
+        write_variable(e, r, m, v, t)
+        m.next = t
+
+fn is_last_param(r: Reader, k: int) -> bool
+  let one = r.nodes[k].next
+  while one >= 0
+    if r.nodes[one].value == r.nodes[k].value
+      return false
+    one = r.nodes[one].next
+  return true
+
+fn finish_code(e: Engine, r: Reader, m: Maker, f: int, count: int) -> int
+  let w = r.functions[f]
+  let code = Code(from=length(e.steps), places=m.most + 1, params=count, counted=w.counted, flags=bit_or(w.flags, bit_and(m.flags, wants_all)), source=r.source_index, text_from=w.at, text_end=w.end)
+  code.name = undefined
+  if w.name < -10
+    code.name = w.name
+  push_all(e.steps, m.steps)
+  code.end = length(e.steps)
+  code.handlers = take m.handlers
+  code.lines = take m.lines
+  push(e.codes, code)
+  return length(e.codes) - 1
+
+# The steps of a whole script.
+fn make_program(e: Engine, r: Reader, f: int) -> int
+  sort(r.sets)
+  let w = r.functions[f]
+  let m = Maker(function=f, flags=w.flags, scope=-1)
+  let kind = r.scopes[w.scope].kind
+  let s = w.scope
+  enter_scope(e, r, m, s)
+  if bit_and(w.flags, is_module_code) != 0
+    # Its functions are there before any other module runs, and its lines wait for them.
+    functions_first(e, r, m, w.body)
+    emit(m, Op.give_start, 0, 0, 0)
+    let using = using_in(r, w.body)
+    if using == 0
+      lines_to(e, r, m, w.body)
+    else
+      using_lines(e, r, m, w.body, using == 2)
+    let v = take_places(r, m, 1)
+    load_value(e, m, v, undefined)
+    return_from(e, r, m, v)
+    return finish_code(e, r, m, f, 0)
+  m.result = take_places(r, m, 1)
+  load_value(e, m, m.result, undefined)
+  if not (kind == Holds.eval and r.scopes[s].strict)
+    let inner = next_scope(r, s, f, Holds.block)
+    if inner != s
+      enter_scope(e, r, m, inner)
+  functions_first(e, r, m, w.body)
+  let using = using_in(r, w.body)
+  if using == 0
+    lines_to(e, r, m, w.body)
+  else
+    using_lines(e, r, m, w.body, using == 2)
+  emit(m, Op.leave, m.result, 0, 0)
+  return finish_code(e, r, m, f, 0)

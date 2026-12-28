@@ -1,0 +1,730 @@
+# `ArrayBuffer`, the lists of numbers that look into one, `DataView` and `Atomics`.
+#
+# A buffer has 0 its bytes, 1 how many it has, and 2 how many it can have, or undefined when that never changes. The bytes are a block of
+# their own, eight in a cell, and undefined when they went somewhere else. A typed list has 0 its buffer, 1 where it begins there, 2 how
+# many items it has, or undefined when it goes to the end of the buffer whatever its size, and 3 the kind of its items. A view is the
+# same with bytes.
+
+const most_bytes = 2147483648
+
+enum Item int8 uint8 clamped int16 uint16 int32 uint32 float16 float32 float64 big_int64 big_uint64
+
+fn item_size(kind: int) -> int
+  if kind < 3
+    return 1
+  if kind < 5 or kind == 7
+    return 2
+  if kind < 9
+    return 4
+  return 8
+
+fn is_big_kind(kind: int) -> bool
+  return kind >= 10
+
+# The bits of a number with 32 bits (23 and 8) or 16 (10 and 5).
+fn small_bits(x: number64, part_bits: int, power_bits: int) -> int
+  let sign = 0
+  if number64_bits(x) < 0
+    sign = shift_left(1, part_bits + power_bits)
+  let top = shift_left(shift_left(1, power_bits) - 1, part_bits)
+  if x != x
+    return top + shift_left(1, part_bits - 1)
+  let half = shift_left(1, power_bits - 1) - 1
+  let y = abs(rounded_to(x, part_bits + 1, 1 - half - part_bits, half + 1))
+  if is_infinite(y)
+    return sign + top
+  if y == 0.0
+    return sign
+  let bits = number64_bits(y)
+  let power = shift_right(bits, 52) - 1023
+  if power < 1 - half
+    return sign + int(scaled(y, half - 1 + part_bits))
+  return sign + shift_left(power + half, part_bits) + shift_right(bit_and(bits, 4503599627370495), 52 - part_bits)
+
+fn from_small_bits(bits: int, part_bits: int, power_bits: int) -> number64
+  let part = bit_and(bits, shift_left(1, part_bits) - 1)
+  let power = bit_and(shift_right(bits, part_bits), shift_left(1, power_bits) - 1)
+  let half = shift_left(1, power_bits - 1) - 1
+  let out: number64 = 0.0
+  if power == shift_left(1, power_bits) - 1
+    if part != 0
+      return nan()
+    out = infinity()
+  else if power == 0
+    out = scaled(number64(part), 1 - half - part_bits)
+  else
+    out = number64_of_bits(shift_left(power - half + 1023, 52) + shift_left(part, 52 - part_bits))
+  if bit_and(shift_right(bits, part_bits + power_bits), 1) == 1
+    return -out
+  return out
+
+# The bits that a value has as an item of a kind. The value is a number or a bigint already.
+fn item_bits(e: Engine, kind: int, v: int) -> int
+  match Item(kind)
+    Item.clamped
+      let n = as_number64(v)
+      if not (n > 0.0)
+        return 0
+      if n >= 255.0
+        return 255
+      let low = floor(n)
+      let out = int(low)
+      if n - low > 0.5 or n - low == 0.5 and out % 2 == 1
+        out += 1
+      return out
+    Item.float16
+      return small_bits(as_number64(v), 10, 5)
+    Item.float32
+      return small_bits(as_number64(v), 23, 8)
+    Item.float64
+      return number64_bits(as_number64(v))
+    Item.big_int64, Item.big_uint64
+      let pieces = pieces_of(e, v)
+      let out = 0
+      for k in 0..min(length(pieces), 3)
+        out = bit_or(out, shift_left(pieces[k], k * 30))
+      if is_below_zero(e, v)
+        return wrapping_sub(0, out)
+      return out
+    else
+      let n = 0
+      if is_whole(v)
+        n = v - whole_0
+      else
+        n = int32_of(number64_of_bits(v))
+      let size = item_size(kind)
+      return bit_and(n, shift_left(1, size * 8) - 1)
+
+fn value_of_bits(e: Engine, kind: int, bits: int) -> int
+  match Item(kind)
+    Item.int8
+      return whole_0 + shift_right(shift_left(bits, 56), 56)
+    Item.int16
+      return whole_0 + shift_right(shift_left(bits, 48), 48)
+    Item.int32
+      return whole_0 + shift_right(shift_left(bits, 32), 32)
+    Item.float16
+      return number_value(from_small_bits(bits, 10, 5))
+    Item.float32
+      return number_value(from_small_bits(bits, 23, 8))
+    Item.float64
+      let n = number64_of_bits(bits)
+      if n != n
+        return not_a_number_value()
+      return number_value(n)
+    Item.big_int64, Item.big_uint64
+      let unsigned = kind == int(Item.big_uint64)
+      let minus = bits < 0 and not unsigned
+      let n = bits
+      if minus
+        n = wrapping_sub(0, bits)
+      return big_of(e, minus, [bit_and(n, piece_most), bit_and(shift_right(n, 30), piece_most), bit_and(shift_right(n, 60), 15)])
+    else
+      return whole_0 + bits
+
+# Bytes in a block, where `at` is its place and `i` counts bytes.
+fn read_bits(e: Engine, at: int, i: int, size: int) -> int
+  let cell = e.cells[at + 1 + shift_right(i, 3)]
+  let by = shift_left(bit_and(i, 7), 3)
+  if size == 8 and by == 0
+    return cell
+  if by + size * 8 <= 64
+    return bit_and(shift_right(cell, by), shift_left(1, size * 8) - 1)
+  let out = 0
+  for k in 0..size
+    out = bit_or(out, shift_left(read_bits(e, at, i + k, 1), k * 8))
+  return out
+
+fn write_bits(e: Engine, at: int, i: int, size: int, bits: int)
+  let place = at + 1 + shift_right(i, 3)
+  let by = shift_left(bit_and(i, 7), 3)
+  if size == 8 and by == 0
+    e.cells[place] = bits
+    return
+  if by + size * 8 <= 64
+    let mask = shift_left(1, size * 8) - 1
+    e.cells[place] = bit_or(bit_and(e.cells[place], -1 - shift_left(mask, by)), shift_left(bit_and(bits, mask), by))
+    return
+  for k in 0..size
+    write_bits(e, at, i + k, 1, bit_and(shift_right(bits, k * 8), 255))
+
+fn move_bytes(e: Engine, from: int, first: int, to: int, place: int, count: int)
+  if count <= 0
+    return
+  if bit_and(first, 7) == 0 and bit_and(place, 7) == 0 and (from != to or place < first)
+    let some = count // 8
+    let a = from + 1 + first // 8
+    let b = to + 1 + place // 8
+    for k in 0..some
+      e.cells[b + k] = e.cells[a + k]
+    for k in some * 8..count
+      write_bits(e, to, place + k, 1, read_bits(e, from, first + k, 1))
+    return
+  if from == to and place > first
+    let k = count - 1
+    while k >= 0
+      write_bits(e, to, place + k, 1, read_bits(e, from, first + k, 1))
+      k -= 1
+    return
+  for k in 0..count
+    write_bits(e, to, place + k, 1, read_bits(e, from, first + k, 1))
+
+fn new_bytes(e: Engine, count: int) -> int
+  let size = (count + 7) // 8 + 1
+  let at = new_block(e, plain_kind, size)
+  let cells = e.cells
+  for i in at + 1..at + size
+    cells[i] = 0
+  return at + block_0
+
+fn is_gone(e: Engine, buffer: int) -> bool
+  return own_cell(e, buffer, 0) == undefined
+
+fn bytes_in(e: Engine, buffer: int) -> int
+  return whole_of(own_cell(e, buffer, 1))
+
+fn fill_buffer(e: Engine, o: int, count: int, most: int)
+  let room = count
+  if most != undefined
+    room = whole_of(most)
+  if room > most_bytes
+    throw_range(e, "there isn't this much memory for a buffer")
+    return
+  set_own_cell(e, o, 0, new_bytes(e, room))
+  set_own_cell(e, o, 1, whole_0 + count)
+  set_own_cell(e, o, 2, most)
+
+fn new_buffer(e: Engine, count: int) -> int
+  let o = new_object(e, built(e, Built.buffer_proto), buffer_class)
+  fill_buffer(e, o, count, undefined)
+  return o
+
+fn is_buffer(e: Engine, v: int) -> bool
+  return is_class(e, v, buffer_class) or is_class(e, v, shared_class)
+
+# How many items a list has now, or -1 when what it looks at is gone.
+fn count_now(e: Engine, o: int) -> int
+  let buffer = own_cell(e, o, 0)
+  if own_cell(e, buffer, 0) == undefined
+    return -1
+  let all = whole_of(own_cell(e, buffer, 1))
+  let from = whole_of(own_cell(e, o, 1))
+  let count = own_cell(e, o, 2)
+  let size = 1
+  if class_of(e, o) == typed_class
+    size = item_size(whole_of(own_cell(e, o, 3)))
+  if count == undefined
+    if from > all
+      return -1
+    return (all - from) // size
+  if from + whole_of(count) * size > all
+    return -1
+  return whole_of(count)
+
+fn typed_length(e: Engine, o: int) -> int
+  return max(count_now(e, o), 0)
+
+fn typed_is_lost(e: Engine, o: int) -> bool
+  return count_now(e, o) < 0
+
+fn kind_of_items(e: Engine, o: int) -> int
+  return whole_of(own_cell(e, o, 3))
+
+fn typed_get(e: Engine, o: int, i: int) -> int
+  if i < 0 or i >= count_now(e, o)
+    return undefined
+  let kind = kind_of_items(e, o)
+  let size = item_size(kind)
+  return value_of_bits(e, kind, read_bits(e, own_cell(e, own_cell(e, o, 0), 0) - block_0, whole_of(own_cell(e, o, 1)) + i * size, size))
+
+# A value as items of this kind can have it. After a mistake it doesn't matter.
+fn as_item(e: Engine, kind: int, v: int) -> int
+  if is_big_kind(kind)
+    return to_big(e, v)
+  return to_number_value(e, v)
+
+fn put_typed(e: Engine, o: int, i: int, v: int)
+  let kind = kind_of_items(e, o)
+  let size = item_size(kind)
+  write_bits(e, own_cell(e, own_cell(e, o, 0), 0) - block_0, whole_of(own_cell(e, o, 1)) + i * size, size, item_bits(e, kind, v))
+
+fn typed_set(e: Engine, o: int, i: int, v: int)
+  let x = as_item(e, kind_of_items(e, o), v)
+  if e.thrown or i < 0 or i >= count_now(e, o)
+    return
+  put_typed(e, o, i, x)
+
+fn typed_has(e: Engine, o: int, i: int) -> bool
+  return i >= 0 and i < count_now(e, o)
+
+# Which item a key means: -1 when it is a number that no list has as a place, and `absent` when it is no number at all.
+fn typed_place(e: Engine, key: int) -> int
+  if is_whole(key)
+    return key - whole_0
+  if not is_string(key) or letter_count(e, key) == 0
+    return absent
+  let first = unit_at(e, flat(e, key), 0)
+  if first != 45 and first != 73 and first != 78 and (first < 48 or first > 57)
+    return absent
+  let what = text_from(e, key)
+  if what == "-0"
+    return -1
+  let n = number_of_text(e, key)
+  if shown_number(as_number64(n)) == what
+    return -1
+  return absent
+
+fn typed_define(e: Engine, o: int, i: int, f: Found) -> bool
+  if not typed_has(e, o, i)
+    return false
+  let given = shift_right(bit_and(f.given, 240), 4)
+  if bit_and(given, bit_xor(f.flags, all_flags)) != 0 and bit_and(bit_and(given, bit_xor(f.flags, all_flags)), all_flags) != 0
+    return false
+  if bit_and(f.given, gives_getter + gives_setter) != 0
+    return false
+  if bit_and(f.given, gives_value) != 0
+    typed_set(e, o, i, f.value)
+  return not e.thrown
+
+# Whether the length of a list never changes, so that it can be closed.
+fn typed_is_fixed(e: Engine, o: int) -> bool
+  let buffer = own_cell(e, o, 0)
+  if own_cell(e, o, 2) == undefined
+    return false
+  return own_cell(e, buffer, 2) == undefined or is_class(e, buffer, shared_class)
+
+enum BufferDo
+  maker is_view species
+  get_length get_most get_resizable get_detached resize slice transfer transfer_fixed
+  shared_maker shared_species shared_length shared_most shared_growable grow shared_slice
+  view_maker view_buffer view_length view_offset
+  get_int8 get_uint8 get_int16 get_uint16 get_int32 get_uint32 get_float16 get_float32 get_float64 get_big64 get_ubig64
+  set_int8 set_uint8 set_int16 set_uint16 set_int32 set_uint32 set_float16 set_float32 set_float64 set_big64 set_ubig64
+  add and_ compare_exchange exchange is_lock_free load notify or_ pause store sub wait wait_async xor
+
+fn set_up_buffers(e: Engine)
+  let proto = new_proto(e, Built.buffer_proto, Built.object_proto)
+  let maker = add_maker(e, Group.buffer, 0, "ArrayBuffer", 1, proto)
+  set_built(e, Built.buffer_maker, maker)
+  install(e, maker, Group.buffer, 1, "isView:1 get=@species:0")
+  install(e, proto, Group.buffer, int(BufferDo.get_length), "get=byteLength:0 get=maxByteLength:0 get=resizable:0 get=detached:0 resize:1 slice:2 transfer:0 transferToFixedLength:0")
+  set_tag(e, proto, "ArrayBuffer")
+  let shared = new_proto(e, Built.shared_proto, Built.object_proto)
+  maker = add_maker(e, Group.buffer, int(BufferDo.shared_maker), "SharedArrayBuffer", 1, shared)
+  set_built(e, Built.shared_maker, maker)
+  install(e, maker, Group.buffer, int(BufferDo.shared_species), "get=@species:0")
+  install(e, shared, Group.buffer, int(BufferDo.shared_length), "get=byteLength:0 get=maxByteLength:0 get=growable:0 grow:1 slice:2")
+  set_tag(e, shared, "SharedArrayBuffer")
+  let view = new_proto(e, Built.view_proto, Built.object_proto)
+  add_maker(e, Group.buffer, int(BufferDo.view_maker), "DataView", 1, view)
+  install(e, view, Group.buffer, int(BufferDo.view_buffer), "get=buffer:0 get=byteLength:0 get=byteOffset:0 getInt8:1 getUint8:1 getInt16:1 getUint16:1 getInt32:1 getUint32:1 getFloat16:1 getFloat32:1 getFloat64:1 getBigInt64:1 getBigUint64:1 setInt8:2 setUint8:2 setInt16:2 setUint16:2 setInt32:2 setUint32:2 setFloat16:2 setFloat32:2 setFloat64:2 setBigInt64:2 setBigUint64:2")
+  set_tag(e, view, "DataView")
+  let atomics = plain_object(e)
+  put_named(e, e.global, "Atomics", atomics, hidden_flags)
+  install(e, atomics, Group.buffer, int(BufferDo.add), "add:3 and:3 compareExchange:4 exchange:3 isLockFree:1 load:2 notify:3 or:3 pause:0 store:3 sub:3 wait:4 waitAsync:4 xor:3")
+  set_tag(e, atomics, "Atomics")
+
+# `{ maxByteLength: 10 }`.
+fn most_from(e: Engine, options: int) -> int
+  if not is_object(options)
+    return undefined
+  let v = get_named(e, options, Built.key_max_byte_length)
+  if e.thrown or v == undefined
+    return undefined
+  let n = to_index(e, v)
+  if e.thrown
+    return undefined
+  return int_value(n)
+
+fn buffer_call(e: Engine, i: int, f: int) -> int
+  let what = BufferDo(i)
+  let v = arg(e, f, 0)
+  let this = this_of(e, f)
+  match what
+    BufferDo.maker, BufferDo.shared_maker
+      let name = "ArrayBuffer"
+      let proto = Built.buffer_proto
+      let class = buffer_class
+      if what == BufferDo.shared_maker
+        name = "SharedArrayBuffer"
+        proto = Built.shared_proto
+        class = shared_class
+      if not need_new(e, f, name)
+        return undefined
+      let count = to_index(e, v)
+      if e.thrown
+        return undefined
+      let most = most_from(e, arg(e, f, 1))
+      if e.thrown
+        return undefined
+      let o = made_object(e, f, proto, class)
+      if e.thrown
+        return undefined
+      if count > most_bytes or most != undefined and (not is_whole(most) or count > whole_of(most))
+        throw_range(e, "a buffer can't have this size")
+        return undefined
+      fill_buffer(e, o, count, most)
+      return o
+    BufferDo.is_view
+      return truth(is_class(e, v, typed_class) or is_class(e, v, view_class))
+    BufferDo.species, BufferDo.shared_species
+      return this
+    else
+      if i < int(BufferDo.shared_maker)
+        if not this_is(e, f, buffer_class, "buffer")
+          return undefined
+        return buffer_method(e, what, this, f)
+      if i < int(BufferDo.view_maker)
+        if not this_is(e, f, shared_class, "shared buffer")
+          return undefined
+        return shared_method(e, what, this, f)
+      if what == BufferDo.view_maker
+        return make_view(e, f)
+      if i < int(BufferDo.add)
+        if not this_is(e, f, view_class, "`DataView`")
+          return undefined
+        return view_method(e, what, this, f)
+      return atomic_call(e, what, f)
+
+fn throw_gone(e: Engine)
+  throw_type(e, "the memory of this buffer is gone")
+
+fn buffer_method(e: Engine, what: BufferDo, this: int, f: int) -> int
+  let v = arg(e, f, 0)
+  let count = bytes_in(e, this)
+  match what
+    BufferDo.get_length
+      return whole_0 + count
+    BufferDo.get_most
+      if is_gone(e, this)
+        return whole_0
+      if own_cell(e, this, 2) == undefined
+        return whole_0 + count
+      return own_cell(e, this, 2)
+    BufferDo.get_resizable
+      return truth(own_cell(e, this, 2) != undefined)
+    BufferDo.get_detached
+      return truth(is_gone(e, this))
+    BufferDo.resize
+      let most = own_cell(e, this, 2)
+      if most == undefined
+        throw_type(e, "this buffer can't change its size")
+        return undefined
+      let n = to_index(e, v)
+      if e.thrown
+        return undefined
+      if is_gone(e, this)
+        throw_gone(e)
+        return undefined
+      if n > whole_of(most)
+        throw_range(e, "a buffer can't get larger than its `maxByteLength`")
+        return undefined
+      let at = own_cell(e, this, 0) - block_0
+      for k in n..bytes_in(e, this)
+        write_bits(e, at, k, 1, 0)
+      set_own_cell(e, this, 1, whole_0 + n)
+      return undefined
+    BufferDo.slice
+      if is_gone(e, this)
+        throw_gone(e)
+        return undefined
+      return slice_buffer(e, this, f, buffer_class, built(e, Built.buffer_maker))
+    else
+      let n = count
+      if v != undefined
+        n = to_index(e, v)
+      if e.thrown
+        return undefined
+      if is_gone(e, this)
+        throw_gone(e)
+        return undefined
+      let most = undefined
+      if what == BufferDo.transfer
+        most = own_cell(e, this, 2)
+      if n > most_bytes or most != undefined and n > whole_of(most)
+        throw_range(e, "a buffer can't have this size")
+        return undefined
+      let o = new_object(e, built(e, Built.buffer_proto), buffer_class)
+      fill_buffer(e, o, n, most)
+      move_bytes(e, own_cell(e, this, 0) - block_0, 0, own_cell(e, o, 0) - block_0, 0, min(n, bytes_in(e, this)))
+      detach(e, this)
+      return o
+
+fn detach(e: Engine, buffer: int)
+  set_own_cell(e, buffer, 0, undefined)
+  set_own_cell(e, buffer, 1, whole_0)
+
+fn slice_buffer(e: Engine, this: int, f: int, class: int, default: int) -> int
+  let count = bytes_in(e, this)
+  let from = place_from(e, arg(e, f, 0), count, 0)
+  let to = max(place_from(e, arg(e, f, 1), count, count), from)
+  if e.thrown
+    return undefined
+  let maker = maker_for(e, this, default)
+  if e.thrown
+    return undefined
+  let o = construct(e, maker, [whole_0 + to - from], maker)
+  if e.thrown
+    return undefined
+  if not is_class(e, o, class)
+    throw_type(e, "`Symbol.species` gave back something that isn't a buffer of this kind")
+    return undefined
+  if is_gone(e, o) or is_gone(e, this)
+    throw_gone(e)
+    return undefined
+  if o == this or bytes_in(e, o) < to - from or class == shared_class and own_cell(e, o, 0) == own_cell(e, this, 0)
+    throw_type(e, "`Symbol.species` gave back the same buffer, or one that is too small")
+    return undefined
+  let some = min(to, bytes_in(e, this)) - from
+  move_bytes(e, own_cell(e, this, 0) - block_0, from, own_cell(e, o, 0) - block_0, 0, some)
+  return o
+
+fn shared_method(e: Engine, what: BufferDo, this: int, f: int) -> int
+  match what
+    BufferDo.shared_length
+      return whole_0 + bytes_in(e, this)
+    BufferDo.shared_most
+      if own_cell(e, this, 2) == undefined
+        return whole_0 + bytes_in(e, this)
+      return own_cell(e, this, 2)
+    BufferDo.shared_growable
+      return truth(own_cell(e, this, 2) != undefined)
+    BufferDo.grow
+      let most = own_cell(e, this, 2)
+      if most == undefined
+        throw_type(e, "this buffer can't change its size")
+        return undefined
+      let n = to_index(e, arg(e, f, 0))
+      if e.thrown
+        return undefined
+      if n > whole_of(most) or n < bytes_in(e, this)
+        throw_range(e, "a shared buffer only grows, up to its `maxByteLength`")
+        return undefined
+      set_own_cell(e, this, 1, whole_0 + n)
+      return undefined
+    else
+      return slice_buffer(e, this, f, shared_class, built(e, Built.shared_maker))
+
+# `DataView`.
+
+fn make_view(e: Engine, f: int) -> int
+  if not need_new(e, f, "DataView")
+    return undefined
+  let buffer = arg(e, f, 0)
+  if not is_buffer(e, buffer)
+    throw_type(e, "`DataView` needs a buffer")
+    return undefined
+  let from = to_index(e, arg(e, f, 1))
+  if e.thrown
+    return undefined
+  if is_gone(e, buffer)
+    throw_gone(e)
+    return undefined
+  let all = bytes_in(e, buffer)
+  if from > all
+    throw_range(e, "the view would begin behind the end of the buffer")
+    return undefined
+  let count = undefined
+  let given = arg(e, f, 2)
+  if given != undefined
+    let n = to_index(e, given)
+    if e.thrown
+      return undefined
+    if from + n > all
+      throw_range(e, "the view would go over the end of the buffer")
+      return undefined
+    count = whole_0 + n
+  else if own_cell(e, buffer, 2) == undefined
+    count = whole_0 + all - from
+  let o = made_object(e, f, Built.view_proto, view_class)
+  if e.thrown
+    return undefined
+  if is_gone(e, buffer)
+    throw_gone(e)
+    return undefined
+  all = bytes_in(e, buffer)
+  if from > all or given != undefined and from + whole_of(count) > all
+    throw_range(e, "the buffer became too small for this view")
+    return undefined
+  set_own_cell(e, o, 0, buffer)
+  set_own_cell(e, o, 1, whole_0 + from)
+  set_own_cell(e, o, 2, count)
+  return o
+
+fn view_method(e: Engine, what: BufferDo, this: int, f: int) -> int
+  if what == BufferDo.view_buffer
+    return own_cell(e, this, 0)
+  if what == BufferDo.view_length or what == BufferDo.view_offset
+    let count = count_now(e, this)
+    if count < 0
+      throw_gone(e)
+      return undefined
+    if what == BufferDo.view_length
+      return whole_0 + count
+    return own_cell(e, this, 1)
+  let i = int(what)
+  let sets = i >= int(BufferDo.set_int8)
+  let k = i - int(BufferDo.get_int8)
+  if sets
+    k = i - int(BufferDo.set_int8)
+  # The same kinds without the clamped one.
+  let kind = k
+  if k >= 2
+    kind = k + 1
+  let size = item_size(kind)
+  let place = to_index(e, arg(e, f, 0))
+  if e.thrown
+    return undefined
+  let v = undefined
+  let little = arg(e, f, 1)
+  if sets
+    v = as_item(e, kind, little)
+    little = arg(e, f, 2)
+    if e.thrown
+      return undefined
+  let as_is = to_bool(e, little)
+  let count = count_now(e, this)
+  if count < 0
+    throw_gone(e)
+    return undefined
+  if place + size > count
+    throw_range(e, "this place is outside of the view")
+    return undefined
+  let at = own_cell(e, own_cell(e, this, 0), 0) - block_0
+  let from = whole_of(own_cell(e, this, 1)) + place
+  if sets
+    let bits = item_bits(e, kind, v)
+    if not as_is
+      bits = turned_bytes(bits, size)
+    write_bits(e, at, from, size, bits)
+    return undefined
+  let bits = read_bits(e, at, from, size)
+  if not as_is
+    bits = turned_bytes(bits, size)
+  return value_of_bits(e, kind, bits)
+
+fn turned_bytes(bits: int, size: int) -> int
+  let out = 0
+  for k in 0..size
+    out = bit_or(shift_left(out, 8), bit_and(shift_right(bits, k * 8), 255))
+  return out
+
+# `Atomics`. There is only one thread here, so everything is done in one go anyway.
+
+fn atomic_call(e: Engine, what: BufferDo, f: int) -> int
+  let v = arg(e, f, 0)
+  if what == BufferDo.is_lock_free
+    let n = to_int(e, v)
+    return truth(n == 1 or n == 2 or n == 4 or n == 8)
+  if what == BufferDo.pause
+    if v != undefined and not (is_numeric(v) and cut_off(as_number64(v)) == as_number64(v) and not is_infinite(as_number64(v)))
+      throw_type(e, "`Atomics.pause` takes a whole number")
+    return undefined
+  let waits = what == BufferDo.wait or what == BufferDo.wait_async or what == BufferDo.notify
+  if not is_class(e, v, typed_class)
+    throw_type(e, "`Atomics` needs a typed list")
+    return undefined
+  let kind = kind_of_items(e, v)
+  if typed_is_lost(e, v) and not waits
+    throw_gone(e)
+    return undefined
+  if kind == int(Item.clamped) or kind >= int(Item.float16) and kind <= int(Item.float64) or waits and kind != int(Item.int32) and kind != int(Item.big_int64)
+    throw_type(e, "`Atomics` can't do this with a list of this kind")
+    return undefined
+  if typed_is_lost(e, v)
+    throw_gone(e)
+    return undefined
+  let buffer = own_cell(e, v, 0)
+  if (what == BufferDo.wait or what == BufferDo.wait_async) and not is_class(e, buffer, shared_class)
+    throw_type(e, "waiting needs a shared buffer")
+    return undefined
+  let i = to_index(e, arg(e, f, 1))
+  if e.thrown
+    return undefined
+  if i >= typed_length(e, v)
+    throw_range(e, "the list has no such place")
+    return undefined
+  if what == BufferDo.load
+    if typed_is_lost(e, v)
+      throw_gone(e)
+      return undefined
+    return typed_get(e, v, i)
+  if what == BufferDo.notify
+    if arg(e, f, 2) != undefined
+      to_int(e, arg(e, f, 2))
+    return whole_0
+  let x = undefined
+  if is_big_kind(kind)
+    x = to_big(e, arg(e, f, 2))
+  else
+    let n = to_integer(e, arg(e, f, 2))
+    x = number_value(n)
+  if e.thrown
+    return undefined
+  if what == BufferDo.wait or what == BufferDo.wait_async
+    return wait_there(e, what, v, i, kind, x, f)
+  let y = undefined
+  if what == BufferDo.compare_exchange
+    if is_big_kind(kind)
+      y = to_big(e, arg(e, f, 3))
+    else
+      y = number_value(to_integer(e, arg(e, f, 3)))
+    if e.thrown
+      return undefined
+  if i >= typed_length(e, v)
+    if typed_is_lost(e, v)
+      throw_gone(e)
+    else
+      throw_range(e, "the list has no such place any more")
+    return undefined
+  let old = typed_get(e, v, i)
+  let size = item_size(kind)
+  let at = own_cell(e, own_cell(e, v, 0), 0) - block_0
+  let place = whole_of(own_cell(e, v, 1)) + i * size
+  let a = read_bits(e, at, place, size)
+  let b = item_bits(e, kind, x)
+  let new = b
+  match what
+    BufferDo.add
+      new = wrapping_add(a, b)
+    BufferDo.sub
+      new = wrapping_sub(a, b)
+    BufferDo.and_
+      new = bit_and(a, b)
+    BufferDo.or_
+      new = bit_or(a, b)
+    BufferDo.xor
+      new = bit_xor(a, b)
+    BufferDo.compare_exchange
+      new = a
+      if a == b
+        new = item_bits(e, kind, y)
+    else
+      new = b
+  write_bits(e, at, place, size, new)
+  if what == BufferDo.store
+    return x
+  return old
+
+fn wait_there(e: Engine, what: BufferDo, v: int, i: int, kind: int, x: int, f: int) -> int
+  to_number(e, arg(e, f, 3))
+  if e.thrown
+    return undefined
+  let is_async = what == BufferDo.wait_async
+  if not is_async and not e.can_wait
+    throw_type(e, "a page can't wait here")
+    return undefined
+  let size = item_size(kind)
+  let at = own_cell(e, own_cell(e, v, 0), 0) - block_0
+  let same = read_bits(e, at, whole_of(own_cell(e, v, 1)) + i * size, size) == item_bits(e, kind, x)
+  # Nobody else is there who could wake it up.
+  let word = "timed-out"
+  if not same
+    word = "not-equal"
+  let out = text_value(e, word)
+  if is_async
+    let o = plain_object(e)
+    put_named(e, o, "async", false_value, visible_flags)
+    put(e, o, built(e, Built.key_value), out, visible_flags)
+    return o
+  return out

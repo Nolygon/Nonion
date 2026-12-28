@@ -1,0 +1,458 @@
+# Iterators that are built in, and `Iterator` with its functions.
+#
+# An iterator of the engine has 0 what it goes through, 1 the place, and 2 what it gives: 0 keys, 1 values and 2 both.
+
+fn new_list_walk(e: Engine, o: int, kind: int) -> int
+  return new_walk(e, Built.list_walk_proto, o, kind)
+
+fn new_walk(e: Engine, proto: Built, o: int, kind: int) -> int
+  let it = new_object(e, built(e, proto), walk_class)
+  set_own_cell(e, it, 0, o)
+  set_own_cell(e, it, 1, whole_0)
+  set_own_cell(e, it, 2, whole_0 + kind)
+  set_own_cell(e, it, 3, whole_0 + int(proto))
+  return it
+
+enum WalkDo
+  list_next text_next map_next set_next pattern_next self async_self async_dispose dispose
+  maker from concat
+  map filter take drop flat_map reduce to_list for_each some every find
+  helper_next helper_return wrap_next wrap_return get_tag set_tag get_maker set_maker
+
+fn set_up_walks(e: Engine)
+  let proto = new_proto(e, Built.iterator_proto, Built.object_proto)
+  install(e, proto, Group.walk, int(WalkDo.self), "@iterator:0")
+  install(e, proto, Group.walk, int(WalkDo.dispose), "@dispose:0")
+  let second = new_proto(e, Built.async_iterator_proto, Built.object_proto)
+  install(e, second, Group.walk, int(WalkDo.async_self), "@asyncIterator:0 @asyncDispose:0")
+  let kinds = [Built.list_walk_proto, Built.text_walk_proto, Built.map_walk_proto, Built.set_walk_proto, Built.pattern_walk_proto]
+  let names = ["Array Iterator", "String Iterator", "Map Iterator", "Set Iterator", "RegExp String Iterator"]
+  for i in 0..5
+    let one = new_proto(e, kinds[i], Built.iterator_proto)
+    install(e, one, Group.walk, i, "next:0")
+    set_tag(e, one, names[i])
+  set_built(e, Built.list_walk_next, get_named(e, built(e, Built.list_walk_proto), Built.key_next))
+  let maker = add_maker(e, Group.walk, int(WalkDo.maker), "Iterator", 0, proto)
+  install(e, maker, Group.walk, int(WalkDo.from), "from:1 concat:0")
+  install(e, proto, Group.walk, int(WalkDo.map), "map:1 filter:1 take:1 drop:1 flatMap:1 reduce:1 toArray:0 forEach:1 some:1 every:1 find:1")
+  let helper = new_proto(e, Built.helper_proto, Built.iterator_proto)
+  install(e, helper, Group.walk, int(WalkDo.helper_next), "next:0 return:0")
+  set_tag(e, helper, "Iterator Helper")
+  let wrap = new_proto(e, Built.wrap_proto, Built.iterator_proto)
+  install(e, wrap, Group.walk, int(WalkDo.wrap_next), "next:0 return:0")
+  # These two are getters and setters, because old programs set them on their own iterators.
+  install(e, proto, Group.walk, int(WalkDo.get_tag), "get=@toStringTag:0 set=@toStringTag:1 get=constructor:0 set=constructor:1")
+
+fn walk_call(e: Engine, i: int, f: int) -> int
+  let this = this_of(e, f)
+  let v = arg(e, f, 0)
+  match WalkDo(i)
+    WalkDo.list_next
+      return next_in_list(e, this)
+    WalkDo.text_next
+      if not is_walk_of(e, this, Built.text_walk_proto)
+        return undefined
+      let s = own_cell(e, this, 0)
+      if s == undefined
+        return iter_result(e, undefined, true)
+      let at = whole_of(own_cell(e, this, 1))
+      if at >= letter_count(e, s)
+        set_own_cell(e, this, 0, undefined)
+        return iter_result(e, undefined, true)
+      let size = units_in(code_at(e, flat(e, s), at))
+      set_own_cell(e, this, 1, whole_0 + at + size)
+      return iter_result(e, slice_letters(e, s, at, at + size), false)
+    WalkDo.map_next
+      if not is_walk_of(e, this, Built.map_walk_proto)
+        return undefined
+      return next_in_map(e, this)
+    WalkDo.set_next
+      if not is_walk_of(e, this, Built.set_walk_proto)
+        return undefined
+      return next_in_map(e, this)
+    WalkDo.pattern_next
+      if not is_walk_of(e, this, Built.pattern_walk_proto)
+        return undefined
+      return next_match(e, this)
+    WalkDo.self, WalkDo.async_self
+      return this
+    WalkDo.dispose
+      let how = method_of(e, this, built(e, Built.key_return))
+      if how != undefined and not e.thrown
+        call(e, how, this, [])
+      return undefined
+    WalkDo.async_dispose
+      let capability = new_capability(e, built(e, Built.promise_maker))
+      let how = method_of(e, this, built(e, Built.key_return))
+      let out = undefined
+      if how != undefined and not e.thrown
+        out = call(e, how, this, [])
+        if not e.thrown
+          let p = promise_for(e, built(e, Built.promise_maker), out)
+          if not e.thrown
+            wait_for(e, p, for_promise, capability, native_with(e, Group.promise, promise_helpers + 4, undefined, undefined, undefined), undefined)
+            return promise_in(e, capability)
+      if e.thrown
+        return fail_capability(e, capability)
+      settle_capability(e, capability, false, undefined)
+      return promise_in(e, capability)
+    WalkDo.maker
+      if not is_new(e, f) or e.stack[f + 3] == e.stack[f]
+        throw_type(e, "`Iterator` is only for classes that extend it")
+        return undefined
+      return made_object(e, f, Built.iterator_proto, plain_class)
+    WalkDo.from
+      return walk_like(e, v)
+    WalkDo.concat
+      let list = new_list_with(e, 0)
+      for k in 0..arg_count(e, f)
+        let one = arg(e, f, k)
+        if not need_object(e, one, "`Iterator.concat`")
+          return undefined
+        let how = method_of(e, one, built(e, Built.sym_iterator))
+        if e.thrown or not need_function(e, how, "`Iterator.concat`")
+          return undefined
+        push_to_list(e, list, one)
+        push_to_list(e, list, how)
+      return new_helper(e, 5, undefined, undefined, list, 0)
+    WalkDo.helper_next
+      return helper_next(e, this)
+    WalkDo.helper_return
+      return helper_return(e, this)
+    WalkDo.wrap_next, WalkDo.wrap_return
+      if not is_class(e, this, walk_class) or own_cell(e, this, 3) != whole_0 + int(Built.wrap_proto)
+        throw_type(e, "this only works for an iterator from `Iterator.from`")
+        return undefined
+      let inner = own_cell(e, this, 0)
+      if i == int(WalkDo.wrap_next)
+        return call(e, own_cell(e, this, 1), inner, [])
+      let how = method_of(e, inner, built(e, Built.key_return))
+      if e.thrown
+        return undefined
+      if how == undefined
+        return iter_result(e, undefined, true)
+      return call(e, how, inner, [])
+    WalkDo.get_tag
+      return text_value(e, "Iterator")
+    WalkDo.get_maker
+      return get_named_text(e, e.global, "Iterator")
+    WalkDo.set_tag
+      return set_around(e, this, built(e, Built.sym_to_string_tag), v)
+    WalkDo.set_maker
+      return set_around(e, this, built(e, Built.key_constructor), v)
+    else
+      return walk_method(e, WalkDo(i), this, f)
+
+fn set_around(e: Engine, this: int, key: int, v: int) -> int
+  if not need_object(e, this, "a setter")
+    return undefined
+  if this == built(e, Built.iterator_proto)
+    throw_type(e, "this property can't be set")
+    return undefined
+  let there = has_own(e, this, key)
+  if e.thrown
+    return undefined
+  if there
+    set_or_throw(e, this, key, v)
+  else
+    create_or_throw(e, this, key, v)
+  return undefined
+
+fn is_walk_of(e: Engine, this: int, proto: Built) -> bool
+  if is_class(e, this, walk_class) and own_cell(e, this, 3) == whole_0 + int(proto)
+    return true
+  throw_type(e, "`next` belongs to another kind of iterator")
+  return false
+
+fn next_in_list(e: Engine, this: int) -> int
+  if not is_walk_of(e, this, Built.list_walk_proto)
+    return undefined
+  let o = own_cell(e, this, 0)
+  if o == undefined
+    return iter_result(e, undefined, true)
+  let i = whole_of(own_cell(e, this, 1))
+  let count = 0
+  if is_class(e, o, typed_class)
+    if typed_is_lost(e, o)
+      throw_type(e, "the memory of this list is gone")
+      return undefined
+    count = typed_length(e, o)
+  else
+    count = length_of(e, o)
+  if e.thrown
+    return undefined
+  if i >= count
+    set_own_cell(e, this, 0, undefined)
+    return iter_result(e, undefined, true)
+  set_own_cell(e, this, 1, int_value(i + 1))
+  let kind = whole_of(own_cell(e, this, 2))
+  if kind == 0
+    return iter_result(e, int_value(i), false)
+  let v = get_place(e, o, i)
+  if e.thrown
+    return undefined
+  if kind == 2
+    v = new_list_object(e, [int_value(i), v])
+  return iter_result(e, v, false)
+
+# An object with a `next`, whatever `v` is.
+fn walk_like(e: Engine, v: int) -> int
+  if not is_object(v) and not is_string(v)
+    throw_type(e, "`Iterator.from` needs an object or a text")
+    return undefined
+  let w = Walk()
+  if not walk_through(e, v, w)
+    return undefined
+  let proto = built(e, Built.iterator_proto)
+  let o = proto_of(e, w.it)
+  while is_object(o) and not e.thrown
+    if o == proto
+      return w.it
+    o = proto_of(e, o)
+  if e.thrown
+    return undefined
+  let out = new_walk(e, Built.wrap_proto, w.it, 0)
+  set_own_cell(e, out, 1, w.next)
+  return out
+
+# Goes through something that can be gone through, or is an iterator itself.
+fn walk_through(e: Engine, v: int, w: Walk) -> bool
+  let how = method_of(e, v, built(e, Built.sym_iterator))
+  if e.thrown
+    return false
+  let it = v
+  if how != undefined
+    it = call(e, how, v, [])
+  if e.thrown or not need_object(e, it, "an iterator")
+    return false
+  w.it = it
+  w.next = get_named(e, it, Built.key_next)
+  if is_numeric(w.next)
+    w.next = undefined
+  return not e.thrown
+
+# What `map` and the like give back: an iterator that asks another one. Its block has 1 what it does (0 map, 1 filter, 2 take, 3 drop,
+# 4 flatMap, 5 concat), 2 the other iterator, 3 its `next`, 4 the function or list, 5 a count, 6 whether it is running, 7 and 8 the
+# iterator inside for `flatMap` and `concat`.
+fn new_helper(e: Engine, kind: int, it: int, next: int, how: int, count: int) -> int
+  let o = new_object(e, built(e, Built.helper_proto), helper_class)
+  let at = new_values(e, 10, undefined)
+  e.cells[at + 1] = whole_0 + kind
+  e.cells[at + 2] = it
+  e.cells[at + 3] = next
+  e.cells[at + 4] = how
+  e.cells[at + 5] = whole_0 + count
+  # 0 is new, 1 has begun, 2 runs, and 3 is over.
+  e.cells[at + 6] = whole_0
+  e.cells[at + 9] = whole_0
+  set_own_cell(e, o, 0, at + block_0)
+  return o
+
+fn helper_block(e: Engine, this: int) -> int
+  if not is_class(e, this, helper_class) or shift_right(own_cell(e, this, 0), 48) != -8
+    throw_type(e, "this only works for an iterator from `map` and the like")
+    return 0
+  return own_cell(e, this, 0) - block_0
+
+fn helper_next(e: Engine, this: int) -> int
+  let at = helper_block(e, this)
+  if at == 0
+    return undefined
+  let state = whole_of(e.cells[at + 6])
+  if state == 2
+    throw_type(e, "the iterator is running already")
+    return undefined
+  if state == 3
+    return iter_result(e, undefined, true)
+  e.cells[at + 6] = whole_0 + 2
+  let v = helper_value(e, at)
+  if e.thrown or v == absent
+    e.cells[at + 6] = whole_0 + 3
+    if e.thrown
+      return undefined
+    return iter_result(e, undefined, true)
+  e.cells[at + 6] = whole_0 + 1
+  return iter_result(e, v, false)
+
+fn helper_value(e: Engine, at: int) -> int
+  let kind = whole_of(e.cells[at + 1])
+  let w = Walk(it=e.cells[at + 2], next=e.cells[at + 3])
+  let how = e.cells[at + 4]
+  while true
+    let count = e.cells[at + 5]
+    if kind >= 4
+      if e.cells[at + 7] != undefined
+        let inner = Walk(it=e.cells[at + 7], next=e.cells[at + 8])
+        let v = next_of(e, inner)
+        if e.thrown
+          if kind == 4
+            end_walk(e, w)
+          return absent
+        if v != absent
+          return v
+        e.cells[at + 7] = undefined
+      if kind == 5
+        let list = how - object_0
+        let i = whole_of(count) * 2
+        if i >= e.cells[list + 4]
+          return absent
+        e.cells[at + 5] = count + 1
+        let inner = Walk()
+        if not walk_with(e, quick_item(e, list, i), quick_item(e, list, i + 1), inner)
+          return absent
+        e.cells[at + 7] = inner.it
+        e.cells[at + 8] = inner.next
+        continue
+    if kind == 2
+      if count == whole_0
+        end_walk(e, w)
+        return absent
+      if count != whole_0 + most_whole
+        e.cells[at + 5] = count - 1
+    if kind == 3
+      while e.cells[at + 5] > whole_0
+        if e.cells[at + 5] != whole_0 + most_whole
+          e.cells[at + 5] -= 1
+        if next_of(e, w) == absent
+          return absent
+    let v = next_of(e, w)
+    if v == absent or e.thrown
+      return absent
+    if kind == 2 or kind == 3
+      return v
+    let i = e.cells[at + 9]
+    e.cells[at + 9] = i + 1
+    let out = call(e, how, undefined, [v, i])
+    if e.thrown
+      end_walk(e, w)
+      return absent
+    if kind == 0
+      return out
+    if kind == 1
+      if to_bool(e, out)
+        return v
+      continue
+    if not is_object(out)
+      throw_type(e, "`flatMap` needs something to go through")
+      end_walk(e, w)
+      return absent
+    let inner = Walk()
+    if not walk_through(e, out, inner)
+      end_walk(e, w)
+      return absent
+    e.cells[at + 7] = inner.it
+    e.cells[at + 8] = inner.next
+  return absent
+
+const most_whole = 281474976710655
+
+fn helper_return(e: Engine, this: int) -> int
+  let at = helper_block(e, this)
+  if at == 0
+    return undefined
+  let state = whole_of(e.cells[at + 6])
+  if state == 2
+    throw_type(e, "the iterator is running already")
+    return undefined
+  if state != 3
+    e.cells[at + 6] = whole_0 + 3
+    if e.cells[at + 7] != undefined
+      let inner = Walk(it=e.cells[at + 7], next=undefined)
+      end_walk(e, inner)
+      if e.thrown
+        if is_object(e.cells[at + 2])
+          end_walk(e, Walk(it=e.cells[at + 2], next=undefined))
+        return undefined
+    if is_object(e.cells[at + 2])
+      end_walk(e, Walk(it=e.cells[at + 2], next=undefined))
+    if e.thrown
+      return undefined
+  return iter_result(e, undefined, true)
+
+fn walk_method(e: Engine, what: WalkDo, this: int, f: int) -> int
+  if not need_object(e, this, "an iterator")
+    return undefined
+  let how = arg(e, f, 0)
+  let w = Walk(it=this, next=undefined)
+  let count = 0
+  if what == WalkDo.take or what == WalkDo.drop
+    let n = to_number(e, how)
+    if not e.thrown and (n != n or cut_off(n) < 0.0)
+      throw_range(e, "this needs a number from 0 on")
+    if e.thrown
+      end_walk(e, w)
+      return undefined
+    count = int(min(n, 281474976710655.0))
+  else if what != WalkDo.to_list and not need_function(e, how, "this")
+    end_walk(e, w)
+    return undefined
+  w.next = get_named(e, this, Built.key_next)
+  if e.thrown
+    return undefined
+  if is_numeric(w.next)
+    w.next = undefined
+  match what
+    WalkDo.map
+      return new_helper(e, 0, this, w.next, how, 0)
+    WalkDo.filter
+      return new_helper(e, 1, this, w.next, how, 0)
+    WalkDo.take
+      return new_helper(e, 2, this, w.next, undefined, count)
+    WalkDo.drop
+      return new_helper(e, 3, this, w.next, undefined, count)
+    WalkDo.flat_map
+      return new_helper(e, 4, this, w.next, how, 0)
+    WalkDo.to_list
+      let out = new_list_with(e, 0)
+      while true
+        let v = next_of(e, w)
+        if v == absent
+          return out
+        push_to_list(e, out, v)
+    else
+      let sum = arg(e, f, 1)
+      let i = 0
+      if what == WalkDo.reduce and arg_count(e, f) < 2
+        sum = next_of(e, w)
+        if e.thrown
+          return undefined
+        if sum == absent
+          throw_type(e, "an empty iterator needs a first value")
+          return undefined
+        i = 1
+      let mark = e.fresh_at
+      while true
+        let v = next_of(e, w)
+        if e.thrown
+          return undefined
+        if v == absent
+          break
+        let out = undefined
+        if what == WalkDo.reduce
+          out = call(e, how, undefined, [sum, v, whole_0 + i])
+        else
+          out = call(e, how, undefined, [v, whole_0 + i])
+        if e.thrown
+          end_walk(e, w)
+          return undefined
+        i += 1
+        e.fresh_at = mark
+        if what == WalkDo.reduce
+          sum = out
+          keep(e, sum)
+        else if what != WalkDo.for_each and to_bool(e, out) == (what != WalkDo.every)
+          keep(e, v)
+          end_walk(e, w)
+          if e.thrown
+            return undefined
+          if what == WalkDo.find
+            return v
+          return truth(what == WalkDo.some)
+      if what == WalkDo.reduce
+        return sum
+      if what == WalkDo.some
+        return false_value
+      if what == WalkDo.every
+        return true_value
+      return undefined
+  return undefined

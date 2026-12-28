@@ -1,0 +1,958 @@
+# Exponents, logarithms and angles, with the same results as in Chrome. The formulas and their numbers come from fdlibm:
+#
+#   Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+#   Developed at SunSoft, a Sun Microsystems, Inc. business.
+#   Permission to use, copy, modify, and distribute this software is freely granted, provided that this notice is preserved.
+#
+# Numbers are given as their bits, because only those say them exactly.
+
+fn high_of(x: number64) -> int
+  return shift_right(number64_bits(x), 32)
+
+fn size_word(x: number64) -> int
+  return bit_and(shift_right(number64_bits(x), 32), 2147483647)
+
+fn low_of(x: number64) -> int
+  return bit_and(number64_bits(x), 4294967295)
+
+# Without the lowest 32 bits.
+fn cut_low(x: number64) -> number64
+  return number64_of_bits(shift_left(shift_right(number64_bits(x), 32), 32))
+
+fn with_high(x: number64, high: int) -> number64
+  return number64_of_bits(bit_or(bit_and(number64_bits(x), 4294967295), shift_left(high, 32)))
+
+fn two_to(k: int) -> number64
+  return number64_of_bits(shift_left(k + 1023, 52))
+
+fn exp_of(x: number64) -> number64
+  if x != x
+    return x
+  if x > number64_of_bits(4649454530587146735)
+    return infinity()
+  if x < number64_of_bits(-4573606559926636463)
+    return 0.0
+  let size = size_word(x)
+  let k = 0
+  let high: number64 = 0.0
+  let low: number64 = 0.0
+  let v = x
+  if size > 1071001154
+    if size < 1072734898
+      if x == 1.0
+        return number64_of_bits(4613303445314885481)
+      k = 1
+      if x < 0.0
+        k = -1
+    else if x < 0.0
+      k = int(number64_of_bits(4609176140021203710) * x - 0.5)
+    else
+      k = int(number64_of_bits(4609176140021203710) * x + 0.5)
+    high = x - number64(k) * number64_of_bits(4604418534311723008)
+    low = number64(k) * number64_of_bits(4461442080421002358)
+    v = high - low
+  else if size < 1043333120
+    return 1.0 + x
+  let t = v * v
+  let c = v - t * (number64_of_bits(4595172819793696062) + t * (number64_of_bits(-4654820494858601069) + t * (number64_of_bits(4544508515198557740) + t * (number64_of_bits(-4702957295668925455) + t * number64_of_bits(4496342204012209360)))))
+  if k == 0
+    return 1.0 - (v * c / (c - 2.0) - v)
+  let y = 1.0 - (low - v * c / (2.0 - c) - high)
+  if k == 1024
+    return y * 2.0 * two_to(1023)
+  if k >= -1021
+    return y * two_to(k)
+  return y * two_to(k + 1000) * two_to(-1000)
+
+fn expm1_of(x: number64) -> number64
+  if x != x
+    return x
+  let size = size_word(x)
+  if size >= 1078159482
+    if x > number64_of_bits(4649454530587146735)
+      return infinity()
+    if x < 0.0
+      return -1.0
+  let k = 0
+  let c: number64 = 0.0
+  let v = x
+  if size > 1071001154
+    if size < 1072734898
+      k = 1
+      if x < 0.0
+        k = -1
+    else if x < 0.0
+      k = int(number64_of_bits(4609176140021203710) * x - 0.5)
+    else
+      k = int(number64_of_bits(4609176140021203710) * x + 0.5)
+    let high = x - number64(k) * number64_of_bits(4604418534311723008)
+    let low = number64(k) * number64_of_bits(4461442080421002358)
+    v = high - low
+    c = high - v - low
+  else if size < 1016070144
+    return x
+  let half = 0.5 * v
+  let square = v * half
+  let r = 1.0 + square * (number64_of_bits(-4638407376216452876) + square * (number64_of_bits(4564962959435912581) + square * (number64_of_bits(-4677887503499600969) + square * (number64_of_bits(4526346094260933177) + square * number64_of_bits(-4716678695450197203)))))
+  let t = 3.0 - r * half
+  let d = square * ((r - t) / (6.0 - v * t))
+  if k == 0
+    return v - (v * d - square)
+  d = v * (d - c) - c
+  d -= square
+  if k == -1
+    return 0.5 * (v - d) - 0.5
+  if k == 1
+    if v < -0.25
+      return -2.0 * (d - (v + 0.5))
+    return 1.0 + 2.0 * (v - d)
+  if k <= -2 or k > 56
+    let y = 1.0 - (d - v)
+    if k == 1024
+      y = y * 2.0 * two_to(1023)
+    else
+      y = y * two_to(k)
+    return y - 1.0
+  if k < 20
+    t = number64_of_bits(shift_left(1072693248 - shift_right(2097152, k), 32))
+    return (t - (d - v)) * two_to(k)
+  t = two_to(-k)
+  return (v - (d + t) + 1.0) * two_to(k)
+
+fn log_of(x: number64) -> number64
+  if x != x or x < 0.0
+    return nan()
+  if x == 0.0
+    return -infinity()
+  if is_infinite(x)
+    return x
+  let k = 0
+  let v = x
+  let high = high_of(v)
+  if high < 1048576
+    k = -54
+    v = v * number64_of_bits(4850376798678024192)
+    high = high_of(v)
+  k += shift_right(high, 20) - 1023
+  high = bit_and(high, 1048575)
+  let i = bit_and(high + 614244, 1048576)
+  v = with_high(v, bit_or(high, bit_xor(i, 1072693248)))
+  k += shift_right(i, 20)
+  let f = v - 1.0
+  let n = number64(k)
+  let up = n * number64_of_bits(4604418534311723008)
+  let down = n * number64_of_bits(4461442080421002358)
+  if bit_and(2 + high, 1048575) < 3
+    if f == 0.0
+      if k == 0
+        return 0.0
+      return up + down
+    let r = f * f * (0.5 - number64_of_bits(4599676419421066581) * f)
+    if k == 0
+      return f - r
+    return up - (r - down - f)
+  let s = f / (2.0 + f)
+  let z = s * s
+  let w = z * z
+  let t1 = w * (number64_of_bits(4600877379321592324) + w * (number64_of_bits(4597174411056806063) + w * number64_of_bits(4594685411790997151)))
+  let t2 = z * (number64_of_bits(4604180019048437139) + w * (number64_of_bits(4598818590951641945) + w * (number64_of_bits(4595719342595441630) + w * number64_of_bits(4594499633228436036))))
+  let r = t2 + t1
+  if bit_or(high - 398458, 440401 - high) > 0
+    let half = 0.5 * f * f
+    if k == 0
+      return f - (half - s * (half + r))
+    return up - (half - (s * (half + r) + down) - f)
+  if k == 0
+    return f - s * (f - r)
+  return up - (s * (f - r) - down - f)
+
+fn log1p_of(x: number64) -> number64
+  if x != x or x < -1.0
+    return nan()
+  if x == -1.0
+    return -infinity()
+  if is_infinite(x)
+    return x
+  let size = size_word(x)
+  let k = 1
+  let f: number64 = 0.0
+  let c: number64 = 0.0
+  let high = 1
+  if high_of(x) < 1071284858
+    if size < 1042284544
+      if size < 1016070144
+        return x
+      return x - x * x * 0.5
+    if x > 0.0 and high_of(x) < 1071284858 or x < 0.0 and size <= 1070776004
+      k = 0
+      f = x
+  if k != 0
+    let u = x
+    if high_of(x) < 1128267776
+      u = 1.0 + x
+      k = shift_right(high_of(u), 20) - 1023
+      if k > 0
+        c = 1.0 - (u - x)
+      else
+        c = x - (u - 1.0)
+      c = c / u
+    else
+      k = shift_right(high_of(u), 20) - 1023
+    high = bit_and(high_of(u), 1048575)
+    if high < 434334
+      u = with_high(u, bit_or(high, 1072693248))
+    else
+      k += 1
+      u = with_high(u, bit_or(high, 1071644672))
+      high = shift_right(1048576 - high, 2)
+    f = u - 1.0
+  let n = number64(k)
+  let half = 0.5 * f * f
+  if high == 0
+    if f == 0.0
+      if k == 0
+        return 0.0
+      return n * number64_of_bits(4604418534311723008) + (c + n * number64_of_bits(4461442080421002358))
+    let r = half * (1.0 - number64_of_bits(4604180019048437077) * f)
+    if k == 0
+      return f - r
+    return n * number64_of_bits(4604418534311723008) - (r - (n * number64_of_bits(4461442080421002358) + c) - f)
+  let s = f / (2.0 + f)
+  let z = s * s
+  let r = z * (number64_of_bits(4604180019048437139) + z * (number64_of_bits(4600877379321592324) + z * (number64_of_bits(4598818590951641945) + z * (number64_of_bits(4597174411056806063) + z * (number64_of_bits(4595719342595441630) + z * (number64_of_bits(4594685411790997151) + z * number64_of_bits(4594499633228436036)))))))
+  if k == 0
+    return f - (half - s * (half + r))
+  return n * number64_of_bits(4604418534311723008) - (half - (s * (half + r) + (n * number64_of_bits(4461442080421002358) + c)) - f)
+
+fn log2_of(x: number64) -> number64
+  if x != x or x < 0.0
+    return nan()
+  if x == 0.0
+    return -infinity()
+  if is_infinite(x)
+    return x
+  if x == 1.0
+    return 0.0
+  let k = 0
+  let v = x
+  let top = high_of(v)
+  if top < 1048576
+    k = -54
+    v = v * number64_of_bits(4850376798678024192)
+    top = high_of(v)
+  k += shift_right(top, 20) - 1023
+  top = bit_and(top, 1048575)
+  let i = bit_and(top + 614244, 1048576)
+  v = with_high(v, bit_or(top, bit_xor(i, 1072693248)))
+  k += shift_right(i, 20)
+  let y = number64(k)
+  let f = v - 1.0
+  let half = 0.5 * f * f
+  let s = f / (2.0 + f)
+  let z = s * s
+  let w = z * z
+  let t1 = w * (number64_of_bits(4600877379321592324) + w * (number64_of_bits(4597174411056806063) + w * number64_of_bits(4594685411790997151)))
+  let t2 = z * (number64_of_bits(4604180019048437139) + w * (number64_of_bits(4598818590951641945) + w * (number64_of_bits(4595719342595441630) + w * number64_of_bits(4594499633228436036))))
+  let r = s * (half + (t2 + t1))
+  let high = cut_low(f - half)
+  let low = f - high - half + r
+  let a = high * number64_of_bits(4609176140020449280)
+  let b = (low + high) * number64_of_bits(4460540536611119616) + low * number64_of_bits(4609176140020449280)
+  w = y + a
+  b += y - w + a
+  return b + w
+
+fn log10_of(x: number64) -> number64
+  if x != x or x < 0.0
+    return nan()
+  if x == 0.0
+    return -infinity()
+  if is_infinite(x)
+    return x
+  if x == 1.0
+    return 0.0
+  let k = 0
+  let v = x
+  if high_of(v) < 1048576
+    k = -54
+    v = v * number64_of_bits(4850376798678024192)
+  let high = high_of(v)
+  k += shift_right(high, 20) - 1023
+  let i = 0
+  if k < 0
+    i = 1
+  v = with_high(v, bit_or(bit_and(high, 1048575), shift_left(1023 - i, 20)))
+  let y = number64(k + i)
+  let z = y * number64_of_bits(4420844829172378422) + number64_of_bits(4601495173785380110) * log_of(v)
+  return z + y * number64_of_bits(4599094494223097856)
+
+fn cbrt_of(x: number64) -> number64
+  if x != x or is_infinite(x) or x == 0.0
+    return x
+  let a = abs(x)
+  let t = number64_of_bits(shift_left(high_of(a) // 3 + 715094163, 32))
+  if high_of(a) < 1048576
+    t = number64_of_bits(shift_left(high_of(a * number64_of_bits(4850376798678024192)) // 3 + 696219795, 32))
+  let r = t * t * (t / a)
+  t = t * (number64_of_bits(4611127355109402258) + r * (number64_of_bits(-4612204023377812448) + r * number64_of_bits(4609981089455920834)) + r * r * r * (number64_of_bits(-4618365775996562983) + r * number64_of_bits(4594428087489588695)))
+  t = number64_of_bits(bit_and(number64_bits(t) + 2147483648, -1073741824))
+  let s = t * t
+  r = a / s
+  r = (r - t) / (t + t + r)
+  t = t + t * r
+  if x < 0.0
+    return -t
+  return t
+
+# `x` to the power of `y`.
+fn power_of(x: number64, y: number64) -> number64
+  if y == 0.0
+    return 1.0
+  if x != x or y != y
+    return nan()
+  let hx = high_of(x)
+  let hy = high_of(y)
+  let ix = bit_and(hx, 2147483647)
+  let iy = bit_and(hy, 2147483647)
+  let lx = low_of(x)
+  let ly = low_of(y)
+  # Whether `y` is an odd whole number (1), an even one (2), or none.
+  let kind = 0
+  if hx < 0
+    if iy >= 1128267776
+      kind = 2
+    else if iy >= 1072693248 and cut_off(y) == y
+      kind = 2 - bit_and(int(abs(y)), 1)
+  if ly == 0
+    if iy == 2146435072
+      if abs(x) == 1.0
+        return nan()
+      if ix >= 1072693248
+        if hy >= 0
+          return y
+        return 0.0
+      if hy < 0
+        return -y
+      return 0.0
+    if iy == 1072693248
+      if hy < 0
+        return 1.0 / x
+      return x
+    if hy == 1073741824
+      return x * x
+    if hy == 1071644672 and hx >= 0
+      return sqrt(x)
+  let ax = abs(x)
+  if lx == 0 and (ix == 2146435072 or ix == 0 or ix == 1072693248)
+    let z = ax
+    if hy < 0
+      z = 1.0 / z
+    if hx < 0
+      if ix == 1072693248 and kind == 0
+        return nan()
+      if kind == 1
+        z = -z
+    return z
+  if hx < 0 and kind == 0
+    return nan()
+  let sign: number64 = 1.0
+  if hx < 0 and kind == 1
+    sign = -1.0
+  let t1: number64 = 0.0
+  let t2: number64 = 0.0
+  if iy > 1105199104
+    if ix < 1072693247
+      if hy < 0
+        return sign * infinity()
+      return sign * 0.0
+    if ix > 1072693248
+      if hy > 0
+        return sign * infinity()
+      return sign * 0.0
+    if iy > 1139802112
+      if (ix < 1072693248) == (hy < 0)
+        return sign * infinity()
+      return sign * 0.0
+    let t = ax - 1.0
+    let w = t * t * (0.5 - t * (number64_of_bits(4599676419421066581) - t * 0.25))
+    let u = number64_of_bits(4609176139934466048) * t
+    let v = t * number64_of_bits(4491406094830001988) - w * number64_of_bits(4609176140021203710)
+    t1 = cut_low(u + v)
+    t2 = v - (t1 - u)
+  else
+    let n = 0
+    if ix < 1048576
+      ax = ax * 9007199254740992.0
+      n = -53
+      ix = high_of(ax)
+    n += shift_right(ix, 20) - 1023
+    let j = bit_and(ix, 1048575)
+    ix = bit_or(j, 1072693248)
+    let k = 0
+    if j > 235662 and j < 767610
+      k = 1
+    else if j >= 767610
+      n += 1
+      ix -= 1048576
+    ax = with_high(ax, ix)
+    let bp: number64 = 1.0
+    let dp_h: number64 = 0.0
+    let dp_l: number64 = 0.0
+    if k == 1
+      bp = 1.5
+      dp_h = number64_of_bits(4603444093224222720)
+      dp_l = number64_of_bits(4489242115478376454)
+    let u = ax - bp
+    let v = 1.0 / (ax + bp)
+    let ss = u * v
+    let s_h = cut_low(ss)
+    let t_h = number64_of_bits(shift_left(bit_or(shift_right(ix, 1), 536870912) + 524288 + shift_left(k, 18), 32))
+    let t_l = ax - (t_h - bp)
+    let s_l = v * (u - s_h * t_h - s_h * t_l)
+    let s2 = ss * ss
+    let r = s2 * s2 * (number64_of_bits(4603579539098120963) + s2 * (number64_of_bits(4601392076422097919) + s2 * (number64_of_bits(4599676419357746765) + s2 * (number64_of_bits(4598584653024936193) + s2 * (number64_of_bits(4597478449480325989) + s2 * number64_of_bits(4596625081194860271))))))
+    r += s_l * (s_h + ss)
+    s2 = s_h * s_h
+    t_h = cut_low(3.0 + s2 + r)
+    t_l = r - (t_h - 3.0 - s2)
+    u = s_h * t_h
+    v = s_l * t_h + t_l * ss
+    let p_h = cut_low(u + v)
+    let p_l = v - (p_h - u)
+    let z_h = number64_of_bits(4606838314073325568) * p_h
+    let z_l = number64_of_bits(-4738297118486494731) * p_h + p_l * number64_of_bits(4606838314010018813) + dp_l
+    let t = number64(n)
+    t1 = cut_low(z_h + z_l + dp_h + t)
+    t2 = z_l - (t1 - t - dp_h - z_h)
+  let y1 = cut_low(y)
+  let p_l = (y - y1) * t1 + y * t2
+  let p_h = y1 * t1
+  let z = p_l + p_h
+  if z >= 1024.0
+    if z > 1024.0 or p_l + number64_of_bits(4365981760143196926) > z - p_h
+      return sign * infinity()
+  else if z <= -1075.0
+    if z < -1075.0 or p_l <= z - p_h
+      return sign * 0.0
+  let n = 0
+  if size_word(z) > 1071644672
+    # The whole number that is closest.
+    n = int(floor(abs(z) + 0.5))
+    if z < 0.0
+      n = -n
+    p_h -= number64(n)
+  let t = cut_low(p_l + p_h)
+  let u = t * number64_of_bits(4604418534330597376)
+  let v = (p_l - (t - p_h)) * number64_of_bits(4604418534313441775) + t * number64_of_bits(-4746692435354555335)
+  z = u + v
+  let w = v - (z - u)
+  t = z * z
+  t1 = z - t * (number64_of_bits(4595172819793696062) + t * (number64_of_bits(-4654820494858601069) + t * (number64_of_bits(4544508515198557740) + t * (number64_of_bits(-4702957295668925455) + t * number64_of_bits(4496342204012209360)))))
+  let r = z * t1 / (t1 - 2.0) - (w + z * w)
+  z = 1.0 - (r - z)
+  if shift_right(high_of(z), 20) + n <= 0
+    return sign * scaled(z, n)
+  return sign * number64_of_bits(number64_bits(z) + shift_left(n, 52))
+
+fn sinh_of(x: number64) -> number64
+  let half: number64 = 0.5
+  if x < 0.0
+    half = -0.5
+  let a = abs(x)
+  if a < 22.0
+    if a < number64_of_bits(4481081629233643520)
+      return x
+    let t = expm1_of(a)
+    if a < 1.0
+      return half * (2.0 * t - t * t / (t + 1.0))
+    return half * (t + t / (t + 1.0))
+  if a < number64_of_bits(4649454526309335040)
+    return half * exp_of(a)
+  if a <= number64_of_bits(4649460627574225021)
+    let w = exp_of(0.5 * a)
+    return half * w * w
+  if x != x
+    return x
+  return x * infinity()
+
+fn cosh_of(x: number64) -> number64
+  let a = abs(x)
+  let size = size_word(x)
+  if size < 1071001155
+    let t = expm1_of(a)
+    let w = 1.0 + t
+    if size < 1015021568
+      return w
+    return 1.0 + t * t / (w + w)
+  if size < 1077280768
+    let t = exp_of(a)
+    return 0.5 * t + 0.5 / t
+  if size < 1082535490
+    return 0.5 * exp_of(a)
+  if a <= number64_of_bits(4649460627574225021)
+    let w = exp_of(0.5 * a)
+    return 0.5 * w * w
+  if x != x
+    return x
+  return infinity()
+
+fn tanh_of(x: number64) -> number64
+  if x != x
+    return x
+  let size = size_word(x)
+  let z: number64 = 1.0
+  if size < 1077280768
+    if size < 1043333120
+      return x
+    if size >= 1072693248
+      z = 1.0 - 2.0 / (expm1_of(2.0 * abs(x)) + 2.0)
+    else
+      let t = expm1_of(-2.0 * abs(x))
+      z = -t / (t + 2.0)
+  if x < 0.0
+    return -z
+  return z
+
+fn asinh_of(x: number64) -> number64
+  let size = size_word(x)
+  if x != x or size >= 2146435072 or size < 1043333120
+    return x
+  let a = abs(x)
+  let w: number64 = 0.0
+  if size > 1102053376
+    w = log_of(a) + number64_of_bits(4604418534313441775)
+  else if size > 1073741824
+    w = log_of(2.0 * a + 1.0 / (sqrt(x * x + 1.0) + a))
+  else
+    let t = x * x
+    w = log1p_of(a + t / (1.0 + sqrt(1.0 + t)))
+  if x < 0.0
+    return -w
+  return w
+
+fn acosh_of(x: number64) -> number64
+  if x != x or x < 1.0
+    return nan()
+  let high = high_of(x)
+  if high >= 1102053376
+    if is_infinite(x)
+      return x
+    return log_of(x) + number64_of_bits(4604418534313441775)
+  if x == 1.0
+    return 0.0
+  if high > 1073741824
+    return log_of(2.0 * x - 1.0 / (x + sqrt(x * x - 1.0)))
+  let t = x - 1.0
+  return log1p_of(t + sqrt(2.0 * t + t * t))
+
+fn atanh_of(x: number64) -> number64
+  if x != x or abs(x) > 1.0
+    return nan()
+  if abs(x) == 1.0
+    return x * infinity()
+  let size = size_word(x)
+  if size < 1043333120
+    return x
+  let a = abs(x)
+  let t = a + a
+  if size < 1071644672
+    t = 0.5 * log1p_of(t + t * a / (1.0 - a))
+  else
+    t = 0.5 * log1p_of(t / (1.0 - a))
+  if x < 0.0
+    return -t
+  return t
+
+fn arc_part(z: number64) -> number64
+  let p = z * (number64_of_bits(4595172819793696085) + z * (number64_of_bits(-4623835544539140227) + z * (number64_of_bits(4596417465768494165) + z * (number64_of_bits(-4637438604930937029) + z * (number64_of_bits(4560439845004096136) + z * number64_of_bits(4540259411154564873))))))
+  let q = 1.0 + z * (number64_of_bits(-4610777653840302773) + z * (number64_of_bits(4611733184086379208) + z * (number64_of_bits(-4618997306433404583) + z * number64_of_bits(4590215604441354882))))
+  return p / q
+
+fn acos_of(x: number64) -> number64
+  if x != x or abs(x) > 1.0
+    return nan()
+  if x == 1.0
+    return 0.0
+  if x == -1.0
+    return number64_of_bits(4614256656552045848) + 2.0 * number64_of_bits(4364452196894661639)
+  if abs(x) < 0.5
+    if size_word(x) <= 1012924416
+      return number64_of_bits(4609753056924675352) + number64_of_bits(4364452196894661639)
+    return number64_of_bits(4609753056924675352) - (x - (number64_of_bits(4364452196894661639) - x * arc_part(x * x)))
+  if x < 0.0
+    let z = (1.0 + x) * 0.5
+    let s = sqrt(z)
+    let w = arc_part(z) * s - number64_of_bits(4364452196894661639)
+    return number64_of_bits(4614256656552045848) - 2.0 * (s + w)
+  let z = (1.0 - x) * 0.5
+  let s = sqrt(z)
+  let d = cut_low(s)
+  let c = (z - d * d) / (s + d)
+  return 2.0 * (d + (arc_part(z) * s + c))
+
+fn asin_of(x: number64) -> number64
+  if x != x or abs(x) > 1.0
+    return nan()
+  let size = size_word(x)
+  if abs(x) == 1.0
+    return x * number64_of_bits(4609753056924675352) + x * number64_of_bits(4364452196894661639)
+  if size < 1071644672
+    if size < 1044381696
+      return x
+    return x + x * arc_part(x * x)
+  let t = (1.0 - abs(x)) * 0.5
+  let part = arc_part(t)
+  let s = sqrt(t)
+  if size >= 1072640819
+    t = number64_of_bits(4609753056924675352) - (2.0 * (s + s * part) - number64_of_bits(4364452196894661639))
+  else
+    let w = cut_low(s)
+    let c = (t - w * w) / (s + w)
+    let p = 2.0 * s * part - (number64_of_bits(4364452196894661639) - 2.0 * c)
+    let q = number64_of_bits(4605249457297304856) - 2.0 * w
+    t = number64_of_bits(4605249457297304856) - (p - q)
+  if x > 0.0
+    return t
+  return -t
+
+fn atan_of(x: number64) -> number64
+  if x != x
+    return x
+  let size = size_word(x)
+  let v = abs(x)
+  let high: number64 = 0.0
+  let low: number64 = 0.0
+  if size >= 1141899264
+    v = number64_of_bits(4609753056924675352) + number64_of_bits(4364452196894661639)
+    if x < 0.0
+      return -v
+    return v
+  if size < 1071382528
+    if size < 1044381696
+      return x
+    v = x
+  else if size < 1072037888
+    v = (2.0 * v - 1.0) / (2.0 + v)
+    high = number64_of_bits(4602023952714414927)
+    low = number64_of_bits(4357843414468748770)
+  else if size < 1072889856
+    v = (v - 1.0) / (v + 1.0)
+    high = number64_of_bits(4605249457297304856)
+    low = number64_of_bits(4359948597267291143)
+  else if size < 1073971200
+    v = (v - 1.5) / (1.0 + 1.5 * v)
+    high = number64_of_bits(4607027438436873883)
+    low = number64_of_bits(4354989122426817469)
+  else
+    v = -1.0 / v
+    high = number64_of_bits(4609753056924675352)
+    low = number64_of_bits(4364452196894661639)
+  let z = v * v
+  let w = z * z
+  let s1 = z * (number64_of_bits(4599676419421066509) + w * (number64_of_bits(4594314991288484863) + w * (number64_of_bits(4591215095208222830) + w * (number64_of_bits(4589464229703073105) + w * (number64_of_bits(4587333258118041067) + w * number64_of_bits(4580351289466214929))))))
+  let s2 = w * (number64_of_bits(-4626998257160492092) + w * (number64_of_bits(-4630701217362536847) + w * (number64_of_bits(-4633165035261879699) + w * (number64_of_bits(-4634804155249132134) + w * number64_of_bits(-4637946461342241745)))))
+  if high == 0.0
+    return v - v * (s1 + s2)
+  z = high - (v * (s1 + s2) - low - v)
+  if x < 0.0
+    return -z
+  return z
+
+# The angle of a point that is `x` to the right and `y` up.
+fn angle_of(y: number64, x: number64) -> number64
+  if x != x or y != y
+    return nan()
+  let left = number64_bits(x) < 0
+  let down = number64_bits(y) < 0
+  let z: number64 = 0.0
+  if x == 1.0
+    return atan_of(y)
+  if y == 0.0
+    if not left
+      return y
+    z = number64_of_bits(4614256656552045848)
+  else if x == 0.0
+    z = number64_of_bits(4609753056924675352)
+  else if is_infinite(x)
+    if is_infinite(y)
+      z = number64_of_bits(4605249457297304856)
+      if left
+        z = 3.0 * z
+    else if left
+      z = number64_of_bits(4614256656552045848)
+  else if is_infinite(y)
+    z = number64_of_bits(4609753056924675352)
+  else
+    let k = shift_right(size_word(y) - size_word(x), 20)
+    if k > 60
+      z = number64_of_bits(4609753056924675352) + 0.5 * number64_of_bits(4368955796522032135)
+      left = false
+    else if left and k < -60
+      z = 0.0
+    else
+      z = atan_of(abs(y / x))
+    if left
+      if down
+        return z - number64_of_bits(4368955796522032135) - number64_of_bits(4614256656552045848)
+      return number64_of_bits(4614256656552045848) - (z - number64_of_bits(4368955796522032135))
+  if down
+    return -z
+  return z
+
+# An angle without its quarter turns, in two parts, and how many quarters those were.
+record Turned a:number64=0.0 b:number64=0.0 quarters=0
+
+fn turn_back(x: number64, y: Turned)
+  let size = size_word(x)
+  let t = abs(x)
+  if size > 1094263291
+    turn_far(t, y)
+  else
+    let n = int(t * number64_of_bits(4603909380684499075) + 0.5)
+    let m = number64(n)
+    let r = t - m * number64_of_bits(4609753056924401664)
+    let w = m * number64_of_bits(4454258360616903473)
+    y.a = r - w
+    let j = shift_right(size, 20)
+    if j - bit_and(shift_right(high_of(y.a), 20), 2047) > 16
+      t = r
+      w = m * number64_of_bits(4454258360616747008)
+      r = t - w
+      w = m * number64_of_bits(4297306550709743731) - (t - r - w)
+      y.a = r - w
+      if j - bit_and(shift_right(high_of(y.a), 20), 2047) > 49
+        t = r
+        w = m * number64_of_bits(4297306550709518336)
+        r = t - w
+        w = m * number64_of_bits(4142048980368378305) - (t - r - w)
+        y.a = r - w
+    y.b = r - y.a - w
+    y.quarters = n
+  if x < 0.0
+    y.a = -y.a
+    y.b = -y.b
+    y.quarters = -y.quarters
+
+# 2 / pi in pieces of 24 bits.
+fn two_over_pi() -> [int]
+  return list_of_fours("ovmDbk5EFSn8J1fR9TTdwNtilZk8Q5BB/lFjq967xWG3JG46Qk3S4AZJLuoJ0ZIc/h3rHLEppz7ogjX1LrtEhOmccCa0X35BOZHWOYNTOfSchF+LvfkoOx/4l//eBZgP7y8Ri1oKbR9tNn7PJ8sJt09GP2aeX+otdSe6x+vl8Xs9Bzn3ilKS6mv7X7EfjV0IVgMwRvx7a6vwz7wgmvQ2HanjkWFe5hsIZZmFXxSgaECN/9iATXMnMQYGFVbKc6jJYOJ7wIxr")
+
+# For very large angles: works out the turns with whole numbers, because a rounded one would leave nothing that is right.
+fn turn_far(x: number64, y: Turned)
+  let table = two_over_pi()
+  let bits = number64_bits(x)
+  let part = bit_or(bit_and(bits, 4503599627370495), 4503599627370496)
+  let power = shift_right(bits, 52) - 1075
+  # Pieces before `first` only add whole turns.
+  let first = max((power - 26) // 24, 0)
+  let count = 9
+  let out = filled(count + 3, 0)
+  let factors = [bit_and(part, 16777215), bit_and(shift_right(part, 24), 16777215), shift_right(part, 48)]
+  # The lowest piece is first here.
+  for i in 0..count
+    let piece = table[first + count - 1 - i]
+    for k in 0..3
+      out[i + k] += piece * factors[k]
+  let carry = 0
+  for i in 0..count + 3
+    let n = out[i] + carry
+    out[i] = bit_and(n, 16777215)
+    carry = shift_right(n, 24)
+  # As a whole number, the product still has to be divided by 2 to this power.
+  let below = (first + count) * 24 - power
+  let n = 0
+  for k in 0..2
+    let place = below + 1 - k
+    n = n * 2 + bit_and(shift_right(out[place // 24], place % 24), 1)
+  let i = below // 24
+  out[i] = bit_and(out[i], shift_left(1, below % 24) - 1)
+  for k in i + 1..count + 3
+    out[k] = 0
+  let half = below - 1
+  let up = bit_and(shift_right(out[half // 24], half % 24), 1) == 1
+  if up
+    n += 1
+    carry = 1
+    for k in 0..i + 1
+      let one = 16777215
+      if k == i
+        one = shift_left(1, below % 24) - 1
+      let v = one - out[k] + carry
+      if k < i
+        out[k] = bit_and(v, 16777215)
+        carry = shift_right(v, 24)
+      else
+        out[k] = v
+  # The first 48 bits that aren't 0, and the 48 after them.
+  let top = i
+  while top > 4 and out[top] == 0
+    top -= 1
+  let a = scaled(number64(shift_left(out[top], 24) + out[top - 1]), (top - 1) * 24 - below)
+  let b = scaled(number64(shift_left(out[top - 2], 24) + out[top - 3]), (top - 3) * 24 - below)
+  # Times pi / 2, in two parts.
+  let p = number64_of_bits(4609753056924675352)
+  let one = a * p
+  let ah = cut_low(a)
+  let al = a - ah
+  let ph = cut_low(p)
+  let pl = p - ph
+  let rest = al * pl - (one - ah * ph - al * ph - ah * pl) + (a * number64_of_bits(4364452196894661639) + b * p)
+  y.a = one + rest
+  y.b = one - y.a + rest
+  if up
+    y.a = -y.a
+    y.b = -y.b
+  y.quarters = n
+
+fn sin_part(x: number64, y: number64, has_y: bool) -> number64
+  if size_word(x) < 1044381696
+    return x
+  let z = x * x
+  let v = z * x
+  let r = number64_of_bits(4575957461383575718) + z * (number64_of_bits(-4671919876304969259) + z * (number64_of_bits(4523617212983017085) + z * (number64_of_bits(-4730215680275931925) + z * number64_of_bits(4460209850635244924))))
+  if not has_y
+    return x + v * (number64_of_bits(-4628199217061079735) + z * r)
+  return x - (z * (0.5 * y - v * r) - y - v * number64_of_bits(-4628199217061079735))
+
+fn cos_part(x: number64, y: number64) -> number64
+  let size = size_word(x)
+  if size < 1044381696
+    return 1.0
+  let z = x * x
+  let r = z * (number64_of_bits(4586165620538955084) + z * (number64_of_bits(-4659324094485802633) + z * (number64_of_bits(4537941361668330896) + z * (number64_of_bits(-4714566979978243411) + z * (number64_of_bits(4477121870137962948) + z * number64_of_bits(-4780295122622859052))))))
+  if size < 1070805811
+    return 1.0 - (0.5 * z - (z * r - x * y))
+  let q: number64 = 0.28125
+  if size <= 1072234496
+    q = number64_of_bits(shift_left(size - 2097152, 32))
+  let i = 0.5 * z - q
+  return 1.0 - q - (i - (z * r - x * y))
+
+fn sin_of(x: number64) -> number64
+  let size = size_word(x)
+  if size <= 1072243195
+    return sin_part(x, 0.0, false)
+  if size >= 2146435072
+    return nan()
+  let y = Turned()
+  turn_back(x, y)
+  let q = bit_and(y.quarters, 3)
+  let out: number64 = 0.0
+  if q % 2 == 0
+    out = sin_part(y.a, y.b, true)
+  else
+    out = cos_part(y.a, y.b)
+  if q >= 2
+    return -out
+  return out
+
+fn cos_of(x: number64) -> number64
+  let size = size_word(x)
+  if size <= 1072243195
+    return cos_part(x, 0.0)
+  if size >= 2146435072
+    return nan()
+  let y = Turned()
+  turn_back(x, y)
+  let q = bit_and(y.quarters, 3)
+  let out: number64 = 0.0
+  if q % 2 == 0
+    out = cos_part(y.a, y.b)
+  else
+    out = sin_part(y.a, y.b, true)
+  if q == 1 or q == 2
+    return -out
+  return out
+
+fn tan_of(x: number64) -> number64
+  let size = size_word(x)
+  if size <= 1072243195
+    return tan_part(x, 0.0, false)
+  if size >= 2146435072
+    return nan()
+  let y = Turned()
+  turn_back(x, y)
+  return tan_part(y.a, y.b, bit_and(y.quarters, 1) == 1)
+
+# The tangent, or -1 divided by it.
+fn tan_part(x: number64, y: number64, turned: bool) -> number64
+  let size = size_word(x)
+  let v = x
+  let w = y
+  if size < 1043333120
+    if not turned
+      return x
+    return -1.0 / (x + y)
+  let large = size >= 1072010280
+  if large
+    if x < 0.0
+      v = -v
+      w = -w
+    v = number64_of_bits(4605249457297304856) - v + (number64_of_bits(4359948597267291143) - w)
+    w = 0.0
+  let z = v * v
+  let q = z * z
+  let r = number64_of_bits(4593971859893059194) + q * (number64_of_bits(4581960672245896759) + q * (number64_of_bits(4570429193025094440) + q * (number64_of_bits(4558562946408670465) + q * (number64_of_bits(4545397049192321702) + q * number64_of_bits(-4687273268743220365)))))
+  let u = z * (number64_of_bits(4587938466107703806) + q * (number64_of_bits(4576262931677611155) + q * (number64_of_bits(4564358403679355669) + q * (number64_of_bits(4553182066015801448) + q * (number64_of_bits(4544897349388904425) + q * number64_of_bits(4538267711989316308))))))
+  let s = z * v
+  r = w + z * (s * (r + u) + w)
+  r += number64_of_bits(4599676419421066595) * s
+  let out = v + r
+  if large
+    let one: number64 = 1.0
+    if turned
+      one = -1.0
+    out = one - 2.0 * (v - (out * out / (out + one) - r))
+    if x < 0.0
+      return -out
+    return out
+  if not turned
+    return out
+  let a = -1.0 / out
+  let t = cut_low(a)
+  z = cut_low(out)
+  s = 1.0 + t * z
+  return t + a * (s + t * (r - (z - v)))
+
+fn other_math(what: MathDo, x: number64) -> number64
+  match what
+    MathDo.acos_
+      return acos_of(x)
+    MathDo.acosh_
+      return acosh_of(x)
+    MathDo.asin_
+      return asin_of(x)
+    MathDo.asinh_
+      return asinh_of(x)
+    MathDo.atan_
+      return atan_of(x)
+    MathDo.atanh_
+      return atanh_of(x)
+    MathDo.cbrt_
+      return cbrt_of(x)
+    MathDo.cos_
+      return cos_of(x)
+    MathDo.cosh_
+      return cosh_of(x)
+    MathDo.exp_
+      return exp_of(x)
+    MathDo.expm1_
+      return expm1_of(x)
+    MathDo.log_
+      return log_of(x)
+    MathDo.log1p_
+      return log1p_of(x)
+    MathDo.log10_
+      return log10_of(x)
+    MathDo.log2_
+      return log2_of(x)
+    MathDo.sin_
+      return sin_of(x)
+    MathDo.sinh_
+      return sinh_of(x)
+    MathDo.tan_
+      return tan_of(x)
+    MathDo.tanh_
+      return tanh_of(x)
+    else
+      return nan()

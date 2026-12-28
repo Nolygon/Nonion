@@ -4,7 +4,7 @@
 
 An open-source web engine, made for AI first and written in [Noira](https://github.com/kynthesis/Noira).
 
-**Status:** early. Nonion shows simple pages with text, tables, pictures, flexible boxes and grids in a window. You can follow links between saved pages, and fill in and send forms. It can get pages from the internet, over connections that it encrypts itself. It has no scripts, so most websites don't look right. Names can still change.
+**Status:** early. Nonion shows simple pages with text, tables, pictures, flexible boxes and grids in a window. You can follow links between saved pages, and fill in and send forms. It can get pages from the internet, over connections that it encrypts itself. It has an engine for JavaScript of its own, but pages can't use it yet, so most websites don't look right. Names can still change.
 
 <p align="center"><img src="https://raw.githubusercontent.com/kynthesis/Nonion/main/assets/article.png" alt="An article about onions in a Nonion window, with a picture at the side, lists, a table and a piece of code" width="560"></p>
 
@@ -121,6 +121,47 @@ What it doesn't do yet:
 
 `tests_fetch.na` lists the 65 with the reasons. We also ran the tests for TLS programs from [BoringSSL](https://github.com/google/boringssl/tree/main/ssl/test) and fixed what they found. What is left there are things that we don't have, other numbers for the same refusal, and one old workaround for Java servers. And we put a program between the server and Nonion that changed, dropped, repeated or cut off bytes in about 9,500 connections. All but ten were refused. In the ones that we looked at, the change was in a version number that the standard says to ignore, or in the goodbye behind a whole page.
 
+## Running JavaScript
+
+`libraries/script` runs JavaScript. It is written in Noira too, and doesn't use another engine:
+
+```
+use script
+
+fn main()
+  let engine = script.new_engine()
+  script.add_print(engine)
+  script.run_script(engine, "print([1, 2, 3].map(x => x * 2))", "first.js")
+  if script.has_failed(engine)
+    print(script.shown_mistake(engine))
+  script.run_jobs(engine)
+```
+
+`js.na` runs the files that you give it in the same way. A script can only reach what the program hands to it, and an engine cleans up its memory by itself. It doesn't know pages yet: there is no `document` and no `setTimeout`. That comes next.
+
+The engine turns a script into steps and goes through them one by one. It has no compiler to machine code.
+
+One file, `libraries/script/waiting.js`, is JavaScript and not Noira. It has a few built-in functions that wait for promises, such as `Array.fromAsync`. The engine runs that file itself, because `await` says it best.
+
+[test262](https://github.com/tc39/test262) is the public collection of tests for JavaScript. We leave out proposals that browsers don't have yet, and tests that need several global objects or threads. Of the 82,644 runs that are left, 266 go wrong. `tests/js/known.txt` lists them.
+
+We also ran 18 well-known libraries, among them React, TypeScript, Babel, D3, lodash and KaTeX. They gave the same results as in Node 22.
+
+This is how fast the engine is in Octane, an old collection of speed tests from Google. More points are better:
+
+| | Nonion | Node 22 without its compilers (`--jitless`) | Node 22 |
+|---|---|---|---|
+| Richards | 643 | 761 | 1,633 |
+| DeltaBlue | 786 | 1,208 | 2,953 |
+| Splay | 2,178 | 4,189 | 6,490 |
+| EarleyBoyer | 2,205 | 2,617 | 4,160 |
+| NavierStokes | 1,132 | 2,134 | 43,691 |
+| PdfJS | 3,159 | 7,297 | 14,396 |
+| TypeScript | 9,452 | 19,022 | 65,220 |
+| RegExp | 420 | 2,852 | 8,158 |
+
+What is missing: `Temporal`, `Intl`, tail calls, several global objects in one engine, and threads for `Atomics.wait`. Dates count in UTC, because the engine doesn't ask the system for the time zone yet. The last digit of `Math.pow` can differ from Chrome's.
+
 ## Try it
 
 Nonion needs Noira 0.3.131 or newer. The latest release of Noira is older than that, so [build Noira yourself](https://github.com/kynthesis/Noira#install) for now.
@@ -197,7 +238,7 @@ We ran the same tree tests in the browsers, 1,959 of them without scripts, on a 
 | Chrome 159 (Blink) | 17 | 194 ms |
 | WebKitGTK 2.52 | 115 | 243 ms |
 
-Most of the wrong ones are about new rules, such as what `<?` means since 2026. The times are the best of 12 or more. They don't compare exactly the same work: the browsers make a tree that scripts can use, and Nonion has none of that. The browsers get the page as text that is ready, while Nonion still checks its bytes.
+Most of the wrong ones are about new rules, such as what `<?` means since 2026. The times are the best of 12 or more. They don't compare exactly the same work: the browsers make a tree that scripts can use, and Nonion's can't be used by scripts yet. The browsers get the page as text that is ready, while Nonion still checks its bytes.
 
 This is how long it takes to read the style sheet and work out all styles:
 
@@ -245,6 +286,15 @@ noira build tests_fetch.na --out tests_fetch
 tests_fetch vectors wycheproof chains x509-limbo/limbo.json servers internet
 ```
 
+And these are for `libraries/script`. `.github/workflows/ci.yml` shows how to make `list.txt`, the list of files to run:
+
+```
+git clone --depth 1 https://github.com/tc39/test262
+noira build tests_js.na --out tests_js
+tests_js tests/js
+tests_js test262 test262 list.txt tests/js/known.txt
+```
+
 On Windows, put `-c core.autocrlf=false` behind the `git` words that clone, because some tests are about line ends.
 
 ## What is missing
@@ -274,6 +324,6 @@ If you want to see Nonion happen, you can [sponsor its development on GitHub](ht
 
 ## License
 
-[Apache 2.0](https://github.com/kynthesis/Nonion/blob/main/LICENSE). Some tables come from the HTML standard, and [NOTICES.txt](https://github.com/kynthesis/Nonion/blob/main/libraries/nonion/NOTICES.txt) has its license, and the one for the list of words that is part of Brotli. The list of authorities in `libraries/fetch/roots.pem` comes from Mozilla and has [a license of its own](https://github.com/kynthesis/Nonion/blob/main/libraries/fetch/NOTICES.txt).
+[Apache 2.0](https://github.com/kynthesis/Nonion/blob/main/LICENSE). Some tables come from the HTML standard, and [NOTICES.txt](https://github.com/kynthesis/Nonion/blob/main/libraries/nonion/NOTICES.txt) has its license, and the one for the list of words that is part of Brotli. The list of authorities in `libraries/fetch/roots.pem` comes from Mozilla and has [a license of its own](https://github.com/kynthesis/Nonion/blob/main/libraries/fetch/NOTICES.txt). [Another file](https://github.com/kynthesis/Nonion/blob/main/libraries/script/NOTICES.txt) has the notices for the parts of `libraries/script` that come from others.
 
 A changed version needs a name of its own, and [NAMES.md](https://github.com/kynthesis/Nonion/blob/main/NAMES.md) says how you can use ours.

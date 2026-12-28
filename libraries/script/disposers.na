@@ -1,0 +1,219 @@
+# `DisposableStack` and `AsyncDisposableStack`, and `Array.fromAsync`.
+#
+# What has to wait in between is written as a script in `waiting.js`, because the engine can already stop and go on in the middle of one. It gets
+# everything it needs from the engine, so that a page that changes its own `Array` or `Promise` can't change these.
+
+enum DisposerDo
+  maker adopt defer dispose disposed move put
+  later_maker later_adopt later_defer later_dispose later_disposed later_move later_put
+  from_async
+  let_go_of
+  method can_make_it call_it define_it fail_it length_it object_it suppress_it
+
+fn set_up_disposers(e: Engine)
+  let proto = new_proto(e, Built.disposer_proto, Built.object_proto)
+  add_maker(e, Group.disposer, int(DisposerDo.maker), "DisposableStack", 0, proto)
+  install(e, proto, Group.disposer, int(DisposerDo.adopt), "adopt:2 defer:1 dispose:0 get=disposed:0 move:0 use:1")
+  put(e, proto, built(e, Built.sym_dispose), get_named_text(e, proto, "dispose"), hidden_flags)
+  set_tag(e, proto, "DisposableStack")
+  proto = new_proto(e, Built.async_disposer_proto, Built.object_proto)
+  add_maker(e, Group.disposer, int(DisposerDo.later_maker), "AsyncDisposableStack", 0, proto)
+  install(e, proto, Group.disposer, int(DisposerDo.later_adopt), "adopt:2 defer:1 disposeAsync:0 get=disposed:0 move:0 use:1")
+  put(e, proto, built(e, Built.sym_async_dispose), get_named_text(e, proto, "disposeAsync"), hidden_flags)
+  set_tag(e, proto, "AsyncDisposableStack")
+  install(e, built(e, Built.list_maker), Group.disposer, int(DisposerDo.from_async), "fromAsync:1")
+
+# One of the functions in the script above, which is read when it is needed for the first time.
+fn waiting_function(e: Engine, i: int) -> int
+  let all = built(e, Built.waiting_functions)
+  if not is_object(all)
+    let wishes = Wishes(strict=true, flags=is_strict_code)
+    let code = compile(e, embed("waiting.js"), "native", wishes, Reader())
+    if code < 0
+      return undefined
+    let f = run_code(e, code, undefined, undefined)
+    if e.thrown
+      return undefined
+    keep(e, f)
+    let given: [int] = []
+    for k in int(DisposerDo.method)..int(DisposerDo.suppress_it) + 1
+      push(given, native_with(e, Group.disposer, k, undefined, undefined, undefined))
+    push(given, built(e, Built.sym_async_iterator))
+    push(given, built(e, Built.sym_iterator))
+    all = call(e, f, undefined, given)
+    if e.thrown
+      return undefined
+    set_built(e, Built.waiting_functions, all)
+  return quick_item(e, all - object_0, i)
+
+# The list of what to let go of is its first cell, and the second says whether that is done. The third tells the two kinds apart.
+fn new_disposer(e: Engine, f: int, later: bool) -> int
+  let default = Built.disposer_proto
+  if later
+    default = Built.async_disposer_proto
+  let o = made_object(e, f, default, disposer_class)
+  if e.thrown
+    return undefined
+  keep(e, o)
+  set_own_cell(e, o, 0, new_list_with(e, 0))
+  set_own_cell(e, o, 1, false_value)
+  set_own_cell(e, o, 2, truth(later))
+  return o
+
+fn is_disposer(e: Engine, o: int, later: bool) -> bool
+  return is_class(e, o, disposer_class) and own_cell(e, o, 2) == truth(later)
+
+fn disposer_call(e: Engine, i: int, f: int) -> int
+  let this = this_of(e, f)
+  let v = arg(e, f, 0)
+  let what = DisposerDo(i)
+  let later = i >= int(DisposerDo.later_maker) and i <= int(DisposerDo.later_put)
+  if later
+    what = DisposerDo(i - int(DisposerDo.later_maker))
+  let shown = "DisposableStack"
+  if later
+    shown = "AsyncDisposableStack"
+  if i <= int(DisposerDo.later_put) and what != DisposerDo.maker
+    if not is_disposer(e, this, later)
+      throw_type(e, "this only works for a `" + shown + "`")
+      if later and what == DisposerDo.dispose
+        return failed_promise(e)
+      return undefined
+    if own_cell(e, this, 1) == true_value and what != DisposerDo.dispose and what != DisposerDo.disposed
+      throw_reference(e, "this `" + shown + "` has let go of everything already")
+      return undefined
+  match what
+    DisposerDo.maker
+      if not need_new(e, f, shown)
+        return undefined
+      return new_disposer(e, f, later)
+    DisposerDo.disposed
+      return own_cell(e, this, 1)
+    DisposerDo.put
+      use_value(e, own_cell(e, this, 0), v, later)
+      return v
+    DisposerDo.adopt
+      let how = arg(e, f, 1)
+      if not need_function(e, how, "`adopt`")
+        return undefined
+      add_disposal(e, this, native_with(e, Group.disposer, int(DisposerDo.let_go_of), v, how, undefined), later)
+      return v
+    DisposerDo.defer
+      if need_function(e, v, "`defer`")
+        add_disposal(e, this, v, later)
+      return undefined
+    DisposerDo.move
+      let o = new_object(e, built(e, Built.disposer_proto), disposer_class)
+      if later
+        o = new_object(e, built(e, Built.async_disposer_proto), disposer_class)
+      keep(e, o)
+      set_own_cell(e, o, 0, own_cell(e, this, 0))
+      set_own_cell(e, o, 1, false_value)
+      set_own_cell(e, o, 2, truth(later))
+      set_own_cell(e, this, 0, new_list_with(e, 0))
+      set_own_cell(e, this, 1, true_value)
+      return o
+    DisposerDo.dispose
+      return dispose_all(e, this, later)
+    DisposerDo.let_go_of
+      return call(e, kept_value(e, f, 2), undefined, [kept_value(e, f, 1)])
+    DisposerDo.from_async
+      let how = waiting_function(e, 0)
+      if e.thrown
+        return undefined
+      return call(e, how, undefined, [this, v, arg(e, f, 1), arg(e, f, 2)])
+    DisposerDo.method
+      return method_of(e, v, arg(e, f, 1))
+    DisposerDo.can_make_it
+      return truth(is_maker(e, v))
+    DisposerDo.call_it
+      return call(e, v, arg(e, f, 1), args_from(e, f, 2))
+    DisposerDo.define_it
+      create_or_throw(e, v, arg(e, f, 1), arg(e, f, 2))
+      return undefined
+    DisposerDo.fail_it
+      throw_type(e, text_from(e, v))
+      return undefined
+    DisposerDo.length_it
+      if arg_count(e, f) == 1
+        return whole_0 + length_of(e, v)
+      let count = arg(e, f, 1)
+      if whole_of(count) > 4294967295
+        throw_range(e, "a list can't be this long")
+        return undefined
+      let list = new_list_with(e, 0)
+      e.cells[list - object_0 + 4] = whole_of(count)
+      return list
+    DisposerDo.object_it
+      return to_object(e, v)
+    DisposerDo.suppress_it
+      return suppressed(e, v, arg(e, f, 1))
+    else
+      return undefined
+
+fn add_disposal(e: Engine, o: int, how: int, later: bool)
+  let list = own_cell(e, o, 0)
+  keep(e, how)
+  push_to_list(e, list, undefined)
+  push_to_list(e, list, how)
+  push_to_list(e, list, truth(later))
+
+# A mistake that came up while the engine was dealing with another one.
+fn suppressed(e: Engine, mistake: int, before: int) -> int
+  let o = new_error(e, Built.suppressed_error_proto, "")
+  delete_key(e, o, built(e, Built.key_message))
+  put(e, o, built(e, Built.key_error), mistake, hidden_flags)
+  put(e, o, built(e, Built.key_suppressed), before, hidden_flags)
+  return o
+
+# The mistake that was just thrown, as a promise that failed.
+fn failed_promise(e: Engine) -> int
+  let v = e.error
+  e.thrown = false
+  let p = new_promise(e)
+  keep(e, p)
+  reject_promise(e, p, v)
+  return p
+
+fn dispose_all(e: Engine, o: int, later: bool) -> int
+  let list = own_cell(e, o, 0)
+  let was = own_cell(e, o, 1)
+  set_own_cell(e, o, 1, true_value)
+  if later
+    if was == true_value
+      let p = new_promise(e)
+      keep(e, p)
+      resolve_promise(e, p, undefined)
+      return p
+    set_own_cell(e, o, 0, new_list_with(e, 0))
+    keep(e, list)
+    let how = waiting_function(e, 1)
+    if e.thrown
+      return undefined
+    return call(e, how, undefined, [list, whole_0 + e.cells[list - object_0 + 4]])
+  if was == true_value
+    return undefined
+  let at = list - object_0
+  let failed = false
+  let mistake = undefined
+  while e.cells[at + 4] > 0
+    let count = e.cells[at + 4]
+    let v = quick_item(e, at, count - 3)
+    let how = quick_item(e, at, count - 2)
+    keep(e, v)
+    keep(e, how)
+    shorten(e, at, count - 3)
+    call(e, how, v, [])
+    if e.thrown
+      if e.stopped
+        return undefined
+      e.thrown = false
+      if failed
+        mistake = suppressed(e, e.error, mistake)
+      else
+        mistake = e.error
+      keep(e, mistake)
+      failed = true
+  if failed
+    throw_value(e, mistake)
+  return undefined

@@ -1,0 +1,475 @@
+# `Proxy` and `Reflect`. A proxy has 0 the object behind it and 1 the one with the functions that are asked instead, or null after it was
+# taken back.
+
+enum ProxyDo
+  maker revocable revoke
+  apply construct define delete get descriptor get_proto has is_open keys close set set_proto
+
+fn set_up_proxies(e: Engine)
+  let maker = add_maker(e, Group.proxy, 0, "Proxy", 2, undefined)
+  install(e, maker, Group.proxy, 1, "revocable:2")
+  describe_native(e, native_id(Group.proxy, int(ProxyDo.revoke)), "", 0)
+  let o = plain_object(e)
+  put_named(e, e.global, "Reflect", o, hidden_flags)
+  install(e, o, Group.proxy, int(ProxyDo.apply), "apply:3 construct:2 defineProperty:3 deleteProperty:2 get:2 getOwnPropertyDescriptor:2 getPrototypeOf:1 has:2 isExtensible:1 ownKeys:1 preventExtensions:1 set:3 setPrototypeOf:2")
+  set_tag(e, o, "Reflect")
+
+fn new_proxy(e: Engine, target: int, handler: int) -> int
+  if not is_object(target) or not is_object(handler)
+    throw_type(e, "`Proxy` needs two objects")
+    return undefined
+  let o = new_object(e, null_value, proxy_class)
+  add_flag(e, o, is_strange)
+  if is_function(e, target)
+    add_flag(e, o, can_call)
+    if is_maker(e, target)
+      add_flag(e, o, can_make)
+  set_own_cell(e, o, 0, target)
+  set_own_cell(e, o, 1, handler)
+  return o
+
+fn proxy_native(e: Engine, i: int, f: int) -> int
+  let what = ProxyDo(i)
+  let v = arg(e, f, 0)
+  let w = arg(e, f, 1)
+  match what
+    ProxyDo.maker
+      if not need_new(e, f, "Proxy")
+        return undefined
+      return new_proxy(e, v, w)
+    ProxyDo.revocable
+      let p = new_proxy(e, v, w)
+      if e.thrown
+        return undefined
+      let o = plain_object(e)
+      put(e, o, built(e, Built.key_proxy), p, visible_flags)
+      put(e, o, built(e, Built.key_revoke), native_with(e, Group.proxy, int(ProxyDo.revoke), p, undefined, undefined), visible_flags)
+      return o
+    ProxyDo.revoke
+      let p = kept_value(e, f, 1)
+      if p != undefined
+        set_own_cell(e, e.stack[f], 1, undefined)
+        set_own_cell(e, p, 0, null_value)
+        set_own_cell(e, p, 1, null_value)
+      return undefined
+    ProxyDo.apply
+      if not need_function(e, v, "`Reflect.apply`")
+        return undefined
+      let values = values_like(e, arg(e, f, 2))
+      return call(e, v, w, values)
+    ProxyDo.construct
+      if not is_maker(e, v)
+        throw_type(e, "`Reflect.construct` needs something that makes objects")
+        return undefined
+      let target = v
+      if arg_count(e, f) > 2
+        target = arg(e, f, 2)
+        if not is_maker(e, target)
+          throw_type(e, "`Reflect.construct` needs something that makes objects")
+          return undefined
+      let values = values_like(e, w)
+      if e.thrown
+        return undefined
+      return construct(e, v, values, target)
+    else
+      if not need_object(e, v, "`Reflect`")
+        return undefined
+      return reflect(e, what, v, f)
+
+fn reflect(e: Engine, what: ProxyDo, v: int, f: int) -> int
+  let key = undefined
+  if what != ProxyDo.get_proto and what != ProxyDo.is_open and what != ProxyDo.keys and what != ProxyDo.close and what != ProxyDo.set_proto
+    key = to_key(e, arg(e, f, 1))
+    if e.thrown
+      return undefined
+  match what
+    ProxyDo.define
+      let one = Found()
+      if not to_found(e, arg(e, f, 2), one)
+        return undefined
+      return truth(define(e, v, key, one))
+    ProxyDo.delete
+      return truth(delete_key(e, v, key))
+    ProxyDo.get
+      let this = v
+      if arg_count(e, f) > 2
+        this = arg(e, f, 2)
+      return get_from(e, v, key, this)
+    ProxyDo.descriptor
+      let one = Found()
+      if not find_own(e, v, key, one) or e.thrown
+        return undefined
+      return from_found(e, one)
+    ProxyDo.get_proto
+      return proto_of(e, v)
+    ProxyDo.has
+      return truth(has_key(e, v, key))
+    ProxyDo.is_open
+      return truth(is_open(e, v))
+    ProxyDo.keys
+      let out: [int] = []
+      for one in own_keys(e, v)
+        push(out, key_value(e, one))
+      if e.thrown
+        return undefined
+      return new_list_object(e, out)
+    ProxyDo.close
+      return truth(close(e, v))
+    ProxyDo.set
+      let this = v
+      if arg_count(e, f) > 3
+        this = arg(e, f, 3)
+      return truth(set_in(e, v, key, arg(e, f, 2), this))
+    else
+      let proto = arg(e, f, 1)
+      if not is_object(proto) and proto != null_value
+        throw_type(e, "a prototype is an object or null")
+        return undefined
+      return truth(set_proto(e, v, proto))
+
+# The function that a proxy has for something, or undefined. After a mistake it is undefined too.
+fn trap(e: Engine, o: int, name: Built) -> int
+  let handler = own_cell(e, o, 1)
+  if handler == null_value
+    throw_type(e, "the proxy was taken back")
+    return undefined
+  e.depth += 1
+  let out = undefined
+  if e.depth > deepest
+    throw_range(e, "too many calls inside of each other")
+  else
+    out = method_of(e, handler, built(e, name))
+  e.depth -= 1
+  if e.thrown
+    return undefined
+  return out
+
+fn ask_trap(e: Engine, o: int, how: int, args: [int]) -> int
+  return call(e, how, own_cell(e, o, 1), args)
+
+fn proxy_find(e: Engine, o: int, key: int, f: Found) -> bool
+  let how = trap(e, o, Built.key_get_own_property_descriptor)
+  if e.thrown
+    return false
+  let target = own_cell(e, o, 0)
+  if how == undefined
+    return find_own(e, target, key, f)
+  let answer = ask_trap(e, o, how, [target, key_value(e, key)])
+  if e.thrown
+    return false
+  if not is_object(answer) and answer != undefined
+    throw_type(e, "the proxy gave back something that describes no property")
+    return false
+  let real = Found()
+  find_own(e, target, key, real)
+  if e.thrown
+    return false
+  if answer == undefined
+    if real.there and (bit_and(real.flags, can_change) == 0 or not is_open(e, target)) and not e.thrown
+      throw_type(e, "the proxy hides a property that has to stay")
+    return false
+  let open = is_open(e, target)
+  if e.thrown
+    return false
+  let given = Found()
+  if not to_found(e, answer, given)
+    return false
+  # What isn't said counts as no.
+  let full = Found()
+  full.there = true
+  full.flags = given.flags
+  full.value = given.value
+  full.getter = given.getter
+  full.setter = given.setter
+  let is_pair = bit_and(given.given, gives_getter + gives_setter) != 0
+  full.given = 240 + gives_value
+  if is_pair
+    full.flags = bit_or(bit_and(full.flags, can_see + can_change), has_calls)
+    full.given = (can_see + can_change) * 16 + gives_getter + gives_setter
+  else
+    full.given = all_flags * 16 + gives_value
+  if not fits_property(e, open, full, real)
+    throw_type(e, "the proxy describes a property that can't be like this")
+    return false
+  if bit_and(full.flags, can_change) == 0
+    if not real.there or bit_and(real.flags, can_change) != 0 or not is_pair and bit_and(full.flags, can_write) == 0 and bit_and(real.flags, can_write) != 0
+      throw_type(e, "the proxy says that a property can't change, but it can")
+      return false
+  f.there = true
+  f.value = full.value
+  f.getter = full.getter
+  f.setter = full.setter
+  f.flags = full.flags
+  return true
+
+fn proxy_get(e: Engine, o: int, key: int, this: int) -> int
+  let how = trap(e, o, Built.key_get)
+  if e.thrown
+    return undefined
+  let target = own_cell(e, o, 0)
+  if how == undefined
+    e.depth += 1
+    let out = undefined
+    if e.depth > deepest
+      throw_range(e, "too many calls inside of each other")
+    else
+      out = get_from(e, target, key, this)
+    e.depth -= 1
+    return out
+  let v = ask_trap(e, o, how, [target, key_value(e, key), this])
+  if e.thrown
+    return undefined
+  let real = Found()
+  if find_own(e, target, key, real) and bit_and(real.flags, can_change) == 0
+    if bit_and(real.flags, has_calls) == 0 and bit_and(real.flags, can_write) == 0 and not same_value(e, v, real.value)
+      throw_type(e, "the proxy gives another value for a property that can't change")
+      return undefined
+    if bit_and(real.flags, has_calls) != 0 and real.getter == undefined and v != undefined
+      throw_type(e, "the proxy gives a value for a property that has none")
+      return undefined
+  if e.thrown
+    return undefined
+  return v
+
+fn proxy_set(e: Engine, o: int, key: int, v: int, this: int) -> bool
+  let how = trap(e, o, Built.key_set)
+  if e.thrown
+    return false
+  let target = own_cell(e, o, 0)
+  if how == undefined
+    e.depth += 1
+    let out = false
+    if e.depth > deepest
+      throw_range(e, "too many calls inside of each other")
+    else
+      out = set_in(e, target, key, v, this)
+    e.depth -= 1
+    return out
+  let yes = to_bool(e, ask_trap(e, o, how, [target, key_value(e, key), v, this]))
+  if e.thrown or not yes
+    return false
+  let real = Found()
+  if find_own(e, target, key, real) and bit_and(real.flags, can_change) == 0
+    if bit_and(real.flags, has_calls) == 0 and bit_and(real.flags, can_write) == 0 and not same_value(e, v, real.value)
+      throw_type(e, "the proxy says that it set a property that can't change")
+      return false
+    if bit_and(real.flags, has_calls) != 0 and real.setter == undefined
+      throw_type(e, "the proxy says that it set a property that has no setter")
+      return false
+  return not e.thrown
+
+fn proxy_has(e: Engine, o: int, key: int) -> bool
+  let how = trap(e, o, Built.key_has)
+  if e.thrown
+    return false
+  let target = own_cell(e, o, 0)
+  if how == undefined
+    return has_key(e, target, key)
+  let yes = to_bool(e, ask_trap(e, o, how, [target, key_value(e, key)]))
+  if e.thrown
+    return false
+  if not yes
+    let real = Found()
+    if find_own(e, target, key, real) and (bit_and(real.flags, can_change) == 0 or not is_open(e, target)) and not e.thrown
+      throw_type(e, "the proxy hides a property that has to stay")
+  return yes and not e.thrown
+
+fn proxy_define(e: Engine, o: int, key: int, f: Found) -> bool
+  let how = trap(e, o, Built.key_define_property)
+  if e.thrown
+    return false
+  let target = own_cell(e, o, 0)
+  if how == undefined
+    return define(e, target, key, f)
+  let yes = to_bool(e, ask_trap(e, o, how, [target, key_value(e, key), from_asked(e, f)]))
+  if e.thrown or not yes
+    return false
+  let real = Found()
+  find_own(e, target, key, real)
+  if e.thrown
+    return false
+  let open = is_open(e, target)
+  if e.thrown
+    return false
+  let is_fixed = bit_and(f.given, can_change * 16) != 0 and bit_and(f.flags, can_change) == 0
+  if not real.there
+    if not open or is_fixed
+      throw_type(e, "the proxy says that it made a property that can't be there")
+      return false
+    return true
+  if not fits_property(e, open, f, real) or is_fixed and bit_and(real.flags, can_change) != 0
+    throw_type(e, "the proxy says that it changed a property in a way that can't be")
+    return false
+  if bit_and(real.flags, has_calls + can_change + can_write) == can_write and bit_and(f.given, can_write * 16) != 0 and bit_and(f.flags, can_write) == 0
+    throw_type(e, "the proxy says that it changed a property in a way that can't be")
+    return false
+  return true
+
+# What somebody asks for, as an object that only has what was given.
+fn from_asked(e: Engine, f: Found) -> int
+  let o = plain_object(e)
+  if bit_and(f.given, gives_value) != 0
+    put(e, o, built(e, Built.key_value), f.value, visible_flags)
+  if bit_and(f.given, can_write * 16) != 0
+    put(e, o, built(e, Built.key_writable), truth(bit_and(f.flags, can_write) != 0), visible_flags)
+  if bit_and(f.given, gives_getter) != 0
+    put(e, o, built(e, Built.key_get), f.getter, visible_flags)
+  if bit_and(f.given, gives_setter) != 0
+    put(e, o, built(e, Built.key_set), f.setter, visible_flags)
+  if bit_and(f.given, can_see * 16) != 0
+    put(e, o, built(e, Built.key_enumerable), truth(bit_and(f.flags, can_see) != 0), visible_flags)
+  if bit_and(f.given, can_change * 16) != 0
+    put(e, o, built(e, Built.key_configurable), truth(bit_and(f.flags, can_change) != 0), visible_flags)
+  return o
+
+fn proxy_delete(e: Engine, o: int, key: int) -> bool
+  let how = trap(e, o, Built.key_delete_property)
+  if e.thrown
+    return false
+  let target = own_cell(e, o, 0)
+  if how == undefined
+    return delete_key(e, target, key)
+  let yes = to_bool(e, ask_trap(e, o, how, [target, key_value(e, key)]))
+  if e.thrown or not yes
+    return false
+  let real = Found()
+  if find_own(e, target, key, real) and (bit_and(real.flags, can_change) == 0 or not is_open(e, target)) and not e.thrown
+    throw_type(e, "the proxy says that it deleted a property that has to stay")
+  return not e.thrown
+
+fn proxy_keys(e: Engine, o: int) -> [int]
+  let how = trap(e, o, Built.key_own_keys)
+  let nobody: [int] = []
+  if e.thrown
+    return nobody
+  let target = own_cell(e, o, 0)
+  if how == undefined
+    return own_keys(e, target)
+  let answer = ask_trap(e, o, how, [target])
+  if e.thrown or not need_object(e, answer, "`ownKeys`")
+    return nobody
+  let out: [int] = []
+  let seen: {int: int} = {}
+  let count = length_of(e, answer)
+  for i in 0..count
+    let one = get_place(e, answer, i)
+    if e.thrown
+      return nobody
+    if not is_string(one) and not is_symbol(one)
+      throw_type(e, "`ownKeys` gave back something that is no name")
+      return nobody
+    let key = to_key(e, one)
+    if contains(seen, key)
+      throw_type(e, "`ownKeys` gave back a name twice")
+      return nobody
+    seen[key] = 1
+    push(out, key)
+  let open = is_open(e, target)
+  if e.thrown
+    return nobody
+  let real = own_keys(e, target)
+  if e.thrown
+    return nobody
+  for key in real
+    let one = Found()
+    let there = find_own(e, target, key, one)
+    if e.thrown
+      return nobody
+    if not contains(seen, key) and (not open or there and bit_and(one.flags, can_change) == 0)
+      throw_type(e, "the proxy hides a property that has to stay")
+      return nobody
+  if not open and length(real) != length(out)
+    throw_type(e, "the proxy names a property that can't be there")
+    return nobody
+  return out
+
+fn proxy_proto(e: Engine, o: int) -> int
+  let how = trap(e, o, Built.key_get_prototype_of)
+  if e.thrown
+    return null_value
+  let target = own_cell(e, o, 0)
+  if how == undefined
+    return proto_of(e, target)
+  let answer = ask_trap(e, o, how, [target])
+  if e.thrown
+    return null_value
+  if not is_object(answer) and answer != null_value
+    throw_type(e, "a prototype is an object or null")
+    return null_value
+  if is_open(e, target) or e.thrown
+    return answer
+  if proto_of(e, target) != answer and not e.thrown
+    throw_type(e, "the proxy gives another prototype than the object has")
+  return answer
+
+fn proxy_set_proto(e: Engine, o: int, proto: int) -> bool
+  let how = trap(e, o, Built.key_set_prototype_of)
+  if e.thrown
+    return false
+  let target = own_cell(e, o, 0)
+  if how == undefined
+    return set_proto(e, target, proto)
+  let yes = to_bool(e, ask_trap(e, o, how, [target, proto]))
+  if e.thrown or not yes
+    return false
+  if is_open(e, target) or e.thrown
+    return not e.thrown
+  if proto_of(e, target) != proto and not e.thrown
+    throw_type(e, "the proxy says that it changed a prototype that can't change")
+  return not e.thrown
+
+fn proxy_is_open(e: Engine, o: int) -> bool
+  let how = trap(e, o, Built.key_is_extensible)
+  if e.thrown
+    return false
+  let target = own_cell(e, o, 0)
+  if how == undefined
+    return is_open(e, target)
+  let yes = to_bool(e, ask_trap(e, o, how, [target]))
+  if e.thrown
+    return false
+  if is_open(e, target) != yes and not e.thrown
+    throw_type(e, "the proxy isn't right about whether its object is open")
+  return yes and not e.thrown
+
+fn proxy_close(e: Engine, o: int) -> bool
+  let how = trap(e, o, Built.key_prevent_extensions)
+  if e.thrown
+    return false
+  let target = own_cell(e, o, 0)
+  if how == undefined
+    return close(e, target)
+  let yes = to_bool(e, ask_trap(e, o, how, [target]))
+  if e.thrown
+    return false
+  if yes and is_open(e, target) and not e.thrown
+    throw_type(e, "the proxy says that it closed its object, but that is still open")
+  return yes and not e.thrown
+
+fn proxy_call(e: Engine, o: int, this: int, args: [int]) -> int
+  keep(e, this)
+  for v in args
+    keep(e, v)
+  let how = trap(e, o, Built.key_apply)
+  if e.thrown
+    return undefined
+  let target = own_cell(e, o, 0)
+  if how == undefined
+    return call(e, target, this, args)
+  return ask_trap(e, o, how, [target, this, new_list_object(e, args)])
+
+fn proxy_construct(e: Engine, o: int, args: [int], target: int) -> int
+  keep(e, target)
+  for v in args
+    keep(e, v)
+  let how = trap(e, o, Built.key_construct)
+  if e.thrown
+    return undefined
+  let behind = own_cell(e, o, 0)
+  if how == undefined
+    return construct(e, behind, args, target)
+  let out = ask_trap(e, o, how, [behind, new_list_object(e, args), target])
+  if not e.thrown and not is_object(out)
+    throw_type(e, "`construct` has to give back an object")
+    return undefined
+  return out

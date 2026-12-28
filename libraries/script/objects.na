@@ -1,0 +1,981 @@
+# Objects and what the language does with them. A block has the shape, the place of the first value, the items and then cells for the
+# class: none for a plain object, the length for a list (and whether that can change), and four for all others.
+#
+# Items are the properties whose names are whole numbers. They stand in a block of their own: 1 how many there are, and then the values,
+# with `nothing` where one is missing. When they are far apart or have flags, they are in a table instead, and the object has the flag
+# `sparse`. Then each item is a block of 1 its flags, 2 the value or getter, and 3 the setter.
+
+const plain_class = 0
+const list_class = 1
+const function_class = 2
+const native_class = 3
+const bound_class = 4
+const error_class = 5
+const bool_class = 6
+const number_class = 7
+const text_class = 8
+const symbol_class = 9
+const big_class = 10
+const date_class = 11
+const pattern_class = 12
+const arguments_class = 13
+const linked_class = 14
+const map_class = 15
+const set_class = 16
+const weak_map_class = 17
+const weak_set_class = 18
+const weak_ref_class = 19
+const promise_class = 20
+const proxy_class = 21
+const generator_class = 22
+const async_generator_class = 23
+const buffer_class = 24
+const shared_class = 25
+const typed_class = 26
+const view_class = 27
+const walk_class = 28
+const space_class = 29
+const registry_class = 30
+const helper_class = 31
+const raw_json_class = 32
+const host_class = 33
+const disposer_class = 34
+
+# Somebody has it as a prototype, so when its names change, `epoch` does too.
+const is_proto = 281474976710656
+const is_closed = 562949953421312
+const can_call = 1125899906842624
+const can_make = 2251799813685248
+# Finding or setting a property follows other rules for its class.
+const is_strange = 4503599627370496
+const is_sparse = 9007199254740992
+# `document.all`, which says it is undefined.
+const is_hidden = 18014398509481984
+
+fn cells_of_class(class: int) -> int
+  if class == plain_class
+    return 0
+  if class == list_class
+    return 2
+  return 4
+
+# `room` is for how many values there is a place in the same block.
+fn new_place(e: Engine, shape: int, class: int, room: int) -> int
+  let own = cells_of_class(class)
+  let size = 4 + own + room
+  let at = new_block(e, object_kind, size)
+  let cells = e.cells
+  cells[at] += shift_left(class, 40)
+  cells[at + 1] = shape
+  cells[at + 2] = at + 4 + own
+  cells[at + 3] = 0
+  for i in at + 4..at + size
+    cells[i] = undefined
+  return at
+
+fn new_object(e: Engine, proto: int, class: int) -> int
+  return object_0 + new_place(e, first_shape(e, proto), class, 4)
+
+fn plain_object(e: Engine) -> int
+  return object_0 + new_place(e, first_shape(e, e.built[int(Built.object_proto)]), plain_class, 4)
+
+fn built(e: Engine, what: Built) -> int
+  return e.built[int(what)]
+
+fn new_list_object(e: Engine, values: [int]) -> int
+  let at = new_place(e, first_shape(e, built(e, Built.list_proto)), list_class, 0)
+  let count = length(values)
+  e.cells[at + 4] = count
+  e.cells[at + 5] = 1
+  if count > 0
+    let items = new_block(e, values_kind, count + 2)
+    e.cells[items + 1] = count
+    for i in 0..count
+      e.cells[items + 2 + i] = values[i]
+    e.cells[at + 3] = items
+  return object_0 + at
+
+fn flags_of(e: Engine, v: int) -> int
+  return e.cells[v - object_0]
+
+fn has_flag(e: Engine, v: int, flag: int) -> bool
+  return bit_and(e.cells[v - object_0], flag) != 0
+
+fn add_flag(e: Engine, v: int, flag: int)
+  let at = v - object_0
+  e.cells[at] = bit_or(e.cells[at], flag)
+
+fn class_of(e: Engine, v: int) -> int
+  return bit_and(shift_right(e.cells[v - object_0], 40), 255)
+
+fn is_class(e: Engine, v: int, class: int) -> bool
+  return shift_right(v, 48) == -7 and bit_and(shift_right(e.cells[v - object_0], 40), 255) == class
+
+fn is_function(e: Engine, v: int) -> bool
+  return shift_right(v, 48) == -7 and bit_and(e.cells[v - object_0], can_call) != 0
+
+fn is_maker(e: Engine, v: int) -> bool
+  return shift_right(v, 48) == -7 and bit_and(e.cells[v - object_0], can_make) != 0
+
+# One of the four cells that a class has for itself, counted from 0.
+fn own_cell(e: Engine, v: int, i: int) -> int
+  return e.cells[v - object_0 + 4 + i]
+
+fn set_own_cell(e: Engine, v: int, i: int, what: int)
+  e.cells[v - object_0 + 4 + i] = what
+
+fn set_shape(e: Engine, at: int, shape: int)
+  e.cells[at + 1] = shape
+  if bit_and(e.cells[at], is_proto) != 0
+    e.epoch += 1
+
+# How many values fit where they are now.
+fn room_of(e: Engine, at: int) -> int
+  let slots = e.cells[at + 2]
+  let size = bit_and(e.cells[at], 4294967295)
+  if slots > at and slots <= at + size
+    return at + size - slots
+  return size_at(e, slots - 1) - 1
+
+fn make_room(e: Engine, at: int, count: int)
+  if room_of(e, at) >= count
+    return
+  let block = new_values(e, max(count + count // 2, 8) + 1, undefined)
+  let old = e.cells[at + 2]
+  for i in 0..e.cells[e.cells[at + 1] + 5]
+    e.cells[block + 1 + i] = e.cells[old + i]
+  e.cells[at + 2] = block + 1
+
+# Adds a property that isn't there yet.
+fn add_property(e: Engine, at: int, key: int, v: int, flags: int)
+  let shape = e.cells[at + 1]
+  let place = e.cells[shape + 5]
+  make_room(e, at, place + 1)
+  e.cells[e.cells[at + 2] + place] = v
+  if place >= 1024 and e.cells[shape + 8] != 1
+    shape = own_shape(e, shape)
+  set_shape(e, at, shape_with(e, shape, key, flags))
+
+fn new_pair(e: Engine, getter: int, setter: int) -> int
+  let at = new_block(e, values_kind, 3)
+  e.cells[at + 1] = getter
+  e.cells[at + 2] = setter
+  return at + block_0
+
+# Puts a value there without asking anybody, for what the engine makes itself.
+fn put(e: Engine, o: int, key: int, v: int, flags: int)
+  let at = o - object_0
+  if is_whole(key)
+    put_item(e, at, whole_of(key), v, flags)
+    return
+  if is_undressed(e, o)
+    dress_function(e, o)
+  let there = find_name(e, e.cells[at + 1], key)
+  if there < 0
+    add_property(e, at, key, v, flags)
+    return
+  e.cells[e.cells[at + 2] + shift_right(there, 4)] = v
+  if bit_and(there, 15) != flags
+    change_flags(e, at, key, shift_right(there, 4), flags)
+
+fn put_named(e: Engine, o: int, name: text, v: int, flags: int)
+  put(e, o, named(e, name), v, flags)
+
+fn change_flags(e: Engine, at: int, key: int, place: int, flags: int)
+  let shape = own_shape(e, e.cells[at + 1])
+  e.cells[shape + 7] = put_in(e, e.cells[shape + 7] - block_0, key, place * 16 + flags) + block_0
+  e.cells[shape + 10] = undefined
+  set_shape(e, at, shape)
+
+fn remove_name(e: Engine, at: int, key: int, place: int)
+  let shape = own_shape(e, e.cells[at + 1])
+  take_out(e, e.cells[shape + 7] - block_0, key)
+  e.cells[shape + 9] -= 1
+  e.cells[shape + 10] = undefined
+  e.cells[e.cells[at + 2] + place] = undefined
+  if place == e.cells[shape + 5] - 1
+    # Whoever adds and removes the same name again and again doesn't need more and more places.
+    e.cells[shape + 5] = place
+  set_shape(e, at, shape)
+
+# Items.
+
+fn item_count(e: Engine, at: int) -> int
+  let items = e.cells[at + 3]
+  if items == 0
+    return 0
+  return e.cells[items + 1]
+
+fn put_item(e: Engine, at: int, i: int, v: int, flags: int)
+  let head = e.cells[at]
+  if bit_and(head, is_sparse) == 0
+    let used = item_count(e, at)
+    # Numbers such as 1, 2, 4, 8 and so on would fill the memory with gaps.
+    let far = 65536
+    if class_at(e, at) == list_class
+      far = 4194304
+    if flags == all_flags and (i <= used or i < used + 1024 or i < used * 2 and i < far or i < used + shift_right(used, 3))
+      put_near(e, at, i, v)
+      note_length(e, at, i)
+      return
+    make_sparse(e, at)
+  put_far(e, at, i, v, undefined, flags)
+  note_length(e, at, i)
+
+fn note_length(e: Engine, at: int, i: int)
+  if class_at(e, at) == list_class and i >= e.cells[at + 4]
+    e.cells[at + 4] = i + 1
+
+fn put_near(e: Engine, at: int, i: int, v: int)
+  let items = e.cells[at + 3]
+  let used = 0
+  let room = 0
+  if items != 0
+    used = e.cells[items + 1]
+    room = size_at(e, items) - 2
+  if i >= room
+    let more = max(i + 1 + shift_right(i, 1), 6)
+    let block = new_block(e, values_kind, more + 2)
+    for k in 0..used
+      e.cells[block + 2 + k] = e.cells[items + 2 + k]
+    for k in used..more
+      e.cells[block + 2 + k] = nothing
+    e.cells[at + 3] = block
+    items = block
+  e.cells[items + 2 + i] = v
+  e.cells[items + 1] = max(used, i + 1)
+
+fn put_far(e: Engine, at: int, i: int, v: int, setter: int, flags: int)
+  let one = new_block(e, values_kind, 4)
+  e.cells[one + 1] = flags
+  e.cells[one + 2] = v
+  e.cells[one + 3] = setter
+  e.cells[at + 3] = put_in(e, e.cells[at + 3], whole_0 + i, one + block_0)
+
+fn make_sparse(e: Engine, at: int)
+  let old = e.cells[at + 3]
+  let used = item_count(e, at)
+  let room = 8
+  while room < used * 2
+    room *= 2
+  e.cells[at + 3] = new_table(e, room)
+  e.cells[at] = bit_or(e.cells[at], is_sparse)
+  for i in 0..used
+    let v = e.cells[old + 2 + i]
+    if v != nothing
+      put_far(e, at, i, v, undefined, all_flags)
+
+# The block of an item in a table, or 0.
+fn far_item(e: Engine, at: int, i: int) -> int
+  if e.cells[at + 3] == 0
+    return 0
+  let there = in_table(e, e.cells[at + 3], whole_0 + i)
+  if there < 0
+    return 0
+  return e.cells[there + 1] - block_0
+
+# The item of an object without strange rules, or `absent`.
+fn quick_item(e: Engine, at: int, i: int) -> int
+  let items = e.cells[at + 3]
+  if items == 0 or bit_and(e.cells[at], is_sparse) != 0
+    return absent
+  if i < 0 or i >= e.cells[items + 1]
+    return absent
+  let v = e.cells[items + 2 + i]
+  if v == nothing
+    return absent
+  return v
+
+fn forget(f: Found)
+  f.there = false
+  f.value = undefined
+  f.getter = undefined
+  f.setter = undefined
+  f.flags = 0
+  f.given = 0
+
+fn found_value(f: Found, v: int, flags: int) -> bool
+  f.there = true
+  f.value = v
+  f.flags = flags
+  f.given = 0
+  return true
+
+fn found_pair(e: Engine, f: Found, getter: int, setter: int, flags: int) -> bool
+  f.there = true
+  f.getter = getter
+  f.setter = setter
+  f.flags = flags
+  f.given = 0
+  return true
+
+# Finds a property of the object itself, whatever class it has.
+fn find_own(e: Engine, o: int, key: int, f: Found) -> bool
+  forget(f)
+  let at = o - object_0
+  if bit_and(e.cells[at], is_strange) != 0
+    let class = class_at(e, at)
+    if class == function_class or class == native_class
+      dress_function(e, o)
+    if class == proxy_class
+      return proxy_find(e, o, key, f)
+    if class == text_class
+      let v = own_cell(e, o, 0)
+      if is_whole(key) and whole_of(key) < letter_count(e, v)
+        let i = whole_of(key)
+        return found_value(f, slice_letters(e, v, i, i + 1), can_see)
+      if key == e.built[int(Built.key_length)]
+        return found_value(f, whole_0 + letter_count(e, v), 0)
+    else if class == typed_class
+      let i = typed_place(e, key)
+      if i != absent
+        let v = typed_get(e, o, i)
+        if v == undefined
+          return false
+        return found_value(f, v, all_flags)
+    else if class == space_class
+      return space_find(e, o, key, f)
+    else if class == linked_class
+      if not usual_find(e, at, key, f)
+        return false
+      let cell = linked_cell(e, o, key)
+      if cell > 0
+        f.value = e.cells[cell]
+      return true
+    else if class == host_class
+      if host_find(e, o, key, f)
+        return true
+  return usual_find(e, at, key, f)
+
+fn usual_find(e: Engine, at: int, key: int, f: Found) -> bool
+  if is_whole(key)
+    let i = whole_of(key)
+    if bit_and(e.cells[at], is_sparse) != 0
+      let one = far_item(e, at, i)
+      if one == 0
+        return false
+      let flags = e.cells[one + 1]
+      if bit_and(flags, has_calls) != 0
+        return found_pair(e, f, e.cells[one + 2], e.cells[one + 3], flags)
+      return found_value(f, e.cells[one + 2], flags)
+    let v = quick_item(e, at, i)
+    if v == absent
+      return false
+    return found_value(f, v, all_flags)
+  if key == e.built[int(Built.key_length)] and class_at(e, at) == list_class
+    return found_value(f, int_value(e.cells[at + 4]), e.cells[at + 5])
+  let there = find_name(e, e.cells[at + 1], key)
+  if there < 0
+    return false
+  let v = e.cells[e.cells[at + 2] + shift_right(there, 4)]
+  if bit_and(there, has_calls) != 0
+    let pair = v - block_0
+    return found_pair(e, f, e.cells[pair + 1], e.cells[pair + 2], bit_and(there, 15))
+  return found_value(f, v, bit_and(there, 15))
+
+fn proto_of(e: Engine, o: int) -> int
+  if is_class(e, o, proxy_class)
+    return proxy_proto(e, o)
+  return e.cells[e.cells[o - object_0 + 1] + 1]
+
+# The prototype whatever the class, for what isn't a proxy.
+fn plain_proto(e: Engine, at: int) -> int
+  return e.cells[e.cells[at + 1] + 1]
+
+# What `o[key]` is, for an object, where `this` is what getters see.
+fn get_from(e: Engine, o: int, key: int, this: int) -> int
+  let by_place = is_whole(key)
+  while is_object(o)
+    let at = o - object_0
+    if bit_and(e.cells[at], is_strange) != 0
+      if class_at(e, at) == proxy_class
+        return proxy_get(e, o, key, this)
+      let f = Found()
+      if find_own(e, o, key, f)
+        if bit_and(f.flags, has_calls) != 0
+          return call_getter(e, f.getter, this)
+        return f.value
+      if e.thrown or stops_here(e, o, key)
+        return undefined
+    else if by_place
+      let v = quick_item(e, at, whole_of(key))
+      if v != absent
+        return v
+      if bit_and(e.cells[at], is_sparse) != 0
+        let one = far_item(e, at, whole_of(key))
+        if one != 0
+          if bit_and(e.cells[one + 1], has_calls) != 0
+            return call_getter(e, e.cells[one + 2], this)
+          return e.cells[one + 2]
+    else
+      let there = find_name(e, e.cells[at + 1], key)
+      if there >= 0
+        let v = e.cells[e.cells[at + 2] + shift_right(there, 4)]
+        if bit_and(there, has_calls) != 0
+          return call_getter(e, e.cells[v - block_0 + 1], this)
+        return v
+      if key == e.built[int(Built.key_length)] and class_at(e, at) == list_class
+        return int_value(e.cells[at + 4])
+    o = e.cells[e.cells[at + 1] + 1]
+  return undefined
+
+# Typed lists have an answer for every number, so nobody asks their prototype.
+fn stops_here(e: Engine, o: int, key: int) -> bool
+  return class_of(e, o) == typed_class and typed_place(e, key) != absent or class_of(e, o) == space_class
+
+fn call_getter(e: Engine, getter: int, this: int) -> int
+  if getter == undefined
+    return undefined
+  return call(e, getter, this, [])
+
+fn get_key(e: Engine, o: int, key: int) -> int
+  let v = get_from(e, o, key, o)
+  keep(e, v)
+  return v
+
+fn get_named(e: Engine, o: int, name: Built) -> int
+  let v = get_from(e, o, e.built[int(name)], o)
+  keep(e, v)
+  return v
+
+# What `v[key]` is for any value.
+fn get_any(e: Engine, v: int, key: int) -> int
+  if is_object(v)
+    return get_from(e, v, key, v)
+  if is_string(v)
+    if is_whole(key)
+      let i = whole_of(key)
+      if i < letter_count(e, v)
+        return slice_letters(e, v, i, i + 1)
+    else if key == e.built[int(Built.key_length)]
+      return whole_0 + letter_count(e, v)
+  let proto = proto_for(e, v)
+  if proto == undefined
+    throw_type(e, "can't read " + shown_key(e, key) + " of " + shown_simple(e, v))
+    return undefined
+  return get_from(e, proto, key, v)
+
+# Where the properties of something that isn't an object are.
+fn proto_for(e: Engine, v: int) -> int
+  if is_numeric(v)
+    return built(e, Built.number_proto)
+  let kind = shift_right(v, 48)
+  if kind == -4
+    return built(e, Built.text_proto)
+  if kind == -3
+    return built(e, Built.symbol_proto)
+  if kind == -2
+    return built(e, Built.big_proto)
+  if v == true_value or v == false_value
+    return built(e, Built.bool_proto)
+  return undefined
+
+# Sets `o[key]`, and says whether that was allowed. `this` is mostly the same object.
+fn set_in(e: Engine, o: int, key: int, v: int, this: int) -> bool
+  while is_object(o)
+    let at = o - object_0
+    let head = e.cells[at]
+    if bit_and(head, is_strange) != 0
+      if is_undressed(e, o)
+        dress_function(e, o)
+        continue
+      if class_at(e, at) == proxy_class
+        return proxy_set(e, o, key, v, this)
+      if class_at(e, at) == typed_class
+        let i = typed_place(e, key)
+        if i != absent
+          if this == o
+            typed_set(e, o, i, v)
+            return not e.thrown
+          if not typed_has(e, o, i)
+            return true
+      if class_at(e, at) == host_class and this == o
+        let done = host_set(e, o, key, v)
+        if done >= 0
+          return done == 1
+      if class_at(e, at) == space_class
+        return false
+      let f = Found()
+      if find_own(e, o, key, f)
+        return set_found(e, f, key, v, this, o)
+      if e.thrown
+        return false
+    else if is_whole(key)
+      let i = whole_of(key)
+      if bit_and(head, is_sparse) == 0
+        if quick_item(e, at, i) != absent
+          if o == this
+            e.cells[e.cells[at + 3] + 2 + i] = v
+            return true
+          return set_new(e, key, v, this)
+      else if far_item(e, at, i) != 0
+        let f = Found()
+        usual_find(e, at, key, f)
+        return set_found(e, f, key, v, this, o)
+    else
+      let there = find_name(e, e.cells[at + 1], key)
+      if there >= 0
+        if o == this and bit_and(there, has_calls + can_write) == can_write
+          e.cells[e.cells[at + 2] + shift_right(there, 4)] = v
+          return true
+        let f = Found()
+        usual_find(e, at, key, f)
+        return set_found(e, f, key, v, this, o)
+      if key == e.built[int(Built.key_length)] and class_at(e, at) == list_class
+        let f = Found()
+        usual_find(e, at, key, f)
+        return set_found(e, f, key, v, this, o)
+    o = e.cells[e.cells[at + 1] + 1]
+  return set_new(e, key, v, this)
+
+fn set_found(e: Engine, f: Found, key: int, v: int, this: int, o: int) -> bool
+  if bit_and(f.flags, has_calls) != 0
+    if f.setter == undefined
+      return false
+    call(e, f.setter, this, [v])
+    return not e.thrown
+  if bit_and(f.flags, can_write) == 0
+    return false
+  if this == o
+    let give = Found(value=v, given=shift_left(16, 4))
+    return define(e, this, key, give)
+  return set_new(e, key, v, this)
+
+# The property belongs to `this` from now on, or only gets another value there.
+fn set_new(e: Engine, key: int, v: int, this: int) -> bool
+  if not is_object(this)
+    return false
+  let at = this - object_0
+  let head = e.cells[at]
+  if bit_and(head, is_strange + is_closed + is_sparse) == 0 and class_at(e, at) != list_class
+    if is_whole(key)
+      if quick_item(e, at, whole_of(key)) == absent
+        put_item(e, at, whole_of(key), v, all_flags)
+        return true
+    else if find_name(e, e.cells[at + 1], key) < 0
+      add_property(e, at, key, v, all_flags)
+      return true
+  else if bit_and(head, is_strange + is_closed + is_sparse) == 0 and is_whole(key) and e.cells[at + 5] == 1 and quick_item(e, at, whole_of(key)) == absent
+    put_item(e, at, whole_of(key), v, all_flags)
+    return true
+  let f = Found()
+  if find_own(e, this, key, f)
+    if bit_and(f.flags, has_calls) != 0 or bit_and(f.flags, can_write) == 0
+      return false
+    return define(e, this, key, Found(value=v, given=256))
+  if e.thrown
+    return false
+  return define(e, this, key, Found(value=v, flags=all_flags, given=256 + all_flags * 16))
+
+# `v[key] = x` for any value. In strict code, a value that can't be set is a mistake.
+fn set_any(e: Engine, v: int, key: int, x: int, strict: bool)
+  let done = false
+  if is_object(v)
+    done = set_in(e, v, key, x, v)
+  else
+    if is_string(v) and (key == e.built[int(Built.key_length)] or is_whole(key) and whole_of(key) < letter_count(e, v))
+      done = false
+    else
+      let proto = proto_for(e, v)
+      if proto == undefined
+        throw_type(e, "can't set " + shown_key(e, key) + " of " + shown_simple(e, v))
+        return
+      done = set_in(e, proto, key, x, v)
+  if not done and strict and not e.thrown
+    throw_type(e, "can't set " + shown_key(e, key) + ", because it is read-only")
+
+# For what the language itself sets, where it has to work.
+fn set_or_throw(e: Engine, o: int, key: int, v: int)
+  if not e.thrown and not set_in(e, o, key, v, o) and not e.thrown
+    throw_type(e, "can't set " + shown_key(e, key) + ", because it is read-only")
+
+fn has_key(e: Engine, o: int, key: int) -> bool
+  while is_object(o)
+    if is_class(e, o, proxy_class)
+      return proxy_has(e, o, key)
+    if is_class(e, o, space_class)
+      return space_has(e, o, key)
+    let f = Found()
+    if find_own(e, o, key, f)
+      return true
+    if e.thrown or stops_here(e, o, key)
+      return false
+    o = plain_proto(e, o - object_0)
+  return false
+
+fn has_own(e: Engine, o: int, key: int) -> bool
+  let f = Found()
+  return find_own(e, o, key, f)
+
+# Which of the bits in `given` stand for what. 256 is a value, 512 a getter and 1024 a setter, and the flags have theirs 16 times larger.
+const gives_value = 256
+const gives_getter = 512
+const gives_setter = 1024
+
+# Makes a property or changes it, as `Object.defineProperty` does, and says whether that was allowed.
+fn define(e: Engine, o: int, key: int, f: Found) -> bool
+  let at = o - object_0
+  let class = class_at(e, at)
+  if bit_and(e.cells[at], is_strange) != 0
+    if class == function_class or class == native_class
+      dress_function(e, o)
+    if class == proxy_class
+      return proxy_define(e, o, key, f)
+    if class == typed_class
+      let i = typed_place(e, key)
+      if i != absent
+        return typed_define(e, o, i, f)
+    if class == space_class
+      return space_define(e, o, key, f)
+    if class == linked_class
+      return linked_define(e, o, key, f)
+    if class == text_class
+      let old = Found()
+      let is_letter = is_whole(key) and whole_of(key) < letter_count(e, own_cell(e, o, 0)) or key == e.built[int(Built.key_length)]
+      if is_letter and find_own(e, o, key, old)
+        return fits_property(e, false, f, old)
+  if class == list_class
+    if key == e.built[int(Built.key_length)]
+      return define_length(e, o, f)
+    if is_whole(key) and whole_of(key) >= e.cells[at + 4]
+      if e.cells[at + 5] == 0
+        return false
+      if not usual_define(e, o, key, f)
+        return false
+      e.cells[at + 4] = whole_of(key) + 1
+      return true
+  return usual_define(e, o, key, f)
+
+# Whether a property that is there can become what somebody asks for.
+fn fits_property(e: Engine, open: bool, f: Found, old: Found) -> bool
+  if not old.there
+    return open
+  let given = shift_right(bit_and(f.given, 240), 4)
+  if bit_and(old.flags, can_change) == 0
+    if bit_and(given, can_change) != 0 and bit_and(f.flags, can_change) != 0
+      return false
+    if bit_and(given, can_see) != 0 and bit_and(bit_xor(f.flags, old.flags), can_see) != 0
+      return false
+    let is_pair = bit_and(f.given, gives_getter + gives_setter) != 0
+    let is_data = bit_and(f.given, gives_value) != 0 or bit_and(given, can_write) != 0
+    if bit_and(old.flags, has_calls) != 0
+      if is_data
+        return false
+      if bit_and(f.given, gives_getter) != 0 and f.getter != old.getter
+        return false
+      if bit_and(f.given, gives_setter) != 0 and f.setter != old.setter
+        return false
+    else
+      if is_pair
+        return false
+      if bit_and(old.flags, can_write) == 0
+        if bit_and(given, can_write) != 0 and bit_and(f.flags, can_write) != 0
+          return false
+        if bit_and(f.given, gives_value) != 0 and not same_value(e, f.value, old.value)
+          return false
+  return true
+
+fn usual_define(e: Engine, o: int, key: int, f: Found) -> bool
+  let at = o - object_0
+  let old = Found()
+  usual_find(e, at, key, old)
+  if not fits_property(e, bit_and(e.cells[at], is_closed) == 0, f, old)
+    return false
+  let given = shift_right(bit_and(f.given, 240), 4)
+  let flags = bit_or(bit_and(f.flags, given), bit_and(old.flags, bit_xor(given, all_flags)))
+  let is_pair = bit_and(f.given, gives_getter + gives_setter) != 0
+  let is_data = bit_and(f.given, gives_value) != 0 or bit_and(given, can_write) != 0
+  if is_pair or not is_data and old.there and bit_and(old.flags, has_calls) != 0
+    let getter = old.getter
+    let setter = old.setter
+    if bit_and(f.given, gives_getter) != 0
+      getter = f.getter
+    if bit_and(f.given, gives_setter) != 0
+      setter = f.setter
+    put_pair(e, o, key, getter, setter, bit_and(flags, can_see + can_change))
+    return true
+  if old.there and bit_and(old.flags, has_calls) != 0
+    flags = bit_and(flags, bit_or(given, can_see + can_change))
+    if bit_and(given, can_write) == 0
+      flags = bit_and(flags, can_see + can_change)
+  let v = old.value
+  if bit_and(f.given, gives_value) != 0
+    v = f.value
+  put(e, o, key, v, flags)
+  return true
+
+fn put_pair(e: Engine, o: int, key: int, getter: int, setter: int, flags: int)
+  let at = o - object_0
+  if is_whole(key)
+    if bit_and(e.cells[at], is_sparse) == 0
+      make_sparse(e, at)
+    put_far(e, at, whole_of(key), getter, setter, flags + has_calls)
+    note_length(e, at, whole_of(key))
+    return
+  put(e, o, key, new_pair(e, getter, setter), flags + has_calls)
+
+# The length of a list. Making it shorter removes items from the end, up to the first that can't be removed.
+fn define_length(e: Engine, o: int, f: Found) -> bool
+  let at = o - object_0
+  let old = Found()
+  if bit_and(f.given, gives_value) == 0
+    usual_find(e, at, e.built[int(Built.key_length)], old)
+    if not fits_property(e, true, f, old)
+      return false
+    if bit_and(f.given, 16) != 0 and bit_and(f.flags, can_write) == 0
+      e.cells[at + 5] = 0
+    return true
+  let count = number64(0)
+  let wanted = to_number(e, f.value)
+  if e.thrown
+    return false
+  let whole_part = bit_and(int32_of(wanted), 4294967295)
+  # The language asks for the number twice, and scripts can see that.
+  count = to_number(e, f.value)
+  if e.thrown
+    return false
+  if number64(whole_part) != count
+    throw_range(e, "a list can't have this length")
+    return false
+  usual_find(e, at, e.built[int(Built.key_length)], old)
+  f.value = int_value(whole_part)
+  if not fits_property(e, true, f, old)
+    return false
+  let closes = bit_and(f.given, 16) != 0 and bit_and(f.flags, can_write) == 0
+  let done = true
+  if whole_part != e.cells[at + 4]
+    if e.cells[at + 5] == 0
+      return false
+    done = shorten(e, at, whole_part)
+  if closes
+    e.cells[at + 5] = 0
+  return done
+
+fn shorten(e: Engine, at: int, count: int) -> bool
+  let items = e.cells[at + 3]
+  if items != 0 and bit_and(e.cells[at], is_sparse) != 0
+    let far: [int] = []
+    let k = items + 3
+    while k < items + size_at(e, items)
+      if is_whole(e.cells[k]) and whole_of(e.cells[k]) >= count
+        push(far, whole_of(e.cells[k]))
+      k += 2
+    sort(far)
+    reverse(far)
+    for i in far
+      let one = far_item(e, at, i)
+      if bit_and(e.cells[one + 1], can_change) == 0
+        e.cells[at + 4] = i + 1
+        return false
+      take_out(e, e.cells[at + 3], whole_0 + i)
+  else if items != 0 and e.cells[items + 1] > count
+    for i in count..e.cells[items + 1]
+      e.cells[items + 2 + i] = nothing
+    e.cells[items + 1] = count
+  e.cells[at + 4] = count
+  return true
+
+fn delete_key(e: Engine, o: int, key: int) -> bool
+  let at = o - object_0
+  if bit_and(e.cells[at], is_strange) != 0
+    let class = class_at(e, at)
+    if class == function_class or class == native_class
+      dress_function(e, o)
+    if class == proxy_class
+      return proxy_delete(e, o, key)
+    if class == typed_class
+      let i = typed_place(e, key)
+      if i != absent
+        return not typed_has(e, o, i)
+    if class == text_class
+      let f = Found()
+      if find_own(e, o, key, f) and bit_and(f.flags, can_change) == 0
+        return false
+    if class == space_class
+      return space_delete(e, o, key)
+    if class == linked_class
+      let f = Found()
+      if usual_find(e, at, key, f) and bit_and(f.flags, can_change) != 0
+        unlink(e, o, key)
+    if class == host_class
+      let done = host_delete(e, o, key)
+      if done >= 0
+        return done == 1
+  if is_whole(key)
+    let i = whole_of(key)
+    if bit_and(e.cells[at], is_sparse) != 0
+      let one = far_item(e, at, i)
+      if one == 0
+        return true
+      if bit_and(e.cells[one + 1], can_change) == 0
+        return false
+      take_out(e, e.cells[at + 3], key)
+      return true
+    if quick_item(e, at, i) != absent
+      e.cells[e.cells[at + 3] + 2 + i] = nothing
+    return true
+  if key == e.built[int(Built.key_length)] and class_at(e, at) == list_class
+    return false
+  let there = find_name(e, e.cells[at + 1], key)
+  if there < 0
+    return true
+  if bit_and(there, can_change) == 0
+    return false
+  remove_name(e, at, key, shift_right(there, 4))
+  return true
+
+# All names that belong to an object: places first, then texts and then symbols.
+fn own_keys(e: Engine, o: int) -> [int]
+  let at = o - object_0
+  let out: [int] = []
+  let class = class_at(e, at)
+  if is_undressed(e, o)
+    dress_function(e, o)
+  if class == proxy_class
+    return proxy_keys(e, o)
+  if class == space_class
+    return space_keys(e, o)
+  if class == text_class
+    for i in 0..letter_count(e, own_cell(e, o, 0))
+      push(out, whole_0 + i)
+  if class == typed_class
+    for i in 0..typed_length(e, o)
+      push(out, whole_0 + i)
+  if class == host_class
+    host_keys(e, o, out)
+  let items = e.cells[at + 3]
+  if items != 0 and bit_and(e.cells[at], is_sparse) != 0
+    let far: [int] = []
+    let k = items + 3
+    while k < items + size_at(e, items)
+      if is_whole(e.cells[k])
+        push(far, e.cells[k])
+      k += 2
+    sort(far)
+    push_all(out, far)
+  else if items != 0
+    for i in 0..e.cells[items + 1]
+      if e.cells[items + 2 + i] != nothing
+        push(out, whole_0 + i)
+  if class == text_class or class == list_class
+    push(out, e.built[int(Built.key_length)])
+  let names = names_of(e, e.cells[at + 1])
+  let count = e.cells[names + 1]
+  let symbols = 0
+  for i in 0..count
+    let key = e.cells[names + 2 + i]
+    if is_symbol(key)
+      symbols += 1
+    else
+      push(out, key)
+  if symbols > 0
+    for i in 0..count
+      let key = e.cells[names + 2 + i]
+      if is_symbol(key) and not is_private(e, key)
+        push(out, key)
+  return out
+
+fn is_private(e: Engine, symbol: int) -> bool
+  return e.cells[symbol - symbol_0 + 2] == 1
+
+fn is_open(e: Engine, o: int) -> bool
+  if is_class(e, o, proxy_class)
+    return proxy_is_open(e, o)
+  return bit_and(e.cells[o - object_0], is_closed) == 0
+
+fn close(e: Engine, o: int) -> bool
+  if is_class(e, o, proxy_class)
+    return proxy_close(e, o)
+  if is_undressed(e, o)
+    dress_function(e, o)
+  if is_class(e, o, typed_class) and not typed_is_fixed(e, o)
+    return false
+  add_flag(e, o, is_closed)
+  return true
+
+fn set_proto(e: Engine, o: int, proto: int) -> bool
+  if is_class(e, o, proxy_class)
+    return proxy_set_proto(e, o, proto)
+  let at = o - object_0
+  if plain_proto(e, at) == proto
+    return true
+  if bit_and(e.cells[at], is_closed) != 0 or o == built(e, Built.object_proto) or is_class(e, o, space_class)
+    return false
+  let p = proto
+  while is_object(p)
+    if p == o
+      return false
+    if is_class(e, p, proxy_class)
+      break
+    p = plain_proto(e, p - object_0)
+  give_proto(e, at, proto)
+  return true
+
+# Without a look at anything else.
+fn give_proto(e: Engine, at: int, proto: int)
+  let old = e.cells[at + 1]
+  if is_object(proto)
+    add_flag(e, proto, is_proto)
+  if e.cells[old + 5] == 0
+    set_shape(e, at, first_shape(e, proto))
+  else if e.cells[old + 8] != 1 and e.cells[old + 9] <= 32
+    # The same names once more, from the first shape of the other prototype on.
+    let names = names_of(e, old)
+    let shape = first_shape(e, proto)
+    for i in 0..e.cells[names + 1]
+      let key = e.cells[names + 2 + i]
+      shape = shape_with(e, shape, key, bit_and(find_name(e, old, key), 15))
+    set_shape(e, at, shape)
+  else
+    let shape = own_shape(e, old)
+    e.cells[shape + 1] = proto
+    set_shape(e, at, shape)
+  e.epoch += 1
+
+# Gives an object a property that loops see, as `{a: 1}` does.
+fn create(e: Engine, o: int, key: int, v: int) -> bool
+  return define(e, o, key, Found(value=v, flags=all_flags, given=256 + all_flags * 16))
+
+fn create_or_throw(e: Engine, o: int, key: int, v: int)
+  if not e.thrown and not create(e, o, key, v) and not e.thrown
+    throw_type(e, "can't add " + shown_key(e, key))
+
+fn define_or_throw(e: Engine, o: int, key: int, f: Found)
+  if not e.thrown and not define(e, o, key, f) and not e.thrown
+    throw_type(e, "can't change " + shown_key(e, key))
+
+fn delete_or_throw(e: Engine, o: int, key: int)
+  if not e.thrown and not delete_key(e, o, key) and not e.thrown
+    throw_type(e, "can't remove " + shown_key(e, key))
+
+# How many items something like a list says it has.
+fn length_of(e: Engine, o: int) -> int
+  if is_class(e, o, list_class)
+    return own_cell(e, o, 0)
+  return to_length(e, get_named(e, o, Built.key_length))
+
+# A place in a list as a key. Those that are too large for one are names.
+fn place_key(e: Engine, i: int) -> int
+  if i >= 0 and i < 4294967295
+    return whole_0 + i
+  return atom(e, text_value(e, text(i)))
+
+fn get_place(e: Engine, o: int, i: int) -> int
+  let at = o - object_0
+  let v = absent
+  if bit_and(e.cells[at], is_strange) == 0
+    v = quick_item(e, at, i)
+  if v == absent
+    v = get_from(e, o, place_key(e, i), o)
+  keep(e, v)
+  return v
+
+fn method_of(e: Engine, v: int, key: int) -> int
+  let f = get_any(e, v, key)
+  if e.thrown or is_nullish(f)
+    return undefined
+  keep(e, f)
+  if not is_function(e, f)
+    throw_type(e, shown_key(e, key) + " isn't a function")
+    return undefined
+  return f

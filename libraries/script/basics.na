@@ -1,0 +1,1065 @@
+# `Function`, `Object`, mistakes, symbols, `Boolean`, and the functions that belong to nothing.
+
+fn set_up_basics(e: Engine)
+  let function_proto = new_native(e, 0)
+  describe_native(e, 0, "", 0)
+  e.cells[function_proto - object_0 + 1] = first_shape(e, built(e, Built.object_proto))
+  set_built(e, Built.function_proto, function_proto)
+  let maker = add_maker(e, Group.function, 4, "Function", 1, function_proto)
+  set_built(e, Built.function_maker, maker)
+  install(e, function_proto, Group.function, 5, "apply:2 bind:1 call:1 toString:0 @hasInstance:1")
+  e.native_is_kind = native_id(Group.function, 9)
+  describe_native(e, native_id(Group.function, 10), "", 0)
+  let thrower = new_native(e, native_id(Group.function, 10))
+  dress_function(e, thrower)
+  freeze(e, thrower)
+  set_built(e, Built.throw_function, thrower)
+  put_pair(e, function_proto, built(e, Built.key_caller), thrower, thrower, can_change)
+  put_pair(e, function_proto, built(e, Built.key_arguments), thrower, thrower, can_change)
+  set_up_object(e)
+  set_up_errors(e)
+  set_up_symbols(e)
+  let bool_proto = new_object(e, built(e, Built.object_proto), bool_class)
+  set_own_cell(e, bool_proto, 0, false_value)
+  set_built(e, Built.bool_proto, bool_proto)
+  add_maker(e, Group.bool, 0, "Boolean", 1, bool_proto)
+  install(e, bool_proto, Group.bool, 1, "toString:0 valueOf:0")
+  install(e, e.global, Group.global, 1, "eval:1 parseInt:2 parseFloat:1 isNaN:1 isFinite:1 decodeURI:1 decodeURIComponent:1 encodeURI:1 encodeURIComponent:1 escape:1 unescape:1")
+  set_built(e, Built.eval_function, get_named_text(e, e.global, "eval"))
+  put_named(e, e.global, "globalThis", e.global_this, hidden_flags)
+  put_named(e, e.global, "NaN", not_a_number_value(), 0)
+  put_named(e, e.global, "Infinity", number64_bits(infinity()), 0)
+  put_named(e, e.global, "undefined", undefined, 0)
+
+fn get_named_text(e: Engine, o: int, name: text) -> int
+  let v = get_from(e, o, named(e, name), o)
+  keep(e, v)
+  return v
+
+# Functions.
+
+fn function_call(e: Engine, i: int, f: int) -> int
+  let this = this_of(e, f)
+  if i >= 1 and i <= 4
+    return function_from(e, f, i)
+  if i == 5
+    if not need_function(e, this, "`apply`")
+      return undefined
+    if is_nullish(arg(e, f, 1))
+      return call(e, this, arg(e, f, 0), [])
+    let args = values_like(e, arg(e, f, 1))
+    if e.thrown
+      return undefined
+    return call(e, this, arg(e, f, 0), args)
+  if i == 6
+    return bind_function(e, this, f)
+  if i == 7
+    if not need_function(e, this, "`call`")
+      return undefined
+    # The values are on the stack already, one place too far.
+    let count = arg_count(e, f)
+    if count == 0
+      return call(e, this, undefined, [])
+    return call(e, this, arg(e, f, 0), args_from(e, f, 1))
+  if i == 8
+    return text_of_function(e, this)
+  if i == 9
+    return truth(comes_from(e, this, arg(e, f, 0)))
+  if i == 10
+    throw_type(e, "this property can't be used in strict code")
+  return undefined
+
+# The items of something like a list.
+fn values_like(e: Engine, v: int) -> [int]
+  let out: [int] = []
+  if not need_object(e, v, "a list of values")
+    return out
+  let count = length_of(e, v)
+  if count > 200000 and not e.thrown
+    throw_range(e, "too many values for one call")
+  if e.thrown
+    return out
+  for i in 0..count
+    push(out, get_place(e, v, i))
+    if e.thrown
+      return out
+  return out
+
+fn bind_function(e: Engine, this: int, f: int) -> int
+  if not need_function(e, this, "`bind`")
+    return undefined
+  let proto = proto_of(e, this)
+  if e.thrown
+    return undefined
+  let o = new_object(e, proto, bound_class)
+  let head = can_call
+  if is_maker(e, this)
+    head += can_make
+  add_flag(e, o, head)
+  let args = args_from(e, f, 1)
+  let block = new_block(e, values_kind, length(args) + 1)
+  for i in 0..length(args)
+    e.cells[block + 1 + i] = args[i]
+  set_own_cell(e, o, 0, this)
+  set_own_cell(e, o, 1, arg(e, f, 0))
+  set_own_cell(e, o, 2, block + block_0)
+  let count = whole_0
+  let there = has_own(e, this, built(e, Built.key_length))
+  if e.thrown
+    return undefined
+  if there
+    let its = get_named(e, this, Built.key_length)
+    if e.thrown
+      return undefined
+    if is_numeric(its)
+      let n = to_integer(e, its) - number64(length(args))
+      if n > 0.0
+        count = number_value(n)
+  put(e, o, built(e, Built.key_length), count, can_change)
+  let name = get_named(e, this, Built.key_name)
+  if e.thrown
+    return undefined
+  if not is_string(name)
+    name = built(e, Built.word_empty)
+  put(e, o, built(e, Built.key_name), join_letters(e, text_value(e, "bound "), name), can_change)
+  return o
+
+fn text_of_function(e: Engine, v: int) -> int
+  if not is_function(e, v)
+    throw_type(e, "this only works for a function")
+    return undefined
+  if is_class(e, v, function_class)
+    let code = e.codes[own_cell(e, v, 0)]
+    return text_value(e, slice(e.sources[code.source].letters, code.text_from, code.text_end))
+  if is_class(e, v, native_class)
+    return join_letters(e, join_letters(e, text_value(e, "function "), native_name(e, own_cell(e, v, 0))), text_value(e, "() { [native code] }"))
+  return text_value(e, "function () { [native code] }")
+
+# `new Function("a", "return a")` and its relatives.
+fn function_from(e: Engine, f: int, kind: int) -> int
+  let count = arg_count(e, f)
+  let names = ""
+  for i in 0..count - 1
+    let one = to_text(e, arg(e, f, i))
+    if e.thrown
+      return undefined
+    if i > 0
+      names += ","
+    names += text_from(e, one)
+  let body = ""
+  if count > 0
+    let one = to_text(e, arg(e, f, count - 1))
+    if e.thrown
+      return undefined
+    body = text_from(e, one)
+  let start = "function"
+  let default = Built.function_proto
+  if kind == 1
+    start = "function*"
+    default = Built.generator_function_proto
+  else if kind == 2
+    start = "async function*"
+    default = Built.async_generator_function_proto
+  else if kind == 3
+    start = "async function"
+    default = Built.async_function_proto
+  # Both parts have to be complete on their own.
+  let first = start + " anonymous(" + names + "\n) {\n"
+  if not reads_well(e, "(" + first + "})") or not reads_well(e, "(" + start + " anonymous(\n) {\n" + body + "\n})")
+    return undefined
+  let wishes = Wishes(kind=Holds.eval, flags=is_eval_code, hides_name=true)
+  let out = eval_with(e, text_value(e, "(" + first + body + "\n})"), wishes, undefined)
+  if e.thrown
+    return undefined
+  if is_new(e, f) and e.stack[f + 3] != e.stack[f]
+    let proto = proto_from(e, e.stack[f + 3], default)
+    if e.thrown
+      return undefined
+    set_shape(e, out - object_0, first_shape(e, proto))
+  return out
+
+fn reads_well(e: Engine, source: text) -> bool
+  let r = Reader(source=source)
+  push(r.inside, InFunction())
+  let f = read_program(e, r, is_eval_code)
+  if not failed(r) and (length(r.functions) < 2 or r.nodes[r.functions[f].body].next >= 0)
+    r.mistake = "this isn't one function"
+    r.mistake_at = 0
+  if not failed(r)
+    # The whole text has to be one function, and nothing that looks like more.
+    let line = r.functions[f].body
+    if not is_kind(r, line, Kind.expression) or not is_kind(r, r.nodes[line].a, Kind.function)
+      r.mistake = "this isn't one function"
+      r.mistake_at = 0
+  if failed(r)
+    throw_syntax(e, r.mistake)
+    return false
+  return true
+
+# Objects.
+
+enum ObjectDo
+  maker assign create define_all define entries freeze from_entries descriptor descriptors names symbols get_proto group has_own is
+  is_open is_frozen is_sealed keys close seal set_proto values
+  p_has_own p_is_proto_of p_is_seen p_locale_text p_text p_value p_define_getter p_define_setter p_getter p_setter p_get_proto p_set_proto
+
+fn set_up_object(e: Engine)
+  let proto = built(e, Built.object_proto)
+  let maker = add_maker(e, Group.object, 0, "Object", 1, proto)
+  set_built(e, Built.object_maker, maker)
+  install(e, maker, Group.object, 1, "assign:2 create:2 defineProperties:2 defineProperty:3 entries:1 freeze:1 fromEntries:1 getOwnPropertyDescriptor:2 getOwnPropertyDescriptors:1 getOwnPropertyNames:1 getOwnPropertySymbols:1 getPrototypeOf:1 groupBy:2 hasOwn:2 is:2 isExtensible:1 isFrozen:1 isSealed:1 keys:1 preventExtensions:1 seal:1 setPrototypeOf:2 values:1")
+  install(e, proto, Group.object, int(ObjectDo.p_has_own), "hasOwnProperty:1 isPrototypeOf:1 propertyIsEnumerable:1 toLocaleString:0 toString:0 valueOf:0 __defineGetter__:2 __defineSetter__:2 __lookupGetter__:1 __lookupSetter__:1 get=__proto__:0 set=__proto__:1")
+  set_built(e, Built.object_to_string, get_named(e, proto, Built.key_to_string))
+
+fn object_call(e: Engine, i: int, f: int) -> int
+  let this = this_of(e, f)
+  let v = arg(e, f, 0)
+  let w = arg(e, f, 1)
+  match ObjectDo(i)
+    ObjectDo.maker
+      if is_new(e, f) and e.stack[f + 3] != e.stack[f]
+        return made_object(e, f, Built.object_proto, plain_class)
+      if is_nullish(v)
+        return plain_object(e)
+      return to_object(e, v)
+    ObjectDo.assign
+      let to = to_object(e, v)
+      for k in 1..arg_count(e, f)
+        let from = arg(e, f, k)
+        if e.thrown
+          return undefined
+        if is_nullish(from)
+          continue
+        let source = to_object(e, from)
+        for key in own_keys(e, source)
+          let one = Found()
+          if not e.thrown and find_own(e, source, key, one) and bit_and(one.flags, can_see) != 0
+            let x = get_key(e, source, key)
+            set_or_throw(e, to, key, x)
+          if e.thrown
+            return undefined
+      return to
+    ObjectDo.create
+      if not is_object(v) and v != null_value
+        throw_type(e, "a prototype is an object or null, not " + shown_simple(e, v))
+        return undefined
+      let o = new_object(e, v, plain_class)
+      if w != undefined
+        define_all(e, o, w)
+      return o
+    ObjectDo.define_all
+      if not need_object(e, v, "`Object.defineProperties`")
+        return undefined
+      define_all(e, v, w)
+      return v
+    ObjectDo.define
+      if not need_object(e, v, "`Object.defineProperty`")
+        return undefined
+      let key = to_key(e, w)
+      let give = Found()
+      if e.thrown or not to_found(e, arg(e, f, 2), give)
+        return undefined
+      define_or_throw(e, v, key, give)
+      return v
+    ObjectDo.entries
+      return list_of_properties(e, v, 2)
+    ObjectDo.keys
+      return list_of_properties(e, v, 0)
+    ObjectDo.values
+      return list_of_properties(e, v, 1)
+    ObjectDo.freeze
+      if is_object(v)
+        freeze(e, v)
+      return v
+    ObjectDo.seal
+      if is_object(v)
+        if not close(e, v)
+          throw_type(e, "this object can't be closed")
+          return undefined
+        for key in own_keys(e, v)
+          define_or_throw(e, v, key, Found(given=can_change * 16))
+      return v
+    ObjectDo.close
+      if is_object(v) and not close(e, v)
+        throw_type(e, "this object can't be closed")
+      return v
+    ObjectDo.from_entries
+      if is_nullish(v)
+        throw_type(e, "`Object.fromEntries` needs something to go through")
+        return undefined
+      let o = plain_object(e)
+      let walk = Walk()
+      if not begin_walk(e, v, walk)
+        return undefined
+      while true
+        let one = next_of(e, walk)
+        if one == absent
+          break
+        if need_object(e, one, "`Object.fromEntries`")
+          let key = get_place(e, one, 0)
+          let x = undefined
+          if not e.thrown
+            x = get_place(e, one, 1)
+          if not e.thrown
+            key = to_key(e, key)
+          create_or_throw(e, o, key, x)
+        if e.thrown
+          end_walk(e, walk)
+          return undefined
+      return o
+    ObjectDo.descriptor
+      let o = to_object(e, v)
+      if e.thrown
+        return undefined
+      let key = to_key(e, w)
+      let one = Found()
+      if e.thrown or not find_own(e, o, key, one)
+        return undefined
+      return from_found(e, one)
+    ObjectDo.descriptors
+      let o = to_object(e, v)
+      if e.thrown
+        return undefined
+      let out = plain_object(e)
+      for key in own_keys(e, o)
+        let one = Found()
+        if not e.thrown and find_own(e, o, key, one)
+          create(e, out, key, from_found(e, one))
+      return out
+    ObjectDo.names, ObjectDo.symbols
+      let o = to_object(e, v)
+      if e.thrown
+        return undefined
+      let out: [int] = []
+      for key in own_keys(e, o)
+        if is_symbol(key) == (i == int(ObjectDo.symbols))
+          push(out, key_value(e, key))
+      return new_list_object(e, out)
+    ObjectDo.get_proto
+      let o = to_object(e, v)
+      if e.thrown
+        return undefined
+      return proto_of(e, o)
+    ObjectDo.group
+      let groups = group_values(e, v, w, true)
+      let o = new_object(e, null_value, plain_class)
+      if e.thrown
+        return undefined
+      for k in 0..length(groups) // 2
+        create(e, o, groups[k * 2], groups[k * 2 + 1])
+      return o
+    ObjectDo.has_own
+      let o = to_object(e, v)
+      if e.thrown
+        return undefined
+      let key = to_key(e, w)
+      return truth(not e.thrown and has_own(e, o, key))
+    ObjectDo.is
+      return truth(same_value(e, v, w))
+    ObjectDo.is_open
+      return truth(is_object(v) and is_open(e, v))
+    ObjectDo.is_frozen, ObjectDo.is_sealed
+      if not is_object(v)
+        return true_value
+      if is_open(e, v)
+        return false_value
+      for key in own_keys(e, v)
+        let one = Found()
+        if e.thrown
+          return undefined
+        if find_own(e, v, key, one)
+          if bit_and(one.flags, can_change) != 0 or i == int(ObjectDo.is_frozen) and bit_and(one.flags, can_write) != 0
+            return false_value
+      return true_value
+    ObjectDo.set_proto
+      if is_nullish(v)
+        throw_type(e, "`Object.setPrototypeOf` needs an object")
+        return undefined
+      if not is_object(w) and w != null_value
+        throw_type(e, "a prototype is an object or null, not " + shown_simple(e, w))
+        return undefined
+      if is_object(v) and not set_proto(e, v, w) and not e.thrown
+        throw_type(e, "this object can't get another prototype")
+      return v
+    ObjectDo.p_has_own
+      let key = to_key(e, v)
+      if e.thrown
+        return undefined
+      let o = to_object(e, this)
+      return truth(not e.thrown and has_own(e, o, key))
+    ObjectDo.p_is_proto_of
+      if not is_object(v)
+        return false_value
+      let o = to_object(e, this)
+      let p = proto_of(e, v)
+      while is_object(p) and not e.thrown
+        if p == o
+          return true_value
+        p = proto_of(e, p)
+      return false_value
+    ObjectDo.p_is_seen
+      let key = to_key(e, v)
+      if e.thrown
+        return undefined
+      let o = to_object(e, this)
+      let one = Found()
+      return truth(not e.thrown and find_own(e, o, key, one) and bit_and(one.flags, can_see) != 0)
+    ObjectDo.p_locale_text
+      return invoke(e, this, Built.key_to_string, [])
+    ObjectDo.p_text
+      return tag_of(e, this)
+    ObjectDo.p_value
+      return to_object(e, this)
+    ObjectDo.p_define_getter, ObjectDo.p_define_setter
+      let o = to_object(e, this)
+      if e.thrown or not need_function(e, w, "a getter or setter")
+        return undefined
+      let give = Found(flags=can_see + can_change, given=(can_see + can_change) * 16)
+      if i == int(ObjectDo.p_define_getter)
+        give.getter = w
+        give.given += gives_getter
+      else
+        give.setter = w
+        give.given += gives_setter
+      let key = to_key(e, v)
+      define_or_throw(e, o, key, give)
+      return undefined
+    ObjectDo.p_getter, ObjectDo.p_setter
+      let o = to_object(e, this)
+      if e.thrown
+        return undefined
+      let key = to_key(e, v)
+      while is_object(o) and not e.thrown
+        let one = Found()
+        if find_own(e, o, key, one)
+          if bit_and(one.flags, has_calls) == 0
+            return undefined
+          if i == int(ObjectDo.p_getter)
+            return one.getter
+          return one.setter
+        o = proto_of(e, o)
+      return undefined
+    ObjectDo.p_get_proto
+      let o = to_object(e, this)
+      if e.thrown
+        return undefined
+      return proto_of(e, o)
+    ObjectDo.p_set_proto
+      if is_nullish(this)
+        throw_type(e, "`__proto__` needs an object")
+        return undefined
+      if (is_object(v) or v == null_value) and is_object(this) and not set_proto(e, this, v) and not e.thrown
+        throw_type(e, "this object can't get another prototype")
+      return undefined
+
+# `[object Map]`.
+fn tag_of(e: Engine, this: int) -> int
+  if this == undefined
+    return text_value(e, "[object Undefined]")
+  if this == null_value
+    return text_value(e, "[object Null]")
+  let o = to_object(e, this)
+  let name = "Object"
+  if is_list(e, o)
+    name = "Array"
+  else if is_function(e, o)
+    name = "Function"
+  else
+    let class = class_of(e, o)
+    if class == error_class
+      name = "Error"
+    else if class == bool_class
+      name = "Boolean"
+    else if class == number_class
+      name = "Number"
+    else if class == text_class
+      name = "String"
+    else if class == date_class
+      name = "Date"
+    else if class == pattern_class
+      name = "RegExp"
+    else if class == arguments_class or class == linked_class
+      name = "Arguments"
+  if e.thrown
+    return undefined
+  let tag = get_from(e, o, built(e, Built.sym_to_string_tag), o)
+  if not is_string(tag)
+    tag = text_value(e, name)
+  return join_letters(e, join_letters(e, text_value(e, "[object "), tag), text_value(e, "]"))
+
+# `Array.isArray`, which looks through proxies.
+fn is_list(e: Engine, v: int) -> bool
+  if not is_object(v)
+    return false
+  if class_of(e, v) == proxy_class
+    let inner = own_cell(e, v, 0)
+    if own_cell(e, v, 1) == null_value
+      throw_type(e, "the proxy was taken back")
+      return false
+    return is_list(e, inner)
+  return class_of(e, v) == list_class
+
+fn list_of_properties(e: Engine, v: int, what: int) -> int
+  let o = to_object(e, v)
+  let out = new_list_with(e, 0)
+  if e.thrown
+    return undefined
+  for key in own_keys(e, o)
+    if is_symbol(key)
+      continue
+    let one = Found()
+    if find_own(e, o, key, one) and bit_and(one.flags, can_see) != 0
+      if what == 0
+        push_to_list(e, out, key_value(e, key))
+      else
+        let x = get_key(e, o, key)
+        if e.thrown
+          return undefined
+        if what == 2
+          x = new_list_object(e, [key_value(e, key), x])
+        push_to_list(e, out, x)
+    if e.thrown
+      return undefined
+  return out
+
+fn define_all(e: Engine, o: int, from: int)
+  let source = to_object(e, from)
+  if e.thrown
+    return
+  let keys: [int] = []
+  let wants: [Found] = []
+  for key in own_keys(e, source)
+    let one = Found()
+    if not e.thrown and find_own(e, source, key, one) and bit_and(one.flags, can_see) != 0
+      let v = get_key(e, source, key)
+      let give = Found()
+      if e.thrown or not to_found(e, v, give)
+        return
+      push(keys, key)
+      push(wants, give)
+    if e.thrown
+      return
+  for i in 0..length(keys)
+    define_or_throw(e, o, keys[i], wants[i])
+
+# `{value: 1, writable: true}` as we note it.
+fn to_found(e: Engine, v: int, f: Found) -> bool
+  forget(f)
+  if not need_object(e, v, "a property")
+    return false
+  let names = [Built.key_enumerable, Built.key_configurable, Built.key_value, Built.key_writable, Built.key_get, Built.key_set]
+  for i, name in names
+    let key = built(e, name)
+    if not has_key(e, v, key)
+      if e.thrown
+        return false
+      continue
+    let x = get_key(e, v, key)
+    if e.thrown
+      return false
+    if i == 0 or i == 1 or i == 3
+      let bit = can_see
+      if i == 1
+        bit = can_change
+      else if i == 3
+        bit = can_write
+      f.given += bit * 16
+      if to_bool(e, x)
+        f.flags += bit
+    else if i == 2
+      f.given += gives_value
+      f.value = x
+    else
+      if x != undefined and not is_function(e, x)
+        throw_type(e, "a getter or setter has to be a function")
+        return false
+      if i == 4
+        f.given += gives_getter
+        f.getter = x
+      else
+        f.given += gives_setter
+        f.setter = x
+  if bit_and(f.given, gives_getter + gives_setter) != 0 and bit_and(f.given, gives_value + can_write * 16) != 0
+    throw_type(e, "a property has a value or a getter and setter, but not both")
+    return false
+  return true
+
+fn from_found(e: Engine, f: Found) -> int
+  let o = plain_object(e)
+  if bit_and(f.flags, has_calls) != 0
+    put(e, o, built(e, Built.key_get), f.getter, all_flags)
+    put(e, o, built(e, Built.key_set), f.setter, all_flags)
+  else
+    put(e, o, built(e, Built.key_value), f.value, all_flags)
+    put(e, o, built(e, Built.key_writable), truth(bit_and(f.flags, can_write) != 0), all_flags)
+  put(e, o, built(e, Built.key_enumerable), truth(bit_and(f.flags, can_see) != 0), all_flags)
+  put(e, o, built(e, Built.key_configurable), truth(bit_and(f.flags, can_change) != 0), all_flags)
+  return o
+
+# Groups for `groupBy`: pairs of a key and a list.
+fn group_values(e: Engine, v: int, how: int, by_name: bool) -> [int]
+  let out: [int] = []
+  if is_nullish(v)
+    throw_type(e, "`groupBy` needs something to go through")
+  if e.thrown or not need_function(e, how, "`groupBy`")
+    return out
+  let walk = Walk()
+  if not begin_walk(e, v, walk)
+    return out
+  let places: {int: int} = {}
+  let i = 0
+  while true
+    let one = next_of(e, walk)
+    if one == absent
+      return out
+    let key = call(e, how, undefined, [one, whole_0 + i])
+    if by_name and not e.thrown
+      key = to_key(e, key)
+    if e.thrown
+      end_walk(e, walk)
+      return out
+    if key == number64_bits(-0.0)
+      key = whole_0
+    let at = -1
+    if by_name
+      at = get(places, key, -1)
+    else
+      for k in 0..length(out) // 2
+        if same_or_zero(e, out[k * 2], key)
+          at = k * 2
+          break
+    if at < 0
+      at = length(out)
+      places[key] = at
+      push(out, key)
+      push(out, new_list_with(e, 0))
+    push_to_list(e, out[at + 1], one)
+    i += 1
+  return out
+
+# Mistakes.
+
+const error_makers = 9
+
+fn set_up_errors(e: Engine)
+  let names = ["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "AggregateError", "SuppressedError"]
+  let first = undefined
+  for i, name in names
+    let what = Built(int(Built.error_proto) + i)
+    let parent = Built.error_proto
+    if i == 0
+      parent = Built.object_proto
+    let proto = new_proto(e, what, parent)
+    let count = 1
+    if i == 7
+      count = 2
+    else if i == 8
+      count = 3
+    let maker = add_maker(e, Group.error, i, name, count, proto)
+    if i == 0
+      first = maker
+      set_built(e, Built.error_maker, maker)
+    else
+      give_proto(e, maker - object_0, first)
+    put(e, proto, built(e, Built.key_name), text_value(e, name), hidden_flags)
+    put(e, proto, built(e, Built.key_message), built(e, Built.word_empty), hidden_flags)
+    if i == 0
+      install(e, proto, Group.error, error_makers, "toString:0")
+      install(e, maker, Group.error, error_makers + 1, "isError:1 captureStackTrace:2")
+
+fn error_call(e: Engine, i: int, f: int) -> int
+  let v = arg(e, f, 0)
+  if i == error_makers
+    let this = this_of(e, f)
+    if not need_object(e, this, "`toString` of a mistake")
+      return undefined
+    let name = get_named(e, this, Built.key_name)
+    if e.thrown
+      return undefined
+    if name == undefined
+      name = text_value(e, "Error")
+    name = to_text(e, name)
+    if e.thrown
+      return undefined
+    let message = get_named(e, this, Built.key_message)
+    if e.thrown
+      return undefined
+    if message == undefined
+      message = built(e, Built.word_empty)
+    message = to_text(e, message)
+    if e.thrown
+      return undefined
+    if letter_count(e, name) == 0
+      return message
+    if letter_count(e, message) == 0
+      return name
+    return join_letters(e, join_letters(e, name, text_value(e, ": ")), message)
+  if i == error_makers + 1
+    return truth(is_class(e, v, error_class))
+  if i == error_makers + 2
+    if need_object(e, v, "`Error.captureStackTrace`")
+      add_stack(e, v, true)
+    return undefined
+  let o = made_object(e, f, Built(int(Built.error_proto) + i), error_class)
+  if e.thrown
+    return undefined
+  let at = 0
+  if i == 7
+    at = 1
+  else if i == 8
+    at = 2
+  let message = arg(e, f, at)
+  if message != undefined
+    message = to_text(e, message)
+    if e.thrown
+      return undefined
+    put(e, o, built(e, Built.key_message), message, hidden_flags)
+  let more = arg(e, f, at + 1)
+  if i != 8 and is_object(more)
+    let there = has_key(e, more, built(e, Built.key_cause))
+    if there and not e.thrown
+      let cause = get_named(e, more, Built.key_cause)
+      put(e, o, built(e, Built.key_cause), cause, hidden_flags)
+    if e.thrown
+      return undefined
+  if i == 7
+    let list = list_from_walk(e, v)
+    if e.thrown
+      return undefined
+    put(e, o, built(e, Built.key_errors), list, hidden_flags)
+  if i == 8
+    put(e, o, built(e, Built.key_error), v, hidden_flags)
+    put(e, o, built(e, Built.key_suppressed), arg(e, f, 1), hidden_flags)
+  add_stack(e, o, true)
+  return o
+
+fn list_from_walk(e: Engine, v: int) -> int
+  let out = new_list_with(e, 0)
+  spread_into(e, out, v)
+  return out
+
+# Symbols.
+
+fn set_up_symbols(e: Engine)
+  let proto = new_proto(e, Built.symbol_proto, Built.object_proto)
+  let maker = add_maker(e, Group.symbol, 0, "Symbol", 0, proto)
+  set_built(e, Built.symbol_maker, maker)
+  install(e, maker, Group.symbol, 1, "for:1 keyFor:1")
+  install(e, proto, Group.symbol, 3, "toString:0 valueOf:0 get=description:0 @toPrimitive:1")
+  set_tag(e, proto, "Symbol")
+  let i = int(Built.sym_iterator)
+  while i <= int(Built.sym_async_dispose)
+    let word = text(Built(i))
+    put_named(e, maker, shown_as(slice(word, 4, length(word))), e.built[i], 0)
+    i += 1
+
+fn this_symbol(e: Engine, this: int) -> int
+  if is_symbol(this)
+    return this
+  if is_class(e, this, symbol_class)
+    return own_cell(e, this, 0)
+  throw_type(e, "this only works for a symbol")
+  return undefined
+
+fn symbol_call(e: Engine, i: int, f: int) -> int
+  let v = arg(e, f, 0)
+  if i == 0
+    if is_new(e, f)
+      throw_type(e, "`Symbol` can't be used with `new`")
+      return undefined
+    if v != undefined
+      v = to_text(e, v)
+    if e.thrown
+      return undefined
+    return new_symbol(e, v, 0)
+  if i == 1
+    let name = to_text(e, v)
+    if e.thrown
+      return undefined
+    let word = text_from(e, name)
+    if contains(e.symbols, word)
+      return e.symbols[word]
+    let symbol = new_symbol(e, name, 2)
+    e.symbols[word] = symbol
+    return symbol
+  if i == 2
+    if not is_symbol(v)
+      throw_type(e, "`Symbol.keyFor` needs a symbol")
+      return undefined
+    if e.cells[v - symbol_0 + 2] == 2
+      return e.cells[v - symbol_0 + 1]
+    return undefined
+  let symbol = this_symbol(e, this_of(e, f))
+  if e.thrown
+    return undefined
+  if i == 3
+    return symbol_text(e, symbol)
+  if i == 5
+    return e.cells[symbol - symbol_0 + 1]
+  return symbol
+
+fn symbol_text(e: Engine, symbol: int) -> int
+  let says = e.cells[symbol - symbol_0 + 1]
+  if says == undefined
+    says = built(e, Built.word_empty)
+  return join_letters(e, join_letters(e, text_value(e, "Symbol("), says), text_value(e, ")"))
+
+fn bool_call(e: Engine, i: int, f: int) -> int
+  if i == 0
+    let v = truth(to_bool(e, arg(e, f, 0)))
+    if not is_new(e, f)
+      return v
+    let o = made_object(e, f, Built.bool_proto, bool_class)
+    if not e.thrown
+      set_own_cell(e, o, 0, v)
+    return o
+  let this = this_of(e, f)
+  if is_class(e, this, bool_class)
+    this = own_cell(e, this, 0)
+  if this != true_value and this != false_value
+    throw_type(e, "this only works for true and false")
+    return undefined
+  if i == 1
+    return to_text(e, this)
+  return this
+
+# Functions that belong to nothing.
+
+fn global_call(e: Engine, i: int, f: int) -> int
+  let v = arg(e, f, 0)
+  if i == 0
+    let out = to_text(e, v)
+    if not e.thrown
+      let line = text_from(e, text_method(e, TextDo.to_well_formed, out, f))
+      if e.is_testing
+        push(e.says, line)
+      else
+        print(line)
+    return undefined
+  if i == 1
+    if not is_string(v)
+      return v
+    return eval_with(e, v, Wishes(kind=Holds.eval, flags=is_eval_code, inside=[InFunction()]), undefined)
+  if i == 4
+    let n = to_number(e, v)
+    return truth(n != n)
+  if i == 5
+    let n = to_number(e, v)
+    return truth(n == n and not is_infinite(n))
+  let s = to_text(e, v)
+  if e.thrown
+    return undefined
+  if i == 2
+    return parse_int(e, s, arg(e, f, 1))
+  if i == 3
+    return parse_float(e, s)
+  if i == 6
+    return decode_address(e, s, ";/?:@&=+$,#")
+  if i == 7
+    return decode_address(e, s, "")
+  if i == 8
+    return encode_address(e, s, ";/?:@&=+$,#-_.!~*'()")
+  if i == 9
+    return encode_address(e, s, "-_.!~*'()")
+  if i == 10
+    return escape_text(e, s)
+  return unescape_text(e, s)
+
+fn parse_int(e: Engine, s: int, by: int) -> int
+  let base = to_int32(e, by)
+  if e.thrown
+    return undefined
+  let at = flat(e, trimmed(e, s, true, false))
+  let count = e.cells[at + 1]
+  let i = 0
+  let minus = false
+  if count > 0 and (unit_at(e, at, 0) == 45 or unit_at(e, at, 0) == 43)
+    minus = unit_at(e, at, 0) == 45
+    i = 1
+  if base != 0 and (base < 2 or base > 36)
+    return not_a_number_value()
+  if (base == 0 or base == 16) and i + 1 < count and unit_at(e, at, i) == 48 and bit_or(unit_at(e, at, i + 1), 32) == 120
+    i += 2
+    base = 16
+  if base == 0
+    base = 10
+  let digits: [int] = []
+  while i < count
+    let d = digit_of(unit_at(e, at, i))
+    if d < 0 or d >= base
+      break
+    push(digits, d)
+    i += 1
+  if length(digits) == 0
+    return not_a_number_value()
+  let n: number64 = 0.0
+  if length(digits) <= 9
+    let whole_part = 0
+    for d in digits
+      whole_part = whole_part * base + d
+    n = number64(whole_part)
+  else
+    n = number_of_big(e, big_from_digits(e, digits, base))
+  if minus
+    n = -n
+  return number_value(n)
+
+fn digit_of(u: int) -> int
+  if u >= 48 and u <= 57
+    return u - 48
+  let low = bit_or(u, 32)
+  if u < 128 and low >= 97 and low <= 122
+    return low - 87
+  return -1
+
+fn parse_float(e: Engine, s: int) -> int
+  let what = text_from(e, trimmed(e, s, true, false))
+  let i = 0
+  let minus = false
+  if length(what) > 0 and (what[0] == 45 or what[0] == 43)
+    minus = what[0] == 45
+    i = 1
+  let n = infinity()
+  if not starts_with(slice(what, i, length(what)), "Infinity")
+    let end = decimal_end(what, i)
+    if end == i
+      return not_a_number_value()
+    n = number_from_text(slice(what, i, end))
+  if minus
+    n = -n
+  return number_value(n)
+
+fn uri_mistake(e: Engine) -> int
+  if not e.thrown
+    throw_value(e, new_error(e, Built.uri_error_proto, "this isn't a well-formed address"))
+  return undefined
+
+fn hex_text(n: int) -> text
+  let digits = "0123456789ABCDEF"
+  return slice(digits, n // 16, n // 16 + 1) + slice(digits, n % 16, n % 16 + 1)
+
+fn encode_address(e: Engine, s: int, stays: text) -> int
+  let at = flat(e, s)
+  let count = e.cells[at + 1]
+  let out: [int] = []
+  let i = 0
+  while i < count
+    let u = unit_at(e, at, i)
+    if u < 128 and (u >= 48 and u <= 57 or u >= 65 and u <= 90 or u >= 97 and u <= 122 or has_letter(stays, u))
+      push(out, u)
+      i += 1
+      continue
+    let code = code_at(e, at, i)
+    if code >= 55296 and code < 57344
+      return uri_mistake(e)
+    let some: [int] = []
+    add_bytes_of(some, code)
+    for one in some
+      let hex = hex_text(one)
+      push(out, 37, hex[0], hex[1])
+    i += units_in(code)
+  return letters_from(e, out)
+
+fn has_letter(what: text, u: int) -> bool
+  for i in 0..length(what)
+    if what[i] == u
+      return true
+  return false
+
+fn hex_pair(e: Engine, at: int, i: int) -> int
+  if i + 1 >= e.cells[at + 1]
+    return -1
+  let a = digit_of(unit_at(e, at, i))
+  let b = digit_of(unit_at(e, at, i + 1))
+  if a < 0 or a > 15 or b < 0 or b > 15
+    return -1
+  return a * 16 + b
+
+fn decode_address(e: Engine, s: int, stays: text) -> int
+  let at = flat(e, s)
+  let count = e.cells[at + 1]
+  let out: [int] = []
+  let i = 0
+  while i < count
+    let u = unit_at(e, at, i)
+    if u != 37
+      push(out, u)
+      i += 1
+      continue
+    let first = hex_pair(e, at, i + 1)
+    if first < 0
+      return uri_mistake(e)
+    if first < 128
+      if has_letter(stays, first)
+        push(out, 37, unit_at(e, at, i + 1), unit_at(e, at, i + 2))
+      else
+        push(out, first)
+      i += 3
+      continue
+    let more = 0
+    let code = 0
+    let least = 0
+    if first >= 194 and first < 224
+      more = 1
+      code = first - 192
+      least = 128
+    else if first >= 224 and first < 240
+      more = 2
+      code = first - 224
+      least = 2048
+    else if first >= 240 and first < 245
+      more = 3
+      code = first - 240
+      least = 65536
+    else
+      return uri_mistake(e)
+    i += 3
+    for k in 0..more
+      if i >= count or unit_at(e, at, i) != 37
+        return uri_mistake(e)
+      let next = hex_pair(e, at, i + 1)
+      if next < 128 or next > 191
+        return uri_mistake(e)
+      code = code * 64 + next - 128
+      i += 3
+    if code < least or code > 1114111 or code >= 55296 and code < 57344
+      return uri_mistake(e)
+    add_code(out, code)
+  return letters_from(e, out)
+
+fn escape_text(e: Engine, s: int) -> int
+  let out: [int] = []
+  for u in units_of(e, s)
+    if u < 128 and (digit_of(u) >= 0 or has_letter("@*_+-./", u))
+      push(out, u)
+    else if u < 256
+      let hex = hex_text(u)
+      push(out, 37, hex[0], hex[1])
+    else
+      let hex = hex_text(u // 256) + hex_text(u % 256)
+      push(out, 37, 117, hex[0], hex[1], hex[2], hex[3])
+  return letters_from(e, out)
+
+fn unescape_text(e: Engine, s: int) -> int
+  let at = flat(e, s)
+  let count = e.cells[at + 1]
+  let out: [int] = []
+  let i = 0
+  while i < count
+    let u = unit_at(e, at, i)
+    if u == 37
+      if i + 1 < count and unit_at(e, at, i + 1) == 117
+        let a = hex_pair(e, at, i + 2)
+        let b = hex_pair(e, at, i + 4)
+        if a >= 0 and b >= 0
+          push(out, a * 256 + b)
+          i += 6
+          continue
+      let a = hex_pair(e, at, i + 1)
+      if a >= 0
+        push(out, a)
+        i += 3
+        continue
+    push(out, u)
+    i += 1
+  return letters_from(e, out)

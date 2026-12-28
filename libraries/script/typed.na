@@ -1,0 +1,994 @@
+# The lists that look into a buffer, such as `Uint8Array`.
+
+enum TypedDo
+  parent of from species
+  maker
+  get_buffer get_length get_byte_length get_offset get_tag
+  at copy_within entries fill index includes join keys last_index locale_text reverse set_all slice sort subarray sorted reversed values with
+  every filter find find_index find_last find_last_index each map reduce reduce_right some
+  to_base64 to_hex set_from_base64 set_from_hex from_base64 from_hex
+  # One maker for each kind, from here on.
+  first_kind
+
+fn typed_name(kind: int) -> text
+  match Item(kind)
+    Item.int8
+      return "Int8Array"
+    Item.uint8
+      return "Uint8Array"
+    Item.clamped
+      return "Uint8ClampedArray"
+    Item.int16
+      return "Int16Array"
+    Item.uint16
+      return "Uint16Array"
+    Item.int32
+      return "Int32Array"
+    Item.uint32
+      return "Uint32Array"
+    Item.float16
+      return "Float16Array"
+    Item.float32
+      return "Float32Array"
+    Item.float64
+      return "Float64Array"
+    Item.big_int64
+      return "BigInt64Array"
+    Item.big_uint64
+      return "BigUint64Array"
+
+fn set_up_typed(e: Engine)
+  let proto = new_proto(e, Built.typed_proto, Built.object_proto)
+  let id = native_id(Group.typed, int(TypedDo.parent))
+  describe_native(e, id, "TypedArray", 0)
+  let parent = new_native(e, id)
+  add_flag(e, parent, can_make)
+  dress_function(e, parent)
+  put(e, parent, built(e, Built.key_prototype), proto, 0)
+  put(e, proto, built(e, Built.key_constructor), parent, hidden_flags)
+  set_built(e, Built.typed_maker, parent)
+  install(e, parent, Group.typed, 1, "of:0 from:1 get=@species:0")
+  install(e, proto, Group.typed, int(TypedDo.get_buffer), "get=buffer:0 get=length:0 get=byteLength:0 get=byteOffset:0 get=@toStringTag:0 at:1 copyWithin:2 entries:0 fill:1 indexOf:1 includes:1 join:1 keys:0 lastIndexOf:1 toLocaleString:0 reverse:0 set:1 slice:2 sort:1 subarray:2 toSorted:1 toReversed:0 values:0 with:2 every:1 filter:1 find:1 findIndex:1 findLast:1 findLastIndex:1 forEach:1 map:1 reduce:1 reduceRight:1 some:1")
+  put(e, proto, built(e, Built.sym_iterator), get_named_text(e, proto, "values"), hidden_flags)
+  put_named(e, proto, "toString", get_named_text(e, built(e, Built.list_proto), "toString"), hidden_flags)
+  for kind in 0..12
+    let what = Built(int(Built.int8_proto) + kind)
+    let one = new_proto(e, what, Built.typed_proto)
+    let maker = add_maker(e, Group.typed, int(TypedDo.first_kind) + kind, typed_name(kind), 3, one)
+    set_proto(e, maker, parent)
+    set_built(e, Built(int(Built.int8_maker) + kind), maker)
+    put_named(e, maker, "BYTES_PER_ELEMENT", whole_0 + item_size(kind), 0)
+    put_named(e, one, "BYTES_PER_ELEMENT", whole_0 + item_size(kind), 0)
+    if kind == int(Item.uint8)
+      install(e, one, Group.typed, int(TypedDo.to_base64), "toBase64:0 toHex:0 setFromBase64:1 setFromHex:1")
+      install(e, maker, Group.typed, int(TypedDo.from_base64), "fromBase64:1 fromHex:1")
+
+# A new list of the engine's own, with its own buffer.
+fn new_typed(e: Engine, kind: int, count: int) -> int
+  let o = new_object(e, built(e, Built(int(Built.int8_proto) + kind)), typed_class)
+  add_flag(e, o, is_strange)
+  if count > most_bytes // item_size(kind)
+    throw_range(e, "there isn't this much memory for a list")
+    return undefined
+  let buffer = new_buffer(e, count * item_size(kind))
+  look_into(e, o, buffer, 0, whole_0 + count, kind)
+  return o
+
+fn look_into(e: Engine, o: int, buffer: int, from: int, count: int, kind: int)
+  set_own_cell(e, o, 0, buffer)
+  set_own_cell(e, o, 1, whole_0 + from)
+  set_own_cell(e, o, 2, count)
+  set_own_cell(e, o, 3, whole_0 + kind)
+
+# How many items it has, or -1 and a mistake when it is no typed list or its memory is gone.
+fn need_typed(e: Engine, v: int) -> int
+  if not is_class(e, v, typed_class)
+    throw_type(e, "this only works for a typed list")
+    return -1
+  let count = count_now(e, v)
+  if count < 0
+    throw_type(e, "the memory of this list is gone")
+  return count
+
+# Calls a maker and looks at what it gives back.
+fn typed_from_maker(e: Engine, maker: int, args: [int]) -> int
+  let o = construct(e, maker, args, maker)
+  if e.thrown
+    return undefined
+  let count = need_typed(e, o)
+  if count < 0
+    return undefined
+  if length(args) == 1 and is_numeric(args[0]) and number64(count) < as_number64(args[0])
+    throw_type(e, "the new list is too short")
+    return undefined
+  return o
+
+# A list like this one.
+fn typed_like(e: Engine, o: int, args: [int]) -> int
+  let kind = kind_of_items(e, o)
+  let default = built(e, Built(int(Built.int8_maker) + kind))
+  let maker = maker_for(e, o, default)
+  if e.thrown
+    return undefined
+  if maker == default and length(args) == 1
+    return new_typed(e, kind, whole_of(args[0]))
+  let out = typed_from_maker(e, maker, args)
+  if not e.thrown and is_big_kind(kind_of_items(e, out)) != is_big_kind(kind)
+    throw_type(e, "bigints and numbers can't be in one list")
+    return undefined
+  return out
+
+fn typed_call(e: Engine, i: int, f: int) -> int
+  let what = TypedDo.maker
+  if i >= int(TypedDo.first_kind)
+    return make_typed(e, i - int(TypedDo.first_kind), f)
+  what = TypedDo(i)
+  let v = arg(e, f, 0)
+  let this = this_of(e, f)
+  match what
+    TypedDo.parent, TypedDo.maker
+      throw_type(e, "`TypedArray` itself makes nothing")
+      return undefined
+    TypedDo.species
+      return this
+    TypedDo.of
+      if not is_maker(e, this)
+        throw_type(e, "`of` needs something that makes objects")
+        return undefined
+      let count = arg_count(e, f)
+      let o = typed_from_maker(e, this, [whole_0 + count])
+      if e.thrown
+        return undefined
+      for k in 0..count
+        set_or_throw(e, o, whole_0 + k, arg(e, f, k))
+        if e.thrown
+          return undefined
+      return o
+    TypedDo.from
+      return typed_from(e, this, f)
+    TypedDo.from_base64, TypedDo.from_hex
+      if not is_string(v)
+        throw_type(e, "this needs a text")
+        return undefined
+      let out = Decoded()
+      if what == TypedDo.from_hex
+        decode_hex(e, v, out, 4611686018427387903)
+      else
+        if not read_base64_options(e, arg(e, f, 1), out)
+          return undefined
+        decode_base64(e, v, out, 4611686018427387903)
+      if e.thrown
+        return undefined
+      let o = new_typed(e, int(Item.uint8), length(out.bytes))
+      for k, b in out.bytes
+        put_typed(e, o, k, whole_0 + b)
+      return o
+    TypedDo.get_tag
+      if not is_class(e, this, typed_class)
+        return undefined
+      return text_value(e, typed_name(kind_of_items(e, this)))
+    TypedDo.to_base64, TypedDo.to_hex, TypedDo.set_from_base64, TypedDo.set_from_hex
+      if not is_class(e, this, typed_class) or kind_of_items(e, this) != int(Item.uint8)
+        throw_type(e, "this only works for a `Uint8Array`")
+        return undefined
+      return bytes_method(e, what, this, f)
+    else
+      if i < int(TypedDo.get_tag)
+        if not this_is(e, f, typed_class, "typed list")
+          return undefined
+        let count = count_now(e, this)
+        if what == TypedDo.get_buffer
+          return own_cell(e, this, 0)
+        if count < 0
+          return whole_0
+        if what == TypedDo.get_length
+          return whole_0 + count
+        if what == TypedDo.get_byte_length
+          return whole_0 + count * item_size(kind_of_items(e, this))
+        return own_cell(e, this, 1)
+      if what == TypedDo.set_all
+        return set_all_items(e, this, f)
+      if what == TypedDo.subarray
+        return part_of_typed(e, this, f)
+      let count = need_typed(e, this)
+      if count < 0
+        return undefined
+      if i >= int(TypedDo.every)
+        return each_typed(e, what, this, count, f)
+      return typed_method(e, what, this, count, f)
+
+fn make_typed(e: Engine, kind: int, f: int) -> int
+  if not need_new(e, f, typed_name(kind))
+    return undefined
+  let v = arg(e, f, 0)
+  let count = 0
+  if not is_object(v)
+    count = to_index(e, v)
+    if e.thrown
+      return undefined
+  let o = made_object(e, f, Built(int(Built.int8_proto) + kind), typed_class)
+  if e.thrown
+    return undefined
+  # Until it has a buffer, nobody sees it.
+  let size = item_size(kind)
+  if is_buffer(e, v)
+    let from = to_index(e, arg(e, f, 1))
+    if e.thrown
+      return undefined
+    if from % size != 0
+      throw_range(e, f"a list of this kind begins at a place that {size} divides")
+      return undefined
+    let given = arg(e, f, 2)
+    if given != undefined
+      count = to_index(e, given)
+      if e.thrown
+        return undefined
+    if is_gone(e, v)
+      throw_gone(e)
+      return undefined
+    let all = bytes_in(e, v)
+    let its = whole_0 + count
+    if given == undefined
+      if own_cell(e, v, 2) != undefined
+        if from > all
+          throw_range(e, "the list would begin behind the end of the buffer")
+          return undefined
+        its = undefined
+      else
+        if all % size != 0 or from > all
+          throw_range(e, f"the bytes of this buffer don't fit items of {size}")
+          return undefined
+        its = whole_0 + (all - from) // size
+    else if from + count * size > all
+      throw_range(e, "the list would go over the end of the buffer")
+      return undefined
+    look_into(e, o, v, from, its, kind)
+    add_flag(e, o, is_strange)
+    return o
+  let values: [int] = []
+  let source = undefined
+  if is_class(e, v, typed_class)
+    count = need_typed(e, v)
+    if count < 0
+      return undefined
+    if is_big_kind(kind) != is_big_kind(kind_of_items(e, v))
+      throw_type(e, "bigints and numbers can't be in one list")
+      return undefined
+    source = v
+  else if is_object(v)
+    let how = method_of(e, v, built(e, Built.sym_iterator))
+    if e.thrown
+      return undefined
+    if how != undefined
+      let w = Walk()
+      if is_plain_list(e, v)
+        if not begin_walk(e, v, w)
+          return undefined
+      else if not walk_with(e, v, how, w)
+        return undefined
+      while true
+        let one = next_of(e, w)
+        if e.thrown
+          return undefined
+        if one == absent
+          break
+        keep(e, one)
+        push(values, one)
+      count = length(values)
+    else
+      count = length_of(e, v)
+      if e.thrown
+        return undefined
+      source = v
+  if count > most_bytes // size
+    throw_range(e, "there isn't this much memory for a list")
+    return undefined
+  let buffer = new_buffer(e, count * size)
+  look_into(e, o, buffer, 0, whole_0 + count, kind)
+  add_flag(e, o, is_strange)
+  if source != undefined and is_class(e, source, typed_class)
+    copy_items(e, source, 0, o, 0, count)
+    return o
+  # Only a size was asked for, and the bytes are 0 already.
+  if not is_object(v)
+    return o
+  let mark = e.fresh_at
+  for k in 0..count
+    e.fresh_at = mark
+    let one = undefined
+    if source == undefined
+      one = values[k]
+    else
+      one = get_place(e, source, k)
+    if not e.thrown
+      typed_set(e, o, k, one)
+    if e.thrown
+      return undefined
+  return o
+
+fn copy_items(e: Engine, from: int, first: int, to: int, place: int, count: int)
+  let a = kind_of_items(e, from)
+  let b = kind_of_items(e, to)
+  if a == b or a + b == 3 and item_size(a) == item_size(b) and b != int(Item.clamped)
+    let size = item_size(a)
+    move_bytes(e, own_cell(e, own_cell(e, from, 0), 0) - block_0, whole_of(own_cell(e, from, 1)) + first * size, own_cell(e, own_cell(e, to, 0), 0) - block_0, whole_of(own_cell(e, to, 1)) + place * size, count * size)
+    return
+  let mark = e.fresh_at
+  for k in 0..count
+    e.fresh_at = mark
+    put_typed(e, to, place + k, typed_get(e, from, first + k))
+
+fn typed_from(e: Engine, maker: int, f: int) -> int
+  if not is_maker(e, maker)
+    throw_type(e, "`from` needs something that makes objects")
+    return undefined
+  let v = arg(e, f, 0)
+  let how = arg(e, f, 1)
+  let its = arg(e, f, 2)
+  if how != undefined and not need_function(e, how, "`from`")
+    return undefined
+  if is_nullish(v)
+    throw_type(e, "`from` needs something to go through")
+    return undefined
+  let walks = method_of(e, v, built(e, Built.sym_iterator))
+  if e.thrown
+    return undefined
+  let values: [int] = []
+  let source = undefined
+  let count = 0
+  if walks != undefined
+    let w = Walk()
+    if not walk_with(e, v, walks, w)
+      return undefined
+    while true
+      let one = next_of(e, w)
+      if e.thrown
+        return undefined
+      if one == absent
+        break
+      keep(e, one)
+      push(values, one)
+    count = length(values)
+  else
+    source = to_object(e, v)
+    count = length_of(e, source)
+    if e.thrown
+      return undefined
+  let o = typed_from_maker(e, maker, [int_value(count)])
+  if e.thrown
+    return undefined
+  for k in 0..count
+    let one = undefined
+    if source == undefined
+      one = values[k]
+    else
+      one = get_place(e, source, k)
+    if how != undefined and not e.thrown
+      one = call(e, how, its, [one, whole_0 + k])
+    if not e.thrown
+      set_or_throw(e, o, whole_0 + k, one)
+    if e.thrown
+      return undefined
+  return o
+
+fn set_all_items(e: Engine, this: int, f: int) -> int
+  if not is_class(e, this, typed_class)
+    throw_type(e, "this only works for a typed list")
+    return undefined
+  let from = to_integer(e, arg(e, f, 1))
+  if e.thrown
+    return undefined
+  if from < 0.0
+    throw_range(e, "`set` can't begin below 0")
+    return undefined
+  let count = need_typed(e, this)
+  if count < 0
+    return undefined
+  let v = arg(e, f, 0)
+  let kind = kind_of_items(e, this)
+  if is_class(e, v, typed_class)
+    let some = need_typed(e, v)
+    if some < 0
+      return undefined
+    if is_big_kind(kind) != is_big_kind(kind_of_items(e, v))
+      throw_type(e, "bigints and numbers can't be in one list")
+      return undefined
+    if number64(some) + from > number64(count)
+      throw_range(e, "the list is too short for this")
+      return undefined
+    if own_cell(e, own_cell(e, v, 0), 0) == own_cell(e, own_cell(e, this, 0), 0) and kind != kind_of_items(e, v)
+      let copied = new_typed(e, kind_of_items(e, v), some)
+      copy_items(e, v, 0, copied, 0, some)
+      v = copied
+    copy_items(e, v, 0, this, int(from), some)
+    return undefined
+  let o = to_object(e, v)
+  let some = length_of(e, o)
+  if e.thrown
+    return undefined
+  if number64(some) + from > number64(count)
+    throw_range(e, "the list is too short for this")
+    return undefined
+  let mark = e.fresh_at
+  for k in 0..some
+    e.fresh_at = mark
+    let one = get_place(e, o, k)
+    if not e.thrown
+      typed_set(e, this, int(from) + k, one)
+    if e.thrown
+      return undefined
+  return undefined
+
+fn part_of_typed(e: Engine, this: int, f: int) -> int
+  if not is_class(e, this, typed_class)
+    throw_type(e, "this only works for a typed list")
+    return undefined
+  let count = typed_length(e, this)
+  let from = place_from(e, arg(e, f, 0), count, 0)
+  if e.thrown
+    return undefined
+  let size = item_size(kind_of_items(e, this))
+  let buffer = own_cell(e, this, 0)
+  let args = [buffer, whole_0 + whole_of(own_cell(e, this, 1)) + from * size]
+  if own_cell(e, this, 2) != undefined or arg(e, f, 1) != undefined
+    let to = max(place_from(e, arg(e, f, 1), count, count), from)
+    if e.thrown
+      return undefined
+    push(args, whole_0 + to - from)
+  return typed_like(e, this, args)
+
+fn typed_method(e: Engine, what: TypedDo, this: int, count: int, f: int) -> int
+  let v = arg(e, f, 0)
+  let w = arg(e, f, 1)
+  let kind = kind_of_items(e, this)
+  match what
+    TypedDo.at
+      let i = to_int(e, v)
+      if i < 0
+        i += count
+      if e.thrown or i < 0 or i >= count
+        return undefined
+      return typed_get(e, this, i)
+    TypedDo.keys
+      return new_list_walk(e, this, 0)
+    TypedDo.values
+      return new_list_walk(e, this, 1)
+    TypedDo.entries
+      return new_list_walk(e, this, 2)
+    TypedDo.copy_within
+      let to = place_from(e, v, count, 0)
+      let from = place_from(e, w, count, 0)
+      let end = place_from(e, arg(e, f, 2), count, count)
+      if e.thrown
+        return undefined
+      let some = min(end - from, count - to)
+      if some > 0
+        let now = need_typed(e, this)
+        if now < 0
+          return undefined
+        some = min(some, min(now - from, now - to))
+        if some > 0
+          let size = item_size(kind)
+          let at = own_cell(e, own_cell(e, this, 0), 0) - block_0
+          let first = whole_of(own_cell(e, this, 1))
+          move_bytes(e, at, first + from * size, at, first + to * size, some * size)
+      return this
+    TypedDo.fill
+      let x = as_item(e, kind, v)
+      let from = place_from(e, w, count, 0)
+      let to = place_from(e, arg(e, f, 2), count, count)
+      if e.thrown
+        return undefined
+      let now = need_typed(e, this)
+      if now < 0
+        return undefined
+      for k in from..min(to, now)
+        put_typed(e, this, k, x)
+      return this
+    TypedDo.index, TypedDo.includes
+      let includes = what == TypedDo.includes
+      if count > 0
+        let i = place_from(e, w, count, 0)
+        if e.thrown
+          return undefined
+        while i < count
+          if includes
+            if same_or_zero(e, typed_get(e, this, i), v)
+              return true_value
+          else if typed_has(e, this, i) and same_strictly(e, typed_get(e, this, i), v)
+            return whole_0 + i
+          i += 1
+      if includes
+        return false_value
+      return whole_0 - 1
+    TypedDo.last_index
+      if count == 0
+        return whole_0 - 1
+      let i = count - 1
+      if arg_count(e, f) > 1
+        let n = to_int(e, w)
+        if n < 0
+          i = count + n
+        else
+          i = min(n, count - 1)
+      if e.thrown
+        return undefined
+      while i >= 0
+        if typed_has(e, this, i) and same_strictly(e, typed_get(e, this, i), v)
+          return whole_0 + i
+        i -= 1
+      return whole_0 - 1
+    TypedDo.join, TypedDo.locale_text
+      let by = one_letter(e, 44)
+      if v != undefined and what == TypedDo.join
+        by = to_text(e, v)
+        if e.thrown
+          return undefined
+      let out: [int] = []
+      let by_units = units_of(e, by)
+      for k in 0..count
+        if k > 0
+          push_all(out, by_units)
+        let one = typed_get(e, this, k)
+        if one != undefined
+          if what == TypedDo.locale_text
+            one = invoke_text(e, one, "toLocaleString")
+          one = to_text(e, one)
+          if e.thrown
+            return undefined
+          push_all(out, units_of(e, one))
+      return letters_from(e, out)
+    TypedDo.reverse
+      for k in 0..count // 2
+        let a = typed_get(e, this, k)
+        let b = typed_get(e, this, count - 1 - k)
+        put_typed(e, this, k, b)
+        put_typed(e, this, count - 1 - k, a)
+      return this
+    TypedDo.reversed
+      let out = new_typed(e, kind, count)
+      for k in 0..count
+        put_typed(e, out, k, typed_get(e, this, count - 1 - k))
+      return out
+    TypedDo.slice
+      let from = place_from(e, v, count, 0)
+      let to = place_from(e, w, count, count)
+      if e.thrown
+        return undefined
+      let some = max(to - from, 0)
+      let out = typed_like(e, this, [whole_0 + some])
+      if e.thrown
+        return undefined
+      if some > 0
+        let now = need_typed(e, this)
+        if now < 0
+          return undefined
+        some = min(some, now - from)
+        if kind == kind_of_items(e, out)
+          # Byte for byte from the front, also when both look at the same ones.
+          let size = item_size(kind)
+          let a = own_cell(e, own_cell(e, this, 0), 0) - block_0
+          let b = own_cell(e, own_cell(e, out, 0), 0) - block_0
+          let first = whole_of(own_cell(e, this, 1)) + from * size
+          let place = whole_of(own_cell(e, out, 1))
+          for k in 0..max(min(some, count_now(e, out)) * size, 0)
+            write_bits(e, b, place + k, 1, read_bits(e, a, first + k, 1))
+        else
+          for k in 0..some
+            typed_set(e, out, k, typed_get(e, this, from + k))
+            if e.thrown
+              return undefined
+      return out
+    TypedDo.sort, TypedDo.sorted
+      if v != undefined and not need_function(e, v, "`sort`")
+        return undefined
+      let values: [int] = []
+      for k in 0..count
+        let one = typed_get(e, this, k)
+        keep(e, one)
+        push(values, one)
+      let out = this
+      if what == TypedDo.sorted
+        out = new_typed(e, kind, count)
+      sort_numbers(e, values, v)
+      if e.thrown
+        return undefined
+      for k in 0..min(count, count_now(e, out))
+        put_typed(e, out, k, values[k])
+      return out
+    else
+      # `with`
+      let n = to_int(e, v)
+      if n < 0
+        n += count
+      let x = undefined
+      if not e.thrown
+        x = as_item(e, kind, w)
+      if e.thrown
+        return undefined
+      if n < 0 or n >= count_now(e, this)
+        throw_range(e, "the list has no such place")
+        return undefined
+      let out = new_typed(e, kind, count)
+      for k in 0..count
+        let one = typed_get(e, this, k)
+        if k == n
+          one = x
+        if one == undefined
+          one = as_item(e, kind, one)
+          if e.thrown
+            return undefined
+        put_typed(e, out, k, one)
+      return out
+
+# By their size, and not by their letters as usual lists do. -0 comes before 0, and NaN is last.
+fn sort_numbers(e: Engine, values: [int], how: int)
+  if how != undefined
+    sort_values(e, values, how)
+    return
+  if length(values) == 0 or not is_big(values[0])
+    # As ints that have the same order.
+    let keys: [int] = []
+    for v in values
+      let n = as_number64(v)
+      let bits = number64_bits(n)
+      if n != n
+        bits = 9223372036854775807
+      else if bits < 0
+        bits = -1 - bit_and(bits, 9223372036854775807)
+      push(keys, bits)
+    sort(keys)
+    for k, bits in keys
+      if bits == 9223372036854775807
+        values[k] = not_a_number_value()
+      else if bits < 0
+        values[k] = number_value(-number64_of_bits(-1 - bits))
+      else
+        values[k] = number_value(number64_of_bits(bits))
+    return
+  # A few bigints: into halves, and then together again.
+  let count = length(values)
+  let from = copy(values)
+  let width = 1
+  while width < count
+    let start = 0
+    while start < count
+      let i = start
+      let middle = min(start + width, count)
+      let k = middle
+      let end = min(start + width * 2, count)
+      for to in start..end
+        if i < middle and (k >= end or big_compare(e, from[k], from[i]) >= 0)
+          values[to] = from[i]
+          i += 1
+        else
+          values[to] = from[k]
+          k += 1
+      start = end
+    from = copy(values)
+    width *= 2
+
+fn each_typed(e: Engine, what: TypedDo, this: int, count: int, f: int) -> int
+  let how = arg(e, f, 0)
+  let its = arg(e, f, 1)
+  if not need_function(e, how, "this")
+    return undefined
+  let mark = e.fresh_at
+  match what
+    TypedDo.reduce, TypedDo.reduce_right
+      let forwards = what == TypedDo.reduce
+      let k = 0
+      let out = its
+      if arg_count(e, f) < 2
+        if count == 0
+          throw_type(e, "an empty list needs a first value for `reduce`")
+          return undefined
+        k = 1
+        if forwards
+          out = typed_get(e, this, 0)
+        else
+          out = typed_get(e, this, count - 1)
+      while k < count
+        let i = k
+        if not forwards
+          i = count - 1 - k
+        out = call(e, how, undefined, [out, typed_get(e, this, i), whole_0 + i, this])
+        if e.thrown
+          return undefined
+        e.fresh_at = mark
+        keep(e, out)
+        k += 1
+      return out
+    TypedDo.map
+      let out = typed_like(e, this, [whole_0 + count])
+      if e.thrown
+        return undefined
+      mark = e.fresh_at
+      for k in 0..count
+        e.fresh_at = mark
+        let one = call(e, how, its, [typed_get(e, this, k), whole_0 + k, this])
+        if not e.thrown
+          set_or_throw(e, out, whole_0 + k, one)
+        if e.thrown
+          return undefined
+      return out
+    TypedDo.filter
+      let kept: [int] = []
+      for k in 0..count
+        let one = typed_get(e, this, k)
+        keep(e, one)
+        let yes = to_bool(e, call(e, how, its, [one, whole_0 + k, this]))
+        if e.thrown
+          return undefined
+        if yes
+          push(kept, one)
+      let out = typed_like(e, this, [whole_0 + length(kept)])
+      if e.thrown
+        return undefined
+      for k, one in kept
+        typed_set(e, out, k, one)
+      return out
+    else
+      for k in 0..count
+        e.fresh_at = mark
+        let i = k
+        if what == TypedDo.find_last or what == TypedDo.find_last_index
+          i = count - 1 - k
+        let one = typed_get(e, this, i)
+        keep(e, one)
+        let yes = to_bool(e, call(e, how, its, [one, whole_0 + i, this]))
+        if e.thrown
+          return undefined
+        if what == TypedDo.every and not yes
+          return false_value
+        if yes
+          if what == TypedDo.some
+            return true_value
+          if what == TypedDo.find or what == TypedDo.find_last
+            return one
+          if what == TypedDo.find_index or what == TypedDo.find_last_index
+            return whole_0 + i
+      if what == TypedDo.every
+        return true_value
+      if what == TypedDo.some
+        return false_value
+      if what == TypedDo.find_index or what == TypedDo.find_last_index
+        return whole_0 - 1
+      return undefined
+
+# Bytes as texts: `ff00` and `/wA=`.
+
+record Decoded
+  bytes: [int]
+  # How many letters were read.
+  read = 0
+  is_url = false
+  # 0 takes an end that isn't complete, 1 wants it to be, and 2 leaves it for the next time.
+  last = 0
+
+fn read_base64_options(e: Engine, options: int, out: Decoded) -> bool
+  if options == undefined
+    return true
+  if not need_object(e, options, "the options")
+    return false
+  let alphabet = get_named_text(e, options, "alphabet")
+  if e.thrown
+    return false
+  if alphabet != undefined
+    let name = ""
+    if is_string(alphabet)
+      name = text_from(e, alphabet)
+    if name != "base64" and name != "base64url"
+      throw_type(e, "`alphabet` is `base64` or `base64url`")
+      return false
+    out.is_url = name == "base64url"
+  let last = get_named_text(e, options, "lastChunkHandling")
+  if e.thrown
+    return false
+  if last != undefined
+    let name = ""
+    if is_string(last)
+      name = text_from(e, last)
+    if name == "strict"
+      out.last = 1
+    else if name == "stop-before-partial"
+      out.last = 2
+    else if name != "loose"
+      throw_type(e, "`lastChunkHandling` is `loose`, `strict` or `stop-before-partial`")
+      return false
+  return true
+
+fn decode_hex(e: Engine, v: int, out: Decoded, most: int)
+  let at = flat(e, v)
+  let count = e.cells[at + 1]
+  if count % 2 == 1
+    throw_syntax(e, "each byte needs two digits")
+    return
+  let i = 0
+  while i < count and length(out.bytes) < most
+    let a = hex_value_of(unit_at(e, at, i))
+    let b = hex_value_of(unit_at(e, at, i + 1))
+    if a < 0 or b < 0
+      throw_syntax(e, "this isn't a digit of a byte")
+      return
+    push(out.bytes, a * 16 + b)
+    i += 2
+    out.read = i
+
+fn hex_value_of(u: int) -> int
+  if u > 127
+    return -1
+  return hex_digit(u)
+
+fn base64_value(u: int, is_url: bool) -> int
+  if u >= 65 and u <= 90
+    return u - 65
+  if u >= 97 and u <= 122
+    return u - 71
+  if u >= 48 and u <= 57
+    return u + 4
+  if is_url
+    if u == 45
+      return 62
+    if u == 95
+      return 63
+  else
+    if u == 43
+      return 62
+    if u == 47
+      return 63
+  return -1
+
+fn is_base64_blank(u: int) -> bool
+  return u == 32 or u == 9 or u == 10 or u == 12 or u == 13
+
+fn decode_base64(e: Engine, v: int, out: Decoded, most: int)
+  let at = flat(e, v)
+  let count = e.cells[at + 1]
+  if most == 0
+    return
+  let bits = 0
+  let some = 0
+  let i = 0
+  while true
+    while i < count and is_base64_blank(unit_at(e, at, i))
+      i += 1
+    if i == count
+      if some > 0
+        if out.last == 2
+          return
+        if out.last == 1 or some == 1
+          throw_syntax(e, "the end of this isn't complete")
+          return
+        add_last_bytes(out, bits, some)
+      out.read = count
+      return
+    let u = unit_at(e, at, i)
+    i += 1
+    if u == 61
+      if some < 2
+        throw_syntax(e, "there is a `=` too early")
+        return
+      while i < count and is_base64_blank(unit_at(e, at, i))
+        i += 1
+      if some == 2
+        if i == count
+          if out.last == 2
+            return
+          throw_syntax(e, "a second `=` is missing")
+          return
+        if unit_at(e, at, i) == 61
+          i += 1
+          while i < count and is_base64_blank(unit_at(e, at, i))
+            i += 1
+      if i < count
+        throw_syntax(e, "something stands behind the `=`")
+        return
+      let rest = bit_and(bits, 3)
+      if some == 2
+        rest = bit_and(bits, 15)
+      if out.last == 1 and rest != 0
+        throw_syntax(e, "the last letter has bits that mean nothing")
+        return
+      add_last_bytes(out, bits, some)
+      out.read = count
+      return
+    let n = base64_value(u, out.is_url)
+    if n < 0
+      throw_syntax(e, "a letter doesn't belong here")
+      return
+    let left = most - length(out.bytes)
+    if left == 1 and some == 2 or left == 2 and some == 3
+      return
+    bits = bits * 64 + n
+    some += 1
+    if some == 4
+      push(out.bytes, bit_and(shift_right(bits, 16), 255), bit_and(shift_right(bits, 8), 255), bit_and(bits, 255))
+      bits = 0
+      some = 0
+      out.read = i
+      if length(out.bytes) == most
+        return
+
+fn add_last_bytes(out: Decoded, bits: int, some: int)
+  if some == 2
+    push(out.bytes, shift_right(bits, 4))
+  else
+    push(out.bytes, shift_right(bits, 10), bit_and(shift_right(bits, 2), 255))
+
+fn bytes_method(e: Engine, what: TypedDo, this: int, f: int) -> int
+  let v = arg(e, f, 0)
+  match what
+    TypedDo.to_hex
+      let count = need_typed(e, this)
+      let out: [int] = []
+      for k in 0..count
+        let b = whole_of(typed_get(e, this, k))
+        push(out, digit_letter(b // 16), digit_letter(b % 16))
+      if count < 0
+        return undefined
+      return letters_from(e, out)
+    TypedDo.to_base64
+      let how = Decoded()
+      let bare = false
+      if v != undefined
+        if not need_object(e, v, "the options")
+          return undefined
+        let alphabet = get_named_text(e, v, "alphabet")
+        if e.thrown
+          return undefined
+        if alphabet != undefined
+          let name = ""
+          if is_string(alphabet)
+            name = text_from(e, alphabet)
+          if name != "base64" and name != "base64url"
+            throw_type(e, "`alphabet` is `base64` or `base64url`")
+            return undefined
+          how.is_url = name == "base64url"
+        bare = to_bool(e, get_named_text(e, v, "omitPadding"))
+        if e.thrown
+          return undefined
+      let count = need_typed(e, this)
+      if count < 0
+        return undefined
+      let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+      if how.is_url
+        letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+      let out: [int] = []
+      let k = 0
+      while k < count
+        let n = 0
+        for m in 0..3
+          n *= 256
+          if k + m < count
+            n += whole_of(typed_get(e, this, k + m))
+        for m in 0..4
+          if k + m <= count
+            push(out, letters[bit_and(shift_right(n, 18 - m * 6), 63)])
+          else if not bare
+            push(out, 61)
+        k += 3
+      return letters_from(e, out)
+    else
+      if not is_string(v)
+        throw_type(e, "this needs a text")
+        return undefined
+      let out = Decoded()
+      if what == TypedDo.set_from_base64 and not read_base64_options(e, arg(e, f, 1), out)
+        return undefined
+      let count = need_typed(e, this)
+      if count < 0
+        return undefined
+      if what == TypedDo.set_from_base64
+        decode_base64(e, v, out, count)
+      else
+        decode_hex(e, v, out, count)
+      # What was read before a mistake is written all the same.
+      for k, b in out.bytes
+        put_typed(e, this, k, whole_0 + b)
+      if e.thrown
+        return undefined
+      let o = plain_object(e)
+      put_named(e, o, "read", whole_0 + out.read, visible_flags)
+      put_named(e, o, "written", whole_0 + length(out.bytes), visible_flags)
+      return o

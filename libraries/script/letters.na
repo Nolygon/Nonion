@@ -1,0 +1,429 @@
+# Texts of scripts. A block has the count of letters, then a hash or 0, and then the letters: 8 in each cell when all of them are below 256,
+# and otherwise 4. A letter is what scripts count, 16 bits, so an emoji is two. A text is only wide when it has to be, so that two equal
+# texts always have equal cells. What is left of the last cell is 0.
+#
+# Adding two long texts only notes both, and the letters are put together when somebody reads them.
+
+const wide_text = 281474976710656
+# There is only one text with these letters that has this flag.
+const atom_text = 562949953421312
+
+fn text_at_place(at: int) -> int
+  return text_0 + at
+
+fn is_wide(e: Engine, at: int) -> bool
+  return bit_and(e.cells[at], wide_text) != 0
+
+fn new_letters(e: Engine, count: int, wide: bool) -> int
+  let size = 3 + shift_right(count + 7, 3)
+  if wide
+    size = 3 + shift_right(count + 3, 2)
+  let at = new_block(e, plain_kind, size)
+  if wide
+    e.cells[at] += wide_text
+  e.cells[at + 1] = count
+  e.cells[at + 2] = 0
+  e.cells[at + size - 1] = 0
+  return at
+
+fn letter_count(e: Engine, v: int) -> int
+  return e.cells[v - text_0 + 1]
+
+# The place of a text with its letters together.
+fn flat(e: Engine, v: int) -> int
+  let at = v - text_0
+  if bit_and(shift_right(e.cells[at], 32), 255) != joined_kind
+    return at
+  return flatten(e, at)
+
+fn flatten(e: Engine, at: int) -> int
+  if e.cells[at + 3] == undefined
+    return e.cells[at + 2] - text_0
+  let count = e.cells[at + 1]
+  let wide = bit_and(e.cells[at], wide_text) != 0
+  let out = new_letters(e, count, wide)
+  # From the last to the first, because long texts mostly grow at their end.
+  let rest = [at + text_0]
+  let end = count
+  while length(rest) > 0
+    let one = pop(rest) - text_0
+    if kind_at(e, one) == joined_kind
+      if e.cells[one + 3] == undefined
+        push(rest, e.cells[one + 2])
+      else
+        push(rest, e.cells[one + 2], e.cells[one + 3])
+    else
+      let some = e.cells[one + 1]
+      end -= some
+      copy_letters(e, one, 0, out, end, some)
+  e.cells[at + 2] = out + text_0
+  e.cells[at + 3] = undefined
+  return out
+
+fn unit_at(e: Engine, at: int, i: int) -> int
+  if bit_and(e.cells[at], wide_text) != 0
+    return bit_and(shift_right(e.cells[at + 3 + shift_right(i, 2)], shift_left(bit_and(i, 3), 4)), 65535)
+  return bit_and(shift_right(e.cells[at + 3 + shift_right(i, 3)], shift_left(bit_and(i, 7), 3)), 255)
+
+# Only right after `new_letters`, for each letter once and from the first to the last.
+fn put_unit(e: Engine, at: int, i: int, unit: int)
+  if bit_and(e.cells[at], wide_text) != 0
+    let by = shift_left(bit_and(i, 3), 4)
+    let place = at + 3 + shift_right(i, 2)
+    if by == 0
+      e.cells[place] = unit
+    else
+      e.cells[place] = bit_or(e.cells[place], shift_left(unit, by))
+    return
+  let by = shift_left(bit_and(i, 7), 3)
+  let place = at + 3 + shift_right(i, 3)
+  if by == 0
+    e.cells[place] = unit
+  else
+    e.cells[place] = bit_or(e.cells[place], shift_left(unit, by))
+
+# Puts letters over what is there.
+fn write_unit(e: Engine, at: int, i: int, unit: int)
+  if bit_and(e.cells[at], wide_text) != 0
+    let by = shift_left(bit_and(i, 3), 4)
+    let place = at + 3 + shift_right(i, 2)
+    e.cells[place] = bit_or(bit_and(e.cells[place], bit_xor(shift_left(65535, by), -1)), shift_left(unit, by))
+    return
+  let by = shift_left(bit_and(i, 7), 3)
+  let place = at + 3 + shift_right(i, 3)
+  e.cells[place] = bit_or(bit_and(e.cells[place], bit_xor(shift_left(255, by), -1)), shift_left(unit, by))
+
+fn copy_letters(e: Engine, from: int, first: int, to: int, place: int, count: int)
+  let cells = e.cells
+  let wide = is_wide(e, to)
+  if is_wide(e, from) != wide
+    for i in 0..count
+      write_unit(e, to, place + i, unit_at(e, from, first + i))
+    return
+  # How many letters are in a cell, as a power of 2, and how many bits each has.
+  let many = 3
+  let bits = 3
+  if wide
+    many = 2
+    bits = 4
+  let last = shift_left(1, many) - 1
+  let i = 0
+  while i < count and bit_and(place + i, last) != 0
+    write_unit(e, to, place + i, unit_at(e, from, first + i))
+    i += 1
+  let by = shift_left(bit_and(first + i, last), bits)
+  let a = from + 3 + shift_right(first + i, many)
+  let b = to + 3 + shift_right(place + i, many)
+  let each = last + 1
+  if by == 0
+    while i + each <= count
+      cells[b] = cells[a]
+      a += 1
+      b += 1
+      i += each
+  else
+    while i + each <= count
+      cells[b] = bit_or(unsigned_shift_right(cells[a], by), shift_left(cells[a + 1], 64 - by))
+      a += 1
+      b += 1
+      i += each
+  while i < count
+    write_unit(e, to, place + i, unit_at(e, from, first + i))
+    i += 1
+
+fn is_narrow_part(e: Engine, at: int, from: int, to: int) -> bool
+  for i in from..to
+    if unit_at(e, at, i) > 255
+      return false
+  return true
+
+fn slice_letters(e: Engine, v: int, from: int, to: int) -> int
+  let count = to - from
+  if count <= 0
+    return letters_of_nothing(e)
+  let at = flat(e, v)
+  if count == e.cells[at + 1]
+    return v
+  if count == 1
+    return one_letter(e, unit_at(e, at, from))
+  let out = new_letters(e, count, is_wide(e, at) and not is_narrow_part(e, at, from, to))
+  let size = size_at(e, out)
+  for i in out + 3..out + size
+    e.cells[i] = 0
+  copy_letters(e, at, from, out, 0, count)
+  return out + text_0
+
+fn letters_of_nothing(e: Engine) -> int
+  return e.letters[256]
+
+fn one_letter(e: Engine, unit: int) -> int
+  if unit < 256
+    return e.letters[unit]
+  let at = new_letters(e, 1, true)
+  put_unit(e, at, 0, unit)
+  return at + text_0
+
+fn join_letters(e: Engine, a: int, b: int) -> int
+  let first = letter_count(e, a)
+  let second = letter_count(e, b)
+  if first == 0
+    return b
+  if second == 0
+    return a
+  let count = first + second
+  let wide = bit_and(bit_or(e.cells[a - text_0], e.cells[b - text_0]), wide_text)
+  if count > 536870888
+    throw_range(e, "this text is too long")
+    return letters_of_nothing(e)
+  if count >= 24
+    let at = new_block(e, joined_kind, 4)
+    e.cells[at] += wide
+    e.cells[at + 1] = count
+    e.cells[at + 2] = a
+    e.cells[at + 3] = b
+    return at + text_0
+  let one = flat(e, a)
+  let two = flat(e, b)
+  let at = new_letters(e, count, wide != 0)
+  for i in at + 3..at + size_at(e, at)
+    e.cells[i] = 0
+  copy_letters(e, one, 0, at, 0, first)
+  copy_letters(e, two, 0, at, first, second)
+  return at + text_0
+
+fn same_letters(e: Engine, a: int, b: int) -> bool
+  if a == b
+    return true
+  if letter_count(e, a) != letter_count(e, b)
+    return false
+  return same_flat(e, flat(e, a), flat(e, b))
+
+fn same_flat(e: Engine, a: int, b: int) -> bool
+  let cells = e.cells
+  if cells[a + 1] != cells[b + 1] or bit_and(bit_xor(cells[a], cells[b]), wide_text) != 0
+    return false
+  if bit_and(bit_and(cells[a], cells[b]), atom_text) != 0
+    return a == b
+  for i in 3..bit_and(cells[a], 4294967295)
+    if cells[a + i] != cells[b + i]
+      return false
+  return true
+
+# Below 0 when `a` comes first, and 0 when both are the same.
+fn compare_letters(e: Engine, a: int, b: int) -> int
+  let one = flat(e, a)
+  let two = flat(e, b)
+  let first = e.cells[one + 1]
+  let second = e.cells[two + 1]
+  for i in 0..min(first, second)
+    let x = unit_at(e, one, i)
+    let y = unit_at(e, two, i)
+    if x != y
+      return x - y
+  return first - second
+
+fn hash_of_letters(e: Engine, at: int) -> int
+  let there = e.cells[at + 2]
+  if there != 0
+    return there
+  let hash = e.cells[at + 1]
+  for i in at + 3..at + size_at(e, at)
+    hash = wrapping_mul(bit_xor(hash, e.cells[i]), -7046029254386353131)
+    hash = bit_xor(hash, unsigned_shift_right(hash, 29))
+  hash = bit_or(bit_and(hash, 1152921504606846975), 1)
+  e.cells[at + 2] = hash
+  return hash
+
+# The one text with these letters, for names.
+fn atom(e: Engine, v: int) -> int
+  let at = flat(e, v)
+  if bit_and(e.cells[at], atom_text) != 0
+    return at + text_0
+  let hash = hash_of_letters(e, at)
+  if e.atom_count * 2 >= length(e.atoms)
+    grow_atoms(e)
+  let last = length(e.atoms) - 1
+  let i = bit_and(hash, last)
+  while e.atoms[i] != 0
+    let other = e.atoms[i]
+    if e.cells[other + 2] == hash and same_flat(e, other, at)
+      return other + text_0
+    i = bit_and(i + 1, last)
+  e.atoms[i] = at
+  e.atom_count += 1
+  e.cells[at] = bit_or(e.cells[at], atom_text)
+  return at + text_0
+
+fn is_atom(e: Engine, v: int) -> bool
+  return bit_and(e.cells[v - text_0], atom_text) != 0
+
+fn grow_atoms(e: Engine)
+  let old = take e.atoms
+  e.atoms = filled(max(1024, length(old) * 2), 0)
+  for at in old
+    if at != 0
+      put_atom(e, at)
+
+fn put_atom(e: Engine, at: int)
+  let last = length(e.atoms) - 1
+  let i = bit_and(e.cells[at + 2], last)
+  while e.atoms[i] != 0
+    i = bit_and(i + 1, last)
+  e.atoms[i] = at
+
+# After everything that is used has its mark.
+fn forget_atoms(e: Engine)
+  let old = take e.atoms
+  e.atoms = filled(length(old), 0)
+  e.atom_count = 0
+  for at in old
+    if at != 0 and is_marked(e, at)
+      put_atom(e, at)
+      e.atom_count += 1
+
+# From and to texts of Noira, which have UTF-8 in them. Half of a pair on its own takes three bytes, as other letters below 65536 do.
+fn text_value(e: Engine, what: text) -> int
+  let size = length(what)
+  let plain = true
+  for i in 0..size
+    if what[i] >= 128
+      plain = false
+      break
+  if plain
+    if size == 0
+      return letters_of_nothing(e)
+    if size == 1
+      return one_letter(e, what[0])
+    let at = new_letters(e, size, false)
+    let i = 0
+    let place = at + 3
+    while i < size
+      e.cells[place] = eight_bytes(what, i)
+      place += 1
+      i += 8
+    return at + text_0
+  let units: [int] = []
+  add_units(units, what, 0, size)
+  return letters_from(e, units)
+
+fn add_units(units: [int], what: text, from: int, to: int)
+  let i = from
+  while i < to
+    let b = what[i]
+    if b < 128
+      push(units, b)
+      i += 1
+    else if b < 224 and i + 1 < to
+      push(units, bit_and(b, 31) * 64 + bit_and(what[i + 1], 63))
+      i += 2
+    else if b < 240 and i + 2 < to
+      push(units, bit_and(b, 15) * 4096 + bit_and(what[i + 1], 63) * 64 + bit_and(what[i + 2], 63))
+      i += 3
+    else if i + 3 < to
+      add_code(units, bit_and(b, 7) * 262144 + bit_and(what[i + 1], 63) * 4096 + bit_and(what[i + 2], 63) * 64 + bit_and(what[i + 3], 63))
+      i += 4
+    else
+      push(units, 65533)
+      i += 1
+
+fn add_code(units: [int], code: int)
+  if code < 65536
+    push(units, code)
+  else
+    push(units, 55296 + shift_right(code - 65536, 10), 56320 + bit_and(code - 65536, 1023))
+
+fn letters_from(e: Engine, units: [int]) -> int
+  let count = length(units)
+  if count == 0
+    return letters_of_nothing(e)
+  if count == 1
+    return one_letter(e, units[0])
+  let wide = false
+  for u in units
+    if u > 255
+      wide = true
+  let at = new_letters(e, count, wide)
+  for i in 0..count
+    put_unit(e, at, i, units[i])
+  return at + text_0
+
+fn units_of(e: Engine, v: int) -> [int]
+  let at = flat(e, v)
+  let out: [int] = []
+  for i in 0..e.cells[at + 1]
+    push(out, unit_at(e, at, i))
+  return out
+
+fn add_bytes_of(out: [int], code: int)
+  if code < 128
+    push(out, code)
+  else if code < 2048
+    push(out, 192 + shift_right(code, 6), 128 + bit_and(code, 63))
+  else if code < 65536
+    push(out, 224 + shift_right(code, 12), 128 + bit_and(shift_right(code, 6), 63), 128 + bit_and(code, 63))
+  else
+    push(out, 240 + shift_right(code, 18), 128 + bit_and(shift_right(code, 12), 63), 128 + bit_and(shift_right(code, 6), 63), 128 + bit_and(code, 63))
+
+fn text_of_units(units: [int]) -> text
+  let out: [int] = []
+  let i = 0
+  while i < length(units)
+    let u = units[i]
+    if u >= 55296 and u < 56320 and i + 1 < length(units) and units[i + 1] >= 56320 and units[i + 1] < 57344
+      u = 65536 + (u - 55296) * 1024 + units[i + 1] - 56320
+      i += 1
+    add_bytes_of(out, u)
+    i += 1
+  return from_bytes(out)
+
+fn text_from(e: Engine, v: int) -> text
+  return text_of_units(units_of(e, v))
+
+# The letter from `i` on, which is two units when both halves of a pair are there.
+fn code_at(e: Engine, at: int, i: int) -> int
+  let u = unit_at(e, at, i)
+  if u >= 55296 and u < 56320 and i + 1 < e.cells[at + 1]
+    let next = unit_at(e, at, i + 1)
+    if next >= 56320 and next < 57344
+      return 65536 + (u - 55296) * 1024 + next - 56320
+  return u
+
+fn units_in(code: int) -> int
+  if code > 65535
+    return 2
+  return 1
+
+# A name from a text of the program.
+fn named(e: Engine, what: text) -> int
+  return atom(e, text_value(e, what))
+
+# Properties are found by a name, a symbol, or a whole number for places in lists. "7" is the same as 7, and "07" isn't.
+fn key_of_text(e: Engine, v: int) -> int
+  let at = flat(e, v)
+  let count = e.cells[at + 1]
+  if count > 0 and count <= 10
+    let first = unit_at(e, at, 0)
+    if first >= 48 and first <= 57
+      let i = place_in_text(e, at, count)
+      if i >= 0
+        return whole_0 + i
+  return atom(e, at + text_0)
+
+fn place_in_text(e: Engine, at: int, count: int) -> int
+  if count > 1 and unit_at(e, at, 0) == 48
+    return -1
+  let out = 0
+  for i in 0..count
+    let u = unit_at(e, at, i)
+    if u < 48 or u > 57
+      return -1
+    out = out * 10 + u - 48
+  if out > 4294967294
+    return -1
+  return out
+
+# A key as scripts see it.
+fn key_value(e: Engine, key: int) -> int
+  if is_whole(key)
+    return text_value(e, text(whole_of(key)))
+  return key

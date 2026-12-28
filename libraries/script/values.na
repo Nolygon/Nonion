@@ -1,0 +1,137 @@
+# What a script works with, in 64 bits each.
+#
+# A number with a fraction is its own bits. Everything else has bits that no number has, because all of them would be "not a number":
+#
+#   the highest 16 bits    what it is                     the rest
+#   -8                     a block that scripts don't see its place in `cells`
+#   -7                     an object                      its place
+#   -6 and -5              a whole number                 `whole_0` plus the number, from -2^48 to 2^48
+#   -4                     a text                         its place
+#   -3                     a symbol                       its place
+#   -2                     a bigint                       its place
+#   -1                     undefined, null, true, false, and marks that scripts never see
+#
+# So `shift_right(v, 48)` says what something is, and a whole number needs no memory. Counts and places in blocks are small positive ints,
+# which look like numbers here, so whoever goes through a block can tell what leads somewhere.
+
+const whole_0 = -1407374883553280
+const object_0 = -1970324836974592
+const text_0 = -1125899906842624
+const symbol_0 = -844424930131968
+const big_0 = -562949953421312
+const block_0 = -2251799813685248
+
+const undefined = -1
+const null_value = -2
+const false_value = -3
+const true_value = -4
+# A place in a list with nothing in it, and a variable before its line.
+const nothing = -5
+# What a search gives back when there is nothing.
+const absent = -6
+
+const is_object_tag = -7
+const is_text_tag = -4
+const is_symbol_tag = -3
+const is_big_tag = -2
+
+# How far whole numbers go in both directions.
+const whole_end = 281474976710656
+
+fn whole(n: int) -> int
+  return whole_0 + n
+
+fn is_whole(v: int) -> bool
+  return shift_right(v, 49) == -3
+
+fn whole_of(v: int) -> int
+  return v - whole_0
+
+fn is_object(v: int) -> bool
+  return shift_right(v, 48) == -7
+
+fn place_of(v: int) -> int
+  return v - object_0
+
+fn is_string(v: int) -> bool
+  return shift_right(v, 48) == -4
+
+fn is_symbol(v: int) -> bool
+  return shift_right(v, 48) == -3
+
+fn is_big(v: int) -> bool
+  return shift_right(v, 48) == -2
+
+# A number with a fraction, or one that is too large for a whole one. -8 with nothing behind it is what processors give for 0 / 0.
+fn is_fraction(v: int) -> bool
+  return v >= 0 or v <= block_0
+
+fn is_numeric(v: int) -> bool
+  return shift_right(v, 49) == -3 or v >= 0 or v <= block_0
+
+fn is_nullish(v: int) -> bool
+  return v == undefined or v == null_value
+
+fn truth(yes: bool) -> int
+  if yes
+    return true_value
+  return false_value
+
+fn as_number64(v: int) -> number64
+  if shift_right(v, 49) == -3
+    return number64(v - whole_0)
+  return number64_of_bits(v)
+
+fn not_a_number_value() -> int
+  return 9221120237041090560
+
+# A whole number where that is possible, because those are faster.
+fn number_value(n: number64) -> int
+  if n > -281474976710656.0 and n < 281474976710656.0
+    let i = int(n)
+    if number64(i) == n and (i != 0 or number64_bits(n) == 0)
+      return whole_0 + i
+  return number64_bits(n)
+
+fn int_value(n: int) -> int
+  if n > -281474976710656 and n < 281474976710656
+    return whole_0 + n
+  return number64_bits(number64(n))
+
+fn is_nan_value(v: int) -> bool
+  return is_fraction(v) and number64_of_bits(v) != number64_of_bits(v)
+
+fn is_infinite(n: number64) -> bool
+  return bit_and(number64_bits(n), 9223372036854775807) == 9218868437227405312
+
+fn infinity() -> number64
+  return number64_of_bits(9218868437227405312)
+
+fn nan() -> number64
+  return number64_of_bits(9221120237041090560)
+
+# Without what is behind the dot. Those from 2^52 on have nothing there.
+fn cut_off(n: number64) -> number64
+  if n >= 4503599627370496.0 or n <= -4503599627370496.0 or n != n
+    return n
+  if n < 0.0
+    return -floor(-n)
+  return floor(n)
+
+# The lowest 32 bits, as an int with a sign.
+fn wrap32(n: int) -> int
+  return shift_right(shift_left(n, 32), 32)
+
+fn int32_of(n: number64) -> int
+  if n > -90000000000000000.0 and n < 90000000000000000.0
+    return wrap32(int(n))
+  let bits = number64_bits(n)
+  let power = bit_and(unsigned_shift_right(bits, 52), 2047)
+  # From 2^84 on, the lowest 32 bits are 0.
+  if power == 2047 or power >= 1023 + 84
+    return 0
+  let part = bit_or(bit_and(bits, 4503599627370495), 4503599627370496)
+  let out = shift_left(part, power - 1075)
+  if bits < 0
+    return wrap32(wrapping_sub(0, out))
+  return wrap32(out)

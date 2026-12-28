@@ -1,0 +1,688 @@
+# `Map`, `Set` and those that hold on to nothing.
+#
+# The first cell of a map or set is a table: 1 how many entries were ever put in, 2 how many are still there, 3 how many fit, 4 the
+# table that took over, and 5 whether everything was thrown away then. After that come the beginnings of the chains, and then the
+# entries, each with a key, a value and the next one in its chain. They stay in the order in which they came. When a table is full, a
+# new one takes over, and whoever goes through the old one can still find the way from there.
+
+const table_start = 6
+
+enum MapDo
+  map_maker map_group
+  map_clear map_delete map_entries map_each map_get map_has map_keys map_put map_values map_get_put map_get_make map_size
+  set_maker
+  set_add set_clear set_delete set_entries set_each set_has set_values set_size
+  set_difference set_intersection set_disjoint set_subset set_superset set_symmetric set_union
+  weak_map_maker weak_map_delete weak_map_get weak_map_has weak_map_put weak_map_get_put weak_map_get_make
+  weak_set_maker weak_set_add weak_set_delete weak_set_has
+  ref_maker ref_get
+  registry_maker registry_add registry_drop
+  species
+
+fn set_up_maps(e: Engine)
+  let map = new_proto(e, Built.map_proto, Built.object_proto)
+  let maker = add_maker(e, Group.map, int(MapDo.map_maker), "Map", 0, map)
+  install(e, maker, Group.map, int(MapDo.map_group), "groupBy:2")
+  add_species(e, maker)
+  install(e, map, Group.map, int(MapDo.map_clear), "clear:0 delete:1 entries:0 forEach:1 get:1 has:1 keys:0 set:2 values:0 getOrInsert:2 getOrInsertComputed:2 get=size:0")
+  put(e, map, built(e, Built.sym_iterator), get_named_text(e, map, "entries"), hidden_flags)
+  set_tag(e, map, "Map")
+  let set = new_proto(e, Built.set_proto, Built.object_proto)
+  maker = add_maker(e, Group.map, int(MapDo.set_maker), "Set", 0, set)
+  add_species(e, maker)
+  install(e, set, Group.map, int(MapDo.set_add), "add:1 clear:0 delete:1 entries:0 forEach:1 has:1 values:0 get=size:0 difference:1 intersection:1 isDisjointFrom:1 isSubsetOf:1 isSupersetOf:1 symmetricDifference:1 union:1")
+  put_named(e, set, "keys", get_named_text(e, set, "values"), hidden_flags)
+  put(e, set, built(e, Built.sym_iterator), get_named_text(e, set, "values"), hidden_flags)
+  set_tag(e, set, "Set")
+  let weak = new_proto(e, Built.weak_map_proto, Built.object_proto)
+  add_maker(e, Group.map, int(MapDo.weak_map_maker), "WeakMap", 0, weak)
+  install(e, weak, Group.map, int(MapDo.weak_map_delete), "delete:1 get:1 has:1 set:2 getOrInsert:2 getOrInsertComputed:2")
+  set_tag(e, weak, "WeakMap")
+  let weak_set = new_proto(e, Built.weak_set_proto, Built.object_proto)
+  add_maker(e, Group.map, int(MapDo.weak_set_maker), "WeakSet", 0, weak_set)
+  install(e, weak_set, Group.map, int(MapDo.weak_set_add), "add:1 delete:1 has:1")
+  set_tag(e, weak_set, "WeakSet")
+  let ref = new_proto(e, Built.weak_ref_proto, Built.object_proto)
+  add_maker(e, Group.map, int(MapDo.ref_maker), "WeakRef", 1, ref)
+  install(e, ref, Group.map, int(MapDo.ref_get), "deref:0")
+  set_tag(e, ref, "WeakRef")
+  let registry = new_proto(e, Built.registry_proto, Built.object_proto)
+  add_maker(e, Group.map, int(MapDo.registry_maker), "FinalizationRegistry", 1, registry)
+  install(e, registry, Group.map, int(MapDo.registry_add), "register:2 unregister:1")
+  set_tag(e, registry, "FinalizationRegistry")
+
+# `Symbol.species`, which only gives back `this`.
+fn add_species(e: Engine, maker: int)
+  install(e, maker, Group.map, int(MapDo.species), "get=@species:0")
+
+fn new_map_table(e: Engine, room: int) -> int
+  let at = new_block(e, values_kind, table_start + room * 4)
+  let cells = e.cells
+  for i in at + 1..at + table_start + room
+    cells[i] = 0
+  for i in at + table_start + room..at + table_start + room * 4
+    cells[i] = undefined
+  cells[at + 3] = room
+  return at
+
+fn table_of(e: Engine, o: int) -> int
+  return own_cell(e, o, 0) - block_0
+
+fn count_in(e: Engine, o: int) -> int
+  return e.cells[table_of(e, o) + 2]
+
+# One way to write values that count as the same.
+fn as_key(v: int) -> int
+  if v == -9223372036854775807 - 1
+    return whole_0
+  if is_nan_value(v)
+    return not_a_number_value()
+  return v
+
+fn hash_of_key(e: Engine, key: int) -> int
+  if is_string(key)
+    return mix(hash_of_letters(e, flat(e, key)))
+  if is_big(key)
+    let at = key - big_0
+    if size_at(e, at) == 2
+      return 0
+    return mix(e.cells[at + 2])
+  return mix(key)
+
+fn is_same_key(e: Engine, a: int, b: int) -> bool
+  if a == b
+    return true
+  if is_string(a) and is_string(b)
+    return same_letters(e, a, b)
+  if is_big(a) and is_big(b)
+    return big_compare(e, a, b) == 0
+  return false
+
+# Where the entry of a key is, or -1.
+fn entry_in(e: Engine, table: int, key: int) -> int
+  let hash = hash_of_key(e, key)
+  let cells = e.cells
+  let room = cells[table + 3]
+  let i = cells[table + table_start + bit_and(hash, room - 1)]
+  while i != 0
+    let at = table + table_start + room + (i - 1) * 3
+    if is_same_key(e, cells[at], key)
+      return at
+    i = cells[at + 2]
+  return -1
+
+fn put_in_map(e: Engine, o: int, given: int, v: int)
+  let key = as_key(given)
+  let table = table_of(e, o)
+  let at = entry_in(e, table, key)
+  if at >= 0
+    e.cells[at + 1] = v
+    return
+  if e.cells[table + 1] == e.cells[table + 3]
+    let old = table
+    let room = e.cells[old + 3]
+    if e.cells[old + 2] * 2 > room
+      room *= 2
+    table = new_map_table(e, room)
+    let from = old + table_start + e.cells[old + 3]
+    for i in 0..e.cells[old + 1]
+      if e.cells[from + i * 3] != nothing
+        append_entry(e, table, e.cells[from + i * 3], e.cells[from + i * 3 + 1])
+    set_own_cell(e, o, 0, table + block_0)
+    link_tables(e, old, table)
+  append_entry(e, table, key, v)
+
+# The old table knows the new one as a value, so that it stays for whoever is still in the old one.
+fn link_tables(e: Engine, old: int, new: int)
+  e.cells[old + 4] = new + block_0
+
+fn append_entry(e: Engine, table: int, key: int, v: int)
+  let hash = hash_of_key(e, key)
+  let cells = e.cells
+  let room = cells[table + 3]
+  let i = cells[table + 1]
+  let first = table + table_start + bit_and(hash, room - 1)
+  let at = table + table_start + room + i * 3
+  cells[at] = key
+  cells[at + 1] = v
+  cells[at + 2] = cells[first]
+  cells[first] = i + 1
+  cells[table + 1] = i + 1
+  cells[table + 2] += 1
+
+fn drop_from_map(e: Engine, o: int, given: int) -> bool
+  let table = table_of(e, o)
+  let at = entry_in(e, table, as_key(given))
+  if at < 0
+    return false
+  e.cells[at] = nothing
+  e.cells[at + 1] = undefined
+  e.cells[table + 2] -= 1
+  return true
+
+fn clear_map(e: Engine, o: int)
+  let old = table_of(e, o)
+  let table = new_map_table(e, 4)
+  link_tables(e, old, table)
+  e.cells[old + 5] = 1
+  set_own_cell(e, o, 0, table + block_0)
+
+# A place in a table, for going through it while it can change.
+record Spot table=0 i=0
+
+# Where the next entry is, or -1.
+fn next_spot(e: Engine, s: Spot) -> int
+  let cells = e.cells
+  while cells[s.table + 4] != 0
+    if cells[s.table + 5] == 1
+      s.i = 0
+    else
+      let from = s.table + table_start + cells[s.table + 3]
+      let gone = 0
+      for k in 0..s.i
+        if cells[from + k * 3] == nothing
+          gone += 1
+      s.i -= gone
+    s.table = cells[s.table + 4] - block_0
+  while s.i < cells[s.table + 1]
+    let at = s.table + table_start + cells[s.table + 3] + s.i * 3
+    s.i += 1
+    if cells[at] != nothing
+      return at
+  return -1
+
+fn next_in_map(e: Engine, this: int) -> int
+  let table = own_cell(e, this, 0)
+  if table == undefined
+    return iter_result(e, undefined, true)
+  let s = Spot(table=table - block_0, i=whole_of(own_cell(e, this, 1)))
+  let at = next_spot(e, s)
+  if at < 0
+    set_own_cell(e, this, 0, undefined)
+    return iter_result(e, undefined, true)
+  set_own_cell(e, this, 0, s.table + block_0)
+  set_own_cell(e, this, 1, whole_0 + s.i)
+  let kind = whole_of(own_cell(e, this, 2))
+  let key = e.cells[at]
+  let v = e.cells[at + 1]
+  if own_cell(e, this, 3) == whole_0 + int(Built.set_walk_proto)
+    v = key
+  if kind == 0
+    return iter_result(e, key, false)
+  if kind == 1
+    return iter_result(e, v, false)
+  return iter_result(e, new_list_object(e, [key, v]), false)
+
+fn map_walk(e: Engine, o: int, kind: int) -> int
+  let proto = Built.map_walk_proto
+  if is_class(e, o, set_class)
+    proto = Built.set_walk_proto
+  return new_walk(e, proto, own_cell(e, o, 0), kind)
+
+fn new_map(e: Engine, f: int, proto: Built, class: int) -> int
+  let o = made_object(e, f, proto, class)
+  if e.thrown
+    return undefined
+  set_own_cell(e, o, 0, new_map_table(e, 4) + block_0)
+  return o
+
+fn is_native_one(e: Engine, v: int, id: int) -> bool
+  return is_class(e, v, native_class) and own_cell(e, v, 0) == id
+
+# Puts everything from `v` into a new map or set, with its own `set` or `add`.
+fn fill_map(e: Engine, o: int, v: int, name: text, pairs: bool, usual: MapDo) -> int
+  if is_nullish(v)
+    return o
+  let add = get_named_text(e, o, name)
+  if e.thrown or not need_function(e, add, "`" + name + "`")
+    return undefined
+  let quick = is_native_one(e, add, native_id(Group.map, int(usual)))
+  let w = Walk()
+  if not begin_walk(e, v, w)
+    return undefined
+  let mark = e.fresh_at
+  while true
+    e.fresh_at = mark
+    let one = next_of(e, w)
+    if e.thrown
+      return undefined
+    if one == absent
+      return o
+    keep(e, one)
+    let key = one
+    let x = one
+    if pairs
+      if need_object(e, one, "an entry of a map")
+        key = get_place(e, one, 0)
+        keep(e, key)
+        if not e.thrown
+          x = get_place(e, one, 1)
+    if not e.thrown
+      if quick and usual == MapDo.map_put
+        put_in_map(e, o, key, x)
+      else if quick and usual == MapDo.set_add
+        put_in_map(e, o, key, undefined)
+      else if pairs
+        call(e, add, o, [key, x])
+      else
+        call(e, add, o, [key])
+    if e.thrown
+      end_walk(e, w)
+      return undefined
+  return o
+
+fn map_call(e: Engine, i: int, f: int) -> int
+  let v = arg(e, f, 0)
+  let this = this_of(e, f)
+  let what = MapDo(i)
+  match what
+    MapDo.map_maker
+      if not need_new(e, f, "Map")
+        return undefined
+      let o = new_map(e, f, Built.map_proto, map_class)
+      if e.thrown
+        return undefined
+      return fill_map(e, o, v, "set", true, MapDo.map_put)
+    MapDo.map_group
+      let groups = group_values(e, v, arg(e, f, 1), false)
+      if e.thrown
+        return undefined
+      let o = new_object(e, built(e, Built.map_proto), map_class)
+      set_own_cell(e, o, 0, new_map_table(e, 4) + block_0)
+      for k in 0..length(groups) // 2
+        put_in_map(e, o, groups[k * 2], groups[k * 2 + 1])
+      return o
+    MapDo.set_maker
+      if not need_new(e, f, "Set")
+        return undefined
+      let o = new_map(e, f, Built.set_proto, set_class)
+      if e.thrown
+        return undefined
+      return fill_map(e, o, v, "add", false, MapDo.set_add)
+    MapDo.weak_map_maker, MapDo.weak_set_maker
+      let is_map = what == MapDo.weak_map_maker
+      let name = "WeakSet"
+      let proto = Built.weak_set_proto
+      let class = weak_set_class
+      if is_map
+        name = "WeakMap"
+        proto = Built.weak_map_proto
+        class = weak_map_class
+      if not need_new(e, f, name)
+        return undefined
+      let o = made_object(e, f, proto, class)
+      if e.thrown
+        return undefined
+      set_own_cell(e, o, 0, new_weak_table(e, 4) + block_0)
+      if is_map
+        return fill_map(e, o, v, "set", true, MapDo.weak_map_put)
+      return fill_map(e, o, v, "add", false, MapDo.weak_set_add)
+    MapDo.ref_maker
+      if not need_new(e, f, "WeakRef")
+        return undefined
+      if not can_be_weak(e, v)
+        throw_type(e, "`WeakRef` needs an object, not " + shown_simple(e, v))
+        return undefined
+      let o = made_object(e, f, Built.weak_ref_proto, weak_ref_class)
+      if e.thrown
+        return undefined
+      let at = new_weak_table(e, 1)
+      e.cells[at + 2] = v
+      e.cells[at + 3] = undefined
+      set_own_cell(e, o, 0, at + block_0)
+      return o
+    MapDo.ref_get
+      if not this_is(e, f, weak_ref_class, "WeakRef")
+        return undefined
+      let target = e.cells[table_of(e, this) + 2]
+      if target == nothing
+        return undefined
+      return target
+    MapDo.species
+      return this
+    MapDo.registry_maker
+      if not need_new(e, f, "FinalizationRegistry") or not need_function(e, v, "`FinalizationRegistry`")
+        return undefined
+      let o = made_object(e, f, Built.registry_proto, registry_class)
+      if e.thrown
+        return undefined
+      set_own_cell(e, o, 0, new_weak_table(e, 4) + block_0)
+      return o
+    MapDo.registry_add
+      # The language allows an engine to never call the function, and this one never does. It only remembers what can be taken back.
+      if not this_is(e, f, registry_class, "FinalizationRegistry")
+        return undefined
+      if not can_be_weak(e, v)
+        throw_type(e, "`register` needs an object, not " + shown_simple(e, v))
+        return undefined
+      if same_value(e, v, arg(e, f, 1))
+        throw_type(e, "the value that is kept can't be the object itself")
+        return undefined
+      let token = arg(e, f, 2)
+      if can_be_weak(e, token)
+        put_in_weak(e, this, token, true_value)
+      else if token != undefined
+        throw_type(e, "`register` needs an object to take something back, not " + shown_simple(e, token))
+      return undefined
+    MapDo.registry_drop
+      if not this_is(e, f, registry_class, "FinalizationRegistry")
+        return undefined
+      if not can_be_weak(e, v)
+        throw_type(e, "`unregister` needs an object, not " + shown_simple(e, v))
+        return undefined
+      return truth(drop_from_weak(e, this, v))
+    else
+      if i < int(MapDo.set_maker)
+        if not this_is(e, f, map_class, "Map")
+          return undefined
+        return map_method(e, what, this, f)
+      if i < int(MapDo.weak_map_maker)
+        if not this_is(e, f, set_class, "Set")
+          return undefined
+        if i >= int(MapDo.set_difference)
+          return compare_sets(e, what, this, v)
+        return set_method(e, what, this, f)
+      if i < int(MapDo.weak_set_maker)
+        if not this_is(e, f, weak_map_class, "WeakMap")
+          return undefined
+      else if not this_is(e, f, weak_set_class, "WeakSet")
+        return undefined
+      return weak_method(e, what, this, f)
+
+fn map_method(e: Engine, what: MapDo, this: int, f: int) -> int
+  let v = arg(e, f, 0)
+  match what
+    MapDo.map_clear
+      clear_map(e, this)
+      return undefined
+    MapDo.map_delete
+      return truth(drop_from_map(e, this, v))
+    MapDo.map_entries
+      return map_walk(e, this, 2)
+    MapDo.map_keys
+      return map_walk(e, this, 0)
+    MapDo.map_values
+      return map_walk(e, this, 1)
+    MapDo.map_each
+      return each_entry(e, this, f, true)
+    MapDo.map_get
+      let at = entry_in(e, table_of(e, this), as_key(v))
+      if at < 0
+        return undefined
+      return e.cells[at + 1]
+    MapDo.map_has
+      return truth(entry_in(e, table_of(e, this), as_key(v)) >= 0)
+    MapDo.map_put
+      put_in_map(e, this, v, arg(e, f, 1))
+      return this
+    MapDo.map_get_put, MapDo.map_get_make
+      let how = arg(e, f, 1)
+      if what == MapDo.map_get_make and not need_function(e, how, "`getOrInsertComputed`")
+        return undefined
+      let at = entry_in(e, table_of(e, this), as_key(v))
+      if at >= 0
+        return e.cells[at + 1]
+      if what == MapDo.map_get_make
+        how = call(e, how, undefined, [as_key(v)])
+        if e.thrown
+          return undefined
+      put_in_map(e, this, v, how)
+      return how
+    else
+      return whole_0 + count_in(e, this)
+
+fn each_entry(e: Engine, this: int, f: int, pairs: bool) -> int
+  let how = arg(e, f, 0)
+  let its = arg(e, f, 1)
+  if not need_function(e, how, "`forEach`")
+    return undefined
+  let s = Spot(table=table_of(e, this))
+  let mark = e.fresh_at
+  while true
+    e.fresh_at = mark
+    keep_place(e, s.table)
+    let at = next_spot(e, s)
+    if at < 0
+      return undefined
+    keep_place(e, s.table)
+    let key = e.cells[at]
+    let v = key
+    if pairs
+      v = e.cells[at + 1]
+    call(e, how, its, [v, key, this])
+    if e.thrown
+      return undefined
+  return undefined
+
+fn set_method(e: Engine, what: MapDo, this: int, f: int) -> int
+  let v = arg(e, f, 0)
+  match what
+    MapDo.set_add
+      put_in_map(e, this, v, undefined)
+      return this
+    MapDo.set_clear
+      clear_map(e, this)
+      return undefined
+    MapDo.set_delete
+      return truth(drop_from_map(e, this, v))
+    MapDo.set_entries
+      return map_walk(e, this, 2)
+    MapDo.set_values
+      return map_walk(e, this, 1)
+    MapDo.set_each
+      return each_entry(e, this, f, false)
+    MapDo.set_has
+      return truth(entry_in(e, table_of(e, this), as_key(v)) >= 0)
+    else
+      return whole_0 + count_in(e, this)
+
+# What sets with each other need from the second one, which can be anything with `size`, `has` and `keys`.
+record Other o=-1 has=-1 keys=-1 size:number64=0.0
+
+fn read_other(e: Engine, v: int, other: Other) -> bool
+  if not need_object(e, v, "a function of sets")
+    return false
+  other.o = v
+  let size = to_number(e, get_named(e, v, Built.key_size))
+  if e.thrown
+    return false
+  if size != size
+    throw_type(e, "the `size` of this set is no number")
+    return false
+  other.size = cut_off(size)
+  if other.size < 0.0
+    throw_range(e, "the `size` of a set can't be below 0")
+    return false
+  other.has = get_named(e, v, Built.key_has)
+  if e.thrown or not need_function(e, other.has, "`has`")
+    return false
+  other.keys = get_named(e, v, Built.key_keys)
+  return not e.thrown and need_function(e, other.keys, "`keys`")
+
+fn copy_set(e: Engine, this: int) -> int
+  let o = new_object(e, built(e, Built.set_proto), set_class)
+  set_own_cell(e, o, 0, new_map_table(e, 4) + block_0)
+  let s = Spot(table=table_of(e, this))
+  while true
+    let at = next_spot(e, s)
+    if at < 0
+      return o
+    put_in_map(e, o, e.cells[at], undefined)
+  return o
+
+fn is_in(e: Engine, o: int, v: int) -> bool
+  return entry_in(e, table_of(e, o), as_key(v)) >= 0
+
+fn compare_sets(e: Engine, what: MapDo, this: int, v: int) -> int
+  let other = Other()
+  if not read_other(e, v, other)
+    return undefined
+  let is_smaller = number64(count_in(e, this)) <= other.size
+  if what == MapDo.set_subset and not is_smaller
+    return false_value
+  if what == MapDo.set_superset and number64(count_in(e, this)) < other.size
+    return false_value
+  let out = undefined
+  if what == MapDo.set_intersection
+    out = new_object(e, built(e, Built.set_proto), set_class)
+    set_own_cell(e, out, 0, new_map_table(e, 4) + block_0)
+  else if what == MapDo.set_difference
+    out = copy_set(e, this)
+  if what == MapDo.set_subset or is_smaller and (what == MapDo.set_intersection or what == MapDo.set_difference or what == MapDo.set_disjoint)
+    # Asks the other one about each value of this one.
+    let s = Spot(table=table_of(e, this))
+    while true
+      let at = next_spot(e, s)
+      if at < 0
+        break
+      keep_place(e, s.table)
+      let key = e.cells[at]
+      keep(e, key)
+      let yes = to_bool(e, call(e, other.has, other.o, [key]))
+      if e.thrown
+        return undefined
+      if what == MapDo.set_subset and not yes or what == MapDo.set_disjoint and yes
+        return false_value
+      if yes and what == MapDo.set_intersection
+        put_in_map(e, out, key, undefined)
+      if yes and what == MapDo.set_difference
+        drop_from_map(e, out, key)
+  else
+    let it = call(e, other.keys, other.o, [])
+    let w = Walk()
+    if not walk_from(e, it, w)
+      return undefined
+    if what == MapDo.set_union or what == MapDo.set_symmetric
+      out = copy_set(e, this)
+    while true
+      let key = next_of(e, w)
+      if e.thrown
+        return undefined
+      if key == absent
+        break
+      match what
+        MapDo.set_union
+          put_in_map(e, out, key, undefined)
+        MapDo.set_symmetric
+          if is_in(e, this, key)
+            drop_from_map(e, out, key)
+          else
+            put_in_map(e, out, key, undefined)
+        MapDo.set_intersection
+          if is_in(e, this, key)
+            put_in_map(e, out, key, undefined)
+        MapDo.set_difference
+          drop_from_map(e, out, key)
+        else
+          if is_in(e, this, key) == (what == MapDo.set_disjoint)
+            end_walk(e, w)
+            if e.thrown
+              return undefined
+            return false_value
+  if out == undefined
+    return true_value
+  return out
+
+# Tables that hold on to nothing. After a count come pairs of a key and a value. A free pair has 0 as its key, and one that was taken out
+# has `nothing`, so that a search goes on behind it.
+
+fn can_be_weak(e: Engine, v: int) -> bool
+  return is_object(v) or is_symbol(v) and e.cells[v - symbol_0 + 2] != 2
+
+fn new_weak_table(e: Engine, room: int) -> int
+  let at = new_block(e, weak_kind, 2 + room * 2)
+  for i in at + 1..at + 2 + room * 2
+    e.cells[i] = 0
+  return at
+
+fn weak_entry(e: Engine, table: int, key: int) -> int
+  let room = (size_at(e, table) - 2) // 2
+  let i = bit_and(mix(key), room - 1)
+  let cells = e.cells
+  while true
+    let at = table + 2 + i * 2
+    if cells[at] == key
+      return at
+    if cells[at] == 0
+      return -1
+    i = bit_and(i + 1, room - 1)
+  return -1
+
+fn put_in_weak(e: Engine, o: int, key: int, v: int)
+  let table = table_of(e, o)
+  let at = weak_entry(e, table, key)
+  if at >= 0
+    e.cells[at + 1] = v
+    return
+  let room = (size_at(e, table) - 2) // 2
+  if (e.cells[table + 1] + 1) * 4 > room * 3
+    # Those that were taken out don't come along.
+    let live = 0
+    for i in 0..room
+      let k = e.cells[table + 2 + i * 2]
+      if k != 0 and k != nothing
+        live += 1
+    let more = 4
+    while more < (live + 1) * 2
+      more *= 2
+    let new = new_weak_table(e, more)
+    for i in 0..room
+      let k = e.cells[table + 2 + i * 2]
+      if k != 0 and k != nothing
+        add_weak(e, new, k, e.cells[table + 3 + i * 2])
+    table = new
+    set_own_cell(e, o, 0, table + block_0)
+  add_weak(e, table, key, v)
+
+fn add_weak(e: Engine, table: int, key: int, v: int)
+  let room = (size_at(e, table) - 2) // 2
+  let i = bit_and(mix(key), room - 1)
+  let cells = e.cells
+  while cells[table + 2 + i * 2] != 0
+    i = bit_and(i + 1, room - 1)
+  cells[table + 2 + i * 2] = key
+  cells[table + 3 + i * 2] = v
+  cells[table + 1] += 1
+
+fn drop_from_weak(e: Engine, o: int, key: int) -> bool
+  let at = weak_entry(e, table_of(e, o), key)
+  if at < 0
+    return false
+  e.cells[at] = nothing
+  e.cells[at + 1] = undefined
+  return true
+
+fn weak_method(e: Engine, what: MapDo, this: int, f: int) -> int
+  let v = arg(e, f, 0)
+  let how = arg(e, f, 1)
+  if what == MapDo.weak_map_get_make and not need_function(e, how, "`getOrInsertComputed`")
+    return undefined
+  if not can_be_weak(e, v)
+    match what
+      MapDo.weak_map_get
+        return undefined
+      MapDo.weak_map_put, MapDo.weak_set_add, MapDo.weak_map_get_put, MapDo.weak_map_get_make
+        throw_type(e, "this needs an object as its key, not " + shown_simple(e, v))
+        return undefined
+      else
+        return false_value
+  match what
+    MapDo.weak_map_put, MapDo.weak_set_add
+      put_in_weak(e, this, v, how)
+      return this
+    MapDo.weak_map_delete, MapDo.weak_set_delete
+      return truth(drop_from_weak(e, this, v))
+    MapDo.weak_map_has, MapDo.weak_set_has
+      return truth(weak_entry(e, table_of(e, this), v) >= 0)
+    else
+      let at = weak_entry(e, table_of(e, this), v)
+      if at >= 0
+        return e.cells[at + 1]
+      if what == MapDo.weak_map_get
+        return undefined
+      if what == MapDo.weak_map_get_make
+        how = call(e, how, undefined, [v])
+        if e.thrown
+          return undefined
+      put_in_weak(e, this, v, how)
+      return how

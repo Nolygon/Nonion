@@ -1,0 +1,890 @@
+# Reads the words and signs of a script, one after the other, from its UTF-8. The reader asks for the next one, because only it knows
+# whether a `/` begins a pattern.
+
+enum Token end name number big text template sign private pattern
+
+# Words that mean something. Those up to `w_with` are never names, and those up to `w_yield` aren't in strict code.
+enum Word
+  w_none w_break w_case w_catch w_class w_const w_continue w_debugger w_default w_delete w_do w_else w_enum w_export w_extends w_false
+  w_finally w_for w_function w_if w_import w_in w_instanceof w_new w_null w_return w_super w_switch w_this w_throw w_true w_try w_typeof
+  w_var w_void w_while w_with
+  w_let w_static w_implements w_interface w_package w_private w_protected w_public w_yield
+  w_await w_async w_of w_get w_set w_accessor w_eval w_arguments w_from w_as w_meta w_target w_constructor w_prototype w_using w_defer w_source
+
+const word_count = 63
+
+enum Sign
+  plain open close open_list close_list open_block close_block semicolon comma dot dots colon
+  question maybe either arrow set equal same different unlike
+  add subtract multiply divide rest power grow shrink
+  less more up_to from left right right_plain ampersand bar xor bang flip both any
+  set_add set_subtract set_multiply set_divide set_rest set_power set_left set_right set_right_plain set_and set_or set_xor set_both set_any set_either
+  hash at
+
+record Reader
+  source = ""
+  strict = false
+  is_module = false
+  # The word or sign that comes next.
+  token = Token.end
+  sign = Sign.plain
+  word = Word.w_none
+  value = 0
+  start = 0
+  end = 0
+  # Whether a new line comes before it, whether it was written with `\u`, and whether it has an old kind of number or escape.
+  after_line = false
+  escaped = false
+  old_form = -1
+  # Where the last one ended.
+  last_end = 0
+  # Templates: the letters as they are written, and whether the text goes on after `${`.
+  raw = 0
+  goes_on = false
+  wrong_escape = false
+  mistake = ""
+  mistake_at = -1
+  nodes: [Node]
+  functions: [Written]
+  # What the function that is read now allows. A list with one item, because that is never empty.
+  inside: [InFunction]
+  labels: [Label]
+  # Where something is that only a pattern can have, such as `{a = 1}`, or -1.
+  only_pattern = -1
+  double_proto = -1
+  await_at = -1
+  # Where `await` was a name for the last time.
+  await_name_at = -1
+  # Whether the lines that were read last begin with "use strict".
+  says_strict = false
+  # A node with the name `arguments` that is only used to read a value.
+  quiet = -1
+  yield_at = -1
+  depth = 0
+  no_in = false
+  classes: [PrivateNames]
+  # Private names around an `eval`.
+  outer_private: [int]
+  source_index = 0
+  # How many calls of `eval` are right in this function, how many of them and `with` there were so far, and where the last was.
+  evals = 0
+  dynamic = 0
+  eval_at = -1
+  # Where names and properties get values.
+  sets: [int]
+  scopes: [Scope]
+  variables: [Variable]
+  # Above 0 for an `eval` in a function: the names around it, as a place in `Engine.scopes`.
+  outer_scope = 0
+  program_names: [int]
+  var_names: [int]
+  loose_functions: [int]
+  # Whether the names in a pattern get their first value.
+  declaring = false
+  exports: [int]
+  export_wants: [int]
+  allow_html = true
+
+fn fail_at(r: Reader, at: int, message: text)
+  if r.mistake_at < 0
+    r.mistake = message
+    r.mistake_at = at
+  r.token = Token.end
+  r.sign = Sign.plain
+
+fn failed(r: Reader) -> bool
+  return r.mistake_at >= 0
+
+fn byte_at(r: Reader, i: int) -> int
+  if i < length(r.source)
+    return r.source[i]
+  return -1
+
+# The letter at `i`, with 32 times its value and how many bytes it takes.
+fn decode(source: text, i: int) -> int
+  let b = source[i]
+  let size = length(source)
+  if b < 128
+    return b * 32 + 1
+  if b < 224 and i + 1 < size
+    return (bit_and(b, 31) * 64 + bit_and(source[i + 1], 63)) * 32 + 2
+  if b < 240 and i + 2 < size
+    return (bit_and(b, 15) * 4096 + bit_and(source[i + 1], 63) * 64 + bit_and(source[i + 2], 63)) * 32 + 3
+  if i + 3 < size
+    return (bit_and(b, 7) * 262144 + bit_and(source[i + 1], 63) * 4096 + bit_and(source[i + 2], 63) * 64 + bit_and(source[i + 3], 63)) * 32 + 4
+  return 65533 * 32 + 1
+
+fn is_word_byte(b: int) -> bool
+  return b >= 97 and b <= 122 or b >= 65 and b <= 90 or b >= 48 and b <= 57 or b == 95 or b == 36
+
+fn is_space_code(c: int) -> bool
+  return c == 32 or c >= 9 and c <= 13 or c == 160 or c == 65279 or c == 5760 or c >= 8192 and c <= 8202 or c == 8232 or c == 8233 or c == 8239 or c == 8287 or c == 12288
+
+fn is_line_code(c: int) -> bool
+  return c == 10 or c == 13 or c == 8232 or c == 8233
+
+# Goes past blanks and comments.
+fn skip_blanks(r: Reader)
+  let source = r.source
+  let size = length(source)
+  let i = r.end
+  while i < size
+    let b = source[i]
+    if b == 32 or b == 9 or b == 11 or b == 12
+      i += 1
+    else if b == 10 or b == 13
+      r.after_line = true
+      i += 1
+    else if b == 47 and i + 1 < size and source[i + 1] == 47
+      i = end_of_line(source, i + 2)
+    else if b == 47 and i + 1 < size and source[i + 1] == 42
+      let from = i
+      i += 2
+      while i + 1 < size and not (source[i] == 42 and source[i + 1] == 47)
+        if source[i] == 10 or source[i] == 13 or source[i] == 226 and i + 2 < size and source[i + 1] == 128 and (source[i + 2] == 168 or source[i + 2] == 169)
+          r.after_line = true
+        i += 1
+      if i + 1 >= size
+        r.end = size
+        fail_at(r, from, "this comment has no end")
+        return
+      i += 2
+    else if b >= 128
+      let c = decode(source, i)
+      if not is_space_code(c // 32)
+        break
+      if is_line_code(c // 32)
+        r.after_line = true
+      i += c % 32
+    else if b == 60 and r.allow_html and not r.is_module and starts_at(source, i, "<!--")
+      i = end_of_line(source, i + 4)
+    else if b == 45 and r.allow_html and not r.is_module and (r.after_line or r.last_end == 0) and starts_at(source, i, "-->")
+      i = end_of_line(source, i + 3)
+    else
+      break
+  r.end = i
+
+fn starts_at(source: text, i: int, what: text) -> bool
+  if i + length(what) > length(source)
+    return false
+  for k in 0..length(what)
+    if source[i + k] != what[k]
+      return false
+  return true
+
+fn end_of_line(source: text, i: int) -> int
+  while i < length(source)
+    let b = source[i]
+    if b == 10 or b == 13
+      return i
+    if b == 226 and i + 2 < length(source) and source[i + 1] == 128 and (source[i + 2] == 168 or source[i + 2] == 169)
+      return i
+    i += 1
+  return i
+
+# Reads the next word or sign. With `pattern`, a `/` begins a pattern.
+fn advance(e: Engine, r: Reader, pattern: bool)
+  if r.mistake_at >= 0
+    r.token = Token.end
+    r.sign = Sign.plain
+    return
+  r.last_end = r.end
+  r.after_line = false
+  r.escaped = false
+  r.sign = Sign.plain
+  skip_blanks(r)
+  if r.mistake_at >= 0
+    return
+  let source = r.source
+  let i = r.end
+  r.start = i
+  if i >= length(source)
+    r.token = Token.end
+    return
+  let b = source[i]
+  if b >= 97 and b <= 122 or b >= 65 and b <= 90 or b == 95 or b == 36
+    let from = i
+    i += 1
+    while i < length(source) and is_word_byte(source[i])
+      i += 1
+    if i < length(source) and (source[i] >= 128 or source[i] == 92)
+      read_long_word(e, r, from)
+      return
+    r.end = i
+    r.token = Token.name
+    r.value = atom_of_part(e, source, from, i)
+    r.word = Word(get(e.words, r.value, 0))
+    return
+  if b >= 48 and b <= 57 or b == 46 and byte_at(r, i + 1) >= 48 and byte_at(r, i + 1) <= 57
+    read_number(e, r)
+    return
+  if b == 34 or b == 39
+    read_text(e, r, b)
+    return
+  if b == 96
+    r.end = i + 1
+    read_template(e, r)
+    return
+  if b >= 128 or b == 92
+    read_long_word(e, r, i)
+    return
+  if b == 35
+    if i == 0 and byte_at(r, 1) == 33
+      r.end = end_of_line(source, 2)
+      advance(e, r, pattern)
+      return
+    r.end = i + 1
+    let next = byte_at(r, i + 1)
+    if next < 0
+      fail_at(r, i, "a name has to come after `#`")
+      return
+    read_long_word(e, r, i + 1)
+    r.token = Token.private
+    r.start = i
+    return
+  if b == 47 and pattern
+    read_pattern(e, r)
+    return
+  r.token = Token.sign
+  read_sign(r, b, i)
+
+fn sign_of(r: Reader, sign: Sign, size: int)
+  r.sign = sign
+  r.end = r.start + size
+
+fn read_sign(r: Reader, b: int, i: int)
+  let c = byte_at(r, i + 1)
+  let d = byte_at(r, i + 2)
+  if b == 40
+    sign_of(r, Sign.open, 1)
+  else if b == 41
+    sign_of(r, Sign.close, 1)
+  else if b == 46
+    if c == 46 and d == 46
+      sign_of(r, Sign.dots, 3)
+    else
+      sign_of(r, Sign.dot, 1)
+  else if b == 44
+    sign_of(r, Sign.comma, 1)
+  else if b == 59
+    sign_of(r, Sign.semicolon, 1)
+  else if b == 61
+    if c == 61
+      if d == 61
+        sign_of(r, Sign.same, 3)
+      else
+        sign_of(r, Sign.equal, 2)
+    else if c == 62
+      sign_of(r, Sign.arrow, 2)
+    else
+      sign_of(r, Sign.set, 1)
+  else if b == 123
+    sign_of(r, Sign.open_block, 1)
+  else if b == 125
+    sign_of(r, Sign.close_block, 1)
+  else if b == 91
+    sign_of(r, Sign.open_list, 1)
+  else if b == 93
+    sign_of(r, Sign.close_list, 1)
+  else if b == 58
+    sign_of(r, Sign.colon, 1)
+  else if b == 63
+    if c == 63
+      if d == 61
+        sign_of(r, Sign.set_either, 3)
+      else
+        sign_of(r, Sign.either, 2)
+    else if c == 46 and not (d >= 48 and d <= 57)
+      sign_of(r, Sign.maybe, 2)
+    else
+      sign_of(r, Sign.question, 1)
+  else if b == 43
+    two_ways(r, c, 43, Sign.add, Sign.grow, Sign.set_add)
+  else if b == 45
+    two_ways(r, c, 45, Sign.subtract, Sign.shrink, Sign.set_subtract)
+  else if b == 42
+    if c == 42
+      if d == 61
+        sign_of(r, Sign.set_power, 3)
+      else
+        sign_of(r, Sign.power, 2)
+    else
+      two_ways(r, c, -9, Sign.multiply, Sign.multiply, Sign.set_multiply)
+  else if b == 47
+    two_ways(r, c, -9, Sign.divide, Sign.divide, Sign.set_divide)
+  else if b == 37
+    two_ways(r, c, -9, Sign.rest, Sign.rest, Sign.set_rest)
+  else if b == 33
+    if c == 61
+      if d == 61
+        sign_of(r, Sign.unlike, 3)
+      else
+        sign_of(r, Sign.different, 2)
+    else
+      sign_of(r, Sign.bang, 1)
+  else if b == 38
+    if c == 38 and d == 61
+      sign_of(r, Sign.set_both, 3)
+    else
+      two_ways(r, c, 38, Sign.ampersand, Sign.both, Sign.set_and)
+  else if b == 124
+    if c == 124 and d == 61
+      sign_of(r, Sign.set_any, 3)
+    else
+      two_ways(r, c, 124, Sign.bar, Sign.any, Sign.set_or)
+  else if b == 94
+    two_ways(r, c, -9, Sign.xor, Sign.xor, Sign.set_xor)
+  else if b == 126
+    sign_of(r, Sign.flip, 1)
+  else if b == 60
+    if c == 60
+      if d == 61
+        sign_of(r, Sign.set_left, 3)
+      else
+        sign_of(r, Sign.left, 2)
+    else
+      two_ways(r, c, -9, Sign.less, Sign.less, Sign.up_to)
+  else if b == 62
+    if c == 62
+      if d == 62
+        if byte_at(r, i + 3) == 61
+          sign_of(r, Sign.set_right_plain, 4)
+        else
+          sign_of(r, Sign.right_plain, 3)
+      else if d == 61
+        sign_of(r, Sign.set_right, 3)
+      else
+        sign_of(r, Sign.right, 2)
+    else
+      two_ways(r, c, -9, Sign.more, Sign.more, Sign.from)
+  else if b == 64
+    sign_of(r, Sign.at, 1)
+  else
+    fail_at(r, i, "this sign means nothing in a script")
+
+# A sign alone, the same twice, or with `=` behind it.
+fn two_ways(r: Reader, next: int, same: int, one: Sign, twice: Sign, set: Sign)
+  if next == same
+    sign_of(r, twice, 2)
+  else if next == 61
+    sign_of(r, set, 2)
+  else
+    sign_of(r, one, 1)
+
+# The name between two places, which are all letters below 128. When there is one already, nothing new stays behind.
+fn atom_of_part(e: Engine, source: text, from: int, to: int) -> int
+  let count = to - from
+  if count == 1
+    return atom(e, one_letter(e, source[from]))
+  let at = new_letters(e, count, false)
+  let i = from
+  let place = at + 3
+  while i < to
+    let some = eight_bytes(source, i)
+    if to - i < 8
+      some = bit_and(some, shift_left(1, (to - i) * 8) - 1)
+    e.cells[place] = some
+    place += 1
+    i += 8
+  let out = atom(e, at + text_0)
+  if out != at + text_0
+    e.next = at
+    e.used -= size_at(e, at)
+    e.fresh_at -= 1
+  return out
+
+# A word that has letters from other scripts or `\u` in it.
+fn read_long_word(e: Engine, r: Reader, from: int)
+  let source = r.source
+  let units: [int] = []
+  let i = from
+  r.token = Token.name
+  r.value = e.built[int(Built.word_empty)]
+  while i < length(source)
+    let c = 0
+    let size = 0
+    if source[i] == 92
+      if byte_at(r, i + 1) != 117
+        fail_at(r, i, "this can't be in a name")
+        return
+      let got = read_escape_u(r, i + 2)
+      if got < 0
+        fail_at(r, i, "this can't be in a name")
+        return
+      c = got // 16
+      size = 2 + got % 16
+      r.escaped = true
+    else
+      let one = decode(source, i)
+      c = one // 32
+      size = one % 32
+    let fits = false
+    if length(units) == 0
+      fits = begins_name(c)
+    else
+      fits = is_in_name(c)
+    if not fits
+      if source[i] == 92 or length(units) == 0
+        fail_at(r, i, "this can't be in a name")
+        return
+      break
+    add_code(units, c)
+    i += size
+  r.end = i
+  if length(units) == 0
+    fail_at(r, from, "a name has to be here")
+    return
+  r.value = atom(e, letters_from(e, units))
+  r.word = Word(get(e.words, r.value, 0))
+
+fn begins_name(c: int) -> bool
+  if c < 128
+    return c >= 97 and c <= 122 or c >= 65 and c <= 90 or c == 95 or c == 36
+  return has_property(c, "ID_Start")
+
+fn is_in_name(c: int) -> bool
+  if c < 128
+    return is_word_byte(c)
+  return c == 8204 or c == 8205 or has_property(c, "ID_Continue")
+
+fn hex_digit(b: int) -> int
+  if b >= 48 and b <= 57
+    return b - 48
+  if b >= 97 and b <= 102
+    return b - 87
+  if b >= 65 and b <= 70
+    return b - 55
+  return -1
+
+# After `\u`: 16 times the letter plus how many bytes it takes, or -1. Braces can have any number of digits, and more than 11 bytes count
+# as 15.
+fn read_escape_u(r: Reader, i: int) -> int
+  let c = 0
+  if byte_at(r, i) == 123
+    let k = i + 1
+    while hex_digit(byte_at(r, k)) >= 0
+      c = min(c * 16 + hex_digit(byte_at(r, k)), 2000000)
+      k += 1
+    if k == i + 1 or byte_at(r, k) != 125 or c > 1114111
+      return -1
+    if k + 1 - i > 15
+      # Zeros in front that nobody writes, except to try this.
+      return -1
+    return c * 16 + k + 1 - i
+  for k in 0..4
+    let d = hex_digit(byte_at(r, i + k))
+    if d < 0
+      return -1
+    c = c * 16 + d
+  return c * 16 + 4
+
+fn read_text(e: Engine, r: Reader, quote: int)
+  let source = r.source
+  let from = r.start + 1
+  let i = from
+  r.token = Token.text
+  while i < length(source) and source[i] != quote and source[i] != 92 and source[i] < 128 and source[i] != 10 and source[i] != 13
+    i += 1
+  if i < length(source) and source[i] == quote
+    r.end = i + 1
+    r.value = letters_of_nothing(e)
+    if i > from
+      r.value = atom_of_part(e, source, from, i)
+    return
+  let units: [int] = []
+  for k in from..i
+    push(units, source[k])
+  while true
+    if i >= length(source) or source[i] == 10 or source[i] == 13
+      fail_at(r, r.start, "this text has no end")
+      return
+    if source[i] == quote
+      break
+    if source[i] == 92
+      r.escaped = true
+      i = read_escape(r, i, units, false)
+      if i < 0
+        fail_at(r, r.start, "a `\\` in this text has something wrong behind it")
+        return
+    else
+      let one = decode(source, i)
+      add_code(units, one // 32)
+      i += one % 32
+  r.end = i + 1
+  r.value = letters_from(e, units)
+
+# What `\` and the letters behind it stand for. Gives back where it goes on, or -1.
+fn read_escape(r: Reader, i: int, units: [int], template: bool) -> int
+  let b = byte_at(r, i + 1)
+  if b < 0
+    return -1
+  if b == 110
+    push(units, 10)
+  else if b == 116
+    push(units, 9)
+  else if b == 114
+    push(units, 13)
+  else if b == 98
+    push(units, 8)
+  else if b == 118
+    push(units, 11)
+  else if b == 102
+    push(units, 12)
+  else if b == 13
+    if byte_at(r, i + 2) == 10
+      return i + 3
+  else if b == 10
+    return i + 2
+  else if b == 120
+    let one = hex_digit(byte_at(r, i + 2))
+    let two = hex_digit(byte_at(r, i + 3))
+    if one < 0 or two < 0
+      return -1
+    push(units, one * 16 + two)
+    return i + 4
+  else if b == 117
+    if byte_at(r, i + 2) == 123
+      let c = 0
+      let k = i + 3
+      while hex_digit(byte_at(r, k)) >= 0
+        c = min(c * 16 + hex_digit(byte_at(r, k)), 2000000)
+        k += 1
+      if k == i + 3 or byte_at(r, k) != 125 or c > 1114111
+        return -1
+      add_code(units, c)
+      return k + 1
+    let got = read_escape_u(r, i + 2)
+    if got < 0
+      return -1
+    push(units, got // 16)
+    return i + 2 + got % 16
+  else if b >= 48 and b <= 57
+    let next = byte_at(r, i + 2)
+    if b == 48 and not (next >= 48 and next <= 57)
+      push(units, 0)
+      return i + 2
+    if template
+      return -1
+    if r.old_form < 0
+      r.old_form = i
+    if r.strict
+      return -1
+    if b >= 56
+      push(units, b)
+      return i + 2
+    let c = b - 48
+    let k = i + 2
+    let most = 2
+    if b >= 52
+      most = 1
+    while most > 0 and byte_at(r, k) >= 48 and byte_at(r, k) <= 55
+      c = c * 8 + byte_at(r, k) - 48
+      k += 1
+      most -= 1
+    push(units, c)
+    return k
+  else
+    let one = decode(r.source, i + 1)
+    if not is_line_code(one // 32)
+      add_code(units, one // 32)
+    return i + 1 + one % 32
+  return i + 2
+
+# A part of a template, up to `${` or the end. `r.end` is where it begins.
+fn read_template(e: Engine, r: Reader)
+  let source = r.source
+  let i = r.end
+  let units: [int] = []
+  let raw: [int] = []
+  r.token = Token.template
+  r.wrong_escape = false
+  while true
+    if i >= length(source)
+      fail_at(r, r.start, "this template has no end")
+      return
+    let b = source[i]
+    if b == 96
+      r.end = i + 1
+      r.goes_on = false
+      break
+    if b == 36 and byte_at(r, i + 1) == 123
+      r.end = i + 2
+      r.goes_on = true
+      break
+    if b == 92
+      let from = i
+      if not r.wrong_escape
+        let old = r.old_form
+        i = read_escape(r, i, units, true)
+        r.old_form = old
+      if r.wrong_escape or i < 0
+        r.wrong_escape = true
+        i = from + 2
+        if i > length(source)
+          i = length(source)
+        # The letter behind it can take more than one byte.
+        while i < length(source) and source[i] >= 128 and source[i] < 192
+          i += 1
+      add_raw(raw, source, from, i)
+    else if b == 13
+      push(units, 10)
+      push(raw, 10)
+      i += 1
+      if byte_at(r, i) == 10
+        i += 1
+    else
+      let one = decode(source, i)
+      add_code(units, one // 32)
+      add_code(raw, one // 32)
+      i += one % 32
+  r.value = undefined
+  if not r.wrong_escape
+    r.value = letters_from(e, units)
+  r.raw = letters_from(e, raw)
+
+# New lines are always `\n` in there.
+fn add_raw(raw: [int], source: text, from: int, to: int)
+  let i = from
+  while i < to
+    if source[i] == 13
+      push(raw, 10)
+      i += 1
+      if i < to and source[i] == 10
+        i += 1
+    else
+      let one = decode(source, i)
+      add_code(raw, one // 32)
+      i += one % 32
+
+# `r.value` is the pattern and `r.raw` its flags.
+fn read_pattern(e: Engine, r: Reader)
+  let source = r.source
+  let i = r.start + 1
+  let in_set = false
+  r.token = Token.pattern
+  while true
+    if i >= length(source)
+      fail_at(r, r.start, "this pattern has no end")
+      return
+    let one = decode(source, i)
+    let c = one // 32
+    if is_line_code(c)
+      fail_at(r, r.start, "this pattern has no end")
+      return
+    i += one % 32
+    if c == 92
+      if i >= length(source)
+        fail_at(r, r.start, "this pattern has no end")
+        return
+      let next = decode(source, i)
+      if is_line_code(next // 32)
+        fail_at(r, r.start, "this pattern has no end")
+        return
+      i += next % 32
+    else if c == 91
+      in_set = true
+    else if c == 93
+      in_set = false
+    else if c == 47 and not in_set
+      break
+  let units: [int] = []
+  add_units(units, source, r.start + 1, i - 1)
+  r.value = letters_from(e, units)
+  let from = i
+  while i < length(source) and is_word_byte(source[i])
+    i += 1
+  if i < length(source) and (source[i] == 92 or source[i] >= 128 and is_in_name(decode(source, i) // 32))
+    fail_at(r, i, "a pattern can't have this flag")
+    return
+  r.raw = text_value(e, slice(source, from, i))
+  r.end = i
+
+fn read_number(e: Engine, r: Reader)
+  let source = r.source
+  let i = r.start
+  let b = source[i]
+  let c = byte_at(r, i + 1)
+  r.token = Token.number
+  if b == 48 and (c == 120 or c == 88)
+    read_digits(e, r, i + 2, 16)
+  else if b == 48 and (c == 111 or c == 79)
+    read_digits(e, r, i + 2, 8)
+  else if b == 48 and (c == 98 or c == 66)
+    read_digits(e, r, i + 2, 2)
+  else if b == 48 and c >= 48 and c <= 57
+    r.old_form = i
+    if r.strict
+      fail_at(r, i, "strict code can't have numbers that begin with 0")
+      return
+    let base = 8
+    let k = i + 1
+    while byte_at(r, k) >= 48 and byte_at(r, k) <= 57
+      if byte_at(r, k) >= 56
+        base = 10
+      k += 1
+    if base == 8
+      read_digits(e, r, i + 1, 8)
+    else
+      read_decimal(e, r)
+  else
+    read_decimal(e, r)
+  if r.mistake_at >= 0
+    return
+  if r.end < length(source)
+    let one = decode(source, r.end) // 32
+    if one >= 48 and one <= 57 or one == 92 or begins_name(one)
+      fail_at(r, r.end, "a number can't have this right behind it")
+
+fn read_digits(e: Engine, r: Reader, from: int, base: int)
+  let i = from
+  let n = 0
+  let digits: [int] = []
+  let after_digit = false
+  while i < length(r.source)
+    let b = r.source[i]
+    if b == 95
+      if not after_digit or r.old_form == r.start
+        fail_at(r, i, "a `_` in a number stands between two digits")
+        return
+      after_digit = false
+    else
+      let d = hex_digit(b)
+      if d < 0 or d >= base
+        break
+      push(digits, d)
+      if length(digits) <= 11
+        n = n * base + d
+      after_digit = true
+    i += 1
+  if not after_digit
+    fail_at(r, i, "digits are missing in this number")
+    return
+  r.end = i
+  if i < length(r.source) and r.source[i] == 110 and r.old_form != r.start
+    r.token = Token.big
+    r.end = i + 1
+    r.value = big_from_digits(e, digits, base)
+    return
+  if length(digits) <= 11
+    r.value = whole_0 + n
+  else
+    r.value = number_value(number_from_digits(digits, base))
+
+# Digits for a base that is a power of 2, rounded once, to the even one when it is in the middle.
+fn number_from_digits(digits: [int], base: int) -> number64
+  let bits = 1
+  while shift_left(1, bits) < base
+    bits += 1
+  let part = 0
+  let power = 0
+  let rest = false
+  for d in digits
+    let k = bits - 1
+    while k >= 0
+      let bit = bit_and(shift_right(d, k), 1)
+      if part < 18014398509481984
+        part = part * 2 + bit
+      else
+        power += 1
+        if bit == 1
+          rest = true
+      k -= 1
+  # `part` has up to 55 bits. The last two and `rest` say which way to round.
+  while part >= 18014398509481984
+    if bit_and(part, 1) == 1
+      rest = true
+    part = shift_right(part, 1)
+    power += 1
+  if part >= 9007199254740992
+    let half = bit_and(part, 1)
+    part = shift_right(part, 1)
+    power += 1
+    if half == 1 and (rest or bit_and(part, 1) == 1)
+      part += 1
+  let out = number64(part)
+  while power > 0
+    out *= 2.0
+    power -= 1
+  return out
+
+fn read_decimal(e: Engine, r: Reader)
+  let source = r.source
+  let i = r.start
+  let whole_only = true
+  let has_gap = false
+  let after_digit = false
+  let size = length(source)
+  while i < size and (source[i] >= 48 and source[i] <= 57 or source[i] == 95)
+    if source[i] == 95
+      if not after_digit or r.old_form == r.start or i == r.start + 1 and source[r.start] == 48
+        fail_at(r, i, "a `_` in a number stands between two digits")
+        return
+      has_gap = true
+    after_digit = source[i] != 95
+    i += 1
+  if i > r.start and not after_digit
+    fail_at(r, i, "a `_` in a number stands between two digits")
+    return
+  if i < size and source[i] == 110 and r.old_form != r.start
+    let digits: [int] = []
+    for k in r.start..i
+      if source[k] != 95
+        push(digits, source[k] - 48)
+    r.token = Token.big
+    r.end = i + 1
+    r.value = big_from_digits(e, digits, 10)
+    return
+  if i < size and source[i] == 46
+    whole_only = false
+    i += 1
+    after_digit = false
+    while i < size and (source[i] >= 48 and source[i] <= 57 or source[i] == 95)
+      if source[i] == 95
+        if not after_digit
+          fail_at(r, i, "a `_` in a number stands between two digits")
+          return
+        has_gap = true
+      after_digit = source[i] != 95
+      i += 1
+    if i > r.start and source[i - 1] == 95
+      fail_at(r, i, "a `_` in a number stands between two digits")
+      return
+  if i < size and (source[i] == 101 or source[i] == 69)
+    whole_only = false
+    i += 1
+    if i < size and (source[i] == 43 or source[i] == 45)
+      i += 1
+    let from = i
+    after_digit = false
+    while i < size and (source[i] >= 48 and source[i] <= 57 or source[i] == 95)
+      if source[i] == 95
+        if not after_digit
+          fail_at(r, i, "a `_` in a number stands between two digits")
+          return
+        has_gap = true
+      after_digit = source[i] != 95
+      i += 1
+    if i == from or not after_digit
+      fail_at(r, i, "digits are missing in this number")
+      return
+  r.end = i
+  if whole_only and i - r.start <= 14 and not has_gap
+    let n = 0
+    for k in r.start..i
+      n = n * 10 + source[k] - 48
+    r.value = whole_0 + n
+    return
+  let what = slice(source, r.start, i)
+  if has_gap
+    what = replace(what, "_", "")
+  r.value = number_value(number_from_text(what))
+
+# The closest number, for digits with a dot or a power of 10. Too large ones are infinite.
+fn number_from_text(what: text) -> number64
+  if what[0] == 46
+    what = "0" + what
+  what = replace(what, ".e", ".0e")
+  what = replace(what, ".E", ".0E")
+  if ends_with(what, ".")
+    what += "0"
+  return number64(what) else infinity()

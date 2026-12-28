@@ -1,0 +1,224 @@
+# Functions that are built in. Each has a number: its group times 256, and its place in the group. `Engine.native_names` and
+# `native_counts` say what scripts see of it. It finds what it was called with on the stack, at `f`, as `steps.na` describes a frame.
+
+enum Group
+  function object error list walk text symbol number math bool map promise generator pattern big json date buffer typed proxy global module host disposer
+
+fn arg(e: Engine, f: int, i: int) -> int
+  if i < e.stack[f + 6]
+    return e.stack[f + 8 + i]
+  return undefined
+
+fn arg_count(e: Engine, f: int) -> int
+  return e.stack[f + 6]
+
+fn this_of(e: Engine, f: int) -> int
+  return e.stack[f + 1]
+
+# What a function was called with, from the first `without` ones on.
+fn args_from(e: Engine, f: int, without: int) -> [int]
+  let out: [int] = []
+  for i in without..e.stack[f + 6]
+    push(out, e.stack[f + 8 + i])
+  return out
+
+fn call_native(e: Engine, id: int, f: int) -> int
+  let i = bit_and(id, 255)
+  match Group(shift_right(id, 8))
+    Group.function
+      return function_call(e, i, f)
+    Group.object
+      return object_call(e, i, f)
+    Group.error
+      return error_call(e, i, f)
+    Group.list
+      return list_call(e, i, f)
+    Group.walk
+      return walk_call(e, i, f)
+    Group.text
+      return text_call(e, i, f)
+    Group.symbol
+      return symbol_call(e, i, f)
+    Group.number
+      return number_call(e, i, f)
+    Group.math
+      return math_call(e, i, f)
+    Group.bool
+      return bool_call(e, i, f)
+    Group.map
+      return map_call(e, i, f)
+    Group.promise
+      return promise_call(e, i, f)
+    Group.generator
+      return generator_call(e, i, f)
+    Group.pattern
+      return pattern_call(e, i, f)
+    Group.big
+      return big_call(e, i, f)
+    Group.json
+      return json_call(e, i, f)
+    Group.date
+      return date_call(e, i, f)
+    Group.buffer
+      return buffer_call(e, i, f)
+    Group.typed
+      return typed_call(e, i, f)
+    Group.proxy
+      return proxy_native(e, i, f)
+    Group.global
+      return global_call(e, i, f)
+    Group.module
+      return module_call(e, i, f)
+    Group.disposer
+      return disposer_call(e, i, f)
+    Group.host
+      return host_call(e, i, f)
+
+fn native_id(group: Group, i: int) -> int
+  return int(group) * 256 + i
+
+fn describe_native(e: Engine, id: int, name: text, count: int)
+  while length(e.native_names) <= id
+    push(e.native_names, "")
+    push(e.native_counts, 0)
+  e.native_names[id] = name
+  e.native_counts[id] = count
+
+fn new_native(e: Engine, id: int) -> int
+  let at = new_place(e, first_shape(e, built(e, Built.function_proto)), native_class, 0)
+  e.cells[at] += can_call + is_strange
+  e.cells[at + 4] = id
+  return at + object_0
+
+# One that remembers up to three values.
+fn native_with(e: Engine, group: Group, i: int, a: int, b: int, c: int) -> int
+  let f = new_native(e, native_id(group, i))
+  set_own_cell(e, f, 1, a)
+  set_own_cell(e, f, 2, b)
+  set_own_cell(e, f, 3, c)
+  return f
+
+fn kept_value(e: Engine, f: int, i: int) -> int
+  return own_cell(e, e.stack[f], i)
+
+# Gives an object its functions, from a list of names with how many values each takes: `then:2`. `get=size:0` and `set=size:1` are
+# getters and setters, and `@iterator:0` is a symbol.
+fn install(e: Engine, o: int, group: Group, first: int, names: text)
+  let i = first
+  for part in split(names)
+    let cut = split(part, ":")
+    let name = cut[0]
+    let count = int(cut[1]) else 0
+    let kind = 0
+    if starts_with(name, "get=")
+      kind = 1
+      name = slice(name, 4, length(name))
+    else if starts_with(name, "set=")
+      kind = 2
+      name = slice(name, 4, length(name))
+    let key = 0
+    let shown = name
+    if starts_with(name, "@")
+      let word = slice(name, 1, length(name))
+      key = known_symbol(e, word)
+      if kind == 1
+        shown = "@get " + word
+    else
+      key = named(e, name)
+      if kind == 1
+        shown = "get " + name
+      else if kind == 2
+        shown = "set " + name
+    let id = native_id(group, i)
+    describe_native(e, id, shown, count)
+    let f = new_native(e, id)
+    if kind == 0
+      let flags = hidden_flags
+      if name == "@toPrimitive" or name == "@hasInstance"
+        flags = can_change
+        if name == "@hasInstance"
+          flags = 0
+      put(e, o, key, f, flags)
+    else
+      let old = Found()
+      usual_find(e, o - object_0, key, old)
+      if kind == 1
+        put_pair(e, o, key, f, old.setter, can_change)
+      else
+        put_pair(e, o, key, old.getter, f, can_change)
+    i += 1
+    e.fresh_at = 0
+
+fn known_symbol(e: Engine, name: text) -> int
+  let i = int(Built.sym_iterator)
+  while i <= int(Built.sym_async_dispose)
+    let word = text(Built(i))
+    if shown_as(slice(word, 4, length(word))) == name
+      return e.built[i]
+    i += 1
+  return undefined
+
+# A function that makes objects, with its prototype, as a property of the global object.
+fn add_maker(e: Engine, group: Group, i: int, name: text, count: int, proto: int) -> int
+  let id = native_id(group, i)
+  describe_native(e, id, name, count)
+  let f = new_native(e, id)
+  add_flag(e, f, can_make)
+  dress_function(e, f)
+  if is_object(proto)
+    put(e, f, built(e, Built.key_prototype), proto, 0)
+    put(e, proto, built(e, Built.key_constructor), f, hidden_flags)
+  put_named(e, e.global, name, f, hidden_flags)
+  return f
+
+fn set_tag(e: Engine, o: int, name: text)
+  put(e, o, built(e, Built.sym_to_string_tag), text_value(e, name), can_change)
+
+fn set_built(e: Engine, what: Built, v: int)
+  e.built[int(what)] = v
+
+fn new_proto(e: Engine, what: Built, parent: Built) -> int
+  let o = new_object(e, built(e, parent), plain_class)
+  set_built(e, what, o)
+  return o
+
+# Whether a function was called with `new`.
+fn is_new(e: Engine, f: int) -> bool
+  return e.stack[f + 3] != undefined
+
+fn need_new(e: Engine, f: int, name: text) -> bool
+  if is_new(e, f)
+    return true
+  throw_type(e, "`" + name + "` needs `new`")
+  return false
+
+# The object that a maker fills, with the prototype that `new.target` asks for.
+fn made_object(e: Engine, f: int, default: Built, class: int) -> int
+  let proto = built(e, default)
+  if is_object(e.stack[f + 3]) and e.stack[f + 3] != e.stack[f]
+    proto = proto_from(e, e.stack[f + 3], default)
+  if e.thrown
+    return undefined
+  return new_object(e, proto, class)
+
+# Whether `this` is an object of a class, and a mistake when it isn't.
+fn this_is(e: Engine, f: int, class: int, name: text) -> bool
+  if is_class(e, e.stack[f + 1], class)
+    return true
+  throw_type(e, "this only works for a " + name)
+  return false
+
+# What makes objects like this one: `constructor[Symbol.species]`.
+fn maker_for(e: Engine, o: int, default: int) -> int
+  let maker = get_named(e, o, Built.key_constructor)
+  if e.thrown or maker == undefined
+    return default
+  if not need_object(e, maker, "`constructor`")
+    return default
+  let species = get_from(e, maker, built(e, Built.sym_species), maker)
+  if e.thrown or is_nullish(species)
+    return default
+  if not is_maker(e, species)
+    throw_type(e, "`Symbol.species` can't make objects")
+    return default
+  return species

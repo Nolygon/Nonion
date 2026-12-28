@@ -1,0 +1,2063 @@
+# Runs steps. `steps.na` says what the places of a frame are for.
+#
+# `run` has the steps that nearly every script takes all the time. All others are in `slow_step`, which makes `run` small enough to be
+# fast. A script that calls itself needs no more memory of Noira, only when something built in is in between, such as `forEach`.
+
+# How a function left `run`.
+const left_done = 0
+const left_give = 1
+const left_await = 2
+const left_start = 3
+const left_raw = 4
+
+const stack_size = 400000
+const deepest = 700
+
+# Flags of a function that its call has to look at.
+const special_call = 70
+
+fn run_steps(e: Engine, entry: int, start: int)
+  let outer = e.base
+  if e.depth > deepest
+    throw_range(e, "too many calls are inside each other")
+    let back = e.stack[entry + 4]
+    e.top = shift_right(back, 32)
+    e.leaves = left_done
+    return
+  e.depth += 1
+  let steps = e.steps
+  let stack = e.stack
+  let cells = e.cells
+  let caches = e.caches
+  let constants = e.constants
+  let b = entry
+  let pc = start
+  let mark = e.fresh_at
+  while true
+    if e.thrown
+      pc = catch_place(e, b, pc, entry)
+      if pc < 0
+        e.leaves = left_done
+        break
+      b = e.base
+    e.fresh_at = mark
+    if e.used > e.used_most
+      clean_up(e)
+    while true
+      let w = steps[pc]
+      pc += 1
+      let a = b + bit_and(shift_right(w, 8), 4095)
+      match Op(bit_and(w, 255))
+        Op.move
+          stack[a] = stack[b + bit_and(shift_right(w, 20), 4095)]
+          continue
+        Op.load_int
+          stack[a] = whole_0 + shift_right(w, 32)
+          continue
+        Op.load
+          stack[a] = constants[shift_right(w, 32)]
+          continue
+        Op.add
+          let x = stack[b + bit_and(shift_right(w, 20), 4095)]
+          let y = stack[b + shift_right(w, 32)]
+          if shift_right(x, 49) == -3 and shift_right(y, 49) == -3
+            let sum = x + (y - whole_0)
+            if shift_right(sum, 49) == -3
+              stack[a] = sum
+              continue
+          if is_numeric(x) and is_numeric(y)
+            stack[a] = number_value(as_number64(x) + as_number64(y))
+            continue
+        Op.add_int
+          let x = stack[b + bit_and(shift_right(w, 20), 4095)]
+          if shift_right(x, 49) == -3
+            let sum = x + shift_right(w, 32)
+            if shift_right(sum, 49) == -3
+              stack[a] = sum
+              continue
+        Op.subtract
+          let x = stack[b + bit_and(shift_right(w, 20), 4095)]
+          let y = stack[b + shift_right(w, 32)]
+          if shift_right(x, 49) == -3 and shift_right(y, 49) == -3
+            let sum = x - (y - whole_0)
+            if shift_right(sum, 49) == -3
+              stack[a] = sum
+              continue
+          if is_numeric(x) and is_numeric(y)
+            stack[a] = number_value(as_number64(x) - as_number64(y))
+            continue
+        Op.multiply
+          let x = stack[b + bit_and(shift_right(w, 20), 4095)]
+          let y = stack[b + shift_right(w, 32)]
+          if shift_right(x, 49) == -3 and shift_right(y, 49) == -3
+            let n = x - whole_0
+            let m = y - whole_0
+            if n > 0 and m > 0 and n < 2147483648 and m < 2147483648
+              stack[a] = int_value(n * m)
+              continue
+          if is_numeric(x) and is_numeric(y)
+            stack[a] = number_value(as_number64(x) * as_number64(y))
+            continue
+        Op.divide
+          let x = stack[b + bit_and(shift_right(w, 20), 4095)]
+          let y = stack[b + shift_right(w, 32)]
+          if is_numeric(x) and is_numeric(y)
+            stack[a] = number_value(as_number64(x) / as_number64(y))
+            continue
+        Op.rest
+          let x = stack[b + bit_and(shift_right(w, 20), 4095)]
+          let y = stack[b + shift_right(w, 32)]
+          if x >= whole_0 and y > whole_0 and shift_right(x, 49) == -3 and shift_right(y, 49) == -3
+            stack[a] = whole_0 + (x - whole_0) % (y - whole_0)
+            continue
+        Op.bit_and
+          let x = stack[b + bit_and(shift_right(w, 20), 4095)]
+          let y = stack[b + shift_right(w, 32)]
+          if shift_right(x, 49) == -3 and shift_right(y, 49) == -3
+            stack[a] = whole_0 + wrap32(bit_and(x - whole_0, y - whole_0))
+            continue
+        Op.bit_or
+          let x = stack[b + bit_and(shift_right(w, 20), 4095)]
+          let y = stack[b + shift_right(w, 32)]
+          if shift_right(x, 49) == -3 and shift_right(y, 49) == -3
+            stack[a] = whole_0 + wrap32(bit_or(x - whole_0, y - whole_0))
+            continue
+        Op.bit_xor
+          let x = stack[b + bit_and(shift_right(w, 20), 4095)]
+          let y = stack[b + shift_right(w, 32)]
+          if shift_right(x, 49) == -3 and shift_right(y, 49) == -3
+            stack[a] = whole_0 + wrap32(bit_xor(x - whole_0, y - whole_0))
+            continue
+        Op.shift_left
+          let x = stack[b + bit_and(shift_right(w, 20), 4095)]
+          let y = stack[b + shift_right(w, 32)]
+          if shift_right(x, 49) == -3 and shift_right(y, 49) == -3
+            stack[a] = whole_0 + wrap32(shift_left(wrap32(x - whole_0), bit_and(y - whole_0, 31)))
+            continue
+        Op.shift_right
+          let x = stack[b + bit_and(shift_right(w, 20), 4095)]
+          let y = stack[b + shift_right(w, 32)]
+          if shift_right(x, 49) == -3 and shift_right(y, 49) == -3
+            stack[a] = whole_0 + shift_right(wrap32(x - whole_0), bit_and(y - whole_0, 31))
+            continue
+        Op.shift_right_plain
+          let x = stack[b + bit_and(shift_right(w, 20), 4095)]
+          let y = stack[b + shift_right(w, 32)]
+          if shift_right(x, 49) == -3 and shift_right(y, 49) == -3
+            stack[a] = whole_0 + shift_right(bit_and(x - whole_0, 4294967295), bit_and(y - whole_0, 31))
+            continue
+        Op.increase
+          let x = stack[b + bit_and(shift_right(w, 20), 4095)]
+          if shift_right(x, 49) == -3 and x < whole_0 + whole_end - 1
+            stack[a] = x + 1
+            continue
+        Op.decrease
+          let x = stack[b + bit_and(shift_right(w, 20), 4095)]
+          if shift_right(x, 49) == -3 and x > whole_0 - whole_end + 1
+            stack[a] = x - 1
+            continue
+        Op.to_numeric
+          let x = stack[b + bit_and(shift_right(w, 20), 4095)]
+          if is_numeric(x)
+            stack[a] = x
+            continue
+        Op.less
+          let x = stack[b + bit_and(shift_right(w, 20), 4095)]
+          let y = stack[b + shift_right(w, 32)]
+          if shift_right(x, 49) == -3 and shift_right(y, 49) == -3
+            stack[a] = truth(x < y)
+            continue
+        Op.same
+          let x = stack[b + bit_and(shift_right(w, 20), 4095)]
+          let y = stack[b + shift_right(w, 32)]
+          if shift_right(x, 49) == -3 and shift_right(y, 49) == -3
+            stack[a] = truth(x == y)
+            continue
+        Op.invert
+          let x = stack[b + bit_and(shift_right(w, 20), 4095)]
+          if x == true_value or x == false_value
+            stack[a] = truth(x == false_value)
+            continue
+        Op.jump
+          pc += shift_right(w, 32)
+          continue
+        Op.jump_true
+          let x = stack[a]
+          if x == true_value or x != false_value and to_bool(e, x)
+            pc += shift_right(w, 32)
+          continue
+        Op.jump_false
+          let x = stack[a]
+          if x == false_value or x != true_value and not to_bool(e, x)
+            pc += shift_right(w, 32)
+          continue
+        Op.jump_less
+          let x = stack[a]
+          let y = stack[b + bit_and(shift_right(w, 20), 4095)]
+          if shift_right(x, 49) == -3 and shift_right(y, 49) == -3
+            if x < y
+              pc += shift_right(w, 32)
+            continue
+          if is_numeric(x) and is_numeric(y)
+            if as_number64(x) < as_number64(y)
+              pc += shift_right(w, 32)
+            continue
+        Op.jump_not_less
+          let x = stack[a]
+          let y = stack[b + bit_and(shift_right(w, 20), 4095)]
+          if shift_right(x, 49) == -3 and shift_right(y, 49) == -3
+            if x >= y
+              pc += shift_right(w, 32)
+            continue
+          if is_numeric(x) and is_numeric(y)
+            if not (as_number64(x) < as_number64(y))
+              pc += shift_right(w, 32)
+            continue
+        Op.jump_same
+          let x = stack[a]
+          let y = stack[b + bit_and(shift_right(w, 20), 4095)]
+          if x == y and x != 9221120237041090560 or x != y and same_strictly(e, x, y)
+            pc += shift_right(w, 32)
+          continue
+        Op.jump_unlike
+          let x = stack[a]
+          let y = stack[b + bit_and(shift_right(w, 20), 4095)]
+          if not (x == y and x != 9221120237041090560 or x != y and same_strictly(e, x, y))
+            pc += shift_right(w, 32)
+          continue
+        Op.jump_nullish
+          if is_nullish(stack[a])
+            pc += shift_right(w, 32)
+          continue
+        Op.jump_given
+          if not is_nullish(stack[a])
+            pc += shift_right(w, 32)
+          continue
+        Op.jump_undefined
+          if (stack[a] == undefined) != (bit_and(shift_right(w, 20), 4095) == 1)
+            pc += shift_right(w, 32)
+          continue
+        Op.get_slot
+          let s = stack[b + 2]
+          let up = bit_and(shift_right(w, 20), 4095)
+          while up > 0
+            s = cells[s - block_0 + 1]
+            up -= 1
+          stack[a] = cells[s - block_0 + shift_right(w, 32)]
+          continue
+        Op.set_slot
+          let s = stack[b + 2]
+          let up = bit_and(shift_right(w, 20), 4095)
+          while up > 0
+            s = cells[s - block_0 + 1]
+            up -= 1
+          cells[s - block_0 + shift_right(w, 32)] = stack[a]
+          continue
+        Op.check_early
+          if stack[a] != nothing and stack[a] != absent
+            continue
+        Op.check_this
+          if (stack[a] == absent) == (bit_and(shift_right(w, 20), 4095) == 1)
+            continue
+        Op.get_property
+          let v = stack[b + bit_and(shift_right(w, 20), 4095)]
+          if shift_right(v, 48) == -7
+            let at = v - object_0
+            let c = shift_right(w, 32)
+            if cells[at + 1] == caches[c + 1]
+              let holder = caches[c + 3]
+              if holder == 0
+                stack[a] = cells[cells[at + 2] + caches[c + 2]]
+                continue
+              if caches[c + 4] == e.epoch
+                stack[a] = cells[cells[holder + 2] + caches[c + 2]]
+                continue
+        Op.get_global
+          let c = shift_right(w, 32)
+          let holder = caches[c + 3]
+          if holder != 0 and cells[holder + 1] == caches[c + 1]
+            let v = cells[cells[holder + 2] + caches[c + 2]]
+            if v != nothing
+              stack[a] = v
+              continue
+        Op.get_length
+          let v = stack[b + bit_and(shift_right(w, 20), 4095)]
+          if shift_right(v, 48) == -7
+            let at = v - object_0
+            if bit_and(shift_right(cells[at], 40), 255) == list_class
+              stack[a] = whole_0 + cells[at + 4]
+              continue
+          else if shift_right(v, 48) == -4
+            stack[a] = whole_0 + cells[v - text_0 + 1]
+            continue
+        Op.get_item
+          let v = stack[b + bit_and(shift_right(w, 20), 4095)]
+          let i = stack[b + shift_right(w, 32)] - whole_0
+          if shift_right(v, 48) == -7 and i >= 0
+            let at = v - object_0
+            let items = cells[at + 3]
+            if items != 0 and bit_and(cells[at], is_strange + is_sparse) == 0 and i < cells[items + 1]
+              let x = cells[items + 2 + i]
+              if x != nothing
+                stack[a] = x
+                continue
+        Op.set_item
+          let v = stack[a]
+          let i = stack[b + bit_and(shift_right(w, 20), 4095)] - whole_0
+          if shift_right(v, 48) == -7 and i >= 0
+            let at = v - object_0
+            let items = cells[at + 3]
+            if items != 0 and bit_and(cells[at], is_strange + is_sparse) == 0 and i < cells[items + 1] and cells[items + 2 + i] != nothing
+              cells[items + 2 + i] = stack[b + bit_and(shift_right(w, 32), 65535)]
+              continue
+        Op.set_property
+          let v = stack[a]
+          if shift_right(v, 48) == -7
+            let at = v - object_0
+            let c = shift_right(w, 32)
+            if cells[at + 1] == caches[c + 1] and caches[c + 3] == 0
+              cells[cells[at + 2] + caches[c + 2]] = stack[b + bit_and(shift_right(w, 20), 4095)]
+              continue
+        Op.call
+          let v = stack[a]
+          let count = bit_and(shift_right(w, 20), 4095)
+          if shift_right(v, 48) == -7
+            let at = v - object_0
+            if bit_and(shift_right(cells[at], 40), 255) == function_class
+              let code = e.codes[cells[at + 4]]
+              if bit_and(code.flags, special_call) == 0
+                stack[a + 3] = undefined
+                e.base = b
+                e.pc = pc
+                if open_frame(e, code, a, count, b, pc)
+                  b = a
+                  pc = code.from
+                  continue
+                break
+          e.base = b
+          e.pc = pc
+          let out = call_at(e, a, count)
+          stack[a] = out
+          break
+        Op.leave
+          let v = stack[a]
+          if stack[b + 3] != undefined and shift_right(v, 48) != -7
+            v = stack[b + 1]
+          let back = stack[b + 4]
+          e.top = shift_right(back, 32)
+          if b == entry
+            e.result = v
+            e.leaves = left_done
+            e.depth -= 1
+            e.base = outer
+            return
+          pc = stack[b + 5]
+          stack[b] = v
+          b = bit_and(back, 4294967295)
+          continue
+        else
+          # The rest is in `slow_step`.
+          a = a
+      e.base = b
+      e.pc = pc
+      let by = slow_step(e, w, b, pc)
+      pc += by
+      if e.enter >= 0 and not e.thrown
+        # The step prepared a frame, for `new` and the like.
+        let f = e.enter
+        e.enter = -1
+        let code = e.codes[cells[stack[f] - object_0 + 4]]
+        if open_frame(e, code, f, e.enter_count, b, pc)
+          b = f
+          pc = code.from
+      else if e.leaves != left_done and not e.thrown
+        e.saved = save_frame(e, b, pc)
+        e.top = shift_right(stack[b + 4], 32)
+        e.depth -= 1
+        e.base = outer
+        return
+      break
+  e.depth -= 1
+  e.base = outer
+
+# Makes everything ready for a function whose own place, `this`, `new.target` and values are there already.
+fn open_frame(e: Engine, code: Code, f: int, count: int, back: int, pc: int) -> bool
+  let stack = e.stack
+  let top = f + code.places
+  if top + 2000 > stack_size
+    throw_range(e, "too many calls are inside each other")
+    return false
+  let at = stack[f] - object_0
+  stack[f + 2] = e.cells[at + 5]
+  stack[f + 4] = back + shift_left(e.top, 32)
+  stack[f + 5] = pc
+  stack[f + 7] = e.cells[at + 4]
+  if bit_and(code.flags, wants_all) != 0
+    stack[f + 6] = values_block(e, f + 8, count)
+  else
+    stack[f + 6] = count
+  let i = f + 8 + min(count, code.params)
+  while i < top
+    stack[i] = undefined
+    i += 1
+  # Never lower than before: what the caller had further up would come back later, when its blocks are gone.
+  e.top = max(e.top, top)
+  return true
+
+# What a function was called with, as a block of values.
+fn values_block(e: Engine, from: int, count: int) -> int
+  let at = new_block(e, values_kind, count + 1)
+  for i in 0..count
+    e.cells[at + 1 + i] = e.stack[from + i]
+  return at + block_0
+
+# Finds what a mistake at the step before `pc` leads to, and leaves the functions that don't catch it. -1 when nobody does.
+fn catch_place(e: Engine, base: int, step: int, entry: int) -> int
+  let b = base
+  let pc = step - 1
+  while true
+    let code = e.codes[e.stack[b + 7]]
+    if not e.stopped
+      let at = pc - code.from
+      let i = 0
+      if at >= 0 and bit_and(e.steps[pc], 255) == int(Op.return_maker)
+        # The function has ended already, so it can't catch this.
+        i = length(code.handlers)
+      while i < length(code.handlers)
+        if at >= code.handlers[i] and at < code.handlers[i + 1]
+          e.thrown = false
+          e.base = b
+          e.top = max(shift_right(e.stack[b + 4], 32), b + code.places)
+          return code.from + code.handlers[i + 2]
+        i += 3
+    let back = e.stack[b + 4]
+    e.top = shift_right(back, 32)
+    if b == entry
+      return -1
+    pc = e.stack[b + 5] - 1
+    b = bit_and(back, 4294967295)
+
+# Calls.
+
+# Calls what is at `f` in the stack, with `this` and the values behind it.
+fn call_at(e: Engine, f: int, count: int) -> int
+  let v = e.stack[f]
+  if not is_function(e, v)
+    throw_type(e, shown_simple(e, v) + " isn't a function")
+    return undefined
+  let class = class_of(e, v)
+  if class == function_class
+    let code = e.codes[own_cell(e, v, 0)]
+    if bit_and(code.flags, is_class_maker) != 0
+      throw_type(e, "a class needs `new`")
+      return undefined
+    e.stack[f + 3] = undefined
+    if not open_frame(e, code, f, count, e.base, e.pc)
+      return undefined
+    if bit_and(code.flags, is_async_function + is_generator_function) != 0
+      return start_routine(e, f, code)
+    run_steps(e, f, code.from)
+    return ran(e)
+  if class == native_class
+    e.stack[f + 3] = undefined
+    return native_at(e, v, f, count)
+  if class == bound_class
+    if e.depth > deepest
+      throw_range(e, "too many calls are inside each other")
+      return undefined
+    let args = bound_values(e, v, f, count)
+    e.depth += 1
+    let out = call(e, own_cell(e, v, 0), own_cell(e, v, 1), args)
+    e.depth -= 1
+    return out
+  if class == proxy_class
+    return proxy_call(e, v, e.stack[f + 1], values_at(e, f + 8, count))
+  throw_type(e, "this object can't be called")
+  return undefined
+
+# What the last run gave back.
+fn ran(e: Engine) -> int
+  if e.thrown
+    return undefined
+  let v = e.result
+  e.result = undefined
+  keep(e, v)
+  return v
+
+fn native_at(e: Engine, v: int, f: int, count: int) -> int
+  if e.depth > deepest
+    throw_range(e, "too many calls are inside each other")
+    return undefined
+  let top = e.top
+  e.stack[f + 6] = count
+  e.top = max(top, f + 8 + count)
+  let out = call_native(e, own_cell(e, v, 0), f)
+  e.top = top
+  if e.thrown
+    return undefined
+  return out
+
+fn values_at(e: Engine, from: int, count: int) -> [int]
+  let out: [int] = []
+  for i in from..from + count
+    push(out, e.stack[i])
+  return out
+
+fn bound_values(e: Engine, v: int, f: int, count: int) -> [int]
+  let out: [int] = []
+  let kept = own_cell(e, v, 2) - block_0
+  for i in 1..size_at(e, kept)
+    push(out, e.cells[kept + i])
+  for i in 0..count
+    push(out, e.stack[f + 8 + i])
+  return out
+
+# Writes a function and its values to the free end of the stack.
+fn put_call(e: Engine, f: int, this: int, target: int, args: [int]) -> int
+  let at = e.top
+  let count = length(args)
+  if at + count + 2000 > stack_size
+    throw_range(e, "too many calls are inside each other")
+    return -1
+  e.stack[at] = f
+  e.stack[at + 1] = this
+  e.stack[at + 2] = undefined
+  e.stack[at + 3] = target
+  e.stack[at + 4] = 0
+  e.stack[at + 5] = 0
+  e.stack[at + 6] = 0
+  e.stack[at + 7] = 0
+  for i in 0..count
+    e.stack[at + 8 + i] = args[i]
+  return at
+
+# Calls a function from inside of the engine.
+fn call(e: Engine, f: int, this: int, args: [int]) -> int
+  if e.thrown
+    return undefined
+  let at = put_call(e, f, this, undefined, args)
+  if at < 0
+    return undefined
+  let out = call_at(e, at, length(args))
+  keep(e, out)
+  return out
+
+# `new f(...)`, where `target` is what `new.target` says.
+fn construct(e: Engine, f: int, args: [int], target: int) -> int
+  if e.thrown
+    return undefined
+  let at = put_call(e, f, undefined, target, args)
+  if at < 0
+    return undefined
+  let out = construct_at(e, at, length(args))
+  keep(e, out)
+  return out
+
+fn construct_at(e: Engine, f: int, count: int) -> int
+  let v = e.stack[f]
+  let target = e.stack[f + 3]
+  if not is_maker(e, v)
+    throw_type(e, shown_simple(e, v) + " can't be used with `new`")
+    return undefined
+  let class = class_of(e, v)
+  if class == function_class
+    # Looking for the prototype can call something, which must not write over the values.
+    let top = e.top
+    e.top = max(top, f + 8 + count)
+    let ok = begin_new(e, f)
+    e.top = top
+    if not ok
+      return undefined
+    let code = e.codes[own_cell(e, v, 0)]
+    if not open_frame(e, code, f, count, e.base, e.pc)
+      return undefined
+    run_steps(e, f, code.from)
+    return ran(e)
+  if class == native_class
+    return native_at(e, v, f, count)
+  if class == bound_class
+    let args = bound_values(e, v, f, count)
+    let inner = own_cell(e, v, 0)
+    if target == v
+      target = inner
+    if e.depth > deepest
+      throw_range(e, "too many calls are inside each other")
+      return undefined
+    e.depth += 1
+    let out = construct(e, inner, args, target)
+    e.depth -= 1
+    return out
+  return proxy_construct(e, v, values_at(e, f + 8, count), target)
+
+# Makes the object that a function of a script fills, unless its parent does.
+fn begin_new(e: Engine, f: int) -> bool
+  let code = e.codes[own_cell(e, e.stack[f], 0)]
+  if bit_and(code.flags, is_child_maker) != 0
+    e.stack[f + 1] = absent
+    return true
+  let proto = proto_from(e, e.stack[f + 3], Built.object_proto)
+  if e.thrown
+    return false
+  e.stack[f + 1] = new_object(e, proto, plain_class)
+  return true
+
+# The prototype for what `new` makes.
+fn proto_from(e: Engine, target: int, default: Built) -> int
+  if is_object(target)
+    let proto = get_named(e, target, Built.key_prototype)
+    if is_object(proto)
+      return proto
+  return built(e, default)
+
+# Functions of scripts. Their own cells are the code, the scope, the object they are a method of, and a name or the fields of a class.
+fn new_function(e: Engine, index: int, scope: int) -> int
+  let code = e.codes[index]
+  let proto = Built.function_proto
+  let is_async = bit_and(code.flags, is_async_function) != 0
+  if bit_and(code.flags, is_generator_function) != 0
+    proto = Built.generator_function_proto
+    if is_async
+      proto = Built.async_generator_function_proto
+  else if is_async
+    proto = Built.async_function_proto
+  let at = new_place(e, first_shape(e, built(e, proto)), function_class, 0)
+  let head = can_call + is_strange
+  if bit_and(code.flags, is_arrow_function + is_async_function + is_generator_function + is_getter + is_setter + is_field_code + is_static_code) == 0 and (bit_and(code.flags, is_method) == 0 or bit_and(code.flags, is_class_maker) != 0)
+    head += can_make
+  e.cells[at] += head
+  e.cells[at + 4] = index
+  e.cells[at + 5] = scope
+  return at + object_0
+
+# The properties that a function begins with. Most functions are never asked for them, so they only get them when somebody looks.
+fn dress_function(e: Engine, o: int)
+  let at = o - object_0
+  let head = e.cells[at]
+  if bit_and(head, is_strange) == 0
+    return
+  e.cells[at] = bit_xor(head, is_strange)
+  if class_at(e, at) == native_class
+    let id = e.cells[at + 4]
+    put(e, o, built(e, Built.key_length), whole_0 + e.native_counts[id], can_change)
+    put(e, o, built(e, Built.key_name), native_name(e, id), can_change)
+    return
+  let code = e.codes[e.cells[at + 4]]
+  put(e, o, built(e, Built.key_length), whole_0 + code.counted, can_change)
+  let name = e.cells[at + 7]
+  if not is_string(name)
+    name = code.name
+  if not is_string(name)
+    name = built(e, Built.word_empty)
+  put(e, o, built(e, Built.key_name), name, can_change)
+  if bit_and(code.flags, is_generator_function) != 0
+    let proto = Built.generator_proto
+    if bit_and(code.flags, is_async_function) != 0
+      proto = Built.async_generator_proto
+    put(e, o, built(e, Built.key_prototype), new_object(e, built(e, proto), plain_class), can_write)
+  else if bit_and(head, can_make) != 0
+    let proto = plain_object(e)
+    put(e, proto, built(e, Built.key_constructor), o, hidden_flags)
+    put(e, o, built(e, Built.key_prototype), proto, can_write)
+
+fn native_name(e: Engine, id: int) -> int
+  let name = e.native_names[id]
+  if starts_with(name, "@")
+    # Such as `[Symbol.iterator]`.
+    let rest = slice(name, 1, length(name))
+    let prefix = ""
+    if starts_with(rest, "get ")
+      prefix = "get "
+      rest = slice(rest, 4, length(rest))
+    return named(e, prefix + "[Symbol." + rest + "]")
+  return named(e, name)
+
+# Gives a function its name from the property that it is in.
+fn name_function_now(e: Engine, f: int, key: int, prefix: text)
+  let name = key_name(e, key, prefix)
+  if bit_and(e.cells[f - object_0], is_strange) != 0
+    set_own_cell(e, f, 3, name)
+    return
+  put(e, f, built(e, Built.key_name), name, can_change)
+
+fn key_name(e: Engine, key: int, prefix: text) -> int
+  let name = key
+  if is_symbol(key)
+    let says = e.cells[key - symbol_0 + 1]
+    if says == undefined
+      name = built(e, Built.word_empty)
+    else if is_private(e, key)
+      name = join_letters(e, text_value(e, "#"), says)
+    else
+      name = join_letters(e, join_letters(e, text_value(e, "["), says), text_value(e, "]"))
+  else
+    name = key_value(e, key)
+  if prefix != ""
+    name = join_letters(e, text_value(e, prefix), name)
+  return name
+
+fn is_unnamed(e: Engine, f: int) -> bool
+  if not is_class(e, f, function_class)
+    return false
+  if bit_and(e.cells[f - object_0], is_strange) != 0
+    return not is_string(own_cell(e, f, 3)) and not is_string(e.codes[own_cell(e, f, 0)].name)
+  let there = Found()
+  if not usual_find(e, f - object_0, built(e, Built.key_name), there)
+    return true
+  return is_string(there.value) and letter_count(e, there.value) == 0
+
+# Functions that stop in the middle.
+
+# A stopped frame: 1 the code, 2 the next step, and then all places of the frame.
+fn save_frame(e: Engine, b: int, pc: int) -> int
+  let count = e.codes[e.stack[b + 7]].places
+  let at = new_block(e, values_kind, count + 3)
+  e.cells[at + 1] = e.stack[b + 7]
+  e.cells[at + 2] = pc
+  for i in 0..count
+    e.cells[at + 3 + i] = e.stack[b + i]
+  return at + block_0
+
+# Goes on with a stopped frame. `mode` is 0 for a value, 1 for a mistake and 2 for a `return`.
+fn resume_frame(e: Engine, saved: int, v: int, mode: int)
+  let at = saved - block_0
+  let code = e.codes[e.cells[at + 1]]
+  let pc = e.cells[at + 2]
+  let b = e.top
+  if b + code.places + 2000 > stack_size
+    throw_range(e, "too many calls are inside each other")
+    return
+  for i in 0..code.places
+    e.stack[b + i] = e.cells[at + 3 + i]
+  e.stack[b + 4] = e.base + shift_left(b, 32)
+  e.stack[b + 5] = e.pc
+  e.top = b + code.places
+  let w = e.steps[pc - 1]
+  let a = b + bit_and(shift_right(w, 8), 4095)
+  let op = Op(bit_and(w, 255))
+  e.leaves = left_done
+  if op == Op.give_raw
+    e.stack[a] = v
+    e.stack[a + 1] = whole_0 + mode
+  else if op != Op.give_start
+    e.mode = mode
+    e.stack[a] = v
+    if mode == 1
+      e.thrown = true
+      e.error = v
+  run_steps(e, b, pc)
+
+# Runs all jobs that wait, such as what comes after promises.
+fn slow_step(e: Engine, w: int, b: int, pc: int) -> int
+  let stack = e.stack
+  let a = b + bit_and(shift_right(w, 8), 4095)
+  let by = bit_and(shift_right(w, 20), 4095)
+  let x = b + by
+  let c = shift_right(w, 32)
+  let op = Op(bit_and(w, 255))
+  match op
+    Op.add
+      let v = add_values(e, stack[x], stack[b + c])
+      stack[a] = v
+    Op.add_int
+      let v = add_values(e, stack[x], whole_0 + c)
+      stack[a] = v
+    Op.subtract, Op.multiply, Op.divide, Op.rest, Op.power, Op.bit_and, Op.bit_or, Op.bit_xor, Op.shift_left, Op.shift_right, Op.shift_right_plain
+      let v = calculate(e, op, stack[x], stack[b + c])
+      stack[a] = v
+    Op.less, Op.more, Op.up_to, Op.from, Op.jump_less, Op.jump_not_less
+      return compare_step(e, op, a, x, b + c, c)
+    Op.equal
+      stack[a] = truth(same_loosely(e, stack[x], stack[b + c]))
+    Op.unequal
+      stack[a] = truth(not same_loosely(e, stack[x], stack[b + c]))
+    Op.same
+      stack[a] = truth(same_strictly(e, stack[x], stack[b + c]))
+    Op.unlike
+      stack[a] = truth(not same_strictly(e, stack[x], stack[b + c]))
+    Op.invert
+      stack[a] = truth(not to_bool(e, stack[x]))
+    Op.negate
+      let v = to_numeric(e, stack[x])
+      if is_big(v)
+        stack[a] = big_negate(e, v)
+      else
+        stack[a] = number_value(-as_number64(v))
+    Op.plus
+      let v = to_number_value(e, stack[x])
+      stack[a] = v
+    Op.flip
+      let v = to_numeric(e, stack[x])
+      if is_big(v)
+        stack[a] = big_flip(e, v)
+      else
+        stack[a] = whole_0 - 1 - int32_of(as_number64(v))
+    Op.increase, Op.decrease
+      let v = to_numeric(e, stack[x])
+      let step = 1
+      if op == Op.decrease
+        step = -1
+      if e.thrown
+        return 0
+      if is_big(v)
+        stack[a] = big_math(e, Op.add, v, big_from_int(e, step))
+      else
+        stack[a] = number_value(as_number64(v) + number64(step))
+    Op.to_numeric
+      let v = to_numeric(e, stack[x])
+      stack[a] = v
+    Op.typeof
+      stack[a] = type_word(e, stack[x])
+    Op.to_text
+      let v = to_text(e, stack[x])
+      stack[a] = v
+    Op.to_key, Op.to_property_key
+      let v = to_key(e, stack[x])
+      stack[a] = v
+    Op.is_in
+      if need_object(e, stack[b + c], "`in`")
+        let key = to_key(e, stack[x])
+        if not e.thrown
+          stack[a] = truth(has_key(e, stack[b + c], key))
+    Op.is_kind_of
+      let v = is_kind_of(e, stack[x], stack[b + c])
+      stack[a] = truth(v)
+    Op.check_early
+      let name = e.constants[c]
+      if is_string(name)
+        throw_reference(e, "`" + text_from(e, name) + "` is used before it has a value")
+      else
+        throw_reference(e, "this is used before it has a value")
+    Op.check_this
+      if by == 1
+        throw_reference(e, "`super()` was called already")
+      else
+        throw_reference(e, "`this` needs a call of `super()` first")
+    Op.get_property
+      let v = read_property(e, stack[x], c)
+      stack[a] = v
+    Op.get_length
+      let v = stack[x]
+      if is_object(v) or is_string(v)
+        let out = get_any(e, v, built(e, Built.key_length))
+        stack[a] = out
+      else
+        let out = read_property(e, v, c)
+        stack[a] = out
+    Op.get_item
+      let o = stack[x]
+      let key = stack[b + c]
+      if is_nullish(o)
+        throw_type(e, "can't read " + shown_key(e, simple_key(e, key)) + " of " + shown_simple(e, o))
+        return 0
+      let v = get_any(e, o, to_key(e, key))
+      stack[a] = v
+    Op.set_property
+      write_property(e, stack[a], stack[x], c)
+    Op.set_item
+      let o = stack[a]
+      let strict = c >= 65536
+      if is_nullish(o)
+        throw_type(e, "can't set " + shown_key(e, simple_key(e, stack[x])) + " of " + shown_simple(e, o))
+        return 0
+      let key = to_key(e, stack[x])
+      if not e.thrown
+        set_any(e, o, key, stack[b + bit_and(c, 65535)], strict)
+    Op.need_object
+      if is_nullish(stack[a])
+        throw_type(e, shown_simple(e, stack[a]) + " has no properties")
+    Op.global_this
+      stack[a] = e.global_this
+    Op.get_global
+      let v = read_global(e, c, true)
+      stack[a] = v
+    Op.typeof_global
+      let v = read_global(e, c, false)
+      if by == 1
+        stack[a] = truth(v != absent)
+      else if v == absent
+        stack[a] = built(e, Built.word_undefined)
+      else
+        stack[a] = type_word(e, v)
+    Op.set_global
+      write_global(e, e.caches[c], stack[a], by == 1)
+    Op.declare_global
+      let at = e.global_names - object_0
+      let there = find_name(e, e.cells[at + 1], e.constants[c])
+      if there >= 0
+        e.cells[e.cells[at + 2] + shift_right(there, 4)] = stack[a]
+    Op.declare_function
+      declare_function_now(e, b, e.constants[c], stack[a])
+    Op.declare_loose
+      set_var(e, b, e.constants[c], stack[a])
+    Op.get_name
+      let v = read_name_now(e, stack[b + 2], e.constants[c], true)
+      stack[a] = v
+    Op.typeof_name
+      let v = read_name_now(e, stack[b + 2], e.constants[c], false)
+      if v == absent
+        stack[a] = built(e, Built.word_undefined)
+      else
+        stack[a] = type_word(e, v)
+    Op.get_name_this
+      let where = Where()
+      find_place(e, stack[b + 2], e.constants[c], where)
+      if e.thrown
+        return 0
+      stack[a + 1] = undefined
+      if by == 1
+        if where.cell > 0
+          stack[a] = whole_0 + where.cell
+          stack[a + 1] = whole_0 + where.kind
+        else if is_object(where.object)
+          stack[a] = where.object
+          stack[a + 1] = truth(where.is_with)
+        else
+          stack[a] = undefined
+          stack[a + 1] = truth(has_global(e, e.constants[c]))
+      else
+        let v = read_where(e, where, e.constants[c], true)
+        stack[a] = v
+        if where.is_with
+          stack[a + 1] = where.object
+    Op.set_name
+      write_name_now(e, stack[b + 2], e.constants[c], stack[a], bit_and(by, 1) == 1)
+    Op.get_name_at
+      let v = read_where(e, where_from(e, x), e.constants[c // 2], true)
+      if v == undefined and c % 2 == 1 and is_object(stack[x]) and not e.thrown
+        if not has_key(e, stack[x], e.constants[c // 2]) and not e.thrown
+          throw_reference(e, "`" + text_from(e, e.constants[c // 2]) + "` isn't defined")
+      stack[a] = v
+    Op.set_name_at
+      let key = e.constants[c // 2]
+      let strict = c % 2 == 1
+      let o = stack[x]
+      if is_object(o)
+        let there = has_key(e, o, key)
+        if not there and strict and not e.thrown
+          throw_reference(e, "`" + text_from(e, key) + "` doesn't exist any more")
+        if not e.thrown
+          set_any(e, o, key, stack[a], strict)
+      else if o == undefined and strict and stack[x + 1] == false_value
+        throw_reference(e, "`" + text_from(e, key) + "` isn't defined")
+      else
+        write_where(e, where_from(e, x), key, stack[a], strict)
+    Op.delete_name
+      let where = Where()
+      find_place(e, stack[b + 2], e.constants[c], where)
+      if e.thrown
+        return 0
+      if where.cell > 0
+        stack[a] = false_value
+      else if is_object(where.object)
+        stack[a] = truth(delete_key(e, where.object, e.constants[c]))
+      else if find_name(e, e.cells[e.global_names - object_0 + 1], e.constants[c]) >= 0
+        stack[a] = false_value
+      else
+        stack[a] = truth(delete_key(e, e.global, e.constants[c]))
+    Op.private_name
+      stack[a] = find_private_now(e, stack[b + 2], e.constants[c])
+    Op.init_property
+      init_property(e, stack[a], stack[x], c)
+    Op.init_item
+      create_or_throw(e, stack[a], stack[x], stack[b + c])
+    Op.init_method
+      let f = stack[b + c]
+      set_own_cell(e, f, 2, stack[a])
+      name_function_now(e, f, stack[x], "")
+      create_or_throw(e, stack[a], stack[x], f)
+    Op.init_getter, Op.init_setter
+      let f = stack[b + c]
+      set_own_cell(e, f, 2, stack[a])
+      add_accessor(e, stack[a], stack[x], f, op == Op.init_getter, visible_flags - can_write)
+    Op.set_prototype
+      let proto = stack[x]
+      if is_object(proto) or proto == null_value
+        set_proto(e, stack[a], proto)
+    Op.name_value
+      if by < 0
+        return 0
+      if c == 1
+        # The function that works out a field: what comes out gets the name.
+        set_own_cell(e, stack[a], 3, true_value)
+      else if is_unnamed(e, stack[a])
+        name_function_now(e, stack[a], stack[x], "")
+    Op.spread_object
+      copy_properties(e, stack[a], stack[x], [])
+    Op.copy_rest
+      let left: [int] = []
+      let from = b + bit_and(c, 65535)
+      for i in 0..shift_right(c, 16)
+        push(left, stack[from + i])
+      let o = plain_object(e)
+      copy_properties(e, o, to_object(e, stack[x]), left)
+      stack[a] = o
+    Op.delete_item
+      let o = stack[x]
+      if is_nullish(o)
+        throw_type(e, "can't delete from " + shown_simple(e, o))
+        return 0
+      let key = to_key(e, stack[b + bit_and(c, 65535)])
+      if e.thrown
+        return 0
+      let done = delete_key(e, to_object(e, o), key)
+      if not done and c >= 65536 and not e.thrown
+        throw_type(e, "can't delete " + shown_key(e, key))
+      stack[a] = truth(done)
+    Op.get_super
+      let home = super_home(e, stack[x + 2])
+      let key = to_key(e, stack[x + 1])
+      if not e.thrown
+        if is_nullish(home)
+          throw_type(e, "`super` has nothing here")
+        else
+          let v = get_from(e, home, key, stack[x])
+          stack[a] = v
+    Op.set_super
+      let home = super_home(e, stack[a + 2])
+      let key = to_key(e, stack[a + 1])
+      if not e.thrown
+        if is_nullish(home)
+          throw_type(e, "`super` has nothing here")
+        else if not set_in(e, home, key, stack[a + 3], stack[a]) and by == 1 and not e.thrown
+          throw_type(e, "can't set " + shown_key(e, key) + ", because it is read-only")
+    Op.new_object
+      stack[a] = plain_object(e)
+    Op.new_list
+      stack[a] = new_list_with(e, c)
+    Op.push_item
+      push_to_list(e, stack[a], stack[x])
+    Op.push_hole
+      let at = stack[a] - object_0
+      e.cells[at + 4] += 1
+    Op.push_spread
+      spread_into(e, stack[a], stack[x])
+    Op.closure
+      stack[a] = new_function(e, c, stack[b + 2])
+    Op.pattern_value
+      let v = new_pattern(e, e.constants[c], e.constants[c + 1])
+      stack[a] = v
+    Op.template_list
+      stack[a] = template_list(e, c)
+    Op.make
+      if is_maker(e, stack[a]) and class_of(e, stack[a]) == function_class
+        stack[a + 3] = stack[a]
+        if begin_new(e, a)
+          e.enter = a
+          e.enter_count = by
+      else
+        stack[a + 3] = stack[a]
+        let v = construct_at(e, a, by)
+        stack[a] = v
+    Op.make_spread
+      let v = construct(e, stack[a], items_of(e, stack[a + 8]), stack[a])
+      stack[a] = v
+    Op.call_spread
+      let v = call(e, stack[a], stack[a + 1], items_of(e, stack[a + 8]))
+      stack[a] = v
+    Op.super_function
+      stack[a] = proto_of(e, stack[x])
+    Op.super_call
+      if by == 4095
+        # A class without a constructor hands on what it was called with.
+        let parent = proto_of(e, stack[b])
+        let args: [int] = []
+        let given = stack[b + 6] - block_0
+        for i in 1..size_at(e, given)
+          push(args, e.cells[given + i])
+        let v = construct(e, parent, args, stack[b + 3])
+        stack[b + 1] = v
+      else if is_maker(e, stack[a]) and class_of(e, stack[a]) == function_class
+        if begin_new(e, a)
+          e.enter = a
+          e.enter_count = by
+      else
+        let v = construct_at(e, a, by)
+        stack[a] = v
+    Op.super_spread
+      let v = construct(e, stack[a], items_of(e, stack[a + 8]), stack[a + 3])
+      stack[a] = v
+    Op.call_eval
+      let args = values_at(e, a + 8, by)
+      if by == 4095
+        args = items_of(e, stack[a + 8])
+      if stack[a] == built(e, Built.eval_function)
+        let v = undefined
+        if length(args) > 0
+          v = eval_here(e, args[0], b, c == 1)
+        stack[a] = v
+      else
+        let v = call(e, stack[a], stack[a + 1], args)
+        stack[a] = v
+    Op.throw
+      throw_value(e, stack[a])
+    Op.catch
+      stack[a] = e.error
+      e.error = undefined
+    Op.fail_const
+      let says = text_from(e, e.constants[c])
+      if a - b == 1
+        throw_type(e, says)
+      else
+        throw_reference(e, says)
+    Op.push_scope
+      stack[b + 2] = new_scope_block(e, stack[b + 2], a - b, by, c)
+    Op.push_wide_scope
+      stack[b + 2] = new_scope_block(e, stack[b + 2], whole_of(e.constants[c]), whole_of(e.constants[c + 1]), whole_of(e.constants[c + 2]))
+    Op.pop_scope
+      for i in 0..a - b
+        stack[b + 2] = e.cells[stack[b + 2] - block_0 + 1]
+    Op.renew_scope
+      let old = stack[b + 2] - block_0
+      let size = size_at(e, old)
+      let at = new_block(e, values_kind, size)
+      for i in 1..size
+        e.cells[at + i] = e.cells[old + i]
+      stack[b + 2] = at + block_0
+    Op.push_with
+      let o = to_object(e, stack[a])
+      if e.thrown
+        return 0
+      let at = new_block(e, values_kind, 4)
+      e.cells[at + 1] = stack[b + 2]
+      e.cells[at + 2] = undefined
+      e.cells[at + 3] = o
+      stack[b + 2] = at + block_0
+    Op.walk_start, Op.walk_next, Op.walk_step, Op.walk_rest, Op.walk_close, Op.walk_close_quiet, Op.walk_async, Op.walk_result, Op.names_start, Op.names_next, Op.delegate, Op.delegate_done
+      return walk_step_now(e, op, b, a, x, c)
+    Op.give
+      e.result = stack[a]
+      e.leaves = left_give
+    Op.give_raw
+      e.result = stack[a]
+      e.leaves = left_raw
+    Op.await
+      e.result = stack[a]
+      e.leaves = left_await
+    Op.give_start
+      let flags = e.codes[stack[b + 7]].flags
+      if bit_and(flags, is_generator_function + is_module_code) != 0
+        e.leaves = left_start
+    Op.jump_normal
+      if e.mode != 2
+        return c
+      e.mode = 0
+    Op.arguments
+      stack[a] = new_arguments(e, b, by == 1, c, pc)
+      if by == 1
+        return c
+    Op.rest_values
+      let given = stack[b + 6] - block_0
+      let values: [int] = []
+      for i in c + 1..size_at(e, given)
+        push(values, e.cells[given + i])
+      stack[a] = new_list_object(e, values)
+    Op.fix_this
+      let v = stack[b + 1]
+      if is_nullish(v)
+        stack[b + 1] = e.global_this
+      else if not is_object(v)
+        stack[b + 1] = to_object(e, v)
+    Op.return_maker
+      return leave_maker(e, b, a, x, c)
+    Op.class_start
+      class_start(e, a, c, stack[b + 2])
+    Op.class_method
+      class_method(e, a, by, b + c)
+    Op.class_fields
+      add_fields(e, stack[a], stack[x])
+    Op.symbol_private
+      stack[a] = new_symbol(e, e.constants[c], 1)
+    Op.get_private
+      let v = get_private(e, stack[x], stack[b + c])
+      stack[a] = v
+    Op.set_private
+      set_private(e, stack[a], stack[x], stack[b + c])
+    Op.has_private
+      if need_object(e, stack[x], "`in`")
+        stack[a] = truth(find_name(e, e.cells[stack[x] - object_0 + 1], stack[b + c]) >= 0)
+    Op.import_value
+      let v = stack[a]
+      if shift_right(v, 48) == -8
+        v = e.cells[e.cells[v - block_0 + 1] - block_0 + e.cells[v - block_0 + 2]]
+        stack[a] = v
+      if v == nothing
+        throw_reference(e, "`" + text_from(e, e.constants[c]) + "` is used before it has a value")
+    Op.import_meta
+      let v = import_meta(e, c)
+      stack[a] = v
+    Op.import_call
+      let v = import_later(e, stack[x], stack[x + 1], shift_right(c, 2), bit_and(c, 3))
+      stack[a] = v
+    Op.using_start
+      stack[a] = new_list_object(e, [])
+    Op.using_add
+      use_value(e, stack[a], stack[x], c == 1)
+    Op.using_end
+      let_go(e, a)
+    Op.using_wait
+      add_mistake(e, a, e.error)
+    else
+      throw_type(e, "the engine has no step " + text(op))
+  return 0
+
+fn simple_key(e: Engine, v: int) -> int
+  if is_object(v)
+    return undefined
+  return to_key(e, v)
+
+fn compare_step(e: Engine, op: Op, a: int, x: int, y: int, c: int) -> int
+  let stack = e.stack
+  match op
+    Op.less
+      stack[a] = truth(compare(e, stack[x], stack[y]) == -1)
+    Op.more
+      stack[a] = truth(compare(e, stack[x], stack[y]) == 1)
+    Op.up_to
+      stack[a] = truth(compare(e, stack[x], stack[y]) <= 0)
+    Op.from
+      let out = compare(e, stack[x], stack[y])
+      stack[a] = truth(out == 0 or out == 1)
+    Op.jump_less
+      let out = compare(e, stack[a], stack[x])
+      if out == -1 and not e.thrown
+        return c
+    else
+      let out = compare(e, stack[a], stack[x])
+      if out != -1 and not e.thrown
+        return c
+  return 0
+
+fn leave_maker(e: Engine, b: int, a: int, x: int, c: int) -> int
+  let v = e.stack[a]
+  if not is_object(v)
+    if c == 0 and v != undefined
+      throw_type(e, "a class can only give back an object")
+      return 0
+    v = e.stack[x]
+    if v == absent
+      throw_reference(e, "`this` needs a call of `super()` first")
+      return 0
+  # The step behind it is a plain `return` of the same value.
+  e.stack[a] = v
+  return 0
+
+# Whether `f` made `v`, or something that it comes from.
+fn is_kind_of(e: Engine, v: int, f: int) -> bool
+  if not is_object(f)
+    throw_type(e, "`instanceof` needs a function, not " + shown_simple(e, f))
+    return false
+  let how = get_from(e, f, built(e, Built.sym_has_instance), f)
+  if e.thrown
+    return false
+  if not is_nullish(how)
+    if is_class(e, how, native_class) and own_cell(e, how, 0) == e.native_is_kind
+      return comes_from(e, f, v)
+    let out = call(e, how, f, [v])
+    return not e.thrown and to_bool(e, out)
+  if not is_function(e, f)
+    throw_type(e, "`instanceof` needs a function, not an object")
+    return false
+  return comes_from(e, f, v)
+
+fn comes_from(e: Engine, f: int, v: int) -> bool
+  if not is_function(e, f)
+    return false
+  if is_class(e, f, bound_class)
+    return is_kind_of(e, v, own_cell(e, f, 0))
+  if not is_object(v)
+    return false
+  let proto = get_named(e, f, Built.key_prototype)
+  if e.thrown
+    return false
+  if not is_object(proto)
+    throw_type(e, "the function has no `prototype` that is an object")
+    return false
+  let o = proto_of(e, v)
+  while is_object(o) and not e.thrown
+    if o == proto
+      return true
+    o = proto_of(e, o)
+  return false
+
+# Properties, with a note about where they were.
+
+# A cache has 0 the name, 1 the shape of the object, 2 the place of the value, 3 the object that has it when that is another one, and
+# 4 `epoch` then. For setting, 3 is the shape that the object gets, when that adds the name, and 5 says whether the code is strict.
+fn read_property(e: Engine, v: int, c: int) -> int
+  let key = e.caches[c]
+  if is_object(v)
+    let first = v - object_0
+    let o = v
+    while is_object(o)
+      let at = o - object_0
+      if bit_and(e.cells[at], is_strange) != 0
+        if not is_undressed(e, o)
+          return get_from(e, v, key, v)
+        dress_function(e, o)
+      let there = find_name(e, e.cells[at + 1], key)
+      if there >= 0
+        let x = e.cells[e.cells[at + 2] + shift_right(there, 4)]
+        if bit_and(there, has_calls) != 0
+          return call_getter(e, e.cells[x - block_0 + 1], v)
+        e.caches[c + 1] = e.cells[first + 1]
+        e.caches[c + 2] = shift_right(there, 4)
+        e.caches[c + 3] = 0
+        if o != v
+          e.caches[c + 3] = at
+          e.caches[c + 4] = e.epoch
+        return x
+      if key == e.built[int(Built.key_length)] and class_at(e, at) == list_class
+        return get_from(e, v, key, v)
+      o = e.cells[e.cells[at + 1] + 1]
+    return undefined
+  return get_any(e, v, key)
+
+fn is_undressed(e: Engine, o: int) -> bool
+  let class = class_of(e, o)
+  return bit_and(e.cells[o - object_0], is_strange) != 0 and (class == function_class or class == native_class)
+
+fn write_property(e: Engine, v: int, x: int, c: int)
+  let key = e.caches[c]
+  let strict = e.caches[c + 5] == 1
+  if not is_object(v)
+    set_any(e, v, key, x, strict)
+    return
+  let at = v - object_0
+  let head = e.cells[at]
+  let shape = e.cells[at + 1]
+  if bit_and(head, is_strange) != 0
+    set_any(e, v, key, x, strict)
+    return
+  if shape == e.caches[c + 1] and e.caches[c + 3] != 0 and e.caches[c + 4] == e.epoch and bit_and(head, is_closed + is_proto) == 0
+    # It gets the same new name as the object before it.
+    let place = e.caches[c + 2]
+    make_room(e, at, place + 1)
+    e.cells[e.cells[at + 2] + place] = x
+    e.cells[at + 1] = e.caches[c + 3]
+    return
+  let there = find_name(e, shape, key)
+  if there >= 0
+    if bit_and(there, has_calls + can_write) == can_write
+      e.cells[e.cells[at + 2] + shift_right(there, 4)] = x
+      e.caches[c + 1] = shape
+      e.caches[c + 2] = shift_right(there, 4)
+      e.caches[c + 3] = 0
+      return
+    set_any(e, v, key, x, strict)
+    return
+  let simple = bit_and(head, is_closed + is_proto) == 0 and not (key == e.built[int(Built.key_length)] and class_at(e, at) == list_class)
+  let o = e.cells[shape + 1]
+  while simple and is_object(o)
+    let p = o - object_0
+    if bit_and(e.cells[p], is_strange) != 0 or find_name(e, e.cells[p + 1], key) >= 0 or class_at(e, p) == list_class and key == e.built[int(Built.key_length)]
+      simple = false
+    o = e.cells[e.cells[p + 1] + 1]
+  if not simple
+    set_any(e, v, key, x, strict)
+    return
+  let place = e.cells[shape + 5]
+  add_property(e, at, key, x, all_flags)
+  let next = e.cells[at + 1]
+  if e.cells[next + 8] != 1 and e.cells[shape + 8] != 1
+    e.caches[c + 1] = shape
+    e.caches[c + 2] = place
+    e.caches[c + 3] = next
+    e.caches[c + 4] = e.epoch
+
+# `{a: 1}`, where the object is new and nobody else has a say.
+fn init_property(e: Engine, o: int, x: int, c: int)
+  let at = o - object_0
+  let shape = e.cells[at + 1]
+  if shape == e.caches[c + 1]
+    let place = e.caches[c + 2]
+    make_room(e, at, place + 1)
+    e.cells[e.cells[at + 2] + place] = x
+    e.cells[at + 1] = e.caches[c + 3]
+    return
+  let key = e.caches[c]
+  if find_name(e, shape, key) >= 0
+    put(e, o, key, x, all_flags)
+    return
+  let place = e.cells[shape + 5]
+  add_property(e, at, key, x, all_flags)
+  let next = e.cells[at + 1]
+  if e.cells[next + 8] != 1 and e.cells[shape + 8] != 1
+    e.caches[c + 1] = shape
+    e.caches[c + 2] = place
+    e.caches[c + 3] = next
+
+# Getters and setters that belong together are in one property.
+fn add_accessor(e: Engine, o: int, key: int, f: int, reads: bool, flags: int)
+  let give = Found(flags=flags, given=flags * 16 + (can_see + can_change - bit_and(flags, can_see + can_change)) * 16)
+  if reads
+    name_function_now(e, f, key, "get ")
+    give.getter = f
+    give.given += gives_getter
+  else
+    name_function_now(e, f, key, "set ")
+    give.setter = f
+    give.given += gives_setter
+  define_or_throw(e, o, key, give)
+
+# Copies what loops see, without some names.
+fn copy_properties(e: Engine, to: int, from: int, without: [int])
+  if e.thrown or is_nullish(from)
+    return
+  let source = to_object(e, from)
+  for key in own_keys(e, source)
+    if e.thrown
+      return
+    if contains(without, key)
+      continue
+    let f = Found()
+    if find_own(e, source, key, f) and bit_and(f.flags, can_see) != 0
+      let v = f.value
+      if bit_and(f.flags, has_calls) != 0 or is_class(e, source, proxy_class)
+        v = get_from(e, source, key, source)
+      if not e.thrown
+        create_or_throw(e, to, key, v)
+
+fn super_home(e: Engine, f: int) -> int
+  let home = own_cell(e, f, 2)
+  if not is_object(home)
+    return undefined
+  return proto_of(e, home)
+
+# Lists.
+
+fn new_list_with(e: Engine, room: int) -> int
+  let at = new_place(e, first_shape(e, built(e, Built.list_proto)), list_class, 0)
+  e.cells[at + 4] = 0
+  e.cells[at + 5] = 1
+  if room > 0
+    let items = new_block(e, values_kind, room + 2)
+    e.cells[items + 1] = 0
+    for i in 0..room
+      e.cells[items + 2 + i] = nothing
+    e.cells[at + 3] = items
+  return object_0 + at
+
+# Adds to a list that the engine made itself.
+fn push_to_list(e: Engine, list: int, v: int)
+  let at = list - object_0
+  let i = e.cells[at + 4]
+  put_item(e, at, i, v, all_flags)
+  e.cells[at + 4] = i + 1
+
+fn items_of(e: Engine, list: int) -> [int]
+  let out: [int] = []
+  let at = list - object_0
+  for i in 0..e.cells[at + 4]
+    let v = quick_item(e, at, i)
+    if v == absent
+      v = undefined
+    push(out, v)
+  return out
+
+fn spread_into(e: Engine, list: int, from: int)
+  let w = Walk()
+  if not begin_walk(e, from, w)
+    return
+  while true
+    let v = next_of(e, w)
+    if v == absent or e.thrown
+      return
+    push_to_list(e, list, v)
+
+# The parts of a template, which are the same list every time.
+fn template_list(e: Engine, c: int) -> int
+  if e.constants[c] != undefined
+    return e.constants[c]
+  let count = e.constants[c + 1]
+  let cooked: [int] = []
+  let raw: [int] = []
+  for i in 0..count
+    push(cooked, e.constants[c + 2 + i * 2])
+    push(raw, e.constants[c + 3 + i * 2])
+  let list = new_list_object(e, cooked)
+  let second = new_list_object(e, raw)
+  freeze(e, second)
+  put(e, list, built(e, Built.key_raw), second, 0)
+  freeze(e, list)
+  e.constants[c] = list
+  return list
+
+# Nothing in it can change any more.
+fn freeze(e: Engine, o: int) -> bool
+  if not close(e, o)
+    if not e.thrown
+      throw_type(e, "this object can't be closed")
+    return false
+  for key in own_keys(e, o)
+    let f = Found()
+    if find_own(e, o, key, f)
+      let give = Found(given=can_change * 16)
+      if bit_and(f.flags, has_calls) == 0
+        give.given += can_write * 16
+      define_or_throw(e, o, key, give)
+    if e.thrown
+      return false
+  return true
+
+# `arguments`. In old functions, its items are the variables themselves, as long as nobody changes what they are.
+fn new_arguments(e: Engine, b: int, linked: bool, count: int, pc: int) -> int
+  let given = e.stack[b + 6] - block_0
+  let some = size_at(e, given) - 1
+  let class = arguments_class
+  let map = 0
+  if linked
+    for i in 0..min(count, some)
+      if e.steps[pc + i] > 0
+        class = linked_class
+  let o = new_object(e, built(e, Built.object_proto), class)
+  for i in 0..some
+    put_item(e, o - object_0, i, e.cells[given + 1 + i], all_flags)
+  if class == linked_class
+    map = new_values(e, some + 1, 0)
+    for i in 0..min(count, some)
+      if e.steps[pc + i] > 0
+        e.cells[map + 1 + i] = e.steps[pc + i]
+    set_own_cell(e, o, 0, e.stack[b + 2])
+    set_own_cell(e, o, 1, map + block_0)
+    add_flag(e, o, is_strange)
+  put(e, o, built(e, Built.key_length), whole_0 + some, hidden_flags)
+  put(e, o, built(e, Built.sym_iterator), built(e, Built.list_values), hidden_flags)
+  if linked
+    put(e, o, built(e, Built.key_callee), e.stack[b], hidden_flags)
+  else
+    let f = built(e, Built.throw_function)
+    put_pair(e, o, built(e, Built.key_callee), f, f, 0)
+  return o
+
+# Where the variable of an item is in `cells`, or 0.
+fn linked_cell(e: Engine, o: int, key: int) -> int
+  if not is_whole(key)
+    return 0
+  let map = own_cell(e, o, 1) - block_0
+  let i = whole_of(key)
+  if i + 1 >= size_at(e, map) or e.cells[map + 1 + i] == 0
+    return 0
+  return own_cell(e, o, 0) - block_0 + e.cells[map + 1 + i]
+
+fn unlink(e: Engine, o: int, key: int)
+  if linked_cell(e, o, key) > 0
+    e.cells[own_cell(e, o, 1) - block_0 + 1 + whole_of(key)] = 0
+
+fn linked_define(e: Engine, o: int, key: int, f: Found) -> bool
+  let cell = linked_cell(e, o, key)
+  if cell == 0
+    return usual_define(e, o, key, f)
+  put_item_value(e, o - object_0, whole_of(key), e.cells[cell])
+  if not usual_define(e, o, key, f)
+    return false
+  if bit_and(f.given, gives_getter + gives_setter) != 0
+    unlink(e, o, key)
+    return true
+  if bit_and(f.given, gives_value) != 0
+    e.cells[cell] = f.value
+  if bit_and(f.given, can_write * 16) != 0 and bit_and(f.flags, can_write) == 0
+    unlink(e, o, key)
+  return true
+
+# Another value for an item that is there, whatever its flags are.
+fn put_item_value(e: Engine, at: int, i: int, v: int)
+  if bit_and(e.cells[at], is_sparse) != 0
+    let one = far_item(e, at, i)
+    if one != 0
+      e.cells[one + 2] = v
+  else if quick_item(e, at, i) != absent
+    e.cells[e.cells[at + 3] + 2 + i] = v
+
+# Names that are looked up while the script runs.
+
+# Where a name is: a cell, an object, or nowhere but in the global scope.
+record Where cell=0 object=-1 is_with=false kind=0
+
+fn find_place(e: Engine, scope: int, name: int, where: Where)
+  let s = scope
+  while s != undefined
+    let at = s - block_0
+    let id = e.cells[at + 2]
+    if id == undefined
+      if name < 0
+        let o = e.cells[at + 3]
+        let there = has_key(e, o, name)
+        if e.thrown
+          return
+        if there
+          let without = get_from(e, o, built(e, Built.sym_unscopables), o)
+          if is_object(without)
+            there = not to_bool(e, get_from(e, without, name, without))
+          if e.thrown
+            return
+        if there
+          where.object = o
+          where.is_with = true
+          return
+    else if id > 0
+      let names = e.scopes[id]
+      let added = undefined
+      for i in 0..length(names.keys)
+        if names.keys[i] == name
+          where.cell = at + 3 + names.places[i]
+          where.kind = names.kinds[i]
+          return
+        if names.keys[i] == added_name
+          added = e.cells[at + 3 + names.places[i]]
+      if is_object(added) and name < 0 and has_own(e, added, name)
+        where.object = added
+        return
+    s = e.cells[at + 1]
+
+fn read_where(e: Engine, where: Where, name: int, must: bool) -> int
+  if where.cell > 0
+    let v = e.cells[where.cell]
+    if v == nothing or v == absent and name < 0
+      throw_reference(e, "`" + text_from(e, name) + "` is used before it has a value")
+      return undefined
+    if shift_right(v, 48) == -8
+      # A name from another module.
+      v = e.cells[e.cells[v - block_0 + 1] - block_0 + e.cells[v - block_0 + 2]]
+      if v == nothing
+        throw_reference(e, "`" + text_from(e, name) + "` is used before it has a value")
+    return v
+  if is_object(where.object)
+    if where.is_with and not has_key(e, where.object, name)
+      return undefined
+    return get_from(e, where.object, name, where.object)
+  if name > 0
+    if name == this_name
+      return e.global_this
+    return undefined
+  let c = new_cache(e, name)
+  let v = read_global(e, c, must)
+  for i in 0..6
+    pop(e.caches)
+  return v
+
+fn read_name_now(e: Engine, scope: int, name: int, must: bool) -> int
+  let where = Where()
+  find_place(e, scope, name, where)
+  if e.thrown
+    return undefined
+  return read_where(e, where, name, must)
+
+fn write_name_now(e: Engine, scope: int, name: int, v: int, strict: bool)
+  let where = Where()
+  find_place(e, scope, name, where)
+  if not e.thrown
+    write_where(e, where, name, v, strict)
+
+# A block for variables. The first ones can't be used yet.
+fn new_scope_block(e: Engine, parent: int, count: int, early: int, names: int) -> int
+  let at = new_block(e, values_kind, count + 3)
+  e.cells[at + 1] = parent
+  e.cells[at + 2] = names
+  for i in 0..early
+    e.cells[at + 3 + i] = nothing
+  for i in early..count
+    e.cells[at + 3 + i] = undefined
+  return at + block_0
+
+# What `get_name_this` noted in two places of the frame.
+fn where_from(e: Engine, at: int) -> Where
+  let where = Where()
+  let v = e.stack[at]
+  if is_object(v)
+    where.object = v
+    where.is_with = e.stack[at + 1] == true_value
+  else if v != undefined
+    where.cell = v - whole_0
+    where.kind = e.stack[at + 1] - whole_0
+  return where
+
+fn has_global(e: Engine, name: int) -> bool
+  return find_name(e, e.cells[e.global_names - object_0 + 1], name) >= 0 or has_key(e, e.global, name)
+
+fn write_where(e: Engine, where: Where, name: int, v: int, strict: bool)
+  if where.cell > 0
+    let kind = Declared(where.kind)
+    if e.cells[where.cell] == nothing and name < 0
+      throw_reference(e, "`" + text_from(e, name) + "` is used before it has a value")
+    else if kind == Declared.constant or kind == Declared.import
+      throw_type(e, "can't set `" + text_from(e, name) + "`, because it is a constant")
+    else if kind == Declared.own_name
+      if strict
+        throw_type(e, "a function can't change its own name")
+    else
+      e.cells[where.cell] = v
+  else if is_object(where.object)
+    set_any(e, where.object, name, v, strict)
+  else
+    write_global(e, name, v, strict)
+
+fn find_private_now(e: Engine, scope: int, name: int) -> int
+  let where = Where()
+  find_place(e, scope, private_key(name), where)
+  if where.cell > 0
+    return e.cells[where.cell]
+  throw_syntax(e, "no class around this has this private name")
+  return undefined
+
+# Global names. `let` and `class` of scripts are in an object that nobody sees, and everything else is a property of the global object.
+fn read_global(e: Engine, c: int, must: bool) -> int
+  let key = e.caches[c]
+  let at = e.global_names - object_0
+  let there = find_name(e, e.cells[at + 1], key)
+  if there >= 0
+    let v = e.cells[e.cells[at + 2] + shift_right(there, 4)]
+    if v == nothing
+      throw_reference(e, "`" + text_from(e, key) + "` is used before it has a value")
+      return undefined
+    remember_global(e, c, at, there)
+    return v
+  at = e.global - object_0
+  if bit_and(e.cells[at], is_strange) == 0
+    there = find_name(e, e.cells[at + 1], key)
+    if there >= 0 and bit_and(there, has_calls) == 0
+      remember_global(e, c, at, there)
+      return e.cells[e.cells[at + 2] + shift_right(there, 4)]
+  if not has_key(e, e.global, key)
+    if must and not e.thrown
+      throw_reference(e, "`" + text_from(e, key) + "` isn't defined")
+      return undefined
+    return absent
+  return get_from(e, e.global, key, e.global_this)
+
+fn remember_global(e: Engine, c: int, at: int, there: int)
+  e.caches[c + 1] = e.cells[at + 1]
+  e.caches[c + 2] = shift_right(there, 4)
+  e.caches[c + 3] = at
+
+fn write_global(e: Engine, key: int, v: int, strict: bool)
+  let at = e.global_names - object_0
+  let there = find_name(e, e.cells[at + 1], key)
+  if there >= 0
+    let place = e.cells[at + 2] + shift_right(there, 4)
+    if e.cells[place] == nothing
+      throw_reference(e, "`" + text_from(e, key) + "` is used before it has a value")
+    else if bit_and(there, can_write) == 0
+      throw_type(e, "can't set `" + text_from(e, key) + "`, because it is a constant")
+    else
+      e.cells[place] = v
+    return
+  if strict and not has_key(e, e.global, key)
+    if not e.thrown
+      throw_reference(e, "`" + text_from(e, key) + "` isn't defined")
+    return
+  set_any(e, e.global, key, v, strict)
+
+# Where `var` in an `eval` goes: the variables of the function around it. Gives back the cell, or 0 with an object in `where`.
+fn find_var_place(e: Engine, scope: int, name: int, where: Where)
+  let s = scope
+  while s != undefined
+    let at = s - block_0
+    let id = e.cells[at + 2]
+    if id > 0 and (e.scopes[id].kind == 2 or e.scopes[id].kind == 4)
+      let names = e.scopes[id]
+      for i in 0..length(names.keys)
+        if names.keys[i] == name
+          where.cell = at + 3 + names.places[i]
+          return
+      for i in 0..length(names.keys)
+        if names.keys[i] == added_name
+          let cell = at + 3 + names.places[i]
+          if not is_object(e.cells[cell])
+            e.cells[cell] = new_object(e, null_value, plain_class)
+          where.object = e.cells[cell]
+          return
+    s = e.cells[at + 1]
+
+fn set_var(e: Engine, b: int, name: int, v: int)
+  let where = Where()
+  find_var_place(e, e.stack[b + 2], name, where)
+  if where.cell > 0
+    e.cells[where.cell] = v
+  else if is_object(where.object)
+    create(e, where.object, name, v)
+  else
+    set_any(e, e.global, name, v, false)
+
+fn declare_function_now(e: Engine, b: int, name: int, v: int)
+  let where = Where()
+  let is_eval = bit_and(e.codes[e.stack[b + 7]].flags, is_eval_code) != 0
+  if is_eval
+    find_var_place(e, e.stack[b + 2], name, where)
+  if where.cell > 0
+    e.cells[where.cell] = v
+    return
+  if is_object(where.object)
+    create(e, where.object, name, v)
+    return
+  let old = Found()
+  let there = find_own(e, e.global, name, old)
+  let give = Found(value=v, given=gives_value)
+  if not there or bit_and(old.flags, can_change) != 0
+    give.given += all_flags * 16
+    give.flags = can_write + can_see
+    if is_eval
+      give.flags = all_flags
+  define_or_throw(e, e.global, name, give)
+  if not e.thrown
+    set_or_throw(e, e.global, name, v)
+
+# Classes. The places from `at` on are the class, its prototype, what it extends, its fields and those of the class itself.
+
+fn class_start(e: Engine, at: int, code: int, scope: int)
+  let parent = e.stack[at + 2]
+  let proto_parent = built(e, Built.object_proto)
+  let maker_parent = built(e, Built.function_proto)
+  if parent == null_value
+    proto_parent = null_value
+  else if parent != absent
+    if not is_maker(e, parent)
+      throw_type(e, "a class can't extend " + shown_simple(e, parent))
+      return
+    proto_parent = get_named(e, parent, Built.key_prototype)
+    if e.thrown
+      return
+    if not is_object(proto_parent) and proto_parent != null_value
+      throw_type(e, "a class can't extend something whose `prototype` isn't an object")
+      return
+    maker_parent = parent
+  let proto = new_object(e, proto_parent, plain_class)
+  let f = new_function(e, code, scope)
+  let head = e.cells[f - object_0]
+  e.cells[f - object_0] = bit_or(bit_and(head, -1 - is_strange), can_make)
+  set_shape(e, f - object_0, first_shape(e, maker_parent))
+  put(e, f, built(e, Built.key_length), whole_0 + e.codes[code].counted, can_change)
+  let name = e.codes[code].name
+  if not is_string(name)
+    name = built(e, Built.word_empty)
+  put(e, f, built(e, Built.key_name), name, can_change)
+  put(e, f, built(e, Built.key_prototype), proto, 0)
+  put(e, proto, built(e, Built.key_constructor), f, hidden_flags)
+  set_own_cell(e, f, 2, proto)
+  e.stack[at] = f
+  e.stack[at + 1] = proto
+  e.stack[at + 3] = undefined
+  e.stack[at + 4] = undefined
+
+fn note_field(e: Engine, place: int, kind: int, key: int, f: int)
+  if e.stack[place] == undefined
+    e.stack[place] = new_list_with(e, 6)
+  push_to_list(e, e.stack[place], whole_0 + kind)
+  push_to_list(e, e.stack[place], key)
+  push_to_list(e, e.stack[place], f)
+
+fn class_method(e: Engine, at: int, how: int, t: int)
+  let kind = bit_and(how, 15)
+  let class = e.stack[at]
+  if kind == 9
+    set_own_cell(e, class, 3, e.stack[at + 3])
+    run_statics(e, class, e.stack[at + 4])
+    return
+  let is_static = bit_and(how, 16) != 0
+  let is_hidden_name = bit_and(how, 32) != 0
+  let target = e.stack[at + 1]
+  if is_static
+    target = class
+  let key = e.stack[t]
+  let f = e.stack[t + 1]
+  if is_object(f)
+    set_own_cell(e, f, 2, target)
+  if kind == 5
+    note_field(e, at + 4, 5, undefined, f)
+    return
+  if kind == 6
+    throw_syntax(e, "`accessor` isn't there yet")
+    return
+  if kind == 3
+    if is_static
+      if not is_hidden_name and key == built(e, Built.key_prototype)
+        throw_type(e, "a class can't have a field `prototype` of its own")
+        return
+      note_field(e, at + 4, 3, key, f)
+    else
+      note_field(e, at + 3, 3, key, f)
+    return
+  if is_hidden_name
+    if kind == 0
+      name_function_now(e, f, key, "")
+    else if kind == 1
+      name_function_now(e, f, key, "get ")
+    else
+      name_function_now(e, f, key, "set ")
+    if is_static
+      add_hidden(e, target, kind, key, f)
+    else
+      note_field(e, at + 3, kind, key, f)
+    return
+  if kind == 0
+    name_function_now(e, f, key, "")
+    define_or_throw(e, target, key, Found(value=f, flags=hidden_flags, given=gives_value + all_flags * 16))
+  else
+    add_accessor(e, target, key, f, kind == 1, can_change)
+
+# A private method, getter or setter.
+fn add_hidden(e: Engine, o: int, kind: int, key: int, f: int)
+  let at = o - object_0
+  let there = find_name(e, e.cells[at + 1], key)
+  if kind == 0
+    if there >= 0
+      throw_type(e, "this object has the private name already")
+    else
+      add_property(e, at, key, f, 0)
+    return
+  if there < 0
+    let pair = new_pair(e, undefined, undefined)
+    add_property(e, at, key, pair, has_calls)
+    there = find_name(e, e.cells[at + 1], key)
+  let pair = e.cells[e.cells[at + 2] + shift_right(there, 4)] - block_0
+  if e.cells[pair + kind] != undefined
+    throw_type(e, "this object has the private name already")
+    return
+  e.cells[pair + kind] = f
+
+fn add_fields(e: Engine, o: int, class: int)
+  let list = own_cell(e, class, 3)
+  if not is_object(list)
+    return
+  let at = list - object_0
+  let count = e.cells[at + 4]
+  let i = 0
+  while i < count and not e.thrown
+    let kind = whole_of(quick_item(e, at, i))
+    if kind < 3
+      add_hidden(e, o, kind, quick_item(e, at, i + 1), quick_item(e, at, i + 2))
+    i += 3
+  i = 0
+  while i < count and not e.thrown
+    if whole_of(quick_item(e, at, i)) == 3
+      add_field(e, o, quick_item(e, at, i + 1), quick_item(e, at, i + 2))
+    i += 3
+
+fn add_field(e: Engine, o: int, key: int, f: int)
+  let v = undefined
+  if is_object(f)
+    v = call(e, f, o, [])
+    if e.thrown
+      return
+    if own_cell(e, f, 3) == true_value and is_unnamed(e, v)
+      name_function_now(e, v, key, "")
+  if is_symbol(key) and is_private(e, key)
+    let at = o - object_0
+    if find_name(e, e.cells[at + 1], key) >= 0
+      throw_type(e, "this object has the private name already")
+    else
+      add_property(e, at, key, v, can_write)
+    return
+  create_or_throw(e, o, key, v)
+
+fn run_statics(e: Engine, class: int, list: int)
+  if not is_object(list)
+    return
+  let at = list - object_0
+  let i = 0
+  while i < e.cells[at + 4] and not e.thrown
+    let f = quick_item(e, at, i + 2)
+    if whole_of(quick_item(e, at, i)) == 5
+      call(e, f, class, [])
+    else
+      add_field(e, class, quick_item(e, at, i + 1), f)
+    i += 3
+
+fn get_private(e: Engine, o: int, key: int) -> int
+  if is_object(o) and is_symbol(key)
+    let at = o - object_0
+    let there = find_name(e, e.cells[at + 1], key)
+    if there >= 0
+      let v = e.cells[e.cells[at + 2] + shift_right(there, 4)]
+      if bit_and(there, has_calls) == 0
+        return v
+      let getter = e.cells[v - block_0 + 1]
+      if getter == undefined
+        throw_type(e, "this private name can only be set")
+        return undefined
+      return call(e, getter, o, [])
+  if not e.thrown
+    throw_type(e, "the object doesn't have the private name")
+  return undefined
+
+fn set_private(e: Engine, o: int, key: int, v: int)
+  if is_object(o) and is_symbol(key)
+    let at = o - object_0
+    let there = find_name(e, e.cells[at + 1], key)
+    if there >= 0
+      let place = e.cells[at + 2] + shift_right(there, 4)
+      if bit_and(there, has_calls) != 0
+        let setter = e.cells[e.cells[place] - block_0 + 2]
+        if setter == undefined
+          throw_type(e, "this private name can only be read")
+        else
+          call(e, setter, o, [v])
+      else if bit_and(there, can_write) == 0
+        throw_type(e, "a private method can't be replaced")
+      else
+        e.cells[place] = v
+      return
+  if not e.thrown
+    throw_type(e, "the object doesn't have the private name")
+
+# `using`: whatever has to be let go again, as triples of the value, the function and whether it is waited for.
+
+fn use_value(e: Engine, list: int, v: int, waits: bool)
+  if is_nullish(v)
+    if waits
+      push_to_list(e, list, undefined)
+      push_to_list(e, list, undefined)
+      push_to_list(e, list, true_value)
+    return
+  if not need_object(e, v, "`using`")
+    return
+  let f = undefined
+  let is_sync = false
+  if waits
+    f = method_of(e, v, built(e, Built.sym_async_dispose))
+    if f == undefined and not e.thrown
+      f = method_of(e, v, built(e, Built.sym_dispose))
+      is_sync = true
+  else
+    f = method_of(e, v, built(e, Built.sym_dispose))
+  if e.thrown
+    return
+  if f == undefined
+    throw_type(e, "`using` needs something with `Symbol.dispose`")
+    return
+  push_to_list(e, list, v)
+  push_to_list(e, list, f)
+  if is_sync
+    push_to_list(e, list, null_value)
+  else
+    push_to_list(e, list, truth(waits))
+
+# Lets the last ones go until one has to be waited for. That one is then in the place behind the list.
+fn let_go(e: Engine, mine: int)
+  let list = e.stack[mine + 3] - object_0
+  e.stack[mine + 4] = undefined
+  while e.cells[list + 4] > 0
+    let count = e.cells[list + 4]
+    let v = quick_item(e, list, count - 3)
+    let f = quick_item(e, list, count - 2)
+    let waits = quick_item(e, list, count - 1)
+    shorten(e, list, count - 3)
+    let out = undefined
+    if f != undefined
+      out = call(e, f, v, [])
+    if e.thrown
+      if e.stopped
+        return
+      e.thrown = false
+      add_mistake(e, mine, e.error)
+    else if waits != false_value
+      if out == undefined or waits == null_value
+        out = null_value
+      e.stack[mine + 4] = out
+      return
+
+fn add_mistake(e: Engine, mine: int, mistake: int)
+  if e.stack[mine] == whole_0 + 1
+    e.stack[mine + 1] = suppressed(e, mistake, e.stack[mine + 1])
+  else
+    e.stack[mine + 1] = mistake
+  e.stack[mine] = whole_0 + 1

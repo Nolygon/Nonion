@@ -1,0 +1,14 @@
+function show(v,d){d=d||0;if(v===null)return 'null';if(typeof v=='object'){if(d>6)return '..';if(v instanceof Map)return 'Map{'+[...v].map(x=>show(x,d+1))+'}'+v.size;if(v instanceof Set)return 'Set{'+[...v].map(x=>show(x,d+1))+'}'+v.size;return (Array.isArray(v)?'[':'{')+Reflect_keys(v).map(k=>k+':'+show(v[k],d+1)).join()+(Array.isArray(v)?']':'}')}return typeof v+':'+String(v)}
+function Reflect_keys(v){return Object.getOwnPropertyNames(v)}
+function t(f){try{print(show(f()))}catch(e){print('throws '+e.name)}}
+t(()=>{var m=new Map([[1,'a'],[NaN,'n'],[-0,'z'],['x',{}]]);m.set(0,'q').set(1n,'big').set(1n,'big2');m.delete('x');return [m,m.get(NaN),m.has(-0),m.get(1n),Object.is([...m.keys()][2],0)]});
+t(()=>{var m=new Map();for(var i=0;i<100;i++)m.set(i,i);var o=[];for(var [k,v] of m){if(k%3==0)m.delete(k);if(k==50){for(var j=0;j<49;j++)m.delete(j);for(var j=200;j<260;j++)m.set(j,1)}o.push(k)}return [o,m.size]});
+t(()=>{var s=new Set([1,2,3]);var o=[];s.forEach(x=>{o.push(x);if(x==1){s.clear();s.add(9);s.add(1)}if(o.length>9)throw 1});return o});
+var a=new Set([1,2,3,4]),b=new Set([3,4,5]);for(var m of 'union intersection difference symmetricDifference isSubsetOf isSupersetOf isDisjointFrom'.split(' ')){t(()=>a[m](b));t(()=>b[m](a));t(()=>a[m]([1]))}
+t(()=>Map.groupBy([1,2,3],x=>x%2));t(()=>Map());t(()=>new Map([1]));t(()=>new Map(5));
+t(()=>{var w=new WeakMap(),k={},l=[];for(var i=0;i<50;i++){var o={i};l.push(o);w.set(o,i)}w.delete(l[3]);return [w.get(l[7]),w.has(l[3]),w.has(k),w.get(l[49])]});t(()=>new WeakMap().set(1,1));t(()=>new WeakSet([{}]).has({}));t(()=>new WeakRef({a:1}).deref());
+for(var j of ['{"a":[1,2,{"b":null}],"c":true,"a":5,"1":2,"__proto__":1}','[]',' [ 1 , -2.5e3 ,0.1] ','"a\\u0041\\n\\ud83d\\ude00"','[1,]','{"a"}','{a:1}','01','1.','-','"\n"','tru','','[1 2]','nul','123456789012345678901234567890','-0','1e999','{"a":1,}','"\\x"','[[[[]]]]','1 2'])t(()=>JSON.parse(j));
+t(()=>JSON.parse('{"a":[1,"x",{"b":2}]}',function(k,v,c){return typeof v=='number'?v+1:k=='b'?undefined:v}));t(()=>JSON.parse('[1.0,{"a":2e1}]',(k,v,c)=>c.source?c.source:v));
+t(()=>JSON.parse('['.repeat(20000)+']'.repeat(20000)).length);
+for(var v of [{a:1,b:[1,,undefined,()=>1,NaN,-0,1e21],c:undefined,d:{},e:[],f:'q"\\\n\u2028\ud800é',g:new Date===1,h:Object('x'),i:Object(3),j:Object(false)},null,undefined,'x',5,()=>1,Symbol(),{toJSON(k){return 'J'+k}},[{toJSON(k){return 'J'+k}}]])for(var s of [undefined,2,'--',99,'abcdefghijklmnop']){t(()=>JSON.stringify(v,null,s));}
+t(()=>JSON.stringify({a:1,b:{a:2,c:3},1:1},['a','b',1]));t(()=>JSON.stringify({a:1,b:'x'},(k,v)=>typeof v=='number'?v*2:v));t(()=>JSON.stringify(1n));t(()=>{var o={};o.o=o;return JSON.stringify(o)});t(()=>JSON.stringify({a:JSON.rawJSON('1e1000')}));t(()=>JSON.rawJSON('[1]'));t(()=>JSON.isRawJSON(JSON.rawJSON('1')));
