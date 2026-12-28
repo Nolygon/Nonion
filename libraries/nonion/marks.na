@@ -120,7 +120,10 @@ fn part_to(l: Looks, g: Plan, piece: Placed, size: int) -> number
 
 # Drawing.
 
-fn note_marks(d: Document, g: Plan)
+fn stays_unmarked(l: Looks, g: Plan, box: int) -> bool
+  return word_in(style_in(l, g, box), p_user_select) == w_none
+
+fn note_marks(d: Document, l: Looks, g: Plan)
   g.lit = {}
   g.found = {}
   if d.marked_node > 0 or length(d.hits) > 0
@@ -128,7 +131,7 @@ fn note_marks(d: Document, g: Plan)
   let ends = marked_ends(d, g)
   if length(ends) == 4
     for box in ends[0]..ends[2] + 1
-      if g.boxes[box].shape == Shape.words and g.boxes[box].from > 0
+      if g.boxes[box].shape == Shape.words and g.boxes[box].from > 0 and not stays_unmarked(l, g, box)
         let from = 0
         let to = 1000000000
         if box == ends[0]
@@ -262,7 +265,7 @@ fn read_page(d: Document, l: Looks, g: Plan, ends: [int]) -> PageWords
     if shape == Shape.inline and node > 0 and d.nodes[node].name == n_br and r.size > 0
       add_reading(r, "\n", 0, r.size)
       continue
-    if shape != Shape.words or g.boxes[box].from <= 0 or not is_seen(l, g, box)
+    if shape != Shape.words or g.boxes[box].from <= 0 or not is_seen(l, g, box) or length(ends) == 4 and stays_unmarked(l, g, box)
       continue
     node = int(g.boxes[box].from)
     let what = words_of(d, node)
@@ -461,7 +464,7 @@ fn spot_at(d: Document, l: Looks, g: Plan, x: number, y: number) -> TextSpot
   let least = 0.0
   for inside in [true, false]
     for i, one in g.targets
-      if not one.words or one.piece <= 0 or g.text_at[one.piece - 1] < 0
+      if not one.words or one.piece <= 0 or g.text_at[one.piece - 1] < 0 or stays_unmarked(l, g, int(one.box))
         continue
       let far = max(max(one.left - x, x - one.right), 0.0) + 10000.0 * max(max(one.top - y, y - one.bottom), 0.0)
       if (best < 0 or far < least) and (not inside or is_node_in(d, int(one.node), below))
@@ -512,6 +515,9 @@ fn begin_marking(d: Document, l: Looks, g: Plan, node: int, x: number, y: number
     d.marks_at = spot.at
     d.marking = true
     d.stale = max(d.stale, 1)
+    return
+  if l.style_of[node] >= 0 and word_in(l.styles[l.style_of[node]], p_user_select) == w_none
+    # What is marked elsewhere stays, as when somebody presses a button for it.
     return
   unmark(d)
   if not can_mark(d, node)
@@ -572,3 +578,55 @@ fn mark_everything(d: Document, g: Plan)
       d.marks_node = box.from
       d.marks_at = length(words_of(d, int(box.from)))
   d.stale = max(d.stale, 1)
+
+# The right mouse button.
+
+# It gives the keys to what is under it, like the left one, and what is marked elsewhere isn't any more.
+fn press_right(d: Document, l: Looks, g: Plan, x: number, y: number)
+  let which = find_target(g, x, y)
+  let node = element_under(l, g, x, y)
+  let at = node
+  while at > 0 and not can_focus(d, at)
+    at = above_seen(d, at)
+  if at > 0 and d.nodes[at].kind != Kind.element
+    at = 0
+  if at != d.focused
+    focus_on(d, at, false)
+  if which < 0
+    unmark(d)
+  else if not is_lit(d, g, g.targets[which])
+    unmark(d)
+
+fn is_lit(d: Document, g: Plan, one: Target) -> bool
+  if not one.words or one.piece <= 0
+    return false
+  settle_texts(d, g)
+  let i = int(one.piece) - 1
+  let box = int(g.pieces[i].box)
+  return contains(g.lit, box) and g.text_at[i] < g.lit[box][1] and g.text_to[i] > g.lit[box][0]
+
+fn what_is_under(d: Document, l: Looks, g: Plan, x: number, y: number) -> Under
+  let out = Under()
+  let node = element_under(l, g, x, y)
+  let base = base_address(d)
+  let at = node
+  while at > 0
+    if d.nodes[at].kind == Kind.element
+      let name = d.nodes[at].name
+      if out.link == "" and (name == n_a or name_of(d, at) == "area") and has_attribute(d, at, "href")
+        out.link = whole_address(base, attribute(d, at, "href"))
+    at = above_seen(d, at)
+  if node > 0 and d.nodes[node].kind == Kind.element
+    if d.nodes[node].name == n_img
+      let from = chosen_picture(d, l, node).address
+      if from != ""
+        out.picture = whole_address(base, from)
+    if has_text(d, node)
+      out.types = can_write(d, node)
+      if type_in(d, node) != "password" and node == d.focused
+        let value = value_now(d, node)
+        let from = clamp(min(d.cursor, d.mark), 0, length(value))
+        out.marked = slice(value, from, clamp(max(d.cursor, d.mark), from, length(value)))
+      return out
+  out.marked = marked_words(d, l, g)
+  return out
