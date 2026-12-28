@@ -190,6 +190,8 @@ Popovers and dialogs work with their buttons, events, the Escape key and clicks 
 
 Web components work: `attachShadow`, slots, `slotchange`, templates with `shadowrootmode`, own elements with all their callbacks, also those that extend a built-in one, and own elements as fields of a form. `slot.assign` answers scripts, but the page doesn't show it yet. A test page with most of that says the same as in Chromium.
 
+Scripts draw on a canvas with `getContext("2d")`, `OffscreenCanvas`, `Path2D`, `ImageData`, `createImageBitmap`, `toDataURL` and `toBlob`. What a picture from another website was drawn on can't be read any more. Of the 1,524 public tests for a canvas in the page, 1,051 are right. Most of the others ask for layers, colors with 16 bits and `CanvasFilter`, which few websites use. `toDataURL` always gives a .png file, `filter` and the space between words don't change the drawing yet, and there is no WebGL. Fonts from `FontFace` load like those of a style sheet, but `load()` says yes before the font is there.
+
 `Intl` writes numbers, dates and lists in 398 languages and regions, with the data of Unicode's CLDR 49.1. `locales.bin` and `zones.bin` hold that data and the time zones of the world. Two Python scripts packed them. The engine counts in UTC and writes in English until the program sets `engine.zone_name = script.system_time_zone()` and `engine.language = "vi"`.
 
 What is missing: `Temporal`, `Intl.DurationFormat`, tail calls, several global objects in one engine, and threads for `Atomics.wait`. The last digit of `Math.pow` can differ from Chrome's.

@@ -1,0 +1,1844 @@
+# What scripts draw with: `CanvasRenderingContext2D` and what belongs to it: https://html.spec.whatwg.org/multipage/canvas.html#2dcontext
+# The drawing itself is in `libraries/canvas`. Here are the names, the checks, and what a context has to remember besides.
+
+enum CanvasDo
+  canvasContext canvasUrl canvasBlob canvasWide canvasHigh offscreenBlob canvasBitmap canvasMoved
+  drawOwner drawSave drawRestore drawReset drawLost drawTraits
+  drawScale drawRotate drawTranslate drawTransform drawSetTransform drawResetTransform drawGetTransform
+  drawAlpha drawBlend drawSmooth drawQuality drawFillStyle drawStrokeStyle drawLinear drawRadial drawConic drawPattern
+  drawShadowX drawShadowY drawShadowBlur drawShadowColor drawFilter
+  drawClearRect drawFillRect drawStrokeRect
+  drawBegin drawFill drawStroke drawClip drawInPath drawInStroke drawFocus
+  drawFillText drawStrokeText drawMeasure drawPicture drawNewDots drawGetDots drawPutDots
+  drawWidth drawCap drawJoin drawMiter drawSetDash drawGetDash drawDashFrom
+  drawFont drawAlign drawBaseline drawDirection drawLetterSpacing drawWordSpacing drawKerning drawStretch drawCaps drawRendering drawLang
+  lineClose lineMove lineTo lineBend lineCurve lineArcTo lineRect lineRoundRect lineArc lineEllipse lineAdd
+  paintStop paintTransform
+  textWide textLeft textRight textFontUp textFontDown textUp textDown textEmUp textEmDown textHanging textAlphabetic textIdeographic
+  dotsData dotsWide dotsHigh dotsSpace bitmapWide bitmapHigh bitmapClose
+  drawBitmap
+  faceFamily faceStyle faceWeight faceStretch faceRange faceFeatures faceVariations faceDisplay faceUp faceDown faceGap faceSize faceStatus faceLoaded faceLoad
+  facesAdd facesDelete facesClear facesHas facesSize facesValues facesEntries facesEach facesCheck facesLoad
+  end_of_canvas
+
+# The fields of a context: its canvas, the number of the node that has the dots, the gradients or patterns that it fills and draws lines
+# with, how often those had changed, and words that scripts get back as they were understood.
+const cx_canvas = 0
+const cx_node = 1
+const cx_fill = 2
+const cx_stroke = 3
+const cx_fill_seen = 4
+const cx_stroke_seen = 5
+const cx_font = 6
+const cx_letters = 7
+const cx_words = 8
+const cx_kerning = 9
+const cx_stretch = 10
+const cx_caps = 11
+const cx_rendering = 12
+const cx_direction = 13
+const cx_filter = 14
+const cx_quality = 15
+const cx_lang = 16
+# What `save` keeps goes up to here. Then the kept ones, whether something from another website was drawn, and what `getContext` was told.
+const cx_saved = 17
+const cx_foreign = 18
+const cx_traits = 19
+const cx_opaque = 20
+const cx_fields = 21
+
+const blend_words = "source-over source-in source-out source-atop destination-over destination-in destination-out destination-atop lighter copy xor multiply screen overlay darken lighten color-dodge color-burn hard-light soft-light difference exclusion hue saturation color luminosity"
+
+fn begin_context(e: Engine, p: Page, d: nonion.Document, interface: text, owner: int, n: int, how: int) -> int
+  let size = nonion.canvas_size(d, n)
+  d.draws = true
+  if not contains(d.surfaces, n)
+    d.surfaces[n] = canvas.new_surface(size[0], size[1])
+  let out = new_thing(e, p, interface, cx_fields)
+  keep(e, out)
+  set_field(e, out, cx_canvas, owner)
+  set_field(e, out, cx_node, whole_0 + n)
+  let traits = plain_object(e)
+  set_field(e, out, cx_traits, traits)
+  for name in ["alpha", "colorSpace", "desynchronized", "willReadFrequently"]
+    let v = option(e, how, name)
+    if e.thrown
+      return undefined
+    if name == "colorSpace"
+      v = text_value(e, "srgb")
+    else if v == undefined
+      v = truth(name == "alpha")
+    else
+      v = truth(to_bool(e, v))
+    if name == "alpha"
+      set_field(e, out, cx_opaque, truth(v == false_value))
+    put_named(e, traits, name, v, all_flags)
+  set_field(e, out, cx_foreign, false_value)
+  context_again(e, out)
+  if is_opaque(e, out)
+    make_opaque(d.surfaces[n])
+  return out
+
+fn is_opaque(e: Engine, o: int) -> bool
+  return field(e, o, cx_opaque) == true_value
+
+# Without `alpha`, everything is black from the start.
+fn make_opaque(c: canvas.Surface)
+  canvas.fill_rect(c, 0.0, 0.0, number(c.w), number(c.h))
+
+fn context_again(e: Engine, o: int)
+  for i, words in ["", "", "", "", "10px sans-serif", "0px", "0px", "auto", "normal", "normal", "auto", "inherit", "none", "low", "inherit"]
+    let at = cx_fill + i
+    if words == ""
+      set_field(e, o, at, undefined)
+    else
+      set_field(e, o, at, text_value(e, words))
+  set_field(e, o, cx_saved, new_list_with(e, 2))
+
+# After the size of a canvas was set, also to the same one.
+fn canvas_sized(e: Engine, p: Page, d: nonion.Document, n: int)
+  if not contains(d.surfaces, n)
+    return
+  let size = nonion.canvas_size(d, n)
+  canvas.resize(d.surfaces[n], size[0], size[1])
+  let o = context_for(e, p, object_of(e, p, n))
+  if o != undefined
+    context_again(e, o)
+    set_field(e, o, cx_foreign, false_value)
+    if is_opaque(e, o)
+      make_opaque(d.surfaces[n])
+
+fn dots_node(e: Engine, o: int) -> int
+  return whole_of(field(e, o, cx_node))
+
+# The first `count` values as numbers. False when a script failed or one of them isn't a real number, and then nothing happens.
+fn real_numbers(e: Engine, f: int, from: int, count: int, out: [number]) -> bool
+  let right = true
+  for i in 0..count
+    let n = to_number(e, arg(e, f, from + i))
+    if e.thrown
+      return false
+    if n != n or is_infinite(n)
+      right = false
+    # The drawing has shorter numbers, which end earlier.
+    push(out, number(clamp(n, -99999999999999999.0, 99999999999999999.0)))
+  return right
+
+# How many values each function needs at least.
+fn needed(what: CanvasDo) -> int
+  match what
+    CanvasDo.drawRotate, CanvasDo.drawMeasure, CanvasDo.drawSetDash, CanvasDo.lineAdd, CanvasDo.canvasContext, CanvasDo.canvasBlob, CanvasDo.drawNewDots
+      return 1
+    CanvasDo.drawScale, CanvasDo.drawTranslate, CanvasDo.drawInPath, CanvasDo.drawInStroke, CanvasDo.lineMove, CanvasDo.lineTo, CanvasDo.drawPattern, CanvasDo.paintStop
+      return 2
+    CanvasDo.drawPicture, CanvasDo.drawPutDots, CanvasDo.drawFillText, CanvasDo.drawStrokeText, CanvasDo.drawConic
+      return 3
+    CanvasDo.drawClearRect, CanvasDo.drawFillRect, CanvasDo.drawStrokeRect, CanvasDo.lineBend, CanvasDo.lineRect, CanvasDo.lineRoundRect, CanvasDo.drawLinear, CanvasDo.drawGetDots
+      return 4
+    CanvasDo.lineArcTo, CanvasDo.lineArc
+      return 5
+    CanvasDo.lineCurve, CanvasDo.drawRadial, CanvasDo.drawTransform
+      return 6
+    CanvasDo.lineEllipse
+      return 7
+    else
+      return 0
+
+fn canvas_do(e: Engine, p: Page, d: nonion.Document, what: CanvasDo, o: int, n: int, f: int) -> int
+  if arg_count(e, f) < needed(what)
+    throw_type(e, "this needs more values")
+    return undefined
+  let i = int(what)
+  if i >= int(CanvasDo.faceFamily)
+    return font_do(e, p, d, what, o, f)
+  if i >= int(CanvasDo.lineClose) and i <= int(CanvasDo.lineAdd)
+    if what == CanvasDo.lineAdd
+      add_other_path(e, p, o, f)
+      return undefined
+    let step = Step()
+    step_given(e, p, what, f, step)
+    if not step.right
+      return undefined
+    if is_named(e, p, o, "Path2D")
+      take_step(what, p.paths[o], canvas.same_place(), step)
+      return undefined
+    let c = d.surfaces[dots_node(e, o)]
+    let m = matrix_of(c)
+    let path = c.path
+    if path
+      take_step(what, path, m, step)
+    return undefined
+  if i >= int(CanvasDo.textWide) and i <= int(CanvasDo.textIdeographic)
+    return field(e, o, i - int(CanvasDo.textWide))
+  if i >= int(CanvasDo.drawOwner) and i <= int(CanvasDo.drawLang)
+    return draw_do(e, p, d, what, o, dots_node(e, o), f)
+  match what
+    CanvasDo.canvasContext
+      return context_of_canvas(e, p, d, o, n, f)
+    CanvasDo.canvasUrl
+      if not may_read(e, p, d, o, n)
+        return undefined
+      if not contains(d.surfaces, n)
+        let size = nonion.canvas_size(d, n)
+        d.surfaces[n] = canvas.new_surface(size[0], size[1])
+      let c = d.surfaces[n]
+      if c.w == 0 or c.h == 0
+        return text_value(e, "data:,")
+      let bytes: [int] = []
+      let file = canvas.png(c)
+      for b_at in 0..length(file)
+        push(bytes, file[b_at])
+      return text_value(e, "data:image/png;base64," + base64_text(bytes))
+    CanvasDo.canvasBlob
+      if not need_function(e, arg(e, f, 0), "toBlob") or not may_read(e, p, d, o, n)
+        return undefined
+      let blob = canvas_file(e, p, d, n)
+      add_timer(e, p, arg(e, f, 0), 0.0, false, [blob])
+      return undefined
+    CanvasDo.canvasMoved
+      if extra(e, o, Extra.context) != undefined
+        throw_dom(e, p, "InvalidStateError", "this canvas has a context already")
+        return undefined
+      let out = offscreen_for(e, p, o)
+      return out
+    CanvasDo.canvasWide, CanvasDo.canvasHigh
+      let size = nonion.canvas_size(d, node_in(e, field(e, o, 0)))
+      return whole_0 + size[int(what) - int(CanvasDo.canvasWide)]
+    CanvasDo.offscreenBlob
+      let at = node_in(e, field(e, o, 0))
+      if not may_read(e, p, d, field(e, o, 0), at)
+        return as_promise(e)
+      let blob = canvas_file(e, p, d, at)
+      let out = new_promise(e)
+      if blob == null_value
+        reject_promise(e, out, new_mistake(e, p, "IndexSizeError", "an empty canvas has no picture"))
+      else
+        resolve_promise(e, out, blob)
+      return out
+    CanvasDo.canvasBitmap
+      let at = node_in(e, field(e, o, 0))
+      if extra(e, o, Extra.context) == undefined
+        throw_dom(e, p, "InvalidStateError", "this canvas has no context")
+        return undefined
+      let c = d.surfaces[at]
+      let dots = canvas.dots_of(c)
+      let out = new_bitmap(e, p, dots, field(e, extra(e, o, Extra.context), cx_foreign) == true_value)
+      canvas.clear_rect(c, -100000.0, -100000.0, 200000.0, 200000.0)
+      return out
+    CanvasDo.paintStop
+      let at = to_number(e, arg(e, f, 0))
+      let words = text_arg(e, f, 1)
+      if e.thrown
+        return undefined
+      if at != at or is_infinite(at)
+        throw_type(e, "the place has to be a real number")
+        return undefined
+      if at < 0.0 or at > 1.0
+        throw_dom(e, p, "IndexSizeError", "the place has to be between 0 and 1")
+        return undefined
+      let color = color_from(e, p, d, words, 0)
+      if color < 0
+        throw_dom(e, p, "SyntaxError", "`" + words + "` isn't a color")
+        return undefined
+      add_stop_to(p.paints[o], number(at), color)
+      set_field(e, o, 0, whole_0 + field_int(e, o, 0) + 1)
+      return undefined
+    CanvasDo.paintTransform
+      let m = matrix_given(e, arg(e, f, 0))
+      if e.thrown
+        return undefined
+      let flat = flat_numbers(m.matrix)
+      if length(flat) == 6
+        p.paints[o].matrix = flat
+        set_field(e, o, 0, whole_0 + field_int(e, o, 0) + 1)
+      return undefined
+    CanvasDo.dotsData, CanvasDo.dotsWide, CanvasDo.dotsHigh
+      return field(e, o, i - int(CanvasDo.dotsData))
+    CanvasDo.drawBitmap
+      let v = arg(e, f, 0)
+      let at = dots_node(e, o)
+      if v == null_value
+        canvas.reset(d.surfaces[at])
+        return undefined
+      if not is_named(e, p, v, "ImageBitmap")
+        throw_type(e, "this has to be an ImageBitmap")
+        return undefined
+      if not contains(p.bitmaps, v)
+        throw_dom(e, p, "InvalidStateError", "this picture was closed")
+        return undefined
+      let dots = copy(p.bitmaps[v])
+      remove(p.bitmaps, v)
+      set_field(e, o, cx_foreign, field(e, v, 0))
+      let c = d.surfaces[at]
+      canvas.reset(c)
+      canvas.draw_dots(c, dots, 0.0, 0.0, number(dots.w), number(dots.h), 0.0, 0.0, number(dots.w), number(dots.h))
+      return undefined
+    CanvasDo.dotsSpace
+      return text_value(e, "srgb")
+    CanvasDo.bitmapWide, CanvasDo.bitmapHigh
+      if not contains(p.bitmaps, o)
+        return whole_0
+      if what == CanvasDo.bitmapWide
+        return whole_0 + p.bitmaps[o].w
+      return whole_0 + p.bitmaps[o].h
+    CanvasDo.bitmapClose
+      if contains(p.bitmaps, o)
+        remove(p.bitmaps, o)
+      return undefined
+    else
+      return undefined
+
+fn flat_numbers(m: [number64]) -> [number]
+  let out: [number] = []
+  for i in [0, 1, 4, 5, 12, 13]
+    if m[i] != m[i] or is_infinite(m[i])
+      return []
+    push(out, number(m[i]))
+  return out
+
+fn add_stop_to(paint: canvas.Paint, at: number, color: int)
+  let place = length(paint.stops)
+  while place > 0 and paint.stops[place - 1].at > at
+    place -= 1
+  insert(paint.stops, place, canvas.Stop(at=at, color=color))
+
+# The context of a canvas, also when it draws through an OffscreenCanvas.
+fn context_for(e: Engine, p: Page, element: int) -> int
+  let out = extra(e, element, Extra.context)
+  if out != undefined and is_named(e, p, out, "OffscreenCanvas")
+    return extra(e, out, Extra.context)
+  return out
+
+fn context_of_canvas(e: Engine, p: Page, d: nonion.Document, o: int, n: int, f: int) -> int
+  let kind = text_arg(e, f, 0)
+  if e.thrown
+    return undefined
+  let owner = o
+  let element = o
+  let at = n
+  if n < 0
+    element = field(e, o, 0)
+    at = node_in(e, element)
+    if not contains(["2d", "webgl", "webgl2", "bitmaprenderer", "webgpu"], kind)
+      throw_type(e, "`" + kind + "` is no kind of context")
+      return undefined
+  let there = extra(e, o, Extra.context)
+  if there != undefined and is_named(e, p, there, "OffscreenCanvas")
+    throw_dom(e, p, "InvalidStateError", "this canvas is drawn somewhere else")
+    return undefined
+  if kind != "2d" and kind != "bitmaprenderer"
+    return null_value
+  if there != undefined
+    if is_named(e, p, there, "ImageBitmapRenderingContext") != (kind == "bitmaprenderer")
+      return null_value
+    return there
+  let how = arg(e, f, 1)
+  if not is_nullish(how) and not is_object(how)
+    how = undefined
+  let name = "CanvasRenderingContext2D"
+  if n < 0
+    name = "OffscreenCanvasRenderingContext2D"
+  if kind == "bitmaprenderer"
+    name = "ImageBitmapRenderingContext"
+  let out = begin_context(e, p, d, name, owner, at, how)
+  if e.thrown
+    return undefined
+  set_extra(e, o, Extra.context, out)
+  return out
+
+fn offscreen_for(e: Engine, p: Page, element: int) -> int
+  let out = new_thing(e, p, "OffscreenCanvas", 1)
+  set_field(e, out, 0, element)
+  set_extra(e, element, Extra.context, out)
+  return out
+
+fn make_offscreen(e: Engine, p: Page, d: nonion.Document, f: int) -> int
+  if arg_count(e, f) < 2
+    throw_type(e, "a canvas needs its width and height")
+    return undefined
+  let sizes: [number64] = []
+  for i in 0..2
+    push(sizes, to_number(e, arg(e, f, i)))
+    if e.thrown
+      return undefined
+    if sizes[i] != sizes[i] or sizes[i] < 0.0 or sizes[i] > 9007199254740991.0
+      throw_type(e, "a size can't be below 0")
+      return undefined
+  let n = new_element(p, d, "canvas", nonion.Space.html, 0)
+  let element = object_of(e, p, n)
+  keep(e, element)
+  nonion.put_attribute(d, n, "width", nonion.Space.plain, text(int(min(sizes[0], 2000000000.0))))
+  nonion.put_attribute(d, n, "height", nonion.Space.plain, text(int(min(sizes[1], 2000000000.0))))
+  return offscreen_for(e, p, element)
+
+# Whether scripts may see the dots. They may not once something from another website was drawn.
+fn may_read(e: Engine, p: Page, d: nonion.Document, o: int, n: int) -> bool
+  let there = context_for(e, p, o)
+  if there != undefined and field(e, there, cx_foreign) == true_value
+    throw_dom(e, p, "SecurityError", "this canvas has a picture from another website")
+    return false
+  return true
+
+fn canvas_file(e: Engine, p: Page, d: nonion.Document, n: int) -> int
+  let size = nonion.canvas_size(d, n)
+  if not contains(d.surfaces, n)
+    d.surfaces[n] = canvas.new_surface(size[0], size[1])
+  let c = d.surfaces[n]
+  if c.w == 0 or c.h == 0
+    return null_value
+  return new_blob(e, p, byte_letters(e, canvas.png(c)), "image/png")
+
+# Colors as scripts write them, or -1. `currentcolor` is the one of the canvas.
+fn color_from(e: Engine, p: Page, d: nonion.Document, words: text, n: int) -> int
+  let known = get(p.colors_known, words, -2)
+  if known != -2
+    return known
+  let small = lower_ascii(trim(words))
+  if contains(small, "currentcolor")
+    let now = "rgb(0, 0, 0)"
+    if n > 0 and is_connected(p, d, n)
+      now = style_now(p, d, n, "color")
+    if small == "currentcolor"
+      return nonion.color_of(now)
+    return nonion.color_of(replace(small, "currentcolor", now))
+  let out = nonion.color_of(words)
+  if length(p.colors_known) > 2000
+    p.colors_known = {}
+  p.colors_known[words] = out
+  return out
+
+fn two_digits(b: int) -> text
+  let digits = "0123456789abcdef"
+  return slice(digits, b // 16, b // 16 + 1) + slice(digits, b % 16, b % 16 + 1)
+
+# `#ff0000`, or `rgba(255, 0, 0, 0.5)` for what isn't solid.
+fn shown_color(color: int) -> text
+  if color // 16777216 == 255
+    return "#" + two_digits(color // 65536 % 256) + two_digits(color // 256 % 256) + two_digits(color % 256)
+  return nonion.color_words(color)
+
+# Paths, for contexts and `Path2D`.
+
+# The values of one step of a path. Scripts may run while they are read, so the path is only touched afterwards.
+record Step n:[number] radii:[number] back=false right=false
+
+fn step_given(e: Engine, p: Page, what: CanvasDo, f: int, out: Step)
+  let count = needed(what)
+  let right = real_numbers(e, f, 0, count, out.n)
+  if e.thrown
+    return
+  if what == CanvasDo.lineRoundRect and not read_radii(e, p, arg(e, f, 4), out.radii) or not right
+    return
+  let radius = 0.0
+  if what == CanvasDo.lineArcTo
+    radius = out.n[4]
+  else if what == CanvasDo.lineArc
+    radius = out.n[2]
+    out.back = to_bool(e, arg(e, f, 5))
+  else if what == CanvasDo.lineEllipse
+    radius = min(out.n[2], out.n[3])
+    out.back = to_bool(e, arg(e, f, 7))
+  if radius < 0.0
+    throw_dom(e, p, "IndexSizeError", "the radius can't be below 0")
+    return
+  out.right = true
+
+fn take_step(what: CanvasDo, path: canvas.Path, m: [number], step: Step)
+  let n = step.n
+  match what
+    CanvasDo.lineClose
+      canvas.close(path)
+    CanvasDo.lineMove
+      canvas.move_to(path, m, n[0], n[1])
+    CanvasDo.lineTo
+      canvas.line_to(path, m, n[0], n[1])
+    CanvasDo.lineBend
+      canvas.bend_to(path, m, n[0], n[1], n[2], n[3])
+    CanvasDo.lineCurve
+      canvas.curve_to(path, m, n[0], n[1], n[2], n[3], n[4], n[5])
+    CanvasDo.lineArcTo
+      canvas.arc_to(path, m, n[0], n[1], n[2], n[3], n[4])
+    CanvasDo.lineRect
+      canvas.rect(path, m, n[0], n[1], n[2], n[3])
+    CanvasDo.lineRoundRect
+      canvas.round_rect(path, m, n[0], n[1], n[2], n[3], step.radii)
+    CanvasDo.lineArc
+      canvas.arc(path, m, n[0], n[1], n[2], n[3], n[4], step.back)
+    CanvasDo.lineEllipse
+      canvas.ellipse(path, m, n[0], n[1], n[2], n[3], n[4], n[5], n[6], step.back)
+    else
+      return
+
+fn add_other_path(e: Engine, p: Page, o: int, f: int)
+  let other = arg(e, f, 0)
+  if not is_named(e, p, other, "Path2D")
+    throw_type(e, "this has to be a Path2D")
+    return
+  let m = matrix_given(e, arg(e, f, 1))
+  if e.thrown
+    return
+  let flat = flat_numbers(m.matrix)
+  if length(flat) == 6
+    let more = copy(p.paths[other])
+    canvas.add_path(p.paths[o], flat, more)
+
+# The radii of `roundRect`, two for each corner. False when nothing is drawn.
+fn read_radii(e: Engine, p: Page, v: int, out: [number]) -> bool
+  let list: [int] = []
+  if v == undefined
+    list = [whole_0]
+  else if is_object(v) and (is_list(e, v) or option(e, v, "x") == undefined and option(e, v, "y") == undefined and option(e, v, "length") != undefined)
+    let items = new_list_with(e, 4)
+    keep(e, items)
+    spread_into(e, items, v)
+    list = items_of(e, items)
+  else
+    list = [v]
+  if e.thrown
+    return false
+  if length(list) < 1 or length(list) > 4
+    throw_range(e, "one to four radii are needed")
+    return false
+  let pairs: [number] = []
+  let right = true
+  for one in list
+    let x = number64(0.0)
+    let y = x
+    if is_object(one)
+      x = number_or(e, one, "x", 0.0)
+      y = number_or(e, one, "y", 0.0)
+    else
+      x = to_number(e, one)
+      y = x
+    if e.thrown
+      return false
+    if x != x or y != y or is_infinite(x) or is_infinite(y)
+      right = false
+    else if x < 0.0 or y < 0.0
+      throw_range(e, "a radius can't be below 0")
+      return false
+    push(pairs, number(x), number(y))
+  let order = [0, 1, 2, 3]
+  if length(list) == 1
+    order = [0, 0, 0, 0]
+  else if length(list) == 2
+    order = [0, 1, 0, 1]
+  else if length(list) == 3
+    order = [0, 1, 2, 1]
+  for i in order
+    push(out, pairs[i * 2], pairs[i * 2 + 1])
+  return right
+
+fn make_path(e: Engine, p: Page, f: int) -> int
+  let v = arg(e, f, 0)
+  let path = canvas.Path()
+  if is_named(e, p, v, "Path2D")
+    path = copy(p.paths[v])
+  else if v != undefined
+    let words = text_from(e, to_text(e, v))
+    if e.thrown
+      return undefined
+    canvas.read_path(path, words)
+  let out = new_thing(e, p, "Path2D", 1)
+  p.paths[out] = path
+  return out
+
+# Drawing.
+
+# A gradient or a pattern may have changed since the last time.
+fn freshen(e: Engine, p: Page, d: nonion.Document, o: int, at: int, lines: bool)
+  let which = cx_fill
+  if lines
+    which = cx_stroke
+  let paint = field(e, o, which)
+  if paint == undefined or field(e, o, which + 2) == field(e, paint, 0)
+    return
+  let now = d.surfaces[at].now
+  if now
+    if lines
+      now.stroke = copy(p.paints[paint])
+    else
+      now.fill = copy(p.paints[paint])
+  set_field(e, o, which + 2, field(e, paint, 0))
+
+fn even_odd(e: Engine, f: int, i: int) -> bool
+  let v = arg(e, f, i)
+  if v == undefined
+    return false
+  let words = text_from(e, to_text(e, v))
+  if not e.thrown and words != "evenodd" and words != "nonzero"
+    throw_type(e, "`" + words + "` is no rule for filling")
+  return words == "evenodd"
+
+fn draw_do(e: Engine, p: Page, d: nonion.Document, what: CanvasDo, o: int, at: int, f: int) -> int
+  let n: [number] = []
+  match what
+    CanvasDo.drawOwner
+      return field(e, o, cx_canvas)
+    CanvasDo.drawTraits
+      let out = plain_object(e)
+      for name in ["alpha", "colorSpace", "desynchronized", "willReadFrequently"]
+        put_named(e, out, name, option(e, field(e, o, cx_traits), name), all_flags)
+      return out
+    CanvasDo.drawLost
+      return false_value
+    CanvasDo.drawSave
+      let kept: [int] = []
+      for i in cx_fill..cx_saved
+        push(kept, field(e, o, i))
+      let list = field(e, o, cx_saved)
+      if length_of(e, list) < canvas.most_saved
+        push_to_list(e, list, new_list_object(e, kept))
+        canvas.save(d.surfaces[at])
+      return undefined
+    CanvasDo.drawRestore
+      let kept = items_of(e, field(e, o, cx_saved))
+      if length(kept) > 0
+        for i, one in items_of(e, pop(kept))
+          set_field(e, o, cx_fill + i, one)
+        set_field(e, o, cx_saved, new_list_object(e, kept))
+        canvas.restore(d.surfaces[at])
+      return undefined
+    CanvasDo.drawReset
+      canvas.reset(d.surfaces[at])
+      context_again(e, o)
+      set_field(e, o, cx_foreign, false_value)
+      if is_opaque(e, o)
+        make_opaque(d.surfaces[at])
+      return undefined
+    CanvasDo.drawScale, CanvasDo.drawRotate, CanvasDo.drawTranslate, CanvasDo.drawTransform
+      let count = 2
+      if what == CanvasDo.drawRotate
+        count = 1
+      else if what == CanvasDo.drawTransform
+        count = 6
+      if not real_numbers(e, f, 0, count, n)
+        return undefined
+      let m = copy(n)
+      if what == CanvasDo.drawScale
+        m = [n[0], 0.0, 0.0, n[1], 0.0, 0.0]
+      else if what == CanvasDo.drawTranslate
+        m = [1.0, 0.0, 0.0, 1.0, n[0], n[1]]
+      else if what == CanvasDo.drawRotate
+        m = [cos(n[0]), sin(n[0]), -sin(n[0]), cos(n[0]), 0.0, 0.0]
+      let now = d.surfaces[at].now
+      if now
+        now.matrix = canvas.joined(now.matrix, m)
+      return undefined
+    CanvasDo.drawSetTransform
+      if arg_count(e, f) > 1
+        if arg_count(e, f) < 6
+          throw_type(e, "a matrix has six numbers")
+          return undefined
+        if not real_numbers(e, f, 0, 6, n)
+          return undefined
+      else
+        let m = matrix_given(e, arg(e, f, 0))
+        if e.thrown
+          return undefined
+        n = flat_numbers(m.matrix)
+        if length(n) < 6
+          return undefined
+      let now = d.surfaces[at].now
+      if now
+        now.matrix = copy(n)
+      return undefined
+    CanvasDo.drawResetTransform
+      let now = d.surfaces[at].now
+      if now
+        now.matrix = canvas.same_place()
+      return undefined
+    CanvasDo.drawGetTransform
+      let m = matrix_of(d.surfaces[at])
+      return new_matrix(e, p, "DOMMatrix", flat_matrix(number64(m[0]), number64(m[1]), number64(m[2]), number64(m[3]), number64(m[4]), number64(m[5])), true)
+    CanvasDo.drawFillStyle, CanvasDo.drawStrokeStyle
+      let lines = what == CanvasDo.drawStrokeStyle
+      let paint = field(e, o, cx_fill + as_int(lines))
+      if paint != undefined
+        return paint
+      return text_value(e, shown_color(color_now(d.surfaces[at], lines)))
+    CanvasDo.drawAlpha, CanvasDo.drawBlend, CanvasDo.drawSmooth, CanvasDo.drawShadowX, CanvasDo.drawShadowY, CanvasDo.drawShadowBlur, CanvasDo.drawShadowColor, CanvasDo.drawWidth, CanvasDo.drawCap, CanvasDo.drawJoin, CanvasDo.drawMiter, CanvasDo.drawDashFrom, CanvasDo.drawAlign, CanvasDo.drawBaseline
+      let c = d.surfaces[at]
+      let now = c.now
+      if now
+        return state_value(e, what, now)
+      return undefined
+    CanvasDo.drawQuality
+      return field(e, o, cx_quality)
+    CanvasDo.drawFilter
+      return field(e, o, cx_filter)
+    CanvasDo.drawFont
+      return field(e, o, cx_font)
+    CanvasDo.drawLetterSpacing
+      return field(e, o, cx_letters)
+    CanvasDo.drawWordSpacing
+      return field(e, o, cx_words)
+    CanvasDo.drawKerning
+      return field(e, o, cx_kerning)
+    CanvasDo.drawStretch
+      return field(e, o, cx_stretch)
+    CanvasDo.drawCaps
+      return field(e, o, cx_caps)
+    CanvasDo.drawRendering
+      return field(e, o, cx_rendering)
+    CanvasDo.drawDirection
+      return field(e, o, cx_direction)
+    CanvasDo.drawLang
+      return field(e, o, cx_lang)
+    CanvasDo.drawLinear, CanvasDo.drawRadial, CanvasDo.drawConic
+      return new_gradient(e, p, what, f)
+    CanvasDo.drawPattern
+      return new_canvas_pattern(e, p, d, f)
+    CanvasDo.drawClearRect, CanvasDo.drawFillRect, CanvasDo.drawStrokeRect
+      if not real_numbers(e, f, 0, 4, n)
+        return undefined
+      freshen(e, p, d, o, at, what == CanvasDo.drawStrokeRect)
+      let c = d.surfaces[at]
+      if what == CanvasDo.drawClearRect
+        canvas.clear_rect(c, n[0], n[1], n[2], n[3])
+        if is_opaque(e, o)
+          keep_opaque(c)
+      else if what == CanvasDo.drawFillRect
+        canvas.fill_rect(c, n[0], n[1], n[2], n[3])
+      else
+        canvas.stroke_rect(c, n[0], n[1], n[2], n[3])
+      return undefined
+    CanvasDo.drawBegin
+      d.surfaces[at].path = canvas.Path()
+      return undefined
+    CanvasDo.drawFill, CanvasDo.drawStroke, CanvasDo.drawClip, CanvasDo.drawInPath, CanvasDo.drawInStroke
+      return draw_path(e, p, d, what, o, at, f)
+    CanvasDo.drawFillText, CanvasDo.drawStrokeText
+      let words = plain_line(text_arg(e, f, 0))
+      let right = not e.thrown and real_numbers(e, f, 1, 2, n)
+      let most = -1.0
+      if arg_count(e, f) > 3 and arg(e, f, 3) != undefined and not e.thrown
+        let wide = to_number(e, arg(e, f, 3))
+        if wide != wide or is_infinite(wide) or wide <= 0.0
+          right = false
+        most = number(wide)
+      if e.thrown or not right
+        return undefined
+      let lines = what == CanvasDo.drawStrokeText
+      freshen(e, p, d, o, at, lines)
+      ready_text(e, p, d, o, at)
+      let c = d.surfaces[at]
+      let shelf = d.shelf
+      if shelf
+        if lines
+          canvas.stroke_text(c, shelf, words, n[0], n[1], most)
+        else
+          canvas.fill_text(c, shelf, words, n[0], n[1], most)
+      return undefined
+    CanvasDo.drawMeasure
+      let words = plain_line(text_arg(e, f, 0))
+      if e.thrown
+        return undefined
+      return measured(e, p, d, o, at, words)
+    CanvasDo.drawPicture
+      draw_picture(e, p, d, o, at, f)
+      return undefined
+    CanvasDo.drawNewDots
+      return new_dots_by_size(e, p, f)
+    CanvasDo.drawGetDots
+      return dots_out(e, p, d, o, at, f)
+    CanvasDo.drawPutDots
+      put_dots_in(e, p, d, at, f)
+      return undefined
+    CanvasDo.drawSetDash
+      let v = arg(e, f, 0)
+      if not is_object(v)
+        throw_type(e, "a list is needed")
+        return undefined
+      let list = new_list_with(e, 4)
+      keep(e, list)
+      spread_into(e, list, v)
+      if e.thrown
+        return undefined
+      let right = true
+      for one in items_of(e, list)
+        let x = to_number(e, one)
+        if e.thrown
+          return undefined
+        if x != x or is_infinite(x) or x < 0.0
+          right = false
+        push(n, number(x))
+      if right
+        if length(n) % 2 == 1
+          push_all(n, copy(n))
+        let now = d.surfaces[at].now
+        if now
+          now.dash = copy(n)
+      return undefined
+    CanvasDo.drawGetDash
+      let out: [int] = []
+      for one in dash_of(d.surfaces[at])
+        push(out, number_value(number64(one)))
+      return new_list_object(e, out)
+    else
+      return undefined
+
+fn matrix_of(c: canvas.Surface) -> [number]
+  let now = c.now
+  if now
+    return copy(now.matrix)
+  return canvas.same_place()
+
+fn dash_of(c: canvas.Surface) -> [number]
+  let now = c.now
+  if now
+    return copy(now.dash)
+  return []
+
+fn color_now(c: canvas.Surface, lines: bool) -> int
+  let now = c.now
+  if now
+    let paint = now.fill
+    if lines
+      paint = now.stroke
+    if paint
+      return paint.color
+  return 4278190080
+
+# A canvas without `alpha` has black where nothing is.
+fn keep_opaque(c: canvas.Surface)
+  let now = c.now
+  if now
+    let old = now.blend
+    let alpha = now.alpha
+    let matrix = copy(now.matrix)
+    let shadow = now.shadow
+    let fill = canvas.Paint()
+    let kept = now.fill
+    if kept
+      fill = copy(kept)
+    now.fill = canvas.Paint()
+    now.blend = "destination-over"
+    now.alpha = 1.0
+    now.shadow = 0
+    now.matrix = canvas.same_place()
+    canvas.fill_rect(c, 0.0, 0.0, number(c.w), number(c.h))
+    let after = c.now
+    if after
+      after.blend = old
+      after.alpha = alpha
+      after.matrix = matrix
+      after.shadow = shadow
+      after.fill = fill
+
+fn state_value(e: Engine, what: CanvasDo, now: canvas.State) -> int
+  match what
+    CanvasDo.drawAlpha
+      return canvas_number(now.alpha)
+    CanvasDo.drawBlend
+      return text_value(e, now.blend)
+    CanvasDo.drawSmooth
+      return truth(now.smooth)
+    CanvasDo.drawShadowX
+      return canvas_number(now.shadow_x)
+    CanvasDo.drawShadowY
+      return canvas_number(now.shadow_y)
+    CanvasDo.drawShadowBlur
+      return canvas_number(now.shadow_blur)
+    CanvasDo.drawShadowColor
+      return text_value(e, shown_color(now.shadow))
+    CanvasDo.drawWidth
+      return canvas_number(now.width)
+    CanvasDo.drawCap
+      return text_value(e, now.cap)
+    CanvasDo.drawJoin
+      return text_value(e, now.join)
+    CanvasDo.drawMiter
+      return canvas_number(now.miter)
+    CanvasDo.drawDashFrom
+      return canvas_number(now.dash_from)
+    CanvasDo.drawAlign
+      return text_value(e, now.align)
+    else
+      return text_value(e, now.baseline)
+
+# The surface keeps short numbers. This gives back what somebody most likely wrote.
+fn canvas_number(n: number) -> int
+  let long = number64(n)
+  let short = floor_of(long * 1000000.0 + 0.5) / 1000000.0
+  if number(short) == n
+    return number_value(short)
+  return number_value(long)
+
+fn canvas_set(e: Engine, p: Page, d: nonion.Document, what: CanvasDo, o: int, n: int, v: int)
+  if int(what) >= int(CanvasDo.faceFamily)
+    font_set(e, p, d, what, o, v)
+    return
+  match what
+    CanvasDo.canvasWide, CanvasDo.canvasHigh
+      let size = to_number(e, v)
+      if e.thrown
+        return
+      if size != size or size < 0.0
+        throw_type(e, "a size can't be below 0")
+        return
+      let name = "width"
+      if what == CanvasDo.canvasHigh
+        name = "height"
+      let at = node_in(e, field(e, o, 0))
+      nonion.put_attribute(d, at, name, nonion.Space.plain, text(int(min(size, 2000000000.0))))
+      canvas_sized(e, p, d, at)
+      return
+    CanvasDo.drawFillStyle, CanvasDo.drawStrokeStyle
+      set_paint(e, p, d, o, dots_node(e, o), v, what == CanvasDo.drawStrokeStyle)
+      return
+    CanvasDo.drawAlpha, CanvasDo.drawShadowX, CanvasDo.drawShadowY, CanvasDo.drawShadowBlur, CanvasDo.drawWidth, CanvasDo.drawMiter, CanvasDo.drawDashFrom
+      let x = to_number(e, v)
+      if e.thrown or x != x or is_infinite(x)
+        return
+      let now = d.surfaces[dots_node(e, o)].now
+      if now
+        set_number(what, now, number(x))
+      return
+    CanvasDo.drawSmooth
+      let now = d.surfaces[dots_node(e, o)].now
+      if now
+        now.smooth = to_bool(e, v)
+      return
+    CanvasDo.canvasContext
+      return
+    else
+      let i = int(what)
+      if i < int(CanvasDo.drawOwner) or i > int(CanvasDo.drawLang)
+        return
+  let words = text_from(e, to_text(e, v))
+  if e.thrown
+    return
+  let at = dots_node(e, o)
+  if what == CanvasDo.drawFont
+    set_canvas_font(e, p, d, o, at, words)
+    return
+  if what == CanvasDo.drawLetterSpacing or what == CanvasDo.drawWordSpacing
+    let size = canvas_length(lower_ascii(trim(words)), font_size_of(d.surfaces[at]), 16.0)
+    if size.right
+      let which = cx_letters
+      if what == CanvasDo.drawWordSpacing
+        which = cx_words
+      set_field(e, o, which, text_value(e, size.words))
+      let now = d.surfaces[at].now
+      if now
+        if which == cx_letters
+          now.spacing = size.size
+    return
+  if what == CanvasDo.drawShadowColor
+    let color = color_from(e, p, d, words, at)
+    let now = d.surfaces[at].now
+    if now
+      if color >= 0
+        now.shadow = color
+    return
+  if what == CanvasDo.drawFilter
+    if words == "none" or is_filter(words)
+      set_field(e, o, cx_filter, text_value(e, words))
+    return
+  if what == CanvasDo.drawLang
+    set_field(e, o, cx_lang, text_value(e, words))
+    return
+  let choices = ""
+  let which = -1
+  match what
+    CanvasDo.drawBlend
+      choices = blend_words
+    CanvasDo.drawCap
+      choices = "butt round square"
+    CanvasDo.drawJoin
+      choices = "bevel round miter"
+    CanvasDo.drawAlign
+      choices = "start end left right center"
+    CanvasDo.drawBaseline
+      choices = "top hanging middle alphabetic ideographic bottom"
+    CanvasDo.drawQuality
+      choices = "low medium high"
+      which = cx_quality
+    CanvasDo.drawDirection
+      choices = "ltr rtl inherit"
+      which = cx_direction
+    CanvasDo.drawKerning
+      choices = "auto normal none"
+      which = cx_kerning
+    CanvasDo.drawStretch
+      choices = "ultra-condensed extra-condensed condensed semi-condensed normal semi-expanded expanded extra-expanded ultra-expanded"
+      which = cx_stretch
+    CanvasDo.drawCaps
+      choices = "normal small-caps all-small-caps petite-caps all-petite-caps unicase titling-caps"
+      which = cx_caps
+    CanvasDo.drawRendering
+      choices = "auto optimizeSpeed optimizeLegibility geometricPrecision"
+      which = cx_rendering
+    else
+      return
+  if not contains(split(choices), words)
+    return
+  if which >= 0
+    set_field(e, o, which, text_value(e, words))
+    return
+  let now = d.surfaces[at].now
+  if now
+    if what == CanvasDo.drawBlend
+      now.blend = words
+    else if what == CanvasDo.drawCap
+      now.cap = words
+    else if what == CanvasDo.drawJoin
+      now.join = words
+    else if what == CanvasDo.drawAlign
+      now.align = words
+    else
+      now.baseline = words
+
+fn set_number(what: CanvasDo, now: canvas.State, x: number)
+  if what == CanvasDo.drawAlpha
+    if x >= 0.0 and x <= 1.0
+      now.alpha = x
+  else if what == CanvasDo.drawShadowX
+    now.shadow_x = x
+  else if what == CanvasDo.drawShadowY
+    now.shadow_y = x
+  else if what == CanvasDo.drawShadowBlur
+    if x >= 0.0
+      now.shadow_blur = x
+  else if what == CanvasDo.drawWidth
+    if x > 0.0
+      now.width = x
+  else if what == CanvasDo.drawMiter
+    if x > 0.0
+      now.miter = x
+  else
+    now.dash_from = x
+
+const filter_names = "blur brightness contrast drop-shadow grayscale hue-rotate invert opacity saturate sepia url"
+
+fn is_filter(words: text) -> bool
+  let any = false
+  for one in value_parts(trim(words))
+    let end = find(one, "(")
+    if starts_with(lower_ascii(one), "blur(") and one != "blur()" and not canvas_length(trim(lower_ascii(slice(one, 5, length(one) - 1))), 16.0, 16.0).right
+      return false
+    if end <= 0 or not ends_with(one, ")") or not contains(split(filter_names), lower_ascii(slice(one, 0, end)))
+      return false
+    any = true
+  return any
+
+fn set_paint(e: Engine, p: Page, d: nonion.Document, o: int, at: int, v: int, lines: bool)
+  let which = cx_fill + as_int(lines)
+  if is_named(e, p, v, "CanvasGradient") or is_named(e, p, v, "CanvasPattern")
+    if is_named(e, p, v, "CanvasPattern") and field(e, v, 1) == true_value
+      set_field(e, o, cx_foreign, true_value)
+    set_field(e, o, which, v)
+    set_field(e, o, which + 2, undefined)
+    return
+  let words = text_from(e, to_text(e, v))
+  if e.thrown
+    return
+  let color = color_from(e, p, d, words, at)
+  if color < 0
+    return
+  set_field(e, o, which, undefined)
+  let now = d.surfaces[at].now
+  if now
+    if lines
+      now.stroke = canvas.Paint(color=color)
+    else
+      now.fill = canvas.Paint(color=color)
+
+fn new_paint(e: Engine, p: Page, name: text, take paint: canvas.Paint) -> int
+  let out = new_thing(e, p, name, 2)
+  set_field(e, out, 0, whole_0)
+  set_field(e, out, 1, false_value)
+  p.paints[out] = paint
+  return out
+
+fn new_gradient(e: Engine, p: Page, what: CanvasDo, f: int) -> int
+  let n: [number] = []
+  let count = needed(what)
+  if not real_numbers(e, f, 0, count, n)
+    if not e.thrown
+      throw_type(e, "a gradient needs real numbers")
+    return undefined
+  let kind = canvas.PaintKind.line
+  if what == CanvasDo.drawConic
+    kind = canvas.PaintKind.cone
+  if what == CanvasDo.drawRadial
+    kind = canvas.PaintKind.round
+    if n[2] < 0.0 or n[5] < 0.0
+      throw_dom(e, p, "IndexSizeError", "the radius can't be below 0")
+      return undefined
+  let paint = canvas.Paint(kind=kind, matrix=canvas.same_place())
+  paint.places = copy(n)
+  return new_paint(e, p, "CanvasGradient", paint)
+
+# What `drawImage`, `createPattern` and `createImageBitmap` take: the dots of a picture. `state` is 0 when there is nothing to draw yet, 1
+# when it's there, and -1 after a mistake.
+record Pictured dots:canvas.Dots state=0 foreign=false
+
+fn picture_given(e: Engine, p: Page, d: nonion.Document, v: int, out: Pictured)
+  let n = node_in(e, v)
+  if is_named(e, p, v, "OffscreenCanvas")
+    n = node_in(e, field(e, v, 0))
+  if contains(p.bitmaps, v)
+    out.dots = copy(p.bitmaps[v])
+    out.state = 1
+    out.foreign = field(e, v, 0) == true_value
+    return
+  if is_named(e, p, v, "ImageBitmap")
+    throw_dom(e, p, "InvalidStateError", "this picture was closed")
+    out.state = -1
+    return
+  if n > 0 and is_html(d, n, "canvas")
+    let size = nonion.canvas_size(d, n)
+    if size[0] == 0 or size[1] == 0
+      throw_dom(e, p, "InvalidStateError", "an empty canvas can't be drawn")
+      out.state = -1
+      return
+    if not contains(d.surfaces, n)
+      d.surfaces[n] = canvas.new_surface(size[0], size[1])
+    out.dots = canvas.dots_of(d.surfaces[n])
+    out.state = 1
+    let there = context_for(e, p, object_of(e, p, n))
+    out.foreign = there != undefined and field(e, there, cx_foreign) == true_value
+    return
+  if n > 0 and is_html(d, n, "video")
+    return
+  if n > 0 and (is_html(d, n, "img") or is_drawing(d, n, "image"))
+    let shot = Shot()
+    if is_html(d, n, "img")
+      shot = picture_of(p, d, n)
+    else
+      let to = full_address(p, d, drawn_attribute(d, n, "href"))
+      shot = Shot(address=to)
+      if contains(p.pictures, to)
+        shot = copy(p.pictures[to])
+    if shot.address == ""
+      return
+    if shot.done and shot.w < 0.0
+      throw_dom(e, p, "InvalidStateError", "this picture is broken")
+      out.state = -1
+      return
+    if not contains(d.drawables, shot.address)
+      if shot.done and not contains(d.wanted_drawables, shot.address)
+        push(d.wanted_drawables, shot.address)
+      return
+    let dots = d.drawables[shot.address].dots
+    if dots
+      out.dots = copy(dots)
+      out.state = 1
+    out.foreign = d.drawables[shot.address].foreign
+    return
+  throw_type(e, "this isn't a picture")
+  out.state = -1
+
+fn new_canvas_pattern(e: Engine, p: Page, d: nonion.Document, f: int) -> int
+  let from = Pictured()
+  picture_given(e, p, d, arg(e, f, 0), from)
+  if e.thrown
+    return undefined
+  let words = ""
+  if arg(e, f, 1) != null_value
+    words = text_from(e, to_text(e, arg(e, f, 1)))
+  if e.thrown
+    return undefined
+  if not contains(["", "repeat", "repeat-x", "repeat-y", "no-repeat"], words)
+    throw_dom(e, p, "SyntaxError", "`" + words + "` is no way to repeat")
+    return undefined
+  if from.state == 0
+    return null_value
+  let paint = canvas.Paint(kind=canvas.PaintKind.dots, matrix=canvas.same_place())
+  paint.dots = take from.dots
+  paint.across = words != "repeat-y" and words != "no-repeat"
+  paint.down = words != "repeat-x" and words != "no-repeat"
+  let out = new_paint(e, p, "CanvasPattern", paint)
+  set_field(e, out, 1, truth(from.foreign))
+  return out
+
+fn draw_picture(e: Engine, p: Page, d: nonion.Document, o: int, at: int, f: int)
+  let count = arg_count(e, f)
+  if count != 3 and count != 5 and count < 9
+    throw_type(e, "a picture needs 2, 4 or 8 numbers")
+    return
+  let v = arg(e, f, 0)
+  let n: [number] = []
+  if count >= 9
+    count = 9
+  let right = real_numbers(e, f, 1, count - 1, n)
+  if e.thrown
+    return
+  let from = Pictured()
+  picture_given(e, p, d, v, from)
+  if from.state < 1 or not right
+    return
+  if from.foreign
+    set_field(e, o, cx_foreign, true_value)
+  let dots = from.dots
+  if dots
+    let w = number(dots.w)
+    let h = number(dots.h)
+    let own_w = w
+    let own_h = h
+    let c = d.surfaces[at]
+    if count == 3
+      canvas.draw_dots(c, dots, 0.0, 0.0, w, h, n[0], n[1], own_w, own_h)
+    else if count == 5
+      canvas.draw_dots(c, dots, 0.0, 0.0, w, h, n[0], n[1], n[2], n[3])
+    else if n[2] != 0.0 and n[3] != 0.0
+      canvas.draw_dots(c, dots, n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7])
+
+fn draw_path(e: Engine, p: Page, d: nonion.Document, what: CanvasDo, o: int, at: int, f: int) -> int
+  let own = is_named(e, p, arg(e, f, 0), "Path2D")
+  let next = as_int(own)
+  if arg_count(e, f) > 0 and is_object(arg(e, f, 0)) and not own and what != CanvasDo.drawInPath and what != CanvasDo.drawInStroke or what == CanvasDo.drawStroke and arg_count(e, f) > 0 and not own
+    throw_type(e, "this has to be a Path2D")
+    return undefined
+  let n: [number] = []
+  let asks = what == CanvasDo.drawInPath or what == CanvasDo.drawInStroke
+  let right = true
+  if asks
+    right = real_numbers(e, f, next, 2, n)
+    next += 2
+  let odd = false
+  if what != CanvasDo.drawStroke and what != CanvasDo.drawInStroke and not e.thrown
+    odd = even_odd(e, f, next)
+  if e.thrown
+    return undefined
+  if not right
+    return false_value
+  if not asks
+    freshen(e, p, d, o, at, what == CanvasDo.drawStroke)
+  let c = d.surfaces[at]
+  let path = canvas.Path()
+  let matrix = canvas.same_place()
+  if own
+    path = copy(p.paths[arg(e, f, 0)])
+    matrix = matrix_of(c)
+  else
+    let there = c.path
+    if there
+      path = copy(there)
+  if what == CanvasDo.drawFill
+    canvas.fill_path(c, path, matrix, odd)
+  else if what == CanvasDo.drawStroke
+    canvas.stroke_path(c, path, matrix)
+  else if what == CanvasDo.drawClip
+    canvas.clip_path(c, path, matrix, odd)
+  else if what == CanvasDo.drawInPath
+    return truth(canvas.has_point(path, matrix, n[0], n[1], odd))
+  else
+    return truth(canvas.on_line(c, path, matrix, n[0], n[1]))
+  return undefined
+
+# Text.
+
+# Blanks of all kinds are one blank each.
+fn plain_line(words: text) -> text
+  let out = words
+  for i in 0..length(words)
+    if words[i] >= 9 and words[i] <= 13
+      out = replace(replace(replace(replace(replace(words, "\t", " "), "\n", " "), "\r", " "), from_bytes([12]), " "), from_bytes([11]), " ")
+      break
+  return out
+
+record CanvasLength size=0.0 words="" right=false
+
+fn font_size_of(c: canvas.Surface) -> number
+  let now = c.now
+  if now
+    return now.size
+  return 10.0
+
+fn canvas_length(what: text, em: number, root: number) -> CanvasLength
+  let end = length(what)
+  while end > 0 and (what[end - 1] >= 97 and what[end - 1] <= 122 or what[end - 1] == 37)
+    end -= 1
+  let out = CanvasLength()
+  let n = number64(slice(what, 0, end)) else 0.0
+  let unit = slice(what, end, length(what))
+  if end == 0 or not is_plain_number(slice(what, 0, end))
+    return out
+  match_unit(unit, em, root, out)
+  if not out.right
+    if unit != "" or n != 0.0
+      return out
+    out.right = true
+    unit = "px"
+    out.size = 1.0
+  out.size = number(n) * out.size
+  out.words = shown_number(n) + unit
+  return out
+
+fn match_unit(unit: text, em: number, root: number, out: CanvasLength)
+  let names = ["px", "pt", "pc", "in", "cm", "mm", "q", "em", "rem", "ex", "ch", "ic", "lh", "%", "cap", "rex", "rch", "ric", "rlh", "rcap"]
+  let sizes = [1.0, 1.3333333333, 16.0, 96.0, 37.7952755906, 3.7795275591, 0.9448818898, em, root, em * 0.5, em * 0.5, em, em * 1.2, em * 0.01, em * 0.7, root * 0.5, root * 0.5, root, root * 1.2, root * 0.7]
+  let at = find(names, unit)
+  if at >= 0
+    out.size = sizes[at]
+    out.right = true
+
+fn is_plain_number(what: text) -> bool
+  let digits = 0
+  let i = 0
+  if length(what) > 0 and (what[0] == 43 or what[0] == 45)
+    i = 1
+  let dots = 0
+  while i < length(what)
+    if what[i] == 46
+      dots += 1
+    else if what[i] >= 48 and what[i] <= 57
+      digits += 1
+    else
+      return false
+    i += 1
+  return digits > 0 and dots <= 1
+
+const font_sizes = "xx-small:9 x-small:10 small:13 medium:16 large:18 x-large:24 xx-large:32 xxx-large:48"
+
+# `italic bold 12px/30px Georgia, serif`. Nothing happens when it isn't a font.
+fn set_canvas_font(e: Engine, p: Page, d: nonion.Document, o: int, at: int, what: text)
+  let parent = 10.0
+  let root = 16.0
+  if at > 0 and is_connected(p, d, at)
+    parent = pixels(style_now(p, d, at, "font-size"))
+    let top = root_element(d, 0)
+    if top > 0
+      root = pixels(style_now(p, d, top, "font-size"))
+  let parts = value_parts(replace(trim(what), "\n", " "))
+  let slant = ""
+  let caps = ""
+  let weight = 400
+  let said_weight = false
+  let stretch = ""
+  let i = 0
+  let size = -1.0
+  while i < length(parts)
+    let word = lower_ascii(parts[i])
+    if word == "italic" or word == "oblique"
+      if slant != ""
+        return
+      slant = word
+    else if word == "small-caps"
+      if caps != ""
+        return
+      caps = word
+    else if word == "bold" or word == "bolder" or word == "lighter" or is_font_weight(word)
+      if said_weight
+        return
+      said_weight = true
+      weight = 700
+      if word == "lighter"
+        weight = 100
+      else if word != "bold" and word != "bolder"
+        weight = int(word) else 400
+    else if ends_with(word, "-condensed") or ends_with(word, "-expanded") or word == "condensed" or word == "expanded"
+      if stretch != ""
+        return
+      stretch = word
+    else if word != "normal"
+      break
+    i += 1
+  if i > 4 or i >= length(parts)
+    return
+  let cut = split(lower_ascii(parts[i]), "/")
+  if cut[0] == "larger"
+    size = parent * 1.2
+  else if cut[0] == "smaller"
+    size = parent / 1.2
+  else
+    for one in split(font_sizes)
+      let pair = split(one, ":")
+      if pair[0] == cut[0]
+        size = number(pair[1]) else 16.0
+    if size < 0.0
+      let read = canvas_length(cut[0], parent, root)
+      if not read.right or read.size < 0.0 or starts_with(cut[0], "-") or not is_letter_end(cut[0]) and cut[0] != "0"
+        return
+      size = read.size
+  i += 1
+  # The height of a line doesn't count here, but it has to be right.
+  if length(cut) > 1
+    let line = cut[1]
+    if line == ""
+      if i >= length(parts)
+        return
+      line = lower_ascii(parts[i])
+      i += 1
+    if line != "normal" and not is_plain_number(line) and not canvas_length(line, size, root).right
+      return
+  else if i < length(parts) and starts_with(parts[i], "/")
+    let line = slice(parts[i], 1, length(parts[i]))
+    if line == ""
+      i += 1
+    i += 1
+  if i >= length(parts)
+    return
+  let families: [text] = []
+  let shown: [text] = []
+  for one in family_parts(join(slice(parts, i, length(parts)), " "))
+    let name = trim(one)
+    if name == ""
+      return
+    if name[0] == 34 or name[0] == 39
+      if length(name) < 2 or name[length(name) - 1] != name[0]
+        return
+      name = slice(name, 1, length(name) - 1)
+      name = script_plain(name)
+      push(shown, "\"" + replace(replace(name, "\\", "\\\\"), "\"", "\\\"") + "\"")
+    else
+      for b_at in 0..length(name)
+        let b = name[b_at]
+        if not (b == 32 or b == 45 or b == 95 or b >= 48 and b <= 57 and b_at > 0 or b >= 65 and b <= 90 or b >= 97 and b <= 122 or b >= 128 or b == 92)
+          return
+      if contains(["inherit", "initial", "unset", "revert", "default"], lower_ascii(name))
+        return
+      if contains(split("serif sans-serif monospace cursive fantasy system-ui"), lower_ascii(name))
+        name = lower_ascii(name)
+      push(shown, name)
+    push(families, name)
+  let out = ""
+  if slant != ""
+    out = slant + " "
+  if weight == 700
+    out += "bold "
+  else if weight != 400
+    out += text(weight) + " "
+  if caps != ""
+    out += caps + " "
+  if stretch != ""
+    out += stretch + " "
+  out += shown_number(floor_of(number64(size) * 1000.0 + 0.5) / 1000.0) + "px " + join(shown, ", ")
+  set_field(e, o, cx_font, text_value(e, out))
+  if stretch != ""
+    set_field(e, o, cx_stretch, text_value(e, stretch))
+  let c = d.surfaces[at]
+  let shelf = d.shelf
+  if shelf
+    canvas.set_font(c, shelf, slant != "", weight, size, families)
+  let now = d.surfaces[at].now
+  if now
+    now.size = clamp(size, 0.0, 10000.0)
+    # `em` in the space between letters goes with the font.
+    let space = canvas_length(text_from(e, field(e, o, cx_letters)), size, root)
+    if space.right
+      now.spacing = space.size
+
+# Without the backslashes of a CSS text.
+fn script_plain(what: text) -> text
+  let out = ""
+  let i = 0
+  while i < length(what)
+    if what[i] == 92 and i + 1 < length(what)
+      i += 1
+    out += slice(what, i, i + 1)
+    i += 1
+  return out
+
+fn is_font_weight(word: text) -> bool
+  let n = int(word) else 0
+  return n >= 1 and n <= 1000 and is_plain_number(word)
+
+fn is_letter_end(what: text) -> bool
+  return length(what) > 0 and (what[length(what) - 1] >= 97 and what[length(what) - 1] <= 122 or what[length(what) - 1] == 37)
+
+# Families between commas, but not those inside of quotes.
+fn family_parts(what: text) -> [text]
+  let out: [text] = []
+  let from = 0
+  let quote = 0
+  let skips = false
+  for i in 0..length(what)
+    let b = what[i]
+    if skips
+      skips = false
+    else if b == 92
+      skips = true
+    else if quote != 0
+      if b == quote
+        quote = 0
+    else if b == 34 or b == 39
+      quote = b
+    else if b == 44
+      push(out, slice(what, from, i))
+      from = i + 1
+  push(out, slice(what, from, length(what)))
+  return out
+
+fn ready_text(e: Engine, p: Page, d: nonion.Document, o: int, at: int)
+  let word = text_from(e, field(e, o, cx_direction))
+  if word == "inherit"
+    word = "ltr"
+    let up = at
+    while up > 0
+      let said = lower_ascii(nonion.attribute(d, up, "dir"))
+      if said == "rtl" or said == "ltr"
+        word = said
+        break
+      up = int(d.nodes[up].parent)
+  let now = d.surfaces[at].now
+  if now
+    now.leftward = word == "rtl"
+
+fn measured(e: Engine, p: Page, d: nonion.Document, o: int, at: int, words: text) -> int
+  ready_text(e, p, d, o, at)
+  let m = canvas.Measures()
+  let shelf = d.shelf
+  if shelf
+    m = canvas.measure_text(d.surfaces[at], shelf, words)
+  let size = font_size_of(d.surfaces[at])
+  # Where the line stands within the letters.
+  let shift = 0.0
+  let now = d.surfaces[at].now
+  if now
+    if now.baseline == "top"
+      shift = m.font_up
+    else if now.baseline == "bottom" or now.baseline == "ideographic"
+      shift = 0.0 - m.font_down
+    else if now.baseline == "middle"
+      shift = (m.font_up - m.font_down) / 2.0
+    else if now.baseline == "hanging"
+      shift = m.font_up * 0.8
+  let all = max(m.font_up + m.font_down, 0.001)
+  let em_up = size * m.font_up / all
+  let out = new_thing(e, p, "TextMetrics", 12)
+  # The library counts the font from the line that the letters stand on.
+  let values = [m.wide, m.left, m.right, m.font_up - shift, m.font_down + shift, m.up, m.down, em_up - shift, size - em_up + shift, m.font_up * 0.8 - shift, 0.0 - shift, 0.0 - m.font_down - shift]
+  for i, one in values
+    set_field(e, out, i, number_value(number64(one)))
+  return out
+
+# Dots as scripts see them: 0 the list, 1 and 2 the size.
+
+fn new_dots(e: Engine, p: Page, data: int, w: int, h: int) -> int
+  let out = new_thing(e, p, "ImageData", 3)
+  set_field(e, out, 0, data)
+  set_field(e, out, 1, whole_0 + w)
+  set_field(e, out, 2, whole_0 + h)
+  return out
+
+fn clamped_list(e: Engine, count: int) -> int
+  return new_typed(e, int(Item.clamped), count)
+
+fn new_dots_by_size(e: Engine, p: Page, f: int) -> int
+  if arg_count(e, f) == 1 or is_object(arg(e, f, 0))
+    let other = arg(e, f, 0)
+    if not is_named(e, p, other, "ImageData")
+      throw_type(e, "this needs a size or other dots")
+      return undefined
+    let w = field_int(e, other, 1)
+    let h = field_int(e, other, 2)
+    return new_dots(e, p, clamped_list(e, w * h * 4), w, h)
+  let w = side_given(e, p, f, 0)
+  let h = side_given(e, p, f, 1)
+  if e.thrown
+    return undefined
+  w = abs(w)
+  h = abs(h)
+  if w * h > canvas.most_dots
+    throw_range(e, "there isn't this much memory for dots")
+    return undefined
+  let data = clamped_list(e, w * h * 4)
+  if e.thrown
+    return undefined
+  return new_dots(e, p, data, w, h)
+
+# A size that can't be 0.
+fn side_given(e: Engine, p: Page, f: int, i: int) -> int
+  if e.thrown
+    return 1
+  let n = to_number(e, arg(e, f, i))
+  if e.thrown
+    return 1
+  if n != n or is_infinite(n)
+    throw_type(e, "a size has to be a real number")
+    return 1
+  let out = int(n)
+  if out == 0
+    throw_dom(e, p, "IndexSizeError", "a size can't be 0")
+  return out
+
+# `new ImageData(10, 10)` and `new ImageData(list, 10)`.
+fn make_dots(e: Engine, p: Page, f: int) -> int
+  if arg_count(e, f) < 2
+    throw_type(e, "dots need a width and a height")
+    return undefined
+  if not is_object(arg(e, f, 0))
+    let size: [number64] = []
+    for i in 0..2
+      let n = to_number(e, arg(e, f, i))
+      if e.thrown
+        return undefined
+      n = floor_of(n)
+      if n < 0.0
+        n += 4294967296.0
+      if n != n or n < 1.0
+        throw_dom(e, p, "IndexSizeError", "a size can't be 0")
+        return undefined
+      push(size, n)
+    if size[0] * size[1] > number64(canvas.most_dots)
+      throw_range(e, "there isn't this much memory for dots")
+      return undefined
+    return new_dots(e, p, clamped_list(e, int(size[0]) * int(size[1]) * 4), int(size[0]), int(size[1]))
+  let data = arg(e, f, 0)
+  if not is_class(e, data, typed_class) or kind_of_items(e, data) != int(Item.clamped)
+    throw_type(e, "the dots have to be a Uint8ClampedArray")
+    return undefined
+  let count = typed_length(e, data)
+  let w = to_int(e, arg(e, f, 1))
+  if e.thrown
+    return undefined
+  if count == 0 or count % 4 != 0
+    throw_dom(e, p, "InvalidStateError", "each dot has four numbers")
+    return undefined
+  if w <= 0 or count // 4 % w != 0
+    throw_dom(e, p, "IndexSizeError", "the dots don't fit this width")
+    return undefined
+  let h = count // 4 // w
+  if arg(e, f, 2) != undefined
+    let said = to_int(e, arg(e, f, 2))
+    if e.thrown
+      return undefined
+    if said != h
+      throw_dom(e, p, "IndexSizeError", "the dots don't fit this height")
+      return undefined
+  return new_dots(e, p, data, w, h)
+
+fn dots_out(e: Engine, p: Page, d: nonion.Document, o: int, at: int, f: int) -> int
+  let place: [int] = []
+  for i in 0..2
+    let n = to_number(e, arg(e, f, i))
+    if e.thrown
+      return undefined
+    if n != n or is_infinite(n)
+      throw_type(e, "a place has to be a real number")
+      return undefined
+    push(place, int(n))
+  let w = side_given(e, p, f, 2)
+  let h = side_given(e, p, f, 3)
+  if e.thrown
+    return undefined
+  if field(e, o, cx_foreign) == true_value
+    throw_dom(e, p, "SecurityError", "this canvas has a picture from another website")
+    return undefined
+  if w < 0
+    place[0] += w
+    w = -w
+  if h < 0
+    place[1] += h
+    h = -h
+  if w > canvas.most_dots or h > canvas.most_dots or w * h > canvas.most_dots
+    throw_range(e, "there isn't this much memory for dots")
+    return undefined
+  let data = clamped_list(e, w * h * 4)
+  if e.thrown
+    return undefined
+  keep(e, data)
+  let dots = canvas.read_dots(d.surfaces[at], place[0], place[1], w, h)
+  let to = own_cell(e, own_cell(e, data, 0), 0) - block_0
+  let count = w * h * 4
+  for k in 0..count // 8
+    let i = k * 8
+    e.cells[to + 1 + k] = bit_or(bit_and(get_int32(dots, i), 4294967295), shift_left(get_int32(dots, i + 4), 32))
+  if count % 8 != 0
+    for i in count - 4..count
+      write_bits(e, to, i, 1, get_byte(dots, i))
+  return new_dots(e, p, data, w, h)
+
+# The dots of an `ImageData`, or nothing when its memory is gone.
+fn bytes_of_dots(e: Engine, o: int) -> bytes
+  let data = field(e, o, 0)
+  let count = field_int(e, o, 1) * field_int(e, o, 2) * 4
+  if count_now(e, data) < count
+    return bytes(0)
+  let out = bytes(count)
+  let from = own_cell(e, own_cell(e, data, 0), 0) - block_0
+  let first = whole_of(own_cell(e, data, 1))
+  for i in 0..count
+    put_byte(out, i, read_bits(e, from, first + i, 1))
+  return out
+
+fn put_dots_in(e: Engine, p: Page, d: nonion.Document, at: int, f: int)
+  let from = arg(e, f, 0)
+  if not is_named(e, p, from, "ImageData")
+    throw_type(e, "this has to be an ImageData")
+    return
+  let n: [int] = []
+  for i in 1..7
+    if i > 2 and arg_count(e, f) < 7
+      break
+    let x = to_number(e, arg(e, f, i))
+    if e.thrown
+      return
+    if x != x or is_infinite(x)
+      throw_type(e, "a place has to be a real number")
+      return
+    push(n, int(clamp(x, -2000000000.0, 2000000000.0)))
+  let w = field_int(e, from, 1)
+  let h = field_int(e, from, 2)
+  let dots = bytes_of_dots(e, from)
+  if length(dots) == 0
+    throw_dom(e, p, "InvalidStateError", "the memory of these dots is gone")
+    return
+  let left = 0
+  let top = 0
+  let wide = w
+  let high = h
+  if length(n) == 6
+    left = n[2]
+    top = n[3]
+    wide = n[4]
+    high = n[5]
+    if wide < 0
+      left += wide
+      wide = -wide
+    if high < 0
+      top += high
+      high = -high
+    if left < 0
+      wide += left
+      left = 0
+    if top < 0
+      high += top
+      top = 0
+    wide = min(wide, w - left)
+    high = min(high, h - top)
+  if wide <= 0 or high <= 0
+    return
+  canvas.put_dots(d.surfaces[at], dots, w, h, n[0], n[1], left, top, wide, high)
+
+# Bitmaps: field 0 says whether something in it is from another website.
+
+fn new_bitmap(e: Engine, p: Page, take dots: canvas.Dots, foreign: bool) -> int
+  let out = new_thing(e, p, "ImageBitmap", 1)
+  set_field(e, out, 0, truth(foreign))
+  p.bitmaps[out] = dots
+  return out
+
+# What `createImageBitmap` was asked for. `part` is empty for all of the picture. `address` is that of a file that has to be read first.
+record BitmapAsk address="" promise=0 part:[int] wide=-1 high=-1 flips=false
+
+fn bitmap_ask(e: Engine, p: Page, f: int) -> BitmapAsk
+  let out = BitmapAsk()
+  let how = arg(e, f, 1)
+  if arg_count(e, f) >= 5
+    how = arg(e, f, 5)
+    for i in 0..4
+      push(out.part, to_int(e, arg(e, f, i + 1)))
+      if e.thrown
+        return out
+    if out.part[2] == 0 or out.part[3] == 0
+      throw_range(e, "a size can't be 0")
+      return out
+    for i in 0..2
+      if out.part[i + 2] < 0
+        out.part[i] += out.part[i + 2]
+        out.part[i + 2] = -out.part[i + 2]
+  for i, name in ["resizeWidth", "resizeHeight"]
+    let said = option(e, how, name)
+    if said != undefined and not e.thrown
+      let size = to_int(e, said)
+      if not e.thrown and size <= 0
+        throw_dom(e, p, "InvalidStateError", "a picture can't have this size")
+      if i == 0
+        out.wide = size
+      else
+        out.high = size
+    if e.thrown
+      return out
+  let turned = option(e, how, "imageOrientation")
+  if not e.thrown and turned != undefined
+    let word = text_from(e, to_text(e, turned))
+    if not e.thrown and not contains(["none", "flipY", "from-image"], word)
+      throw_type(e, "`" + word + "` is no way to turn a picture")
+    out.flips = word == "flipY"
+  return out
+
+# `createImageBitmap(picture, x, y, w, h, {resizeWidth})`.
+fn make_bitmap(e: Engine, p: Page, d: nonion.Document, f: int) -> int
+  let v = arg(e, f, 0)
+  let from = Pictured()
+  let ask = bitmap_ask(e, p, f)
+  if e.thrown
+    return as_promise(e)
+  if is_named(e, p, v, "ImageData")
+    let straight = bytes_of_dots(e, v)
+    if length(straight) == 0
+      throw_dom(e, p, "InvalidStateError", "the memory of these dots is gone")
+      return as_promise(e)
+    from.dots = canvas.dots_from(field_int(e, v, 1), field_int(e, v, 2), straight)
+    from.state = 1
+  else if is_named(e, p, v, "Blob") or is_named(e, p, v, "File")
+    let promise = new_promise(e)
+    p.bitmaps_made += 1
+    d.draws = true
+    ask.address = "bitmap:" + text(p.bitmaps_made)
+    ask.promise = promise
+    let asks = "data:" + text_from(e, field(e, v, 1)) + ";base64," + base64_text(units_of(e, field(e, v, 0)))
+    p.pictures[ask.address] = Shot(address=ask.address)
+    push(p.wants, Want(what=Wants.picture, address=ask.address, words=asks))
+    push(p.bitmap_asks, ask)
+    return promise
+  else
+    picture_given(e, p, d, v, from)
+  if not e.thrown and from.state < 1
+    throw_dom(e, p, "InvalidStateError", "this picture isn't there yet")
+  if e.thrown
+    return as_promise(e)
+  let out = undefined
+  let dots = from.dots
+  if dots
+    out = cut_bitmap(e, p, dots, from.foreign, ask)
+  if e.thrown
+    return as_promise(e)
+  let promise = new_promise(e)
+  resolve_promise(e, promise, out)
+  return promise
+
+fn cut_bitmap(e: Engine, p: Page, dots: canvas.Dots, foreign: bool, ask: BitmapAsk) -> int
+  let n = [0, 0, dots.w, dots.h]
+  if length(ask.part) == 4
+    n = copy(ask.part)
+  let wide = ask.wide
+  let high = ask.high
+  if wide < 0 and high < 0
+    wide = n[2]
+    high = n[3]
+  else if high < 0
+    high = (n[3] * wide + n[2] - 1) // n[2]
+  else if wide < 0
+    wide = (n[2] * high + n[3] - 1) // n[3]
+  if wide <= 0 or high <= 0 or wide * high > canvas.most_dots
+    throw_dom(e, p, "InvalidStateError", "a picture can't have this size")
+    return undefined
+  let c = canvas.new_surface(wide, high)
+  if ask.flips
+    let now = c.now
+    if now
+      now.matrix = [1.0, 0.0, 0.0, -1.0, 0.0, number(high)]
+  canvas.draw_dots(c, dots, number(n[0]), number(n[1]), number(n[2]), number(n[3]), 0.0, 0.0, number(wide), number(high))
+  return new_bitmap(e, p, canvas.dots_of(c), foreign)
+
+fn bitmap_came(e: Engine, p: Page, d: nonion.Document, to: text)
+  remove(p.pictures, to)
+  let dots = canvas.Dots()
+  let right = false
+  if contains(d.drawables, to)
+    let there = d.drawables[to].dots
+    if there
+      dots = copy(there)
+      right = dots.w > 0
+    remove(d.drawables, to)
+  for i in 0..length(p.bitmap_asks)
+    if p.bitmap_asks[i].address == to
+      let ask = copy(p.bitmap_asks[i])
+      keep(e, ask.promise)
+      remove(p.bitmap_asks, i)
+      if not right
+        reject_promise(e, ask.promise, new_mistake(e, p, "InvalidStateError", "this picture can't be read"))
+        return
+      let out = cut_bitmap(e, p, dots, false, ask)
+      if e.thrown
+        e.thrown = false
+        reject_promise(e, ask.promise, e.error)
+      else
+        resolve_promise(e, ask.promise, out)
+      return

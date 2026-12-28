@@ -1,0 +1,237 @@
+# Fonts that scripts bring: `FontFace` and `document.fonts`: https://drafts.csswg.org/css-font-loading/
+# A face that was added becomes a `@font-face` of the page, so the page loads it as it loads those of style sheets, when some letters need
+# it. Scripts don't hear when that is: `load` and `ready` say yes at once.
+
+# The fields of a face: what it was made of, as in a style sheet, then its source, its state and whether a style sheet has it.
+const face_names = "font-family font-style font-weight font-stretch unicode-range font-feature-settings font-variation-settings font-display ascent-override descent-override line-gap-override size-adjust"
+const face_firsts = " normal normal normal U+0-10FFFF normal normal auto normal normal normal 100%"
+const face_options = "family style weight stretch unicodeRange featureSettings variationSettings display ascentOverride descentOverride lineGapOverride sizeAdjust"
+const face_source = 12
+const face_state = 13
+const face_promise = 14
+const face_given = 15
+
+fn make_face(e: Engine, p: Page, f: int) -> int
+  if arg_count(e, f) < 2
+    throw_type(e, "a font needs a name and a source")
+    return undefined
+  let family = text_arg(e, f, 0)
+  if e.thrown
+    return undefined
+  let source = ""
+  let state = "unloaded"
+  let given = arg(e, f, 1)
+  let bytes = bytes_seen(e, given)
+  if bytes != -1
+    let units = units_of(e, bytes)
+    state = "error"
+    if length(units) > 12
+      let first = units[0] * 16777216 + units[1] * 65536 + units[2] * 256 + units[3]
+      # TrueType, OpenType, `true`, WOFF and WOFF2.
+      if contains([65536, 1330926671, 1953658213, 2001684038, 2001684018], first)
+        state = "loaded"
+        source = "url(\"data:font/ttf;base64," + base64_text(units) + "\")"
+  else
+    source = text_from(e, to_text(e, given))
+    if e.thrown
+      return undefined
+    if not contains(source, "url(") and not contains(source, "local(")
+      state = "error"
+  let out = face_with(e, p, family, source, state)
+  keep(e, out)
+  let how = arg(e, f, 2)
+  let names = split(face_options, " ")
+  for i in 1..length(names)
+    let v = option(e, how, names[i])
+    if v != undefined and not e.thrown
+      set_field(e, out, i, to_text(e, v))
+    if e.thrown
+      return undefined
+  return out
+
+fn face_with(e: Engine, p: Page, family: text, source: text, state: text) -> int
+  let out = new_thing(e, p, "FontFace", 16)
+  keep(e, out)
+  for i, word in split(face_firsts, " ")
+    set_field(e, out, i, text_value(e, word))
+  set_field(e, out, 0, text_value(e, family))
+  set_field(e, out, face_source, text_value(e, source))
+  set_field(e, out, face_state, text_value(e, state))
+  let promise = new_promise(e)
+  set_field(e, out, face_promise, promise)
+  if state == "loaded"
+    resolve_promise(e, promise, out)
+  else if state == "error"
+    # Nobody has to look after this one.
+    set_own_cell(e, promise, 3, true_value)
+    reject_promise(e, promise, new_mistake(e, p, "SyntaxError", "this is no source of a font"))
+  set_field(e, out, face_given, false_value)
+  return out
+
+fn face_loads(e: Engine, o: int) -> int
+  let promise = field(e, o, face_promise)
+  if text_from(e, field(e, o, face_state)) == "unloaded"
+    set_field(e, o, face_state, text_value(e, "loaded"))
+    resolve_promise(e, promise, o)
+  return promise
+
+# The rules of the faces that scripts added.
+fn face_rules(e: Engine, p: Page) -> text
+  let out = ""
+  let names = split(face_names, " ")
+  for o in p.font_faces
+    let family = text_from(e, field(e, o, 0))
+    if not contains(family, "\"") and not contains(family, "'")
+      family = "\"" + family + "\""
+    out += "@font-face { font-family: " + family + "; src: " + text_from(e, field(e, o, face_source))
+    for i in 1..length(names)
+      let word = text_from(e, field(e, o, i))
+      if not contains(word, "}") and not contains(word, ";")
+        out += "; " + names[i] + ": " + word
+    out += " }\n"
+  return out
+
+fn has_family(e: Engine, p: Page, family: text) -> bool
+  for o in p.font_faces
+    if lower_ascii(replace(text_from(e, field(e, o, 0)), "\"", "")) == family
+      return true
+  return false
+
+# All faces, those of style sheets first.
+fn all_faces(e: Engine, p: Page) -> [int]
+  let out: [int] = []
+  # Asking for any value reads the style sheets first.
+  let root = root_element(p.documents[0], 0)
+  if root > 0
+    style_now(p, p.documents[0], root, "color")
+  let families: [text] = []
+  let places: [int] = []
+  for family, one in p.looks[0].web_families
+    for at in one.fonts
+      push(families, family)
+      push(places, at)
+  for i, at in places
+    let family = families[i]
+    let address = p.looks[0].web_fonts[at].address
+    let low = p.looks[0].web_fonts[at].low
+    let slanted = p.looks[0].web_fonts[at].slanted
+    let key = family + "|" + address + "|" + text(low) + text(slanted)
+    if length(p.looks[0].web_fonts[at].ranges) > 0
+      key += "|" + text(p.looks[0].web_fonts[at].ranges[0])
+    let there = get(p.css_faces, key, 0)
+    if there == 0
+      there = face_with(e, p, family, "url(\"" + address + "\")", "unloaded")
+      set_field(e, there, face_given, true_value)
+      set_field(e, there, 2, text_value(e, text(low)))
+      if slanted
+        set_field(e, there, 1, text_value(e, "italic"))
+      p.css_faces[key] = there
+    # Those that scripts added are in the style sheets too.
+    if not contains(out, there) and not has_family(e, p, family)
+      push(out, there)
+  for o in p.font_faces
+    push(out, o)
+  return out
+
+fn font_do(e: Engine, p: Page, d: nonion.Document, what: CanvasDo, o: int, f: int) -> int
+  let i = int(what)
+  if i <= int(CanvasDo.faceSize)
+    return field(e, o, i - int(CanvasDo.faceFamily))
+  match what
+    CanvasDo.faceStatus
+      return field(e, o, face_state)
+    CanvasDo.faceLoaded
+      return field(e, o, face_promise)
+    CanvasDo.faceLoad
+      return face_loads(e, o)
+    CanvasDo.facesAdd, CanvasDo.facesDelete
+      let one = arg(e, f, 0)
+      if not is_named(e, p, one, "FontFace")
+        throw_type(e, "this has to be a FontFace")
+        return undefined
+      let at = find(p.font_faces, one)
+      if field(e, one, face_given) == true_value
+        if what == CanvasDo.facesDelete
+          return false_value
+        throw_dom(e, p, "InvalidModificationError", "this font belongs to a style sheet")
+        return undefined
+      if what == CanvasDo.facesAdd
+        if at < 0
+          push(p.font_faces, one)
+          write_adopted(e, p, d)
+        return o
+      if at >= 0
+        remove(p.font_faces, at)
+        write_adopted(e, p, d)
+      return truth(at >= 0)
+    CanvasDo.facesClear
+      p.font_faces = []
+      write_adopted(e, p, d)
+      return undefined
+    CanvasDo.facesHas
+      return truth(contains(all_faces(e, p), arg(e, f, 0)))
+    CanvasDo.facesSize
+      return whole_0 + length(all_faces(e, p))
+    CanvasDo.facesValues
+      return call(e, built(e, Built.list_values), new_list_object(e, all_faces(e, p)), [])
+    CanvasDo.facesEntries
+      let pairs: [int] = []
+      for one in all_faces(e, p)
+        push(pairs, new_list_object(e, [one, one]))
+      return call(e, built(e, Built.list_values), new_list_object(e, pairs), [])
+    CanvasDo.facesEach
+      if not need_function(e, arg(e, f, 0), "forEach")
+        return undefined
+      for one in all_faces(e, p)
+        call(e, arg(e, f, 0), arg(e, f, 1), [one, one, o])
+        if e.thrown
+          break
+      return undefined
+    CanvasDo.facesCheck, CanvasDo.facesLoad
+      let families = families_wanted(text_arg(e, f, 0))
+      if not e.thrown and length(families) == 0
+        throw_dom(e, p, "SyntaxError", "this isn't a font")
+      if e.thrown
+        if what == CanvasDo.facesLoad
+          return as_promise(e)
+        return undefined
+      let found: [int] = []
+      for one in all_faces(e, p)
+        if contains(families, lower_ascii(replace(text_from(e, field(e, one, 0)), "\"", "")))
+          push(found, one)
+      if what == CanvasDo.facesCheck
+        for one in found
+          if field(e, one, face_given) == false_value and text_from(e, field(e, one, face_state)) != "loaded"
+            return false_value
+        return true_value
+      for one in found
+        face_loads(e, one)
+      let out = new_promise(e)
+      resolve_promise(e, out, new_list_object(e, found))
+      return out
+    else
+      return undefined
+
+fn font_set(e: Engine, p: Page, d: nonion.Document, what: CanvasDo, o: int, v: int)
+  let i = int(what)
+  if i > int(CanvasDo.faceSize)
+    return
+  let words = to_text(e, v)
+  if e.thrown
+    return
+  set_field(e, o, i - int(CanvasDo.faceFamily), words)
+  if contains(p.font_faces, o)
+    write_adopted(e, p, d)
+
+# The families of `bold 12px "Open Sans", serif` in small letters, or nothing when there is no size.
+fn families_wanted(what: text) -> [text]
+  let out: [text] = []
+  let parts = value_parts(trim(what))
+  for i, part in parts
+    let word = split(lower_ascii(part), "/")[0]
+    let is_size = length(word) > 1 and is_letter_end(word) and (word[0] >= 48 and word[0] <= 57 or word[0] == 46)
+    if is_size or contains(["larger", "smaller", "medium", "small", "large", "x-large", "x-small", "xx-large", "xx-small"], word)
+      for one in family_parts(join(slice(parts, i + 1, length(parts)), " "))
+        push(out, lower_ascii(replace(replace(trim(one), "\"", ""), "'", "")))
+      return out
+  return out

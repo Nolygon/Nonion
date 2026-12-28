@@ -20,7 +20,7 @@ enum Member method getter flag words whole address handler style maker constant 
 # words. `-` is null, and then setting null takes the attribute away. `*` stands for any words, and `null` for them gives "" there.
 
 # The areas. Each has an enum of what it can do.
-enum Area node element watch event window field stream shape drawing
+enum Area node element watch event window field stream shape drawing canvas
 
 # Gives the engine a page. The program keeps the styles and places in it up to date.
 fn set_up_page(e: Engine, take page: nonion.Document, take looks: nonion.Looks)
@@ -63,6 +63,7 @@ fn read_interfaces(e: Engine, p: Page)
   add_area(known, Area.stream, int(StreamDo.end_of_streams))
   add_area(known, Area.shape, int(ShapeDo.end_of_shapes))
   add_area(known, Area.drawing, int(DrawDo.end_of_drawing))
+  add_area(known, Area.canvas, int(CanvasDo.end_of_canvas))
   let all: [Line] = []
   for line in lines(embed("interfaces.txt"))
     if line == "" or line[0] == 35
@@ -117,6 +118,8 @@ fn read_interfaces(e: Engine, p: Page)
     let names = split(pair)
     put_named(e, e.global, names[0], p.interfaces[p.numbers[names[1]]].maker, hidden_flags)
   let values = get_from(e, built(e, Built.list_proto), built(e, Built.sym_iterator), undefined)
+  let faces = p.interfaces[p.numbers["FontFaceSet"]].proto
+  put(e, faces, built(e, Built.sym_iterator), get_named_text(e, faces, "values"), hidden_flags)
   for name in ["NodeList", "HTMLCollection", "NamedNodeMap", "DOMTokenList", "DOMRectList", "DOMStringList", "FileList", "CSSStyleDeclaration"]
     if contains(p.numbers, name)
       let proto = p.interfaces[p.numbers[name]].proto
@@ -171,6 +174,8 @@ fn area_word(area: Area, i: int) -> text
       return text(ShapeDo(i))
     Area.drawing
       return text(DrawDo(i))
+    Area.canvas
+      return text(CanvasDo(i))
 
 # Adds one to the lists of members, and gives back the number of its function.
 fn add_member(e: Engine, p: Page, one: Entry, interface: int) -> int
@@ -347,7 +352,7 @@ fn field_int(e: Engine, o: int, i: int) -> int
   return 0
 
 # Other objects that belong to this one, such as its `style`. They stay the same for as long as it's there.
-enum Extra kids parts style classes dataset traits rels sheet shadow options fields rows cells bodies sizes sandbox chosen labels areas outputs elements internals files validity observed definition events streams
+enum Extra kids parts style classes dataset traits rels sheet shadow options fields rows cells bodies sizes sandbox chosen labels areas outputs elements internals context files validity observed definition events streams
 
 fn extra(e: Engine, o: int, what: Extra) -> int
   let block = own_cell(e, o, 3)
@@ -537,6 +542,11 @@ fn page_call(e: Engine, id: int, f: int) -> int
           drawing_set(e, p, d, DrawDo(bit_and(what, 1023)), o, v)
           return undefined
         return drawing_do(e, p, d, DrawDo(bit_and(what, 1023)), o, n, f)
+      Area.canvas
+        if sets
+          canvas_set(e, p, d, CanvasDo(bit_and(what, 1023)), o, n, v)
+          return undefined
+        return canvas_do(e, p, d, CanvasDo(bit_and(what, 1023)), o, n, f)
       Area.shape
         if sets
           shape_set(e, p, ShapeDo(bit_and(what, 1023)), o, v)
@@ -813,6 +823,27 @@ fn sweep_page(e: Engine)
     if is_marked(e, r - object_0)
       push(ranges, r)
   p.ranges = ranges
+  if length(p.paths) > 0
+    let gone: [int] = []
+    for o, one in p.paths
+      if not is_marked(e, o - object_0)
+        push(gone, o)
+    for o in gone
+      remove(p.paths, o)
+  if length(p.paints) > 0
+    let gone: [int] = []
+    for o, one in p.paints
+      if not is_marked(e, o - object_0)
+        push(gone, o)
+    for o in gone
+      remove(p.paints, o)
+  if length(p.bitmaps) > 0
+    let gone: [int] = []
+    for o, one in p.bitmaps
+      if not is_marked(e, o - object_0)
+        push(gone, o)
+    for o in gone
+      remove(p.bitmaps, o)
   let iterators: [int] = []
   for one in p.iterators
     if is_marked(e, one - object_0)

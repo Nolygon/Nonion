@@ -14,6 +14,8 @@
 # status, file, and then the names and values of its headers. `address.txt` has the address of the page. It prints what the console says and
 # ends with `ELEMENTS` and their number, `TITLE`, and `TEXT` with what a person could read.
 use nonion
+use canvas
+use fetch
 use script
 
 const server = "http://web-platform.test:8000"
@@ -165,6 +167,14 @@ fn use_hand(e: script.Engine, words: [text]) or mistake
 fn run_whole(source: text, address: text, root: text, most: int, site: Site) -> script.Engine or mistake
   let page = nonion.begin_reading(source)
   page.address = address
+  # Fonts for a canvas. A page of web-platform-tests asks for these with `@font-face`, which Nofu does otherwise.
+  if root != "" and contains(source, "anvas")
+    let shelf = canvas.new_shelf()
+    for pair in [["CanvasTest", "CanvasTest.ttf"], ["Ahem", "Ahem.ttf"], ["sans-serif", "Lato-Medium.ttf"], ["Lato-Medium", "Lato-Medium.ttf"]]
+      let file = read_file(root + "/fonts/" + pair[1]) else ""
+      if file != "" and not canvas.add_font(shelf, pair[0], 400, false, file)
+        print("this font can't be read: " + pair[1])
+    page.shelf = shelf
   let e = script.new_engine()
   e.most_time = 5000.0
   script.begin_page(e, page, nonion.new_looks(800.0, 600.0))
@@ -214,7 +224,7 @@ fn run_whole(source: text, address: text, root: text, most: int, site: Site) -> 
         let sheet = local_sheet(root, nonion.base(p.documents[0]), want.address)
         script.got_sheet(e, want.address, sheet, sheet != "\n")
       else if want.what == script.Wants.picture
-        script.got_picture(e, want.address, 100.0, 50.0)
+        hand_picture(e, root, want.address, want.words)
       else if root == ""
         print("wants " + text(want.what) + " " + want.address + want.words)
     if p.documents[0].stale > 0
@@ -231,6 +241,125 @@ fn run_whole(source: text, address: text, root: text, most: int, site: Site) -> 
       # Nobody has to wait for a timer here: the clock of the page goes ahead.
       p.began -= wait
   return e
+
+# In the browser, Nofu and Noice read pictures. Here only .png files are read, and others get a usual size.
+fn hand_picture(e: script.Engine, root: text, address: text, asks: text)
+  let file = ""
+  if starts_with(asks, "data:")
+    file = nonion.data_of(asks)
+  else if starts_with(address, "http") and contains(address, "web-platform.test") and root != ""
+    let from = slice(address, find(address, "//") + 2, length(address))
+    let path = slice(from, max(find(from, "/"), 0), length(from))
+    let query = find(path, "?")
+    if query >= 0
+      path = slice(path, 0, query)
+    file = read_file(root + path) else ""
+    if file == ""
+      script.got_picture(e, address, -1.0, -1.0)
+      return
+  if length(file) < 33 or slice(file, 1, 4) != "PNG"
+    if ends_with(address, ".png") and file != ""
+      script.got_picture(e, address, -1.0, -1.0)
+    else
+      script.got_picture(e, address, 100.0, 50.0)
+    return
+  let w = big_int(file, 16)
+  let h = big_int(file, 20)
+  let dots = png_dots(file, w, h)
+  if length(dots) > 0
+    e.pages[0].documents[0].drawables[address] = nonion.Drawable(dots=canvas.dots_from(w, h, dots), foreign=not starts_with(address, server) and starts_with(address, "http"))
+  script.got_picture(e, address, number(w), number(h))
+
+fn big_int(file: text, at: int) -> int
+  return file[at] * 16777216 + file[at + 1] * 65536 + file[at + 2] * 256 + file[at + 3]
+
+# https://www.w3.org/TR/png/ without rows in turns.
+fn png_dots(file: text, w: int, h: int) -> bytes
+  let bits = file[24]
+  let kind = file[25]
+  if w <= 0 or h <= 0 or w * h > 16000000 or file[28] != 0 or kind > 6
+    return bytes(0)
+  let colors = ""
+  let clear = ""
+  let packed = ""
+  let at = 8
+  while at + 12 <= length(file)
+    let size = big_int(file, at)
+    let name = slice(file, at + 4, at + 8)
+    let part = slice(file, at + 8, min(at + 8 + size, length(file)))
+    if name == "PLTE"
+      colors = part
+    else if name == "tRNS"
+      clear = part
+    else if name == "IDAT"
+      packed += part
+    at += size + 12
+  let input = bytes(length(packed))
+  for i in 0..length(packed)
+    put_byte(input, i, packed[i])
+  let raw = fetch.inflated(input)
+  let parts = [1, 0, 3, 1, 2, 0, 4][kind]
+  let row = (w * parts * bits + 7) // 8
+  let step = max(parts * bits // 8, 1)
+  if parts == 0 or length(raw) < (row + 1) * h
+    return bytes(0)
+  let out = bytes(w * h * 4)
+  for y in 0..h
+    let from = y * (row + 1) + 1
+    let way = get_byte(raw, from - 1)
+    for i in 0..row
+      let left = 0
+      let up = 0
+      let corner = 0
+      if i >= step
+        left = get_byte(raw, from + i - step)
+      if y > 0
+        up = get_byte(raw, from + i - row - 1)
+        if i >= step
+          corner = get_byte(raw, from + i - row - 1 - step)
+      let guess = 0
+      if way == 1
+        guess = left
+      else if way == 2
+        guess = up
+      else if way == 3
+        guess = (left + up) // 2
+      else if way == 4
+        let near = left + up - corner
+        guess = corner
+        if abs(near - left) <= abs(near - up) and abs(near - left) <= abs(near - corner)
+          guess = left
+        else if abs(near - up) <= abs(near - corner)
+          guess = up
+      put_byte(raw, from + i, (get_byte(raw, from + i) + guess) % 256)
+    for x in 0..w
+      let dot = [0, 0, 0, 255]
+      let v: [int] = []
+      for k in 0..parts
+        if bits == 16
+          push(v, get_byte(raw, from + (x * parts + k) * 2))
+        else if bits == 8
+          push(v, get_byte(raw, from + x * parts + k))
+        else
+          push(v, shift_right(get_byte(raw, from + x * bits // 8), 8 - bits - x * bits % 8) % shift_left(1, bits))
+      if kind == 3
+        for k in 0..3
+          if v[0] * 3 + k < length(colors)
+            dot[k] = colors[v[0] * 3 + k]
+        if v[0] < length(clear)
+          dot[3] = clear[v[0]]
+      else if parts <= 2
+        let gray = v[0]
+        if bits < 8
+          gray = gray * 255 // (shift_left(1, bits) - 1)
+        dot = [gray, gray, gray, 255]
+      else
+        dot = [v[0], v[1], v[2], 255]
+      if kind == 4 or kind == 6
+        dot[3] = v[parts - 1]
+      for k in 0..4
+        put_byte(out, (y * w + x) * 4 + k, dot[k])
+  return out
 
 fn run_one(root: text, path: text) or mistake
   let source = try read_file(root + "/" + path)
