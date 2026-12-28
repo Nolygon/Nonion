@@ -2,6 +2,7 @@
 #   tests_fetch vectors FOLDER    the encryption, with the public examples of Wycheproof
 #   tests_fetch chains FILE       certificates, with limbo.json of x509-limbo
 #   tests_fetch servers           connections to servers that the program openssl makes, good ones and bad ones
+#   tests_fetch line ADDRESS      a server for `WebSocket` that sends back what it hears
 #   tests_fetch internet          a few real websites
 use fetch
 use json
@@ -307,6 +308,49 @@ fn servers() -> bool or mistake
   print(f"servers: {s.right} right, {s.wrong} wrong")
   return s.wrong == 0 and known
 
+# Says texts and bytes of many sizes to a server that sends back what it hears, and compares.
+fn line(address: text, trusted: text) -> bool
+  let s = Score()
+  let w = fetch.new_web("", "en")
+  if trusted != ""
+    fetch.trust(w, trusted)
+  let id = fetch.begin_line(w, fetch.Request(address=address, from="https://example.com/page"), ["echo", "other"])
+  let l = fetch.Load()
+  let said: [text] = []
+  let part = "abé\n"
+  let size = 0
+  while length(said) < 24
+    push(said, slice(join(filled(size // 5 + 1, part), ""), 0, size - size % 5))
+    size = size * 2 + 5
+    if size > 3000000
+      size = 0
+  let at = 0
+  let has_said = false
+  let began = clock()
+  while not fetch.is_done(w, id) and clock() - began < 30000000
+    fetch.work(w, 20)
+    let now = fetch.look(w, id)
+    if now
+      if now.is_open and not has_said
+        has_said = true
+        for i, one in said
+          fetch.say_on_line(w, id, one, i % 2 == 1)
+      for one in fetch.take_heard(now)
+        count(s, at < length(said) and one.what == said[at] and one.is_bytes == (at % 2 == 1), f"message {at} came back with {length(one.what)} bytes")
+        at += 1
+      if at == length(said)
+        at += 1
+        fetch.end_line(w, id, 3001, "bye")
+      l = copy(now)
+    fetch.rest(w, 100)
+  let last = fetch.look(w, id)
+  if last
+    l = copy(last)
+  count(s, l.ended_well and l.end_code == 3001, f"the line ended with {l.end_code} {l.end_words} {l.problem}")
+  print(f"line {address}, {l.protocol}: {s.right} right, {s.wrong} wrong")
+  fetch.close(w)
+  return s.wrong == 0
+
 fn internet() -> bool
   let s = Score()
   for address in ["https://pypi.org/", "https://registry.npmjs.org/left-pad", "https://index.crates.io/se/rd/serde", "http://pypi.org/"]
@@ -333,6 +377,10 @@ fn main()
       i += 1
     else if one == "chains" and i < length(words)
       ok = try chains(words[i]) and ok
+      i += 1
+    else if one == "line" and i < length(words)
+      let trusted = read_file("build/ca.pem") else ""
+      ok = line(words[i], trusted) and ok
       i += 1
     else if one == "servers"
       ok = try servers() and ok

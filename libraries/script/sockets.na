@@ -1,0 +1,210 @@
+# `WebSocket`: https://websockets.spec.whatwg.org/
+#
+# The program has the line itself, see `Wants.socket`. The object has its address, its state, the protocol, how many bytes wait, the kind in which bytes come, and
+# its number. All sockets of the engine have numbers of their own.
+
+const so_address = 0
+const so_state = 1
+const so_protocol = 2
+const so_waits = 3
+const so_kind = 4
+const so_number = 5
+
+fn make_socket(e: Engine, p: Page, d: nonion.Document, f: int) -> int
+  if e.stack[f + 6] < 1
+    throw_type(e, "`WebSocket` needs an address")
+    return undefined
+  let words = text_arg(e, f, 0)
+  let given = arg(e, f, 1)
+  let protocols: [text] = []
+  let walks = undefined
+  if is_object(given) and not e.thrown
+    walks = get_key(e, given, built(e, Built.sym_iterator))
+  if is_object(given) and not e.thrown and is_nullish(walks)
+    given = option(e, given, "protocols")
+  if is_object(given) and not e.thrown
+    let list = new_list_with(e, 2)
+    spread_into(e, list, given)
+    keep(e, list)
+    for one in items_of(e, list)
+      if not e.thrown
+        push(protocols, text_from(e, to_text(e, one)))
+  else if given != undefined and not e.thrown
+    push(protocols, text_from(e, to_text(e, given)))
+  if e.thrown
+    return undefined
+  let to = Address()
+  let fine = address_from(words, base_of(p, d), to)
+  if fine and (to.scheme == "http" or to.scheme == "https")
+    # The rules for names and ports are the same.
+    to.scheme = "ws" + slice(to.scheme, 4, length(to.scheme))
+  if not fine or to.scheme != "ws" and to.scheme != "wss" or contains(address_text(to), "#")
+    throw_dom(e, p, "SyntaxError", "this isn't an address for a `WebSocket`: " + words)
+    return undefined
+  for i, one in protocols
+    if not is_header_name(one) or find(protocols, one) != i
+      throw_dom(e, p, "SyntaxError", "`" + one + "` can't be a protocol here")
+      return undefined
+  let here = own_parts(p, d)
+  if to.scheme == "ws" and here.scheme == "https" and to.host != "localhost" and to.host != "127.0.0.1" and to.host != "[::1]"
+    throw_dom(e, p, "SecurityError", "a page with https can't use a line without encryption: " + address_text(to))
+    return undefined
+  let out = new_thing(e, p, "WebSocket", 6)
+  e.socket_count += 1
+  set_field(e, out, so_address, text_value(e, address_text(to)))
+  set_field(e, out, so_state, whole_0)
+  set_field(e, out, so_protocol, letters_of_nothing(e))
+  set_field(e, out, so_waits, whole_0)
+  set_field(e, out, so_kind, text_value(e, "blob"))
+  set_field(e, out, so_number, whole_0 + e.socket_count)
+  push(e.sockets, Socket(number=e.socket_count, object=out, page=p.number))
+  push(p.wants, Want(what=Wants.socket, number=e.socket_count, address=address_text(to), headers=protocols, words=origin_text(here)))
+  return out
+
+fn socket_do(e: Engine, p: Page, what: WorkDo, o: int, f: int) -> int
+  match what
+    WorkDo.socketAddress
+      return field(e, o, so_address)
+    WorkDo.socketState
+      return field(e, o, so_state)
+    WorkDo.socketWaits
+      return field(e, o, so_waits)
+    WorkDo.socketExtensions
+      return letters_of_nothing(e)
+    WorkDo.socketProtocol
+      return field(e, o, so_protocol)
+    WorkDo.socketKind
+      return field(e, o, so_kind)
+    WorkDo.socketSend
+      let v = arg(e, f, 0)
+      let state = field_int(e, o, so_state)
+      if state == 0
+        throw_dom(e, p, "InvalidStateError", "this `WebSocket` isn't open yet")
+        return undefined
+      let bytes = bytes_seen(e, v)
+      let is_bytes = true
+      if bytes == -1 and is_named(e, p, v, "Blob")
+        bytes = field(e, v, 0)
+      else if bytes == -1
+        is_bytes = false
+        bytes = to_text(e, v)
+        if e.thrown
+          return undefined
+        bytes = utf8_bytes(e, bytes)
+      set_field(e, o, so_waits, whole_0 + field_int(e, o, so_waits) + letter_count(e, bytes))
+      if state == 1
+        push(p.wants, Want(what=Wants.socket_say, number=field_int(e, o, so_number), body=bytes_out(e, bytes), has_words=not is_bytes))
+    WorkDo.socketEnd
+      let code = -1
+      if arg(e, f, 0) != undefined
+        code = clamp_short(e, arg(e, f, 0))
+      let reason = ""
+      if arg(e, f, 1) != undefined and not e.thrown
+        reason = words_of_page(e, arg(e, f, 1))
+      if e.thrown
+        return undefined
+      if code != -1 and code != 1000 and (code < 3000 or code > 4999)
+        throw_dom(e, p, "InvalidAccessError", f"a `WebSocket` can't be closed with {code}, only with 1000 or 3000 to 4999")
+        return undefined
+      if length(reason) > 123
+        throw_dom(e, p, "SyntaxError", "this reason is too long")
+        return undefined
+      if code == -1 and reason != ""
+        code = 1000
+      if field_int(e, o, so_state) >= 2
+        return undefined
+      set_field(e, o, so_state, whole_0 + 2)
+      push(p.wants, Want(what=Wants.socket_end, number=field_int(e, o, so_number), by=code, words=reason))
+    else
+      return undefined
+  return undefined
+
+# A text as other programs know it, without halves of letters.
+fn words_of_page(e: Engine, v: int) -> text
+  let words = to_text(e, v)
+  if e.thrown
+    return ""
+  return bytes_out(e, utf8_bytes(e, words))
+
+# A number of 16 bits, with those outside at its ends.
+fn clamp_short(e: Engine, v: int) -> int
+  let n = to_number(e, v)
+  if e.thrown or n != n
+    return 0
+  return int(clamp(round(n), 0.0, 65535.0))
+
+fn socket_set(e: Engine, what: WorkDo, o: int, v: int)
+  let words = text_from(e, to_text(e, v))
+  if what == WorkDo.socketKind and not e.thrown and (words == "blob" or words == "arraybuffer")
+    set_field(e, o, so_kind, text_value(e, words))
+
+# What the program told. `by` says what it is.
+const socket_opens = 0
+const socket_hears_text = 1
+const socket_hears_bytes = 2
+const socket_waits = 3
+const socket_ends = 4
+
+fn tell_socket(e: Engine, number: int, what: int, words: text, value: int, more: text)
+  for i in 0..length(e.sockets)
+    let one = copy(e.sockets[i])
+    if one.number == number
+      let p = e.pages[one.page]
+      if what == socket_ends
+        remove(e.sockets, i)
+      push(p.tasks, Task(what=Tasks.socket, target=one.object, value=value, words=words, by=what, more=more))
+      return
+
+fn socket_step(e: Engine, p: Page, d: nonion.Document, one: Task)
+  let o = one.target
+  let state = field_int(e, o, so_state)
+  if one.by == socket_opens
+    if state == 0
+      set_field(e, o, so_state, whole_0 + 1)
+      set_field(e, o, so_protocol, text_value(e, one.words))
+      fire(e, p, d, o, "open", 0)
+  else if one.by == socket_waits
+    if state < 2
+      set_field(e, o, so_waits, one.value)
+  else if one.by == socket_ends
+    set_field(e, o, so_state, whole_0 + 3)
+    let well = one.value >= whole_0 + 65536
+    let code = bit_and(one.value - whole_0, 65535)
+    if one.more != ""
+      if state != 2
+        say(p, "error", "the line to " + text_from(e, field(e, o, so_address)) + " failed: " + one.more)
+      fire(e, p, d, o, "error", 0)
+      if e.stopped
+        return
+    let event = new_event(e, p, "CloseEvent", "close", bit_trusted)
+    keep(e, event)
+    set_event_more(e, event, EventDo.wasClean, truth(well))
+    set_event_more(e, event, EventDo.eventCode, whole_0 + code)
+    set_event_more(e, event, EventDo.reason, text_value(e, one.words))
+    send_event(e, p, d, event, o)
+  else if state == 1
+    let data = undefined
+    if one.by == socket_hears_text
+      data = text_value(e, one.words)
+    else if text_from(e, field(e, o, so_kind)) == "blob"
+      data = new_blob(e, p, byte_letters(e, one.words), "")
+    else
+      data = buffer_of(e, byte_letters(e, one.words))
+    keep(e, data)
+    let event = new_event(e, p, "MessageEvent", "message", bit_trusted)
+    keep(e, event)
+    set_event_more(e, event, EventDo.eventData, data)
+    let to = Address()
+    if read_address(text_from(e, field(e, o, so_address)), [], to)
+      set_event_more(e, event, EventDo.eventOrigin, text_value(e, to.scheme + "://" + split(split(address_text(to), "://")[1], "/")[0]))
+    send_event(e, p, d, event, o)
+
+# The page or worker at this place ends, and its lines with it.
+fn end_sockets(e: Engine, page: int)
+  let i = 0
+  while i < length(e.sockets)
+    if e.sockets[i].page == page
+      push(e.pages[0].wants, Want(what=Wants.socket_end, number=e.sockets[i].number, by=1001))
+      remove(e.sockets, i)
+    else
+      i += 1

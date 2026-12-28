@@ -165,9 +165,11 @@ Afterwards, `engine.pages[0]` has the page in `documents[0]`, what its scripts w
 
 jQuery, React, Vue and D3 work on our test pages. Of the browsers' own tests in [web-platform-tests](https://github.com/web-platform-tests/wpt) for the tree and for addresses, 55,310 of 65,290 are right so far. Many of the rest need windows of other websites. `tests_pages.na` can also run a website that was saved to a folder.
 
-Streams work too, with 1,095 of 1,303 public tests right. Most of the others need readers that bring their own memory. Also missing are WebSocket and IndexedDB.
+Streams work too, with 1,095 of 1,303 public tests right. Most of the others need readers that bring their own memory. IndexedDB is missing too.
 
 `Worker` and `BroadcastChannel` work, with 1,006 of 1,301 public tests right. A worker doesn't run on a thread of its own. It takes turns with its page, one step after the other, so it can't use more than one core, but the page and the program need nothing new for it. `SharedWorker` is missing.
+
+`WebSocket` works, with 655 of 730 public tests right. Most of the others need a server that our test program doesn't play. The line itself is in `libraries/fetch` (`begin_line`), and the program carries what both sides say between it and the page.
 
 `importScripts`, an `XMLHttpRequest` that isn't `async`, `confirm` and `prompt` make a script wait in the middle of a function. The program gives `asks_now` the address of a function for that, which the engine calls and which comes back with the answer. `question_at` in `script.na` says how.
 

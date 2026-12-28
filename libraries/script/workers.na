@@ -7,6 +7,7 @@
 enum WorkDo
   workerPost workerEnd globalPost globalClose importScripts workerName
   channelName channelPost channelClose
+  socketAddress socketState socketWaits socketExtensions socketProtocol socketKind socketSend socketEnd
   end_of_work
 
 # What of the interfaces a worker has too.
@@ -51,6 +52,7 @@ fn work_do(e: Engine, p: Page, d: nonion.Document, what: WorkDo, o: int, f: int)
         hand_over(e, p, p.owner, p.worker_object, arg(e, f, 0), moved)
     WorkDo.globalClose
       p.is_closed = true
+      end_sockets(e, p.number)
       clear(p.tasks)
       clear(p.timers)
     WorkDo.importScripts
@@ -68,6 +70,8 @@ fn work_do(e: Engine, p: Page, d: nonion.Document, what: WorkDo, o: int, f: int)
         remove(p.channels, at)
     WorkDo.end_of_work
       return undefined
+    else
+      return socket_do(e, p, what, o, f)
   return undefined
 
 # `new Worker(address, options)`. The object has the number of the worker, or -1 as long as it has none, what it was sent until then, and
@@ -219,6 +223,7 @@ fn end_worker(e: Engine, i: int)
   q.is_closed = true
   q.owner = -1
   q.worker_object = 0
+  end_sockets(e, i)
   clear(q.workers)
   clear(q.channels)
   clear(q.timers)
@@ -326,6 +331,8 @@ fn pass_wants(e: Engine, q: Page) -> bool
       let want = copy(one)
       want.number = p.last_load
       push(p.wants, want)
+    else if one.what == Wants.socket or one.what == Wants.socket_say or one.what == Wants.socket_end
+      push(p.wants, copy(one))
     else if one.what == Wants.picture
       let want = copy(one)
       want.address = f"worker {q.worker} " + one.address

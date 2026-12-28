@@ -53,7 +53,7 @@ fn filled_in(source: text, path: text) -> text
   if not contains(path, ".sub.") or not contains(source, "{{")
     return source
   let out = source
-  for pair in [["{{host}}", "web-platform.test"], ["{{hosts[][]}}", "web-platform.test"], ["{{hosts[alt][]}}", "not-web-platform.test"], ["{{hosts[][www]}}", "www.web-platform.test"], ["{{hosts[][www1]}}", "www1.web-platform.test"], ["{{hosts[][www2]}}", "www2.web-platform.test"], ["{{hosts[alt][www]}}", "www.not-web-platform.test"], ["{{domains[]}}", "web-platform.test"], ["{{domains[www]}}", "www.web-platform.test"], ["{{domains[www1]}}", "www1.web-platform.test"], ["{{domains[www2]}}", "www2.web-platform.test"], ["{{ports[http][0]}}", "8000"], ["{{ports[http][1]}}", "8001"], ["{{location[port]}}", "8000"], ["{{location[server]}}", server], ["{{location[scheme]}}", "http"], ["{{location[host]}}", "web-platform.test:8000"], ["{{location[hostname]}}", "web-platform.test"]]
+  for pair in [["{{host}}", "web-platform.test"], ["{{hosts[][]}}", "web-platform.test"], ["{{hosts[alt][]}}", "not-web-platform.test"], ["{{hosts[][www]}}", "www.web-platform.test"], ["{{hosts[][www1]}}", "www1.web-platform.test"], ["{{hosts[][www2]}}", "www2.web-platform.test"], ["{{hosts[alt][www]}}", "www.not-web-platform.test"], ["{{domains[]}}", "web-platform.test"], ["{{domains[www]}}", "www.web-platform.test"], ["{{domains[www1]}}", "www1.web-platform.test"], ["{{domains[www2]}}", "www2.web-platform.test"], ["{{ports[http][0]}}", "8000"], ["{{ports[ws][0]}}", "8666"], ["{{ports[wss][0]}}", "8667"], ["{{ports[h2][0]}}", "9000"], ["{{ports[websocket-h3-https][0]}}", "9001"], ["{{hosts[alt][www]}}", "www.not-web-platform.test"], ["{{ports[http][1]}}", "8001"], ["{{location[port]}}", "8000"], ["{{location[server]}}", server], ["{{location[scheme]}}", "http"], ["{{location[host]}}", "web-platform.test:8000"], ["{{location[hostname]}}", "web-platform.test"]]
     out = replace(out, pair[0], pair[1])
   return out
 
@@ -390,6 +390,7 @@ fn show_films(e: script.Engine, p: script.Page, shows: [Show]) -> bool
   return more
 
 record World
+  lines:{text: text}
   shows:[Show]
   engines:[script.Engine]
   links:[Link]
@@ -510,6 +511,8 @@ fn one_turn(world: World, k: int) -> bool or mistake
         # The frame goes on to another page by itself.
         push(world.wanted, script.Want(what=script.Wants.frame, number=world.links[k].frame, by=world.links[k].turn, address=want.address, window=p.window_name, headers=["Referer", p.documents[0].address]))
         push(world.wanted_by, world.links[k].parent)
+      else if want.what == script.Wants.socket or want.what == script.Wants.socket_say or want.what == script.Wants.socket_end
+        answer_line(world, e, k, want)
       else if want.what == script.Wants.message
         carry(world, k, i, want)
       else if want.what == script.Wants.done and k > 0
@@ -598,6 +601,70 @@ fn begin_elsewhere(world: World, k: int, want: script.Want)
   dress(new.pages[0])
   push(world.engines, new)
   push(world.links, link)
+
+# A server for `WebSocket` that does what a few of the ones of web-platform-tests do.
+fn answer_line(world: World, e: script.Engine, k: int, want: script.Want)
+  let n = want.number
+  let name = f"{k} {n}"
+  if want.what == script.Wants.socket
+    let rest = split(want.address, "://")[1]
+    let path = slice(rest, max(find(rest, "/"), 0), length(rest))
+    let asked = split(path, "?")
+    if not contains(want.address, "web-platform.test:") and not contains(want.address, "example.test/") or contains(["/invalid", "/wrong_accept_key", "/basic_auth", "/handshake_no_protocol", "/handshake_protocol"], asked[0])
+      script.socket_ended(e, n, 1006, "", false, "the server doesn't take such a line")
+      return
+    world.lines[name] = asked[0]
+    let protocol = ""
+    if asked[0] == "/protocol"
+      protocol = join(want.headers, ", ")
+    else if contains(want.headers, "echo")
+      protocol = "echo"
+    else if length(want.headers) > 0
+      script.socket_ended(e, n, 1006, "", false, "the server doesn't know the protocol")
+      return
+    script.socket_opened(e, n, protocol)
+    if asked[0] == "/origin"
+      script.socket_heard(e, n, want.words, false)
+    if asked[0] == "/protocol"
+      script.socket_heard(e, n, protocol, false)
+    if asked[0] == "/echo-query"
+      script.socket_heard(e, n, join(slice(asked, 1, length(asked)), "?"), false)
+    if asked[0] == "/empty-message"
+      script.socket_heard(e, n, "", false)
+    if asked[0] == "/remote-close" or asked[0] == "/origin" or asked[0] == "/protocol"
+      let code = 1000
+      let reason = ""
+      if asked[0] == "/remote-close"
+        code = 1005
+      for part in split(join(slice(asked, 1, length(asked)), "?"), "&")
+        if starts_with(part, "code=")
+          code = int(slice(part, 5, length(part))) else 1005
+        if starts_with(part, "reason=")
+          reason = script.plain_words(slice(part, 7, length(part)))
+      if contains(path, "abrupt")
+        script.socket_ended(e, n, 1006, "", false, "")
+      else
+        script.socket_ended(e, n, code, reason, true, "")
+      remove(world.lines, name)
+    return
+  if not contains(world.lines, name)
+    if want.what == script.Wants.socket_end
+      script.socket_ended(e, n, 1006, "", false, "it was closed before it was open")
+    return
+  if want.what == script.Wants.socket_say
+    script.socket_sent(e, n, 0)
+    if world.lines[name] == "/echo" or want.body == "exit"
+      if want.body != "exit"
+        script.socket_heard(e, n, want.body, not want.has_words)
+      if want.body == "Goodbye" or want.body == "exit"
+        script.socket_ended(e, n, 1000, "", true, "")
+        remove(world.lines, name)
+    return
+  let code = want.by
+  if code < 0
+    code = 1005
+  script.socket_ended(e, n, code, want.words, true, "")
+  remove(world.lines, name)
 
 fn go_ahead(e: script.Engine, by: number64)
   for p in e.pages

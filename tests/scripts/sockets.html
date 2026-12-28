@@ -1,0 +1,27 @@
+<script>
+// `WebSocket`, against the small server in tests_pages.na.
+const say = (...x) => console.log(...x), base = 'ws://web-platform.test:8666'
+const a = new WebSocket(base + '/echo', ['other', 'echo'])
+a.binaryType = 'arraybuffer'
+say(a.readyState, a.url, a.protocol === '', a.binaryType, WebSocket.OPEN)
+try { a.send('too early') } catch (x) { say(x.name) }
+a.onopen = () => { say('open', a.protocol, a.readyState); a.send('grüße \ud800'); a.send(new Uint8Array([1, 2, 255]).subarray(1)); a.send(new Blob(['blob'])); say(a.bufferedAmount) }
+let n = 0
+a.onmessage = e => { say(typeof e.data === 'string' ? e.data : new Uint8Array(e.data).join(), e.origin); if (++n === 3) { say(a.bufferedAmount); a.close(3002, 'enough'); say(a.readyState) } }
+a.onclose = e => { say('closed', e.code, e.reason, e.wasClean, a.readyState); next() }
+function next() {
+  const b = new WebSocket(base + '/invalid')
+  b.onerror = e => say('error', e.type, b.readyState)
+  b.onclose = e => {
+    say(e.code, e.wasClean)
+    const c = new WebSocket(base + '/remote-close?code=4000&reason=gone')
+    c.onclose = e => {
+      say(e.code, e.reason, e.wasClean)
+      const w = new Worker(URL.createObjectURL(new Blob([`const s = new WebSocket('${base}/echo'); s.onopen = () => s.send('from a worker'); s.onmessage = async e => postMessage([await e.data.text?.() ?? e.data, s.binaryType])`])))
+      w.onmessage = e => say('' + e.data)
+    }
+  }
+}
+for (const [to, how] of [['ftp://x/'], [base + '/#x'], [base, 'a b'], [base, ['a', 'a']]]) try { new WebSocket(to, how); say('no mistake') } catch (x) { say(x.name) }
+for (const v of [[999], [1000, 'x'.repeat(124)]]) try { a.close(...v) } catch (x) { say(x.name) }
+</script>

@@ -92,6 +92,7 @@ use motions
 use films
 use feeds
 use workers
+use sockets
 use direct
 
 # One function of a script, after `steps.na` turned it into steps. `from` is where those begin in `Engine.steps`.
@@ -231,6 +232,8 @@ record Engine
   # Workers that are to begin, how many there were, and how many channels, see workers.na.
   new_workers: [NewWorker]
   worker_count = 0
+  sockets: [Socket]
+  socket_count = 0
   # Whether the last program had a mistake in its text.
   is_unread = false
   # What `clone_value` moved last, and how many ports deep it is.
@@ -369,7 +372,7 @@ record Timer
   kind=0
 
 # Something that has to happen soon: an event, a line of a link, a step in the history, a file that was read, or a picture in one.
-enum Tasks address frame fault channel fire send run history read toggle bitmap measured film
+enum Tasks address frame fault channel socket fire send run history read toggle bitmap measured film
 
 # What the page wants of a program that can play films. All of it is for the film with the number `film`. Times are whole numbers of 100
 # nanoseconds.
@@ -388,7 +391,7 @@ record FilmOrder what=FilmWish.jump film=0 turn=0 is_sound=false at=0 long=0 by=
 # What the program says about a film that should play.
 enum FilmState plays waits ended failed
 
-record Task what=Tasks.fire target=-1 value=-1 words="" by=0
+record Task what=Tasks.fire target=-1 value=-1 words="" by=0 more=""
 
 # What a page wants of the program. The program takes these out of `Page.wants`.
 #   load      to load `address` with `method`, `headers` (names and values in turn) and `body`, and to call `got_load` or `lost_load` with
@@ -404,10 +407,17 @@ record Task what=Tasks.fire target=-1 value=-1 words="" by=0
 #   cookie    to keep the cookie in `words`, written as in the header
 #   store     to keep `words` under the name `address`, or to drop it without `has_words`. `by` is 1 for `localStorage`, 0 for the other
 #   done      nothing: the page is all there
+#   socket    a line on which both sides talk: its `number`, the `address` with ws:// or wss://, the protocols in `headers`, and in `words` the
+#             origin of the page. It is answered with `socket_opened`, `socket_heard`, `socket_sent` and `socket_ended`
+#   socket_say   to say `body` on the line `number`, as a text if `has_words` and as bytes otherwise
+#   socket_end   to end it with the number `by`, or without one for -1, and `words` as the reason. This can also come before it is open
 # `frame` is the page of an `iframe`: `number` says which frame, and `by` which of its loads. See `begin_frame_page`. In a page that began with
 # `begin_page_in_frame`, `number` is 0 when that page itself wants to go somewhere, -1 for the page around it, and -2 for the one of the window.
 # `frame_gone` says that the frame `number`, which had a page of another website, went away or has a page of this website now.
-enum Wants load stop sheet picture open address history reload close print alert cookie store done frame frame_gone message
+enum Wants load stop sheet picture open address history reload close print alert cookie store done frame frame_gone message socket socket_say socket_end
+
+# A line that a page has open.
+record Socket number=0 object=0 page=0
 
 record Want
   what=Wants.load
@@ -1171,6 +1181,28 @@ fn no_answer_at(place: int)
 
 fn got_load(e: Engine, number: int, status: int, words: text, address: text, headers: [text], body: text)
   push(e.pages[e.realm].arrivals, Arrival(number=number, status=status, words=words, address=address, headers=copy(headers), body=body))
+
+# The line with this number stands. `protocol` is the one that the server chose, or "".
+fn socket_opened(e: Engine, number: int, protocol: text)
+  tell_socket(e, number, socket_opens, protocol, undefined, "")
+
+fn socket_heard(e: Engine, number: int, what: text, is_bytes: bool)
+  if is_bytes
+    tell_socket(e, number, socket_hears_bytes, what, undefined, "")
+  else
+    tell_socket(e, number, socket_hears_text, what, undefined, "")
+
+# How many bytes of what the page said haven't left yet. Pages wait for that before they say more, so this is to be told whenever it changes,
+# at least after each `socket_say`.
+fn socket_sent(e: Engine, number: int, left: int)
+  tell_socket(e, number, socket_waits, "", whole_0 + left, "")
+
+# The line has ended: with which number, why, and whether both sides said goodbye. `problem` says what went wrong, or "" when nothing did.
+fn socket_ended(e: Engine, number: int, code: int, reason: text, well: bool, problem: text)
+  let v = bit_and(code, 65535)
+  if well
+    v += 65536
+  tell_socket(e, number, socket_ends, reason, whole_0 + v, problem)
 
 fn lost_load(e: Engine, number: int)
   push(e.pages[e.realm].arrivals, Arrival(number=number, failed=true))

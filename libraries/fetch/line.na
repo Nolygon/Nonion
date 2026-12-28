@@ -1,0 +1,239 @@
+# Lines that stay open, on which both sides say something whenever they like: https://www.rfc-editor.org/rfc/rfc6455
+#
+# A line begins as a load. Once the server agrees, `is_open` is true, and it counts as `done` when it has ended.
+use hash
+use parts
+use pipe
+use net
+
+const line_word = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+# More than this in one message, or waiting to be fetched, ends the line.
+const most_heard = 134217728
+
+fn base64_of(what: bytes) -> text
+  let signs = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  let out: [text] = []
+  let i = 0
+  let count = length(what)
+  while i < count
+    let n = 0
+    for k in 0..3
+      n = n * 256
+      if i + k < count
+        n += get_byte(what, i + k)
+    for k in 0..4
+      if i + k > count
+        push(out, "=")
+      else
+        let at = bit_and(shift_right(n, 18 - k * 6), 63)
+        push(out, slice(signs, at, at + 1))
+    i += 3
+  return join(out, "")
+
+# Whether this is UTF-8 without any mistake.
+fn is_right_text(what: text) -> bool
+  let i = 0
+  let count = length(what)
+  while i < count
+    let c = what[i]
+    if c < 128
+      i += 1
+      continue
+    let more = 1
+    let low = 128
+    let high = 191
+    if c < 194 or c > 244
+      return false
+    if c >= 240
+      more = 3
+      if c == 240
+        low = 144
+      if c == 244
+        high = 143
+    else if c >= 224
+      more = 2
+      if c == 224
+        low = 160
+      if c == 237
+        high = 159
+    if i + more >= count
+      return false
+    if what[i + 1] < low or what[i + 1] > high
+      return false
+    for k in 2..more + 1
+      if what[i + k] < 128 or what[i + k] > 191
+        return false
+    i += more + 1
+  return true
+
+# Puts one piece into a frame. What we say is always mixed with random bytes, so that nobody in between takes it for something else.
+fn line_frame(kind: int, what: bytes) -> bytes
+  let count = length(what)
+  let head = 6
+  if count > 65535
+    head = 14
+  else if count > 125
+    head = 8
+  let out = bytes(head + count)
+  put_byte(out, 0, 128 + kind)
+  if count > 65535
+    put_byte(out, 1, 255)
+    put_big64(out, 2, count)
+  else if count > 125
+    put_byte(out, 1, 254)
+    put_big16(out, 2, count)
+  else
+    put_byte(out, 1, 128 + count)
+  let mask = random_bytes(4)
+  put_bytes(out, head - 4, mask)
+  let m = [get_byte(mask, 0), get_byte(mask, 1), get_byte(mask, 2), get_byte(mask, 3)]
+  for i in 0..count
+    put_byte(out, head + i, bit_xor(get_byte(what, i), m[bit_and(i, 3)]))
+  return out
+
+fn put_on_line(w: Wire, kind: int, what: bytes)
+  let all = line_frame(kind, what)
+  if w.tls
+    say(w.tls, all)
+  else if w.out
+    pour(w.out, all, 0, length(all))
+
+fn says_end(l: Load, w: Wire, code: int, reason: text)
+  if l.we_ended
+    return
+  l.we_ended = true
+  l.since = clock()
+  if code < 0
+    put_on_line(w, 8, bytes(0))
+    return
+  let words = bytes_of(reason)
+  let out = bytes(2 + length(words))
+  put_big16(out, 0, code)
+  put_bytes(out, 2, words)
+  put_on_line(w, 8, out)
+
+# The server did something that no line may do.
+fn breaks_line(l: Load, w: Wire, h: House, code: int, problem: text)
+  says_end(l, w, code, "")
+  send_all(w)
+  ends_line(l, h, 1006, "", false)
+  l.problem = l.host + " " + problem
+
+fn ends_line(l: Load, h: House, code: int, reason: text, clean: bool)
+  hang_up(l, h)
+  l.is_open = false
+  l.end_code = code
+  l.end_words = reason
+  l.ended_well = clean
+  l.done = true
+  l.stage = Stage.finished
+
+# The answer to the first question. True when the line stands.
+fn takes_line(l: Load) -> bool
+  if l.status != 101 or lower(value_of(l, "upgrade")) != "websocket" or not contains(lower(value_of(l, "connection")), "upgrade")
+    return false
+  if value_of(l, "sec-websocket-accept") != base64_of(hash_of(160, bytes_of(l.line_key + line_word)))
+    return false
+  l.protocol = value_of(l, "sec-websocket-protocol")
+  if l.protocol != "" and not contains(l.protocols, l.protocol)
+    return false
+  return value_of(l, "sec-websocket-extensions") == ""
+
+fn go_on_line(l: Load, w: Wire, h: House) -> bool
+  let waited = has_to_send(w)
+  send_all(w)
+  let got = receive_some(w.socket, h.room)
+  if got > 0
+    if w.tls and h.roots
+      hear(w.tls, h.room, 0, got, h.roots)
+      send_all(w)
+    else if w.into
+      pour(w.into, h.room, 0, got)
+  else if got < 0
+    w.gone = true
+  if w.tls
+    if w.tls.problem != "" or w.tls.ended
+      w.gone = true
+    if w.tls.plain
+      read_frames(l, w, w.tls.plain, h)
+  else if w.into
+    read_frames(l, w, w.into, h)
+  if l.done
+    return false
+  if w.gone
+    ends_line(l, h, 1006, "", false)
+    return false
+  if l.we_ended and clock() - l.since > 10000000
+    ends_line(l, h, 1006, "", false)
+    return false
+  send_all(w)
+  return got > 0 or waited and not has_to_send(w)
+
+fn read_frames(l: Load, w: Wire, p: Pipe, h: House)
+  while not l.done and held(p) >= 2
+    let first = get_byte(p.b, p.from)
+    let count = get_byte(p.b, p.from + 1)
+    let kind = bit_and(first, 15)
+    let is_last = first >= 128
+    let head = 2
+    if bit_and(first, 112) != 0 or count >= 128 or kind > 2 and kind < 8 or kind > 10 or kind >= 8 and (count > 125 or not is_last)
+      breaks_line(l, w, h, 1002, "sent something that no line can have")
+      return
+    if count == 126
+      if held(p) < 4
+        return
+      count = get_big16(p.b, p.from + 2)
+      head = 4
+    else if count == 127
+      if held(p) < 10
+        return
+      count = get_big64(p.b, p.from + 2)
+      head = 10
+    if count < 0 or count > most_heard or l.heard_size + count > most_heard
+      breaks_line(l, w, h, 1009, "sends more than fits in here")
+      return
+    if held(p) < head + count
+      return
+    drop(p, head)
+    let what = drawn(p, count)
+    if kind == 8
+      let code = 1005
+      let reason = ""
+      if count >= 2
+        code = get_big16(what, 0)
+        reason = text_of(what, 2, count)
+      if count == 1 or count >= 2 and (code < 1000 or code >= 5000 or contains([1004, 1005, 1006], code) or code > 1014 and code < 3000) or not is_right_text(reason)
+        breaks_line(l, w, h, 1002, "ended the line in a way that isn't one")
+        return
+      if code == 1005
+        says_end(l, w, -1, "")
+      else
+        says_end(l, w, code, "")
+      send_all(w)
+      ends_line(l, h, code, reason, true)
+      return
+    if kind == 9
+      if not l.we_ended
+        put_on_line(w, 10, what)
+      continue
+    if kind == 10
+      continue
+    if (kind == 0) != l.in_message
+      breaks_line(l, w, h, 1002, "mixes its messages")
+      return
+    if kind != 0
+      l.is_bytes = kind == 2
+      l.parts = []
+    l.heard_size += count
+    if count > 0
+      push(l.parts, text_of(what, 0, count))
+    l.in_message = not is_last
+    if is_last
+      let all = join(l.parts, "")
+      l.parts = []
+      if not l.is_bytes and not is_right_text(all)
+        breaks_line(l, w, h, 1007, "sent a text that is none")
+        return
+      l.heard_size += 64
+      push(l.heard, Word(what=all, is_bytes=l.is_bytes))
