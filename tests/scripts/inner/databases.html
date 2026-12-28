@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<script>
+const say = (...a) => console.log("other: " + a.join(" "));
+const ends = r => new Promise((yes, no) => { r.onsuccess = () => yes(r.result); r.onerror = () => no(r.error) });
+const over = t => new Promise((yes, no) => { t.oncomplete = yes; t.onabort = no });
+let d;
+(async () => {
+  d = await ends(indexedDB.open("both"));
+  parent.postMessage("open", "*");
+  for (let i = 0; i < 25; i++) {
+    const t = d.transaction("s", "readwrite");
+    const s = t.objectStore("s");
+    s.get("n").onsuccess = e => s.put(e.target.result + 1, "n");
+    await over(t);
+  }
+})();
+onmessage = async () => {
+  d.close();
+  const r = indexedDB.open("both", 5);
+  r.onblocked = () => say("blocked");
+  r.onupgradeneeded = e => { say("up", e.oldVersion, e.newVersion); r.result.deleteObjectStore("s"); r.result.createObjectStore("t").put("the other", "from") };
+  (await ends(r)).close();
+  parent.postMessage("changed", "*");
+};
+</script>

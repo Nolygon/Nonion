@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Databases</title>
+<script>
+const say = (...a) => console.log(a.map(x => typeof x == "string" ? x : JSON.stringify(x)).join(" "));
+const ends = r => new Promise((yes, no) => { r.onsuccess = () => yes(r.result); r.onerror = () => no(r.error) });
+const over = t => new Promise((yes, no) => { t.oncomplete = () => yes("complete"); t.onabort = () => yes("abort " + t.error) });
+async function alone() {
+  const r = indexedDB.open("a", 2);
+  r.onupgradeneeded = e => {
+    say("up", e.oldVersion, e.newVersion, String(e));
+    const s = r.result.createObjectStore("s", { keyPath: "id", autoIncrement: true });
+    s.createIndex("n", "name");
+    s.add({ name: "b" });
+    s.add({ name: "a", x: [1, new Date(5)] });
+    s.add({ name: "c", id: 10 });
+    s.add({ name: "d" }).onsuccess = e => say("key", e.target.result);
+    say([...r.result.objectStoreNames], [...s.indexNames]);
+  };
+  const d = await ends(r);
+  let t = d.transaction("s", "readwrite");
+  let s = t.objectStore("s");
+  s.index("n").getAll().onsuccess = e => say(e.target.result);
+  s.index("n").openCursor(null, "prev").onsuccess = e => {
+    const c = e.target.result;
+    if (c) { say(c.key, c.primaryKey); c.continue() } else say("no more");
+  };
+  s.add({ id: 1 }).onerror = e => { say(e.target.error.name); e.preventDefault(); e.stopPropagation() };
+  s.count(IDBKeyRange.bound(1, 3)).onsuccess = e => say("count", e.target.result);
+  say(await over(t));
+  t = d.transaction("s", "readwrite");
+  t.objectStore("s").clear();
+  t.abort();
+  say(await over(t));
+  say("still", await ends(d.transaction("s").objectStore("s").count()));
+  say(await indexedDB.databases());
+  d.onversionchange = e => { say("others want", e.newVersion); d.close() };
+  const gone = indexedDB.deleteDatabase("a");
+  gone.onsuccess = e => { say("gone", e.oldVersion, String(gone.result)); together() };
+}
+// The same database in a page inside of one of another website, which has an engine of its own.
+async function count(d) {
+  for (let i = 0; i < 25; i++) {
+    const t = d.transaction("s", "readwrite");
+    const s = t.objectStore("s");
+    s.get("n").onsuccess = e => s.put(e.target.result + 1, "n");
+    await over(t);
+  }
+}
+const open = (version, up) => { const r = indexedDB.open("both", version); r.onupgradeneeded = () => up(r); r.onblocked = () => say("blocked"); return ends(r) };
+async function together() {
+  const d = await open(1, r => r.result.createObjectStore("s").put(0, "n"));
+  const f = document.createElement("iframe");
+  f.src = "https://example.test/dir/inner/around.html";
+  document.body.append(f);
+  await new Promise(yes => onmessage = e => e.data == "open" && yes());
+  await count(d);
+  let both = false;
+  while (!both) {
+    const n = await ends(d.transaction("s").objectStore("s").get("n"));
+    both = n == 50;
+    if (!both) await new Promise(yes => setTimeout(yes, 20));
+  }
+  say("counted to 50 in both");
+  d.onversionchange = e => { say("the other one wants version", e.newVersion); setTimeout(() => { d.close(); say("closed") }, 30) };
+  f.contentWindow.postMessage("change", "*");
+  await new Promise(yes => onmessage = e => e.data == "changed" && yes());
+  const now = await open(undefined, () => say("no change here"));
+  say(now.version, [...now.objectStoreNames], await ends(now.transaction("t").objectStore("t").get("from")));
+  now.close();
+  f.remove();
+  const gone = indexedDB.deleteDatabase("both");
+  await ends(gone);
+  say(await indexedDB.databases());
+  say("DONE ");
+}
+onload = alone;
+</script>

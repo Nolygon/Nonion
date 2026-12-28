@@ -1,0 +1,2238 @@
+# `indexedDB` as scripts see it: https://w3c.github.io/IndexedDB/. What it keeps is in `bases.na`.
+#
+# What each object remembers in its fields:
+#   IDBRequest      0 its result, 1 its error, 2 its source, 3 its transaction, 4 whether it's done
+#   IDBDatabase     0 the place of its base, 1 the name, 2 the version, 3 whether it closes, 4 the transaction that changes it, 5 the names of
+#                   its stores when it was closed
+#   IDBTransaction  0 the number of its deal, 1 the database, 2 its mode, 3 `durability`, 4 its error, 5 the names of its stores, 6 a list of
+#                   the stores that scripts asked for
+#   IDBObjectStore  0 the transaction, 1 its id, 2 its name, 3 `keyPath`, 4 a list of indexes that scripts asked for
+#   IDBIndex        0 the store, 1 its id, 2 its name, 3 `keyPath`
+#   IDBKeyRange     0 lower, 1 upper, 2 and 3 whether those are left out, 4 and 5 where it begins and ends in a table
+#   IDBCursor       0 its source, 1 its direction, 2 its request, 3 the key, 4 the key in the store, 5 the value, 6 whether it stands on a row,
+#                   7 and 8 both keys as bytes, 9 and 10 its range, 11 whether it has no values
+#   IDBRecord       0 the key, 1 the key in the store, 2 the value
+
+enum BaseDo
+  factoryOpen factoryDelete factoryList factoryCompare
+  requestResult requestError requestSource requestDeal requestState
+  linkName linkVersion linkStores linkDeal linkClose linkMake linkDrop
+  dealNames dealMode dealPromise dealLink dealError dealStore dealCommit dealAbort
+  shelfName shelfPath shelfOrders shelfDeal shelfCounts shelfPut shelfAdd shelfDelete shelfClear shelfOrder shelfMakeOrder shelfDropOrder
+  orderName orderShelf orderPath orderMulti orderUnique
+  readGet readKey readAll readAllKeys readRecords readCount readCursor readKeyCursor
+  rangeLower rangeUpper rangeLowerOpen rangeUpperOpen rangeOnly rangeFrom rangeTo rangeBetween rangeHas
+  recordKey recordPrimary recordValue
+  cursorSource cursorWay cursorKey cursorPrimary cursorRequest cursorValue cursorSkip cursorNext cursorNextPrimary cursorUpdate cursorDelete
+  end_of_bases
+
+# A transaction. Its numbers are in the order in which they were made, which is the order in which they get to work.
+enum DealState active idle commits over
+record Deal number=0 object=0 link=0 base=0 page=0 mode=0 scope:[int] state=DealState.active started=false fresh=true errands:[Errand] undo:[Undo] changes:[text]
+
+const deal_reads = 0
+const deal_writes = 1
+const deal_changes = 2
+
+# What a request wants. `order` is 0 for the store itself. `path` is one of `next nextunique prev prevunique`.
+enum ErrandDo put get key all all_keys records count delete clear cursor go order
+record Errand
+  what=ErrandDo.get
+  request=0
+  cursor=0
+  shelf=0
+  order=0
+  from=""
+  to=""
+  most=0
+  path=0
+  name=""
+  value=""
+  # For a value: whether it may take the place of another, whether its key has to be put into it, and what it has for each index.
+  only_new=false
+  makes_key=false
+  ids:[int]
+  marks:[text]
+  # For a cursor: where it goes at least.
+  to_key=""
+  to_primary=""
+
+# A key as bytes, in such a way that the bytes have the order of the keys and no key begins with all of another one.
+enum KeyState fine nothing wrong
+record KeyMade state=KeyState.fine bytes=""
+record Reach from="" to=""
+
+const past = 255
+
+fn add_key_unit(out: [int], u: int)
+  if u < 127
+    push(out, u + 1)
+  else if u < 16511
+    push(out, 128 + shift_right(u - 127, 8), bit_and(u - 127, 255))
+  else
+    push(out, 192, shift_right(u, 8), bit_and(u, 255))
+
+fn add_key_number(out: [int], kind: int, given: number64)
+  let n = given
+  if n == 0.0
+    n = 0.0
+  let bits = number64_bits(n)
+  if n == 0.0
+    bits = 0
+  push(out, kind)
+  if bits >= 0
+    push(out, 128 + shift_right(bits, 56))
+  else
+    bits = -1 - bits
+    push(out, shift_right(bits, 56))
+  for i in 0..7
+    push(out, bit_and(shift_right(bits, 48 - i * 8), 255))
+
+const kind_number = 16
+const kind_date = 32
+const kind_text = 48
+const kind_bytes = 64
+const kind_list = 80
+
+# False when `v` can't be a key.
+fn add_key(e: Engine, v: int, out: [int], around: [int]) -> bool
+  if is_string(v)
+    push(out, kind_text)
+    let at = flat(e, v)
+    for i in 0..letter_count(e, v)
+      add_key_unit(out, unit_at(e, at, i))
+    push(out, 0)
+    return true
+  if not is_object(v)
+    if is_nullish(v) or v == true_value or v == false_value or is_symbol(v) or is_big(v)
+      return false
+    let n = to_number(e, v)
+    if n != n
+      return false
+    add_key_number(out, kind_number, n)
+    return true
+  let class = class_of(e, v)
+  if class == date_class
+    let n = to_number(e, own_cell(e, v, 0))
+    if n != n
+      return false
+    add_key_number(out, kind_date, n)
+    return true
+  if class == buffer_class or class == typed_class or class == view_class
+    let buffer = v
+    if class != buffer_class
+      buffer = own_cell(e, v, 0)
+    if own_cell(e, buffer, 0) == undefined
+      return false
+    let what = bytes_seen(e, v)
+    if e.thrown
+      return false
+    keep(e, what)
+    push(out, kind_bytes)
+    let at = flat(e, what)
+    for i in 0..letter_count(e, what)
+      add_key_unit(out, unit_at(e, at, i))
+    push(out, 0)
+    return true
+  if class == list_class
+    if contains(around, v) or length(around) > 1000
+      return false
+    push(around, v)
+    push(out, kind_list)
+    let count = length_of(e, v)
+    for i in 0..count
+      let key = whole_0 + i
+      if not has_own(e, v, to_key(e, key))
+        return false
+      let one = get_any(e, v, to_key(e, key))
+      if e.thrown
+        return false
+      keep(e, one)
+      if not add_key(e, one, out, around)
+        return false
+    push(out, 0)
+    pop(around)
+    return true
+  return false
+
+fn make_key_of(e: Engine, v: int) -> KeyMade
+  let out: [int] = []
+  let around: [int] = []
+  if v == absent
+    return KeyMade(state=KeyState.nothing)
+  if not add_key(e, v, out, around)
+    return KeyMade(state=KeyState.wrong)
+  return KeyMade(bytes=from_bytes(out))
+
+# The key that a script gave. Anything else is thrown.
+fn given_key(e: Engine, p: Page, v: int) -> text
+  let out = make_key_of(e, v)
+  if out.state != KeyState.fine and not e.thrown
+    throw_dom(e, p, "DataError", "this can't be a key")
+  return out.bytes
+
+fn read_key_units(r: Unpacker) -> [int]
+  let out: [int] = []
+  while r.at < length(r.what) and r.what[r.at] != 0
+    let b = r.what[r.at]
+    if b < 128
+      push(out, b - 1)
+      r.at += 1
+    else if r.at + 2 < length(r.what)
+      if b < 192
+        push(out, (b - 128) * 256 + r.what[r.at + 1] + 127)
+        r.at += 2
+      else
+        push(out, r.what[r.at + 1] * 256 + r.what[r.at + 2])
+        r.at += 3
+    else
+      r.at = length(r.what)
+  r.at += 1
+  return out
+
+fn key_from_bytes(e: Engine, what: text) -> int
+  return read_one_key(e, Unpacker(what=what))
+
+fn read_one_key(e: Engine, r: Unpacker) -> int
+  if r.at >= length(r.what)
+    return undefined
+  let kind = r.what[r.at]
+  r.at += 1
+  if kind == kind_text
+    return letters_from(e, read_key_units(r))
+  if kind == kind_bytes
+    return buffer_of(e, letters_from(e, read_key_units(r)))
+  if kind == kind_list
+    let out: [int] = []
+    while r.at < length(r.what) and r.what[r.at] != 0
+      let one = read_one_key(e, r)
+      keep(e, one)
+      push(out, one)
+    r.at += 1
+    return new_list_object(e, out)
+  if r.at + 8 > length(r.what)
+    return undefined
+  let bits = bit_and(r.what[r.at], 127)
+  for i in 1..8
+    bits = bits * 256 + r.what[r.at + i]
+  if r.what[r.at] < 128
+    bits = -1 - bits
+  r.at += 8
+  let n = number_value(number64_of_bits(bits))
+  if kind == kind_date
+    return construct(e, maker_of(e, Built.date_proto), [n], maker_of(e, Built.date_proto))
+  return n
+
+# How long the first key in these bytes is. In an index, the key in the store follows it.
+fn first_key_length(what: text) -> int
+  let at = 0
+  let depth = 0
+  while at < length(what)
+    let kind = what[at]
+    at += 1
+    if kind == kind_list
+      depth += 1
+    else if kind == 0
+      depth -= 1
+    else if kind == kind_text or kind == kind_bytes
+      while at < length(what) and what[at] != 0
+        if what[at] < 128
+          at += 1
+        else if what[at] < 192
+          at += 2
+        else
+          at += 3
+      at += 1
+    else
+      at += 8
+    if depth == 0
+      return at
+  return length(what)
+
+# Paths to keys: `-` for none, `s` and the path, or `l` and the paths of a list, each with its length.
+
+fn is_good_path(path: text) -> bool
+  if path == ""
+    return true
+  for part in split(path, ".")
+    if part == ""
+      return false
+    for i in 0..length(part)
+      let b = part[i]
+      let fine = b >= 97 and b <= 122 or b >= 65 and b <= 90 or b == 95 or b == 36 or b >= 128 or i > 0 and b >= 48 and b <= 57
+      if not fine
+        return false
+    if contains(part, " ")
+      return false
+  return true
+
+fn read_path(e: Engine, p: Page, v: int) -> text
+  if is_nullish(v) or e.thrown
+    return "-"
+  if is_object(v) and not is_nullish(get_key(e, v, built(e, Built.sym_iterator)))
+    let list = new_list_with(e, 2)
+    keep(e, list)
+    spread_into(e, list, v)
+    let out = "l"
+    for one in items_of(e, list)
+      if not e.thrown
+        out += field_bytes(text_from(e, to_text(e, one)))
+    return out
+  if e.thrown
+    return "-"
+  return "s" + text_from(e, to_text(e, v))
+
+fn paths_in(path: text) -> [text]
+  let out: [text] = []
+  let r = Unpacker(what=path, at=1)
+  while r.at < length(path) and not r.broke
+    push(out, unpack_text(r))
+  return out
+
+fn check_path(e: Engine, p: Page, path: text)
+  let fine = true
+  if path[0] == 115
+    fine = is_good_path(slice(path, 1, length(path)))
+  else if path[0] == 108
+    let all = paths_in(path)
+    fine = length(all) > 0
+    for one in all
+      if not is_good_path(one)
+        fine = false
+  if not fine
+    throw_dom(e, p, "SyntaxError", "this isn't a path to a key")
+
+fn path_value(e: Engine, path: text) -> int
+  if path == "" or path[0] == 45
+    return null_value
+  if path[0] == 115
+    return text_value(e, slice(path, 1, length(path)))
+  let out: [int] = []
+  for one in paths_in(path)
+    let v = text_value(e, one)
+    keep(e, v)
+    push(out, v)
+  return new_list_object(e, out)
+
+fn follow_path(e: Engine, p: Page, path: text, value: int) -> int
+  let v = value
+  if path == ""
+    return v
+  for part in split(path, ".")
+    if is_string(v) and part == "length"
+      v = whole_0 + letter_count(e, v)
+      continue
+    if not is_object(v)
+      return absent
+    if is_class(e, v, list_class) and part == "length"
+      v = whole_0 + length_of(e, v)
+    else if is_class(e, v, page_class) and is_named(e, p, v, "Blob") and (part == "size" or part == "type")
+      if part == "size"
+        v = whole_0 + letter_count(e, field(e, v, 0))
+      else
+        v = field(e, v, 1)
+    else if is_class(e, v, page_class) and is_named(e, p, v, "File") and part == "name"
+      v = field(e, v, 2)
+    else if is_class(e, v, page_class) and is_named(e, p, v, "File") and part == "lastModified"
+      v = field(e, v, 3)
+    else
+      let key = named(e, part)
+      if not has_own(e, v, key)
+        return absent
+      v = get_any(e, v, key)
+      keep(e, v)
+  return v
+
+fn key_at_path(e: Engine, p: Page, path: text, value: int) -> KeyMade
+  if path[0] == 115
+    return make_key_of(e, follow_path(e, p, slice(path, 1, length(path)), value))
+  let out = KeyMade(bytes=from_bytes([kind_list]))
+  for one in paths_in(path)
+    let part = make_key_of(e, follow_path(e, p, one, value))
+    if part.state != KeyState.fine
+      return part
+    out.bytes += part.bytes
+  out.bytes += from_bytes([0])
+  return out
+
+# Whether a new key can be put into a value at a path, and doing so.
+fn can_put_key(e: Engine, path: text, value: int) -> bool
+  let parts = split(slice(path, 1, length(path)), ".")
+  let v = value
+  for i in 0..length(parts)
+    if not is_object(v) or is_class(e, v, page_class)
+      return false
+    if i == length(parts) - 1
+      return true
+    let key = named(e, parts[i])
+    if not has_own(e, v, key)
+      return true
+    v = get_any(e, v, key)
+  return false
+
+fn put_key_at(e: Engine, path: text, value: int, key: int)
+  let parts = split(slice(path, 1, length(path)), ".")
+  let v = value
+  for i in 0..length(parts)
+    let name = named(e, parts[i])
+    if i == length(parts) - 1
+      create(e, v, name, key)
+    else
+      if not has_own(e, v, name)
+        let new = plain_object(e)
+        keep(e, new)
+        create(e, v, name, new)
+      v = get_any(e, v, name)
+
+# The keys that a value has for an index.
+fn keys_for_order(e: Engine, p: Page, order: Ordering, value: int) -> [text]
+  let out: [text] = []
+  if order.multi and order.path[0] == 115
+    let v = follow_path(e, p, slice(order.path, 1, length(order.path)), value)
+    if v != absent and is_object(v) and is_class(e, v, list_class)
+      for i in 0..length_of(e, v)
+        let one = make_key_of(e, get_any(e, v, to_key(e, whole_0 + i)))
+        e.thrown = false
+        if one.state == KeyState.fine and not contains(out, one.bytes)
+          push(out, one.bytes)
+      return out
+  let one = key_at_path(e, p, order.path, value)
+  e.thrown = false
+  if one.state == KeyState.fine
+    push(out, one.bytes)
+  return out
+
+# Ranges.
+
+fn new_reach(e: Engine, p: Page, lower: int, upper: int, lower_open: bool, upper_open: bool) -> int
+  let from = ""
+  let to = ""
+  let low = ""
+  let high = ""
+  if lower != undefined
+    low = given_key(e, p, lower)
+    from = low
+    if lower_open
+      from += from_bytes([past])
+  if upper != undefined and not e.thrown
+    high = given_key(e, p, upper)
+    to = high
+    if not upper_open
+      to += from_bytes([past])
+  if e.thrown
+    return undefined
+  if low != "" and high != "" and (is_smaller(high, low) or low == high and (lower_open or upper_open))
+    throw_dom(e, p, "DataError", "nothing can be in this range")
+    return undefined
+  let out = new_thing(e, p, "IDBKeyRange", 6)
+  keep(e, out)
+  if low != ""
+    set_field(e, out, 0, key_from_bytes(e, low))
+  if high != ""
+    set_field(e, out, 1, key_from_bytes(e, high))
+  set_field(e, out, 2, truth(lower_open))
+  set_field(e, out, 3, truth(upper_open))
+  set_field(e, out, 4, byte_letters(e, from))
+  set_field(e, out, 5, byte_letters(e, to))
+  return out
+
+fn is_range(e: Engine, p: Page, v: int) -> bool
+  return is_object(v) and is_class(e, v, page_class) and is_named(e, p, v, "IDBKeyRange")
+
+fn reach_of(e: Engine, p: Page, v: int, needs_one: bool) -> Reach
+  if is_range(e, p, v)
+    return Reach(from=bytes_out(e, field(e, v, 4)), to=bytes_out(e, field(e, v, 5)))
+  if is_nullish(v)
+    if needs_one
+      throw_dom(e, p, "DataError", "this needs a key or a range")
+    return Reach()
+  let key = given_key(e, p, v)
+  return Reach(from=key, to=key + from_bytes([past]))
+
+fn in_reach(what: text, from: text, to: text) -> bool
+  return not is_smaller(what, from) and (to == "" or is_smaller(what, to))
+
+# A count for `advance` and the like: https://webidl.spec.whatwg.org/#EnforceRange
+fn enforced(e: Engine, v: int, most: number64) -> int
+  let n = to_number(e, v)
+  if e.thrown
+    return 0
+  if n != n or abs(n) >= 9007199254740992.0
+    throw_type(e, "this number is out of range")
+    return 0
+  let out = int(n)
+  if out < 0 or number64(out) > most
+    throw_type(e, "this number is out of range")
+    return 0
+  return out
+
+# Finding things.
+
+fn deal_at(e: Engine, number: int) -> int
+  for i, one in e.deals
+    if one.number == number and one.state != DealState.over
+      return i
+  return -1
+
+fn deal_of(e: Engine, transaction: int) -> int
+  return deal_at(e, field_int(e, transaction, 0))
+
+fn is_active(e: Engine, i: int) -> bool
+  return i >= 0 and e.deals[i].state == DealState.active
+
+fn new_request(e: Engine, p: Page, name: text, source: int, transaction: int) -> int
+  let out = new_thing(e, p, name, 5)
+  set_field(e, out, 1, null_value)
+  set_field(e, out, 2, source)
+  set_field(e, out, 3, transaction)
+  set_field(e, out, 4, false_value)
+  return out
+
+fn name_list(e: Engine, p: Page, names: [text]) -> int
+  let out = new_host(e, p, "DOMStringList", list_fields)
+  keep(e, out)
+  let all: [int] = []
+  for one in names
+    let v = text_value(e, one)
+    keep(e, v)
+    push(all, v)
+  fix_list(e, out, all)
+  return out
+
+fn shelf_names(b: Database) -> [text]
+  let out: [text] = []
+  for one in b.shelves
+    push(out, one.name)
+  sort(out)
+  return out
+
+# The factory.
+
+fn factory_do(e: Engine, p: Page, d: nonion.Document, what: BaseDo, f: int) -> int
+  if what == BaseDo.factoryCompare
+    if arg_count(e, f) < 2
+      throw_type(e, "this needs two keys")
+      return undefined
+    let a = given_key(e, p, arg(e, f, 0))
+    if e.thrown
+      return undefined
+    let b = given_key(e, p, arg(e, f, 1))
+    if e.thrown
+      return undefined
+    if a == b
+      return whole_0
+    if is_smaller(a, b)
+      return whole_0 - 1
+    return whole_0 + 1
+  if what == BaseDo.factoryList
+    if has_no_website(p)
+      throw_dom(e, p, "SecurityError", "a page without a website can't keep anything")
+      return as_promise(e)
+    let out = new_promise(e)
+    keep(e, out)
+    e.base_asks += 1
+    if e.keeps_bases
+      push(e.base_lists, BaseList(number=e.base_asks, promise=out, page=p.number))
+      push(p.wants, Want(what=Wants.base_list, number=e.base_asks))
+    else
+      let names: [text] = []
+      let versions: [int] = []
+      let origin = origin_text(own_parts(p, d))
+      for b in e.bases
+        let version = b.version
+        if length(b.openings) > 0 and b.openings[0].stage == opens_changes
+          # What isn't sure yet doesn't count.
+          version = b.openings[0].old
+        if b.in_use and b.origin == origin and version > 0
+          push(names, b.name)
+          push(versions, version)
+      push(e.base_lists, BaseList(number=e.base_asks, promise=out, page=p.number, names=names, versions=versions))
+      push(p.tasks, Task(what=Tasks.base_list, by=e.base_asks))
+    return out
+  if arg_count(e, f) < 1
+    throw_type(e, "this needs a name")
+    return undefined
+  let name = text_from(e, to_text(e, arg(e, f, 0)))
+  let version = -1
+  if what == BaseDo.factoryOpen and arg(e, f, 1) != undefined and not e.thrown
+    version = enforced(e, arg(e, f, 1), 9007199254740991.0)
+    if version == 0 and not e.thrown
+      throw_type(e, "a version is at least 1")
+  if e.thrown
+    return undefined
+  if has_no_website(p)
+    throw_dom(e, p, "SecurityError", "a page without a website can't keep anything")
+    return undefined
+  let origin = origin_text(own_parts(p, d))
+  let at = -1
+  for i, b in e.bases
+    if b.in_use and b.origin == origin and b.name == name
+      at = i
+  if at < 0
+    for i, b in e.bases
+      if not b.in_use
+        at = i
+    if at < 0
+      at = length(e.bases)
+      push(e.bases, Database())
+    begin_base(e.bases[at], origin, name)
+  let out = new_request(e, p, "IDBOpenDBRequest", null_value, null_value)
+  push(e.bases[at].openings, Opening(request=out, page=p.number, deletes=what == BaseDo.factoryDelete, version=version))
+  return out
+
+fn base_list(e: Engine, names: [text], versions: [int]) -> int
+  let all: [int] = []
+  for i in 0..length(names)
+    let one = plain_object(e)
+    keep(e, one)
+    put_named(e, one, "name", text_value(e, names[i]), all_flags)
+    put_named(e, one, "version", number_value(number64(versions[i])), all_flags)
+    push(all, one)
+  return new_list_object(e, all)
+
+# What scripts call.
+
+fn base_do(e: Engine, p: Page, d: nonion.Document, what: BaseDo, o: int, f: int) -> int
+  let i = int(what)
+  if i <= int(BaseDo.factoryCompare)
+    return factory_do(e, p, d, what, f)
+  if i <= int(BaseDo.requestState)
+    return request_do(e, p, what, o)
+  if i <= int(BaseDo.linkDrop)
+    return link_do(e, p, what, o, f)
+  if i <= int(BaseDo.dealAbort)
+    return deal_do(e, p, what, o, f)
+  if i <= int(BaseDo.shelfDropOrder)
+    return shelf_do(e, p, what, o, f)
+  if i <= int(BaseDo.orderUnique)
+    return order_do(e, p, what, o)
+  if i <= int(BaseDo.readKeyCursor)
+    return read_do(e, p, what, o, f)
+  if i <= int(BaseDo.rangeHas)
+    return reach_do(e, p, what, o, f)
+  if i <= int(BaseDo.recordValue)
+    return field(e, o, i - int(BaseDo.recordKey))
+  return cursor_do(e, p, what, o, f)
+
+fn request_do(e: Engine, p: Page, what: BaseDo, o: int) -> int
+  match what
+    BaseDo.requestState
+      if field(e, o, 4) == true_value
+        return text_value(e, "done")
+      return text_value(e, "pending")
+    BaseDo.requestSource
+      return field(e, o, 2)
+    BaseDo.requestDeal
+      return field(e, o, 3)
+    else
+      if field(e, o, 4) != true_value
+        throw_dom(e, p, "InvalidStateError", "this request isn't done yet")
+        return undefined
+      if what == BaseDo.requestError
+        return field(e, o, 1)
+      return field(e, o, 0)
+
+fn reach_do(e: Engine, p: Page, what: BaseDo, o: int, f: int) -> int
+  match what
+    BaseDo.rangeLower
+      return field(e, o, 0)
+    BaseDo.rangeUpper
+      return field(e, o, 1)
+    BaseDo.rangeLowerOpen
+      return field(e, o, 2)
+    BaseDo.rangeUpperOpen
+      return field(e, o, 3)
+    BaseDo.rangeHas
+      if arg_count(e, f) < 1
+        throw_type(e, "this needs a key")
+        return undefined
+      let key = given_key(e, p, arg(e, f, 0))
+      if e.thrown
+        return undefined
+      return truth(in_reach(key, bytes_out(e, field(e, o, 4)), bytes_out(e, field(e, o, 5))))
+    else
+      let needs = 1
+      if what == BaseDo.rangeBetween
+        needs = 2
+      if arg_count(e, f) < needs
+        throw_type(e, f"this needs {needs} keys")
+        return undefined
+      let a = arg(e, f, 0)
+      for i in 0..needs
+        # `undefined` is no key.
+        given_key(e, p, arg(e, f, i))
+        if e.thrown
+          return undefined
+      match what
+        BaseDo.rangeOnly
+          return new_reach(e, p, a, a, false, false)
+        BaseDo.rangeFrom
+          return new_reach(e, p, a, undefined, to_bool(e, arg(e, f, 1)), true)
+        BaseDo.rangeTo
+          return new_reach(e, p, undefined, a, true, to_bool(e, arg(e, f, 1)))
+        else
+          return new_reach(e, p, a, arg(e, f, 1), to_bool(e, arg(e, f, 2)), to_bool(e, arg(e, f, 3)))
+
+# The deal that changes what a database is made of, or -1 after throwing.
+fn changing_deal(e: Engine, p: Page, o: int) -> int
+  let at = -1
+  if is_object(field(e, o, 4))
+    at = deal_of(e, field(e, o, 4))
+  if not is_object(field(e, o, 4))
+    throw_dom(e, p, "InvalidStateError", "stores can only be changed in `upgradeneeded`")
+    return -1
+  if not is_active(e, at)
+    throw_dom(e, p, "TransactionInactiveError", "this transaction isn't active")
+    return -1
+  return at
+
+fn write_shape(e: Engine, at: int)
+  let deal = e.deals[at]
+  let b = e.bases[deal.base]
+  write_row(b, deal.undo, deal.changes, 0, "s", shape_text(b))
+
+fn link_do(e: Engine, p: Page, what: BaseDo, o: int, f: int) -> int
+  let b = e.bases[field_int(e, o, 0)]
+  match what
+    BaseDo.linkName
+      return field(e, o, 1)
+    BaseDo.linkVersion
+      return field(e, o, 2)
+    BaseDo.linkStores
+      if field(e, o, 5) != undefined
+        return field(e, o, 5)
+      return name_list(e, p, shelf_names(b))
+    BaseDo.linkClose
+      close_link(e, p, o)
+      return undefined
+    BaseDo.linkDeal
+      return begin_deal(e, p, o, f)
+    BaseDo.linkMake
+      if arg_count(e, f) < 1
+        throw_type(e, "this needs a name")
+        return undefined
+      let name = text_from(e, to_text(e, arg(e, f, 0)))
+      let how = arg(e, f, 1)
+      if not is_nullish(how) and not is_object(how) and not e.thrown
+        throw_type(e, "the second value has to be an object")
+      let counts = option_on(e, how, "autoIncrement")
+      let path = read_path(e, p, option(e, how, "keyPath"))
+      if e.thrown
+        return undefined
+      let at = changing_deal(e, p, o)
+      if at < 0
+        return undefined
+      check_path(e, p, path)
+      if not e.thrown and shelf_named(b, name) >= 0
+        throw_dom(e, p, "ConstraintError", "there is a store `" + name + "` already")
+      if not e.thrown and counts and (path == "s" or path[0] == 108)
+        throw_dom(e, p, "InvalidAccessError", "a store that counts can't have this path")
+      if e.thrown
+        return undefined
+      let id = b.next_id
+      b.next_id += 1
+      push(b.shelves, Shelf(id=id, name=name, path=path, counts=counts))
+      push(e.deals[at].scope, id)
+      write_shape(e, at)
+      return store_object(e, p, field(e, o, 4), id)
+    else
+      # linkDrop
+      if arg_count(e, f) < 1
+        throw_type(e, "this needs a name")
+        return undefined
+      let name = text_from(e, to_text(e, arg(e, f, 0)))
+      if e.thrown
+        return undefined
+      let at = changing_deal(e, p, o)
+      if at < 0
+        return undefined
+      let which = shelf_named(b, name)
+      if which < 0
+        throw_dom(e, p, "NotFoundError", "there is no store `" + name + "`")
+        return undefined
+      let deal = e.deals[at]
+      # The rows go when it's their turn, since requests from before still see them.
+      push(deal.errands, Errand(what=ErrandDo.clear, shelf=b.shelves[which].id, order = -1, ids=order_ids(b.shelves[which])))
+      remove(b.shelves, which)
+      write_shape(e, at)
+      return undefined
+
+fn order_ids(one: Shelf) -> [int]
+  let out: [int] = []
+  for order in one.orders
+    push(out, order.id)
+  return out
+
+fn close_link(e: Engine, p: Page, o: int)
+  if field(e, o, 3) == true_value
+    return
+  set_field(e, o, 5, name_list(e, p, shelf_names(e.bases[field_int(e, o, 0)])))
+  set_field(e, o, 3, true_value)
+  drop_closed_links(e)
+
+# A closed database is gone when its last transaction is over.
+fn drop_closed_links(e: Engine)
+  for i, b in e.bases
+    let at = 0
+    while at < length(b.links)
+      let o = b.links[at]
+      let is_busy = false
+      for deal in e.deals
+        if deal.link == o and deal.state != DealState.over
+          is_busy = true
+      if field(e, o, 3) == true_value and not is_busy
+        remove(b.links, at)
+      else
+        at += 1
+
+fn begin_deal(e: Engine, p: Page, o: int, f: int) -> int
+  if arg_count(e, f) < 1
+    throw_type(e, "this needs the names of stores")
+    return undefined
+  let names: [text] = []
+  let given = arg(e, f, 0)
+  if is_object(given) and not is_nullish(get_key(e, given, built(e, Built.sym_iterator)))
+    let list = new_list_with(e, 2)
+    keep(e, list)
+    spread_into(e, list, given)
+    for one in items_of(e, list)
+      if not e.thrown
+        push(names, text_from(e, to_text(e, one)))
+  else if not e.thrown
+    push(names, text_from(e, to_text(e, given)))
+  let mode = "readonly"
+  if arg(e, f, 1) != undefined and not e.thrown
+    mode = text_from(e, to_text(e, arg(e, f, 1)))
+  let promise = "default"
+  let wish = option(e, arg(e, f, 2), "durability")
+  if wish != undefined and not e.thrown
+    promise = text_from(e, to_text(e, wish))
+  if e.thrown
+    return undefined
+  if mode != "readonly" and mode != "readwrite" and mode != "versionchange" or promise != "default" and promise != "strict" and promise != "relaxed"
+    throw_type(e, "there is no such mode for a transaction")
+    return undefined
+  if is_object(field(e, o, 4))
+    throw_dom(e, p, "InvalidStateError", "a transaction changes this database right now")
+    return undefined
+  if field(e, o, 3) == true_value
+    throw_dom(e, p, "InvalidStateError", "this database is closed")
+    return undefined
+  let base = field_int(e, o, 0)
+  let scope: [int] = []
+  let unique: [text] = []
+  for one in names
+    let which = shelf_named(e.bases[base], one)
+    if which < 0
+      throw_dom(e, p, "NotFoundError", "there is no store `" + one + "`")
+      return undefined
+    if not contains(unique, one)
+      push(unique, one)
+      push(scope, e.bases[base].shelves[which].id)
+  if length(scope) == 0
+    throw_dom(e, p, "InvalidAccessError", "a transaction needs a store")
+    return undefined
+  if mode == "versionchange"
+    throw_type(e, "only `open` can change a database")
+    return undefined
+  sort(unique)
+  let how = deal_reads
+  if mode == "readwrite"
+    how = deal_writes
+  return new_deal(e, p, o, base, how, scope, mode, promise, unique)
+
+fn new_deal(e: Engine, p: Page, link: int, base: int, mode: int, scope: [int], mode_word: text, promise: text, names: [text]) -> int
+  let out = new_thing(e, p, "IDBTransaction", 7)
+  keep(e, out)
+  e.deal_count += 1
+  set_field(e, out, 0, whole_0 + e.deal_count)
+  set_field(e, out, 1, link)
+  set_field(e, out, 2, text_value(e, mode_word))
+  set_field(e, out, 3, text_value(e, promise))
+  set_field(e, out, 4, null_value)
+  if mode != deal_changes
+    set_field(e, out, 5, name_list(e, p, names))
+  set_field(e, out, 6, new_list_with(e, 2))
+  push(e.deals, Deal(number=e.deal_count, object=out, link=link, base=base, page=p.number, mode=mode, scope=copy(scope)))
+  e.fresh_deals = true
+  return out
+
+fn deal_do(e: Engine, p: Page, what: BaseDo, o: int, f: int) -> int
+  let at = deal_of(e, o)
+  match what
+    BaseDo.dealNames
+      if field(e, o, 5) != undefined
+        return field(e, o, 5)
+      return link_do(e, p, BaseDo.linkStores, field(e, o, 1), f)
+    BaseDo.dealMode
+      return field(e, o, 2)
+    BaseDo.dealPromise
+      return field(e, o, 3)
+    BaseDo.dealLink
+      return field(e, o, 1)
+    BaseDo.dealError
+      return field(e, o, 4)
+    BaseDo.dealStore
+      if arg_count(e, f) < 1
+        throw_type(e, "this needs a name")
+        return undefined
+      let name = text_from(e, to_text(e, arg(e, f, 0)))
+      if e.thrown
+        return undefined
+      if at < 0
+        throw_dom(e, p, "InvalidStateError", "this transaction is over")
+        return undefined
+      let deal = e.deals[at]
+      let b = e.bases[deal.base]
+      let which = shelf_named(b, name)
+      if which < 0 or deal.mode != deal_changes and not contains(deal.scope, b.shelves[which].id)
+        throw_dom(e, p, "NotFoundError", "this transaction has no store `" + name + "`")
+        return undefined
+      return store_object(e, p, o, b.shelves[which].id)
+    BaseDo.dealCommit
+      if not is_active(e, at)
+        throw_dom(e, p, "InvalidStateError", "this transaction isn't active")
+        return undefined
+      e.deals[at].state = DealState.commits
+      return undefined
+    else
+      if at < 0 or e.deals[at].state == DealState.commits
+        throw_dom(e, p, "InvalidStateError", "this transaction is over")
+        return undefined
+      abort_deal(e, at, null_value)
+      return undefined
+
+# The object for a store in a transaction. Scripts get the same one each time.
+fn store_object(e: Engine, p: Page, transaction: int, id: int) -> int
+  let list = field(e, transaction, 6)
+  for one in items_of(e, list)
+    if field_int(e, one, 1) == id
+      return one
+  let b = e.bases[field_int(e, field(e, transaction, 1), 0)]
+  let which = shelf_at(b, id)
+  let out = new_thing(e, p, "IDBObjectStore", 5)
+  keep(e, out)
+  set_field(e, out, 0, transaction)
+  set_field(e, out, 1, whole_0 + id)
+  set_field(e, out, 2, text_value(e, b.shelves[which].name))
+  set_field(e, out, 3, path_value(e, b.shelves[which].path))
+  set_field(e, out, 4, new_list_with(e, 2))
+  push_to_list(e, field(e, transaction, 6), out)
+  return out
+
+fn index_object(e: Engine, p: Page, store: int, order: Ordering) -> int
+  for one in items_of(e, field(e, store, 4))
+    if field_int(e, one, 1) == order.id
+      return one
+  let out = new_thing(e, p, "IDBIndex", 6)
+  keep(e, out)
+  set_field(e, out, 0, store)
+  set_field(e, out, 1, whole_0 + order.id)
+  set_field(e, out, 2, text_value(e, order.name))
+  set_field(e, out, 3, path_value(e, order.path))
+  set_field(e, out, 4, truth(order.multi))
+  set_field(e, out, 5, truth(order.unique))
+  push_to_list(e, field(e, store, 4), out)
+  return out
+
+# Where a store or an index of a script is, for what can be asked of both.
+record Place deal = -1 base=0 shelf = -1 order = -1 store=0 id=0 order_id=0
+
+fn place_of_source(e: Engine, p: Page, o: int) -> Place
+  let out = Place(store=o)
+  if is_named(e, p, o, "IDBIndex")
+    out.store = field(e, o, 0)
+    out.order_id = field_int(e, o, 1)
+  let transaction = field(e, out.store, 0)
+  out.id = field_int(e, out.store, 1)
+  out.deal = deal_of(e, transaction)
+  out.base = field_int(e, field(e, transaction, 1), 0)
+  out.shelf = shelf_at(e.bases[out.base], out.id)
+  if out.shelf >= 0 and out.order_id > 0
+    out.order = order_at(e.bases[out.base].shelves[out.shelf], out.order_id)
+    if out.order < 0
+      out.shelf = -1
+  return out
+
+# Whether requests can be made. `writes` is for those that change something.
+fn may_ask(e: Engine, p: Page, at: Place, writes: bool) -> bool
+  if e.thrown
+    return false
+  if at.shelf < 0
+    throw_dom(e, p, "InvalidStateError", "this store or index was deleted")
+  else if not is_active(e, at.deal)
+    throw_dom(e, p, "TransactionInactiveError", "this transaction isn't active")
+  else if writes and e.deals[at.deal].mode == deal_reads
+    throw_dom(e, p, "ReadOnlyError", "this transaction only reads")
+  return not e.thrown
+
+fn ask_store(e: Engine, p: Page, at: Place, source: int, take one: Errand) -> int
+  let out = new_request(e, p, "IDBRequest", source, field(e, at.store, 0))
+  one.request = out
+  one.shelf = at.id
+  one.order = at.order_id
+  push(e.deals[at.deal].errands, one)
+  return out
+
+fn shelf_do(e: Engine, p: Page, what: BaseDo, o: int, f: int) -> int
+  let at = place_of_source(e, p, o)
+  let b = e.bases[at.base]
+  match what
+    BaseDo.shelfName
+      return field(e, o, 2)
+    BaseDo.shelfPath
+      return field(e, o, 3)
+    BaseDo.shelfDeal
+      return field(e, o, 0)
+    BaseDo.shelfCounts
+      return truth(at.shelf >= 0 and b.shelves[at.shelf].counts)
+    BaseDo.shelfOrders
+      let names: [text] = []
+      if at.shelf >= 0
+        for one in b.shelves[at.shelf].orders
+          push(names, one.name)
+      sort(names)
+      return name_list(e, p, names)
+    BaseDo.shelfPut, BaseDo.shelfAdd
+      if arg_count(e, f) < 1
+        throw_type(e, "this needs a value")
+        return undefined
+      if not may_ask(e, p, at, true)
+        return undefined
+      return ask_to_put(e, p, at, o, arg(e, f, 0), arg_count(e, f) > 1 and arg(e, f, 1) != undefined, arg(e, f, 1), what == BaseDo.shelfAdd)
+    BaseDo.shelfDelete
+      if arg_count(e, f) < 1
+        throw_type(e, "this needs a key")
+        return undefined
+      if not may_ask(e, p, at, true)
+        return undefined
+      let reach = reach_of(e, p, arg(e, f, 0), true)
+      if e.thrown
+        return undefined
+      return ask_store(e, p, at, o, Errand(what=ErrandDo.delete, from=reach.from, to=reach.to))
+    BaseDo.shelfClear
+      if not may_ask(e, p, at, true)
+        return undefined
+      return ask_store(e, p, at, o, Errand(what=ErrandDo.clear, ids=order_ids(b.shelves[at.shelf])))
+    BaseDo.shelfOrder
+      if arg_count(e, f) < 1
+        throw_type(e, "this needs a name")
+        return undefined
+      let name = text_from(e, to_text(e, arg(e, f, 0)))
+      if e.thrown
+        return undefined
+      if at.shelf < 0 or at.deal < 0
+        throw_dom(e, p, "InvalidStateError", "this store was deleted, or its transaction is over")
+        return undefined
+      let which = order_named(b.shelves[at.shelf], name)
+      if which < 0
+        throw_dom(e, p, "NotFoundError", "there is no index `" + name + "`")
+        return undefined
+      let order = copy(b.shelves[at.shelf].orders[which])
+      return index_object(e, p, o, order)
+    else
+      return change_orders(e, p, what, o, f, at)
+
+fn change_orders(e: Engine, p: Page, what: BaseDo, o: int, f: int, at: Place) -> int
+  let b = e.bases[at.base]
+  let makes = what == BaseDo.shelfMakeOrder
+  if arg_count(e, f) < 1 or makes and arg_count(e, f) < 2
+    throw_type(e, "this needs a name and a path")
+    return undefined
+  let name = text_from(e, to_text(e, arg(e, f, 0)))
+  let path = "-"
+  let unique = false
+  let multi = false
+  if makes and not e.thrown
+    path = read_path(e, p, arg(e, f, 1))
+    if path == "-"
+      path = "s" + text_from(e, to_text(e, arg(e, f, 1)))
+    multi = option_on(e, arg(e, f, 2), "multiEntry")
+    unique = option_on(e, arg(e, f, 2), "unique")
+  if e.thrown
+    return undefined
+  if at.deal >= 0 and e.deals[at.deal].mode != deal_changes or at.deal < 0 and text_from(e, field(e, field(e, o, 0), 2)) != "versionchange" or at.shelf < 0
+    throw_dom(e, p, "InvalidStateError", "indexes can only be changed in `upgradeneeded`")
+    return undefined
+  if not is_active(e, at.deal)
+    throw_dom(e, p, "TransactionInactiveError", "this transaction isn't active")
+    return undefined
+  let shelf = copy(b.shelves[at.shelf])
+  let which = order_named(shelf, name)
+  if not makes
+    if which < 0
+      throw_dom(e, p, "NotFoundError", "there is no index `" + name + "`")
+      return undefined
+    push(e.deals[at.deal].errands, Errand(what=ErrandDo.clear, shelf = -1, order = -1, ids=[shelf.orders[which].id]))
+    remove(b.shelves[at.shelf].orders, which)
+    write_shape(e, at.deal)
+    return undefined
+  if which >= 0
+    throw_dom(e, p, "ConstraintError", "there is an index `" + name + "` already")
+    return undefined
+  check_path(e, p, path)
+  if e.thrown
+    return undefined
+  if multi and path[0] == 108
+    throw_dom(e, p, "InvalidAccessError", "an index with a list of paths can't have several entries for a value")
+    return undefined
+  let order = Ordering(id=b.next_id, name=name, path=path, unique=unique, multi=multi)
+  b.next_id += 1
+  let out = index_object(e, p, o, order)
+  push(e.deals[at.deal].errands, Errand(what=ErrandDo.order, shelf=at.id, order=order.id))
+  push(b.shelves[at.shelf].orders, order)
+  write_shape(e, at.deal)
+  return out
+
+fn base_set(e: Engine, p: Page, what: BaseDo, o: int, v: int)
+  if what != BaseDo.shelfName and what != BaseDo.orderName
+    return
+  let name = text_from(e, to_text(e, v))
+  if e.thrown
+    return
+  let at = place_of_source(e, p, o)
+  if at.shelf < 0 or text_from(e, field(e, field(e, at.store, 0), 2)) != "versionchange"
+    throw_dom(e, p, "InvalidStateError", "names can only be changed in `upgradeneeded`")
+    return
+  if not is_active(e, at.deal)
+    throw_dom(e, p, "TransactionInactiveError", "this transaction isn't active")
+    return
+  let b = e.bases[at.base]
+  let shelf = copy(b.shelves[at.shelf])
+  let there = -1
+  if what == BaseDo.shelfName
+    there = shelf_named(b, name)
+    if there == at.shelf
+      return
+  else
+    there = order_named(shelf, name)
+    if there == at.order
+      return
+  if there >= 0
+    throw_dom(e, p, "ConstraintError", "there is another `" + name + "`")
+    return
+  if what == BaseDo.shelfName
+    b.shelves[at.shelf].name = name
+  else
+    b.shelves[at.shelf].orders[at.order].name = name
+  set_field(e, o, 2, text_value(e, name))
+  write_shape(e, at.deal)
+
+fn order_do(e: Engine, p: Page, what: BaseDo, o: int) -> int
+  match what
+    BaseDo.orderName
+      return field(e, o, 2)
+    BaseDo.orderShelf
+      return field(e, o, 0)
+    BaseDo.orderPath
+      return field(e, o, 3)
+    BaseDo.orderMulti
+      return field(e, o, 4)
+    else
+      return field(e, o, 5)
+
+# Clones a value while its transaction sleeps, as the standard wants it, so that getters can't use it.
+fn clone_for_base(e: Engine, p: Page, deal: int, v: int) -> int
+  let number = e.deals[deal].number
+  e.deals[deal].state = DealState.idle
+  let out = clone_value(e, p, v, undefined)
+  keep(e, out)
+  let at = deal_at(e, number)
+  if at >= 0 and e.deals[at].state == DealState.idle
+    e.deals[at].state = DealState.active
+  else if not e.thrown
+    throw_dom(e, p, "TransactionInactiveError", "this transaction ended meanwhile")
+  return out
+
+fn packed_value(e: Engine, p: Page, v: int) -> text
+  let out = Packer(stays=true)
+  pack_part(e, p, v, out)
+  return join(out.parts, "")
+
+fn ask_to_put(e: Engine, p: Page, at: Place, source: int, v: int, has_key: bool, given: int, only_new: bool) -> int
+  let shelf = copy(e.bases[at.base].shelves[at.shelf])
+  let one = Errand(what=ErrandDo.put, only_new=only_new)
+  let inside = shelf.path != "-"
+  if inside and has_key
+    throw_dom(e, p, "DataError", "keys of this store are in its values")
+    return undefined
+  if not inside and not shelf.counts and not has_key
+    throw_dom(e, p, "DataError", "this store needs a key")
+    return undefined
+  if has_key
+    one.name = given_key(e, p, given)
+  if e.thrown
+    return undefined
+  let value = clone_for_base(e, p, at.deal, v)
+  if e.thrown
+    return undefined
+  if inside
+    let key = key_at_path(e, p, shelf.path, value)
+    if e.thrown
+      return undefined
+    if key.state == KeyState.wrong or key.state == KeyState.nothing and not shelf.counts
+      throw_dom(e, p, "DataError", "this value has no key at `" + slice(shelf.path, 1, length(shelf.path)) + "`")
+      return undefined
+    if key.state == KeyState.nothing
+      if not can_put_key(e, shelf.path, value)
+        throw_dom(e, p, "DataError", "a key can't be put into this value")
+        return undefined
+      one.makes_key = true
+    one.name = key.bytes
+  if not one.makes_key
+    find_marks(e, p, shelf, value, one)
+  one.value = packed_value(e, p, value)
+  if e.thrown
+    return undefined
+  return ask_store(e, p, at, source, one)
+
+fn find_marks(e: Engine, p: Page, shelf: Shelf, value: int, one: Errand)
+  clear(one.ids)
+  clear(one.marks)
+  for i in 0..length(shelf.orders)
+    let order = copy(shelf.orders[i])
+    for mark in keys_for_order(e, p, order, value)
+      push(one.ids, order.id)
+      push(one.marks, mark)
+
+fn way_number(e: Engine, v: int) -> int
+  if v == undefined
+    return 0
+  let out = find(["next", "nextunique", "prev", "prevunique"], text_from(e, to_text(e, v)))
+  if out < 0 and not e.thrown
+    throw_type(e, "there is no such direction")
+  return out
+
+fn read_do(e: Engine, p: Page, what: BaseDo, o: int, f: int) -> int
+  let at = place_of_source(e, p, o)
+  let one = Errand()
+  let query = arg(e, f, 0)
+  let needs = what == BaseDo.readGet or what == BaseDo.readKey
+  if needs and arg_count(e, f) < 1
+    throw_type(e, "this needs a key")
+    return undefined
+  let most = arg(e, f, 1)
+  if what == BaseDo.readCursor or what == BaseDo.readKeyCursor
+    one.path = way_number(e, arg(e, f, 1))
+    most = undefined
+  else if what == BaseDo.readRecords or (what == BaseDo.readAll or what == BaseDo.readAllKeys) and is_object(query) and not is_range(e, p, query) and is_plain_options(e, query)
+    let how = query
+    query = option(e, how, "query")
+    most = option(e, how, "count")
+    one.path = way_number(e, option(e, how, "direction"))
+  else if what != BaseDo.readAll and what != BaseDo.readAllKeys
+    most = undefined
+  if most != undefined and not e.thrown
+    one.most = enforced(e, most, 4294967295.0)
+  if not may_ask(e, p, at, false)
+    return undefined
+  let reach = reach_of(e, p, query, needs)
+  if e.thrown
+    return undefined
+  one.from = reach.from
+  one.to = reach.to
+  match what
+    BaseDo.readGet
+      one.what = ErrandDo.get
+    BaseDo.readKey
+      one.what = ErrandDo.key
+    BaseDo.readAll
+      one.what = ErrandDo.all
+    BaseDo.readAllKeys
+      one.what = ErrandDo.all_keys
+    BaseDo.readRecords
+      one.what = ErrandDo.records
+    BaseDo.readCount
+      one.what = ErrandDo.count
+    else
+      one.what = ErrandDo.cursor
+      let name = "IDBCursor"
+      if what == BaseDo.readCursor
+        name = "IDBCursorWithValue"
+      let cursor = new_thing(e, p, name, 12)
+      keep(e, cursor)
+      set_field(e, cursor, 0, o)
+      set_field(e, cursor, 1, text_value(e, ["next", "nextunique", "prev", "prevunique"][one.path]))
+      set_field(e, cursor, 6, false_value)
+      set_field(e, cursor, 9, byte_letters(e, reach.from))
+      set_field(e, cursor, 10, byte_letters(e, reach.to))
+      set_field(e, cursor, 11, truth(what == BaseDo.readKeyCursor))
+      one.cursor = cursor
+      let out = ask_store(e, p, at, o, one)
+      set_field(e, cursor, 2, out)
+      return out
+  return ask_store(e, p, at, o, one)
+
+# `getAll` takes a key or an object that says more. Dates, bytes and lists are keys.
+fn is_plain_options(e: Engine, v: int) -> bool
+  let class = class_of(e, v)
+  return class != date_class and class != buffer_class and class != typed_class and class != view_class and class != list_class
+
+fn cursor_do(e: Engine, p: Page, what: BaseDo, o: int, f: int) -> int
+  match what
+    BaseDo.cursorSource
+      return field(e, o, 0)
+    BaseDo.cursorWay
+      return field(e, o, 1)
+    BaseDo.cursorKey
+      return field(e, o, 3)
+    BaseDo.cursorPrimary
+      return field(e, o, 4)
+    BaseDo.cursorRequest
+      return field(e, o, 2)
+    BaseDo.cursorValue
+      return field(e, o, 5)
+    else
+      return move_cursor(e, p, what, o, f)
+
+fn move_cursor(e: Engine, p: Page, what: BaseDo, o: int, f: int) -> int
+  let source = field(e, o, 0)
+  let at = place_of_source(e, p, source)
+  let way = find(["next", "nextunique", "prev", "prevunique"], text_from(e, field(e, o, 1)))
+  let goes = what == BaseDo.cursorSkip or what == BaseDo.cursorNext or what == BaseDo.cursorNextPrimary
+  let one = Errand(what=ErrandDo.go, path=way, cursor=o, most=1)
+  if what == BaseDo.cursorSkip or what == BaseDo.cursorUpdate
+    if arg_count(e, f) < 1
+      throw_type(e, "this needs a value")
+      return undefined
+  if what == BaseDo.cursorNextPrimary and arg_count(e, f) < 2
+    throw_type(e, "this needs two keys")
+    return undefined
+  if what == BaseDo.cursorSkip
+    one.most = enforced(e, arg(e, f, 0), 4294967295.0)
+    if one.most == 0 and not e.thrown
+      throw_type(e, "a cursor has to go at least one row")
+    if e.thrown
+      return undefined
+  if not is_active(e, at.deal)
+    throw_dom(e, p, "TransactionInactiveError", "this transaction isn't active")
+    return undefined
+  if not goes and e.deals[at.deal].mode == deal_reads
+    throw_dom(e, p, "ReadOnlyError", "this transaction only reads")
+    return undefined
+  if at.shelf < 0
+    throw_dom(e, p, "InvalidStateError", "this store or index was deleted")
+    return undefined
+  if what == BaseDo.cursorNextPrimary
+    if at.order_id == 0 or way == 1 or way == 3
+      throw_dom(e, p, "InvalidAccessError", "only a cursor of an index can go to a key in the store")
+      return undefined
+  if field(e, o, 6) != true_value or not goes and field(e, o, 11) == true_value
+    throw_dom(e, p, "InvalidStateError", "this cursor stands on no value")
+    return undefined
+  let here = bytes_out(e, field(e, o, 7))
+  let primary = bytes_out(e, field(e, o, 8))
+  if goes
+    if what == BaseDo.cursorNextPrimary or what == BaseDo.cursorNext and arg(e, f, 0) != undefined
+      one.to_key = given_key(e, p, arg(e, f, 0))
+      if what == BaseDo.cursorNextPrimary and not e.thrown
+        one.to_primary = given_key(e, p, arg(e, f, 1))
+      if e.thrown
+        return undefined
+      let whole_here = here
+      let whole_there = one.to_key
+      if what == BaseDo.cursorNextPrimary
+        whole_here += primary
+        whole_there += one.to_primary
+      if way < 2 and not is_smaller(whole_here, whole_there) or way >= 2 and not is_smaller(whole_there, whole_here)
+        throw_dom(e, p, "DataError", "a cursor can't go back to this key")
+        return undefined
+    set_field(e, o, 6, false_value)
+    let request = field(e, o, 2)
+    set_field(e, request, 4, false_value)
+    one.request = request
+    one.shelf = at.id
+    one.order = at.order_id
+    push(e.deals[at.deal].errands, one)
+    return undefined
+  if what == BaseDo.cursorDelete
+    return ask_row(e, p, at, o, Errand(what=ErrandDo.delete, from=primary, to=primary + from_bytes([past])))
+  let shelf = copy(e.bases[at.base].shelves[at.shelf])
+  let value = clone_for_base(e, p, at.deal, arg(e, f, 0))
+  if e.thrown
+    return undefined
+  if shelf.path != "-"
+    let key = key_at_path(e, p, shelf.path, value)
+    if e.thrown
+      return undefined
+    if key.state != KeyState.fine or key.bytes != primary
+      throw_dom(e, p, "DataError", "a cursor can't change the key of its value")
+      return undefined
+  let new = Errand(what=ErrandDo.put, name=primary)
+  find_marks(e, p, shelf, value, new)
+  new.value = packed_value(e, p, value)
+  if e.thrown
+    return undefined
+  return ask_row(e, p, at, o, new)
+
+# A request of a cursor that is about the store, also when the cursor is one of an index.
+fn ask_row(e: Engine, p: Page, at: Place, source: int, take one: Errand) -> int
+  let out = ask_store(e, p, at, source, one)
+  let deal = e.deals[at.deal]
+  deal.errands[length(deal.errands) - 1].order = 0
+  return out
+
+# Doing it.
+
+# A value in a store: how many marks it has in indexes, each with the number of the index, and then the packed value.
+fn row_text(one: Errand) -> text
+  let out: [text] = [f"{length(one.ids)};"]
+  for i in 0..length(one.ids)
+    push(out, f"{one.ids[i]};", field_bytes(one.marks[i]))
+  push(out, one.value)
+  return join(out, "")
+
+fn read_marks(value: text, one: Errand) -> int
+  let r = Unpacker(what=value)
+  let count = unpack_int(r)
+  while count > 0 and not r.broke
+    count -= 1
+    push(one.ids, unpack_int(r))
+    push(one.marks, unpack_text(r))
+  return r.at
+
+fn value_in_row(e: Engine, p: Page, value: text) -> int
+  let marks = Errand()
+  let r = Unpacker(what=value, stays=true)
+  r.at = read_marks(value, marks)
+  return unpack_part(e, p, r)
+
+fn erase_value(b: Database, deal: Deal, shelf: int, name: text)
+  let s = Finger()
+  if not contains(b.tables, shelf)
+    return
+  seek_row(b.tables[shelf], name, s)
+  if not s.found
+    return
+  let marks = Errand()
+  read_marks(row_value(b.tables[shelf], s), marks)
+  for i in 0..length(marks.ids)
+    erase_row(b, deal.undo, deal.changes, marks.ids[i], marks.marks[i] + name)
+  erase_row(b, deal.undo, deal.changes, shelf, name)
+
+fn has_row_with(b: Database, table: int, key: text) -> bool
+  if not contains(b.tables, table)
+    return false
+  let s = Finger()
+  seek_row(b.tables[table], key, s)
+  return s.there and starts_with(row_name(b.tables[table], s), key)
+
+# What went wrong with a request, as the name and the words of its error.
+record Trouble name="" words=""
+
+fn put_value(e: Engine, p: Page, b: Database, deal: Deal, one: Errand, out: Trouble) -> int
+  let which = shelf_at(b, one.shelf)
+  let counts = which >= 0 and b.shelves[which].counts
+  if one.name == ""
+    let next = next_count(b, one.shelf)
+    if next > 9007199254740992
+      out.name = "ConstraintError"
+      out.words = "this store has no number left for another key"
+      return undefined
+    let bytes: [int] = []
+    add_key_number(bytes, kind_number, number64(next))
+    one.name = from_bytes(bytes)
+    write_row(b, deal.undo, deal.changes, 0, f"g{one.shelf}", text(next + 1))
+    if one.makes_key
+      let r = Unpacker(what=one.value, stays=true)
+      let value = unpack_part(e, p, r)
+      keep(e, value)
+      let shelf = copy(b.shelves[which])
+      put_key_at(e, shelf.path, value, number_value(number64(next)))
+      find_marks(e, p, shelf, value, one)
+      one.value = packed_value(e, p, value)
+  else if counts and one.name[0] == kind_number
+    let n = to_number(e, key_from_bytes(e, one.name))
+    if n >= number64(next_count(b, one.shelf))
+      let next = 9007199254740993
+      if n < 9007199254740992.0
+        next = int(floor_of(n)) + 1
+      write_row(b, deal.undo, deal.changes, 0, f"g{one.shelf}", text(next))
+  if has_row_with(b, one.shelf, one.name)
+    if one.only_new
+      out.name = "ConstraintError"
+      out.words = "there is a value with this key already"
+      return undefined
+    erase_value(b, deal, one.shelf, one.name)
+  # Indexes that were deleted since then get nothing.
+  let i = 0
+  while i < length(one.ids)
+    let order = -1
+    if which >= 0
+      order = order_at(b.shelves[which], one.ids[i])
+    if order < 0
+      remove(one.ids, i)
+      remove(one.marks, i)
+      continue
+    if b.shelves[which].orders[order].unique and has_row_with(b, one.ids[i], one.marks[i])
+      out.name = "ConstraintError"
+      out.words = "the index `" + b.shelves[which].orders[order].name + "` has this key already"
+      return undefined
+    i += 1
+  if b.size + length(one.value) > most_in_base
+    out.name = "QuotaExceededError"
+    out.words = "this database is full"
+    return undefined
+  write_row(b, deal.undo, deal.changes, one.shelf, one.name, row_text(one))
+  for at in 0..length(one.ids)
+    write_row(b, deal.undo, deal.changes, one.ids[at], one.marks[at] + one.name, one.name)
+  return key_from_bytes(e, one.name)
+
+const most_in_base = 400000000
+
+fn fill_order(e: Engine, p: Page, b: Database, deal: Deal, one: Errand, out: Trouble)
+  let which = shelf_at(b, one.shelf)
+  if which < 0 or not contains(b.tables, one.shelf)
+    return
+  let at = order_at(b.shelves[which], one.order)
+  if at < 0
+    return
+  let order = copy(b.shelves[which].orders[at])
+  let names: [text] = []
+  for rows in b.tables[one.shelf].blocks
+    push_all(names, rows.names)
+  let mark = e.fresh_at
+  for name in names
+    let s = Finger()
+    seek_row(b.tables[one.shelf], name, s)
+    let row = Errand()
+    let whole = row_value(b.tables[one.shelf], s)
+    row.value = slice(whole, read_marks(whole, row), length(whole))
+    let value = unpack_part(e, p, Unpacker(what=row.value, stays=true))
+    keep(e, value)
+    for key in keys_for_order(e, p, order, value)
+      if order.unique and has_row_with(b, order.id, key)
+        out.name = "ConstraintError"
+        out.words = "two values have the same key for the index `" + order.name + "`"
+        return
+      push(row.ids, order.id)
+      push(row.marks, key)
+      write_row(b, deal.undo, deal.changes, order.id, key + name, name)
+    write_row(b, deal.undo, deal.changes, one.shelf, name, row_text(row))
+    e.fresh_at = mark
+
+# The next row for a cursor or a list. `here` is the last one, or "". False when there is none.
+fn next_place(b: Database, table: int, way: int, from: text, to: text, here: text, to_key: text, to_primary: text, s: Finger) -> bool
+  if not contains(b.tables, table)
+    return false
+  let t = b.tables[table]
+  if way < 2
+    let low = from
+    if here != ""
+      let next = here + from_bytes([0])
+      if way == 1
+        next = slice(here, 0, first_key_length(here)) + from_bytes([past])
+      if is_smaller(low, next)
+        low = next
+    if to_key != "" and is_smaller(low, to_key + to_primary)
+      low = to_key + to_primary
+    seek_row(t, low, s)
+    return s.there and (to == "" or is_smaller(row_name(t, s), to))
+  let high = to
+  if here != ""
+    let next = here
+    if way == 3
+      next = slice(here, 0, first_key_length(here))
+    if high == "" or is_smaller(next, high)
+      high = next
+  if to_key != ""
+    let next = to_key + to_primary + from_bytes([past])
+    if high == "" or is_smaller(next, high)
+      high = next
+  if high == ""
+    s.there = false
+  else
+    seek_row(t, high, s)
+  last_row(t, s)
+  if not s.there or is_smaller(row_name(t, s), from)
+    return false
+  if way == 3
+    # The first of those with the same key.
+    let name = row_name(t, s)
+    seek_row(t, slice(name, 0, first_key_length(name)), s)
+  return true
+
+fn do_errand(e: Engine, p: Page, b: Database, deal: Deal, one: Errand, out: Trouble) -> int
+  let table = one.shelf
+  if one.order > 0
+    table = one.order
+  match one.what
+    ErrandDo.put
+      return put_value(e, p, b, deal, one, out)
+    ErrandDo.order
+      fill_order(e, p, b, deal, one, out)
+      return undefined
+    ErrandDo.clear
+      if one.shelf > 0
+        empty_table(b, deal.undo, deal.changes, one.shelf)
+      for id in one.ids
+        empty_table(b, deal.undo, deal.changes, id)
+      if one.order == -1 and one.shelf > 0
+        erase_row(b, deal.undo, deal.changes, 0, f"g{one.shelf}")
+      return undefined
+    ErrandDo.delete
+      let s = Finger()
+      while next_place(b, table, 0, one.from, one.to, "", "", "", s)
+        erase_value(b, deal, one.shelf, row_name(b.tables[table], s))
+      return undefined
+    ErrandDo.count
+      let count = 0
+      if contains(b.tables, table)
+        let t = b.tables[table]
+        if one.from == "" and one.to == ""
+          count = t.size
+        else
+          let s = Finger()
+          seek_row(t, one.from, s)
+          while s.there and in_reach(row_name(t, s), one.from, one.to)
+            count += 1
+            next_row(t, s)
+      return whole_0 + count
+    ErrandDo.get, ErrandDo.key
+      let s = Finger()
+      if not next_place(b, table, 0, one.from, one.to, "", "", "", s)
+        return undefined
+      let name = row_name(b.tables[table], s)
+      if one.order > 0
+        name = row_value(b.tables[table], s)
+      if one.what == ErrandDo.key
+        return key_from_bytes(e, name)
+      return value_with_key(e, p, b, one.shelf, name)
+    ErrandDo.all, ErrandDo.all_keys, ErrandDo.records
+      let all = new_list_with(e, 8)
+      keep(e, all)
+      let mark = e.fresh_at
+      let s = Finger()
+      let here = ""
+      let count = 0
+      while (one.most == 0 or count < one.most) and next_place(b, table, one.path, one.from, one.to, here, "", "", s)
+        here = row_name(b.tables[table], s)
+        let name = here
+        if one.order > 0
+          name = row_value(b.tables[table], s)
+        if one.what == ErrandDo.all_keys
+          push_to_list(e, all, key_from_bytes(e, name))
+        else
+          let value = value_with_key(e, p, b, one.shelf, name)
+          if one.what == ErrandDo.records
+            keep(e, value)
+            let row = new_thing(e, p, "IDBRecord", 3)
+            keep(e, row)
+            set_field(e, row, 2, value)
+            set_field(e, row, 1, key_from_bytes(e, name))
+            set_field(e, row, 0, key_from_bytes(e, slice(here, 0, first_key_length(here))))
+            value = row
+          push_to_list(e, all, value)
+        e.fresh_at = mark
+        count += 1
+      return new_list_object(e, items_of(e, all))
+    else
+      return do_cursor(e, p, b, table, one)
+
+fn value_with_key(e: Engine, p: Page, b: Database, shelf: int, name: text) -> int
+  if not contains(b.tables, shelf)
+    return undefined
+  let s = Finger()
+  seek_row(b.tables[shelf], name, s)
+  if not s.found
+    return undefined
+  return value_in_row(e, p, row_value(b.tables[shelf], s))
+
+fn do_cursor(e: Engine, p: Page, b: Database, table: int, one: Errand) -> int
+  let o = one.cursor
+  let from = bytes_out(e, field(e, o, 9))
+  let to = bytes_out(e, field(e, o, 10))
+  let here = ""
+  if one.what == ErrandDo.go
+    here = bytes_out(e, field(e, o, 7))
+    if one.order > 0
+      here += bytes_out(e, field(e, o, 8))
+  let s = Finger()
+  let count = max(one.most, 1)
+  while count > 0
+    if not next_place(b, table, one.path, from, to, here, one.to_key, one.to_primary, s)
+      set_field(e, o, 3, undefined)
+      set_field(e, o, 4, undefined)
+      set_field(e, o, 5, undefined)
+      return null_value
+    here = row_name(b.tables[table], s)
+    count -= 1
+  let key = here
+  let primary = here
+  if one.order > 0
+    primary = row_value(b.tables[table], s)
+    key = slice(here, 0, length(here) - length(primary))
+  set_field(e, o, 7, byte_letters(e, key))
+  set_field(e, o, 8, byte_letters(e, primary))
+  set_field(e, o, 3, key_from_bytes(e, key))
+  set_field(e, o, 4, key_from_bytes(e, primary))
+  if field(e, o, 11) != true_value
+    set_field(e, o, 5, value_with_key(e, p, b, one.shelf, primary))
+  set_field(e, o, 6, true_value)
+  return o
+
+# Turns.
+
+# Transactions are only active in the turn that made them, and in the events of their requests.
+fn calm_deals(e: Engine)
+  e.fresh_deals = false
+  for one in e.deals
+    if one.fresh
+      one.fresh = false
+      if one.state == DealState.active
+        one.state = DealState.idle
+
+fn may_start(e: Engine, i: int) -> bool
+  let one = e.deals[i]
+  let b = e.bases[one.base]
+  if one.mode != deal_reads and b.holds == 0
+    ask_to_hold(e, e.pages[one.page], b, 1)
+    return false
+  if one.mode == deal_changes
+    return true
+  if length(b.grown) > 0 or b.gives_back and b.did_write and one.mode == deal_writes
+    return false
+  for j in 0..i
+    let other = e.deals[j]
+    if other.state != DealState.over and other.base == one.base and (one.mode != deal_reads or other.mode != deal_reads)
+      for id in one.scope
+        if contains(other.scope, id)
+          return false
+  return true
+
+# The next thing that one of the bases has to do for this page.
+fn step_bases(e: Engine, p: Page, d: nonion.Document) -> bool
+  if length(e.deals) + length(e.bases) == 0
+    return false
+  if e.fresh_deals
+    calm_deals(e)
+  for i in 0..length(e.bases)
+    if e.bases[i].in_use and length(e.bases[i].openings) > 0 and e.bases[i].openings[0].page == p.number and step_opening(e, p, d, i)
+      return true
+  let did = false
+  for i in 0..length(e.deals)
+    let one = e.deals[i]
+    if did or one.page != p.number or one.state == DealState.over
+      continue
+    if not one.started
+      if not may_start(e, i)
+        continue
+      one.started = true
+    if length(one.errands) > 0
+      let what = copy(one.errands[0])
+      remove(one.errands, 0)
+      answer_request(e, p, d, one.number, what)
+    else
+      finish_deal(e, p, d, i)
+    did = true
+  sweep_deals(e)
+  return did
+
+fn sweep_deals(e: Engine)
+  let i = 0
+  let dropped = false
+  while i < length(e.deals)
+    if e.deals[i].state == DealState.over
+      remove(e.deals, i)
+      dropped = true
+    else
+      i += 1
+  if dropped
+    drop_closed_links(e)
+  for b in e.bases
+    if b.in_use
+      let is_busy = false
+      let writes = false
+      let waits = false
+      for one in e.deals
+        if one.mode != deal_reads and not one.started and e.bases[one.base].name == b.name and e.bases[one.base].origin == b.origin
+          waits = true
+        if e.bases[one.base].name == b.name and e.bases[one.base].origin == b.origin and one.started
+          is_busy = true
+          if one.mode != deal_reads
+            writes = true
+      if not is_busy and length(b.grown) > 0
+        for more in b.grown
+          read_pieces(b, more)
+        clear(b.grown)
+      # It gives back when it's asked for, but not before it did something with it, or two processes would only hand it to each other.
+      if b.gives_back and not writes and (b.did_write or not waits) and not (b.holds == 2 and length(b.openings) > 0 and b.openings[0].stage != opens_first)
+        b.gives_back = false
+        if b.holds > 0
+          push(e.pages[0].wants, Want(what=Wants.base_hold, address=b.name, by=0, number=b.holds))
+          if b.asked <= b.holds
+            b.asked = 0
+          b.holds = 0
+      if length(b.links) == 0 and length(b.openings) == 0 and b.has_come and (e.keeps_bases or b.version == 0)
+        # Nobody uses it any more.
+        if e.keeps_bases
+          push(e.pages[0].wants, Want(what=Wants.base_close, address=b.name))
+        empty_base(b)
+        b.in_use = false
+
+fn answer_request(e: Engine, p: Page, d: nonion.Document, number: int, one: Errand)
+  let at = deal_at(e, number)
+  let deal = e.deals[at]
+  let b = e.bases[deal.base]
+  let trouble = Trouble()
+  let undo = length(deal.undo)
+  let changes = length(deal.changes)
+  keep(e, one.request)
+  keep(e, one.cursor)
+  let result = do_errand(e, p, b, deal, one, trouble)
+  keep(e, result)
+  if e.stopped
+    return
+  if e.thrown
+    e.thrown = false
+    trouble.name = "UnknownError"
+    trouble.words = "this value can't be read"
+  let has_request = is_object(one.request)
+  if trouble.name == ""
+    if has_request
+      let was = deal.state
+      settle_request(e, one.request, result, null_value)
+      tell_request(e, p, d, number, one.request, "success", 0, was)
+    return
+  take_back(b, deal.undo, undo)
+  while length(deal.changes) > changes
+    pop(deal.changes)
+  let mistake = new_mistake(e, p, trouble.name, trouble.words)
+  keep(e, mistake)
+  if not has_request
+    abort_deal(e, at, mistake)
+    return
+  settle_request(e, one.request, undefined, mistake)
+  let fine = tell_request(e, p, d, number, one.request, "error", bit_bubbles + bit_cancelable, deal.state)
+  let now = deal_at(e, number)
+  if fine and now >= 0
+    abort_deal(e, now, mistake)
+
+fn settle_request(e: Engine, request: int, result: int, mistake: int)
+  set_field(e, request, 0, result)
+  set_field(e, request, 1, mistake)
+  set_field(e, request, 4, true_value)
+
+# Sends the event of a request, in which its transaction is active. When a listener throws, the transaction ends.
+fn tell_request(e: Engine, p: Page, d: nonion.Document, number: int, request: int, type: text, bits: int, was: DealState) -> bool
+  let at = deal_at(e, number)
+  if at >= 0 and was != DealState.commits
+    e.deals[at].state = DealState.active
+  let before = e.heard_mistakes
+  let fine = fire(e, p, d, request, type, bits)
+  if e.stopped
+    return false
+  at = deal_at(e, number)
+  if at >= 0 and e.deals[at].state == DealState.active
+    e.deals[at].state = DealState.idle
+  if at >= 0 and e.heard_mistakes != before and e.deals[at].state != DealState.commits
+    let mistake = new_mistake(e, p, "AbortError", "a listener failed")
+    keep(e, mistake)
+    abort_deal(e, at, mistake)
+  return fine
+
+fn finish_deal(e: Engine, p: Page, d: nonion.Document, i: int)
+  let deal = e.deals[i]
+  let b = e.bases[deal.base]
+  if b.size > most_of_base and length(deal.changes) > 0
+    let mistake = new_mistake(e, p, "QuotaExceededError", "the database would be too large")
+    keep(e, mistake)
+    abort_deal(e, i, mistake)
+    return
+  deal.state = DealState.over
+  if deal.mode != deal_reads
+    b.did_write = true
+  if length(deal.changes) > 0 and e.keeps_bases
+    save_changes(e, p, b, deal.changes)
+  let object = deal.object
+  let link = deal.link
+  keep(e, object)
+  let changes = deal.mode == deal_changes
+  drop_closed_links(e)
+  if changes
+    set_field(e, link, 4, undefined)
+  fire(e, p, d, object, "complete", 0)
+
+fn save_changes(e: Engine, p: Page, b: Database, changes: [text])
+  let piece = one_piece(changes)
+  b.written += length(piece)
+  # Others who have it open only hear of pieces.
+  push(p.wants, Want(what=Wants.base_add, address=b.name, body=piece, by=b.version))
+  if b.written > 1000000 and b.written > b.size * 4 or b.written > most_of_base and b.written > b.size + b.size // 4
+    save_whole(p, b)
+
+fn save_whole(p: Page, b: Database)
+  let all = whole_base(b)
+  b.written = length(all)
+  push(p.wants, Want(what=Wants.base_set, address=b.name, body=all, by=b.version))
+
+# Takes back all of a transaction. The events come later.
+fn abort_deal(e: Engine, i: int, mistake: int)
+  let deal = e.deals[i]
+  let b = e.bases[deal.base]
+  let p = e.pages[deal.page]
+  keep(e, mistake)
+  deal.state = DealState.over
+  take_back(b, deal.undo, 0)
+  if deal.mode == deal_changes
+    # Stores that were made here have no indexes any more, and names are the old ones again.
+    read_shape(b)
+    set_field(e, deal.link, 2, number_value(number64(b.version)))
+    set_field(e, deal.link, 5, name_list(e, p, shelf_names(b)))
+    for store in items_of(e, field(e, deal.object, 6))
+      let which = shelf_at(b, field_int(e, store, 1))
+      if which >= 0
+        set_field(e, store, 2, text_value(e, b.shelves[which].name))
+        for index in items_of(e, field(e, store, 4))
+          let order = order_at(b.shelves[which], field_int(e, index, 1))
+          if order >= 0
+            set_field(e, index, 2, text_value(e, b.shelves[which].orders[order].name))
+  set_field(e, deal.object, 4, mistake)
+  for one in deal.errands
+    if is_object(one.request)
+      let error = new_mistake(e, p, "AbortError", "the transaction was aborted")
+      keep(e, error)
+      settle_request(e, one.request, undefined, error)
+      push(p.tasks, Task(what=Tasks.base, target=one.request, by=base_error))
+  push(p.tasks, Task(what=Tasks.base, target=deal.object, by=base_abort))
+
+const base_error = 0
+const base_abort = 1
+const base_change = 2
+
+fn base_task(e: Engine, p: Page, d: nonion.Document, one: Task)
+  if one.by == base_error
+    fire(e, p, d, one.target, "error", bit_bubbles + bit_cancelable)
+  else if one.by == base_abort
+    let link = field(e, one.target, 1)
+    if field(e, link, 4) == one.target
+      set_field(e, link, 4, undefined)
+    fire(e, p, d, one.target, "abort", bit_bubbles)
+  else if field(e, one.target, 3) != true_value
+    let parts = split(one.words, " ")
+    let new = null_value
+    if parts[1] != "-"
+      let to = int(parts[1]) else 0
+      new = number_value(number64(to))
+    let old = int(parts[0]) else 0
+    tell_version(e, p, d, one.target, "versionchange", old, new)
+
+fn tell_version(e: Engine, p: Page, d: nonion.Document, o: int, type: text, old: int, new: int) -> bool
+  let event = new_event(e, p, "IDBVersionChangeEvent", type, bit_trusted)
+  keep(e, event)
+  set_event_more(e, event, EventDo.oldVersion, number_value(number64(old)))
+  set_event_more(e, event, EventDo.newVersion, new)
+  return send_event(e, p, d, event, o)
+
+# Opening and deleting.
+
+# As much as the program keeps of one, so that a page hears of it.
+const most_of_base = 800000000
+
+const opens_first = 0
+const opens_asked = 1
+const opens_blocked = 2
+const opens_changes = 3
+
+fn fail_opening(e: Engine, p: Page, d: nonion.Document, base: int, name: text, words: text)
+  let request = e.bases[base].openings[0].request
+  keep(e, request)
+  remove(e.bases[base].openings, 0)
+  let mistake = new_mistake(e, p, name, words)
+  keep(e, mistake)
+  settle_request(e, request, undefined, mistake)
+  set_field(e, request, 3, null_value)
+  fire(e, p, d, request, "error", bit_bubbles + bit_cancelable)
+  sweep_deals(e)
+
+# False when it has to wait.
+fn step_opening(e: Engine, p: Page, d: nonion.Document, base: int) -> bool
+  let b = e.bases[base]
+  if not b.has_come
+    if e.keeps_bases
+      if not b.was_asked
+        b.was_asked = true
+        push(p.wants, Want(what=Wants.base_open, address=b.name))
+      return false
+    b.has_come = true
+    b.holds = 2
+  let one = b.openings[0]
+  if one.stage == opens_changes
+    if deal_at(e, one.deal) >= 0
+      return false
+    return end_opening(e, p, d, base)
+  if one.stage == opens_first
+    let version = one.version
+    if not one.deletes
+      if version == -1
+        version = max(b.version, 1)
+        one.version = version
+      if version < b.version
+        fail_opening(e, p, d, base, "VersionError", f"the database has version {b.version} already")
+        return true
+      if version == b.version
+        let request = one.request
+        let link = new_link(e, p, base)
+        remove(b.openings, 0)
+        settle_request(e, request, link, null_value)
+        fire(e, p, d, request, "success", 0)
+        return true
+    one.old = b.version
+    one.stage = opens_asked
+    let words = f"{b.version} {version}"
+    if one.deletes
+      words = f"{b.version} -"
+    for o in b.links
+      push(e.pages[page_of(e, o)].tasks, Task(what=Tasks.base, target=o, by=base_change, words=words))
+    b.told_others = false
+    b.others_stay = false
+    if b.holds < 2
+      ask_to_hold(e, p, b, 2)
+      b.told_others = true
+      push(p.wants, Want(what=Wants.base_tell, address=b.name, words="change " + words))
+    return true
+  for q in e.pages
+    for task in q.tasks
+      if task.what == Tasks.base and task.by == base_change and field_int(e, task.target, 0) == base
+        return false
+  if length(b.links) > 0 or b.holds < 2
+    if one.stage == opens_asked and (length(b.links) > 0 or b.others_stay)
+      one.stage = opens_blocked
+      let new = number_value(number64(one.version))
+      if one.deletes
+        new = null_value
+      tell_version(e, p, d, one.request, "blocked", one.old, new)
+      return true
+    return false
+  if one.deletes
+    let request = one.request
+    keep(e, request)
+    let old = b.version
+    remove(b.openings, 0)
+    empty_base(b)
+    b.written = 0
+    if e.keeps_bases
+      push(p.wants, Want(what=Wants.base_set, address=b.name))
+    settle_request(e, request, undefined, null_value)
+    tell_version(e, p, d, request, "success", old, null_value)
+    lower_hold(e, p, base)
+    sweep_deals(e)
+    return true
+  # The version changes, in a transaction of its own.
+  let link = new_link(e, p, base)
+  let scope: [int] = []
+  let request = one.request
+  let transaction = new_deal(e, p, link, base, deal_changes, scope, "versionchange", "default", [])
+  let deal = e.deals[length(e.deals) - 1]
+  deal.started = true
+  deal.fresh = false
+  one.deal = deal.number
+  one.link = link
+  one.stage = opens_changes
+  let old = b.version
+  let new = one.version
+  b.version = new
+  write_shape(e, length(e.deals) - 1)
+  set_field(e, link, 2, number_value(number64(new)))
+  set_field(e, link, 4, transaction)
+  settle_request(e, request, link, null_value)
+  set_field(e, request, 3, transaction)
+  let number = deal.number
+  let before = e.heard_mistakes
+  tell_version(e, p, d, request, "upgradeneeded", old, number_value(number64(new)))
+  if e.stopped
+    return true
+  let at = deal_at(e, number)
+  if at >= 0
+    if e.deals[at].state == DealState.active
+      e.deals[at].state = DealState.idle
+    if e.heard_mistakes != before
+      let mistake = new_mistake(e, p, "AbortError", "a listener failed")
+      keep(e, mistake)
+      abort_deal(e, at, mistake)
+  return true
+
+# The transaction that changed the version is over.
+fn end_opening(e: Engine, p: Page, d: nonion.Document, base: int) -> bool
+  let b = e.bases[base]
+  let one = copy(b.openings[0])
+  for task in p.tasks
+    if task.what == Tasks.base
+      return false
+  lower_hold(e, p, base)
+  let link = one.link
+  keep(e, link)
+  keep(e, one.request)
+  set_field(e, one.request, 3, null_value)
+  if b.version != one.version or field(e, link, 3) == true_value
+    if field(e, link, 3) != true_value
+      set_field(e, link, 3, true_value)
+      drop_closed_links(e)
+    fail_opening(e, p, d, base, "AbortError", "the version couldn't be changed")
+    return true
+  remove(b.openings, 0)
+  fire(e, p, d, one.request, "success", 0)
+  return true
+
+fn new_link(e: Engine, p: Page, base: int) -> int
+  let out = new_thing(e, p, "IDBDatabase", 6)
+  keep(e, out)
+  let b = e.bases[base]
+  set_field(e, out, 0, whole_0 + base)
+  set_field(e, out, 1, text_value(e, b.name))
+  set_field(e, out, 2, number_value(number64(b.version)))
+  set_field(e, out, 3, false_value)
+  push(b.links, out)
+  return out
+
+# Other processes. Who holds a base may write to it, and nobody else can do so meanwhile.
+
+fn ask_to_hold(e: Engine, p: Page, b: Database, how: int)
+  if b.asked < how
+    b.asked = how
+    push(p.wants, Want(what=Wants.base_hold, address=b.name, by=how, number=b.holds))
+
+fn lower_hold(e: Engine, p: Page, base: int)
+  let b = e.bases[base]
+  if e.keeps_bases and b.holds == 2
+    b.holds = 1
+    b.asked = 1
+    push(p.wants, Want(what=Wants.base_hold, address=b.name, by=1, number=2))
+
+fn base_named(e: Engine, name: text) -> int
+  for i, b in e.bases
+    if b.in_use and b.name == name
+      return i
+  return -1
+
+fn file_came(e: Engine, name: text, what: text, holds: int)
+  let i = base_named(e, name)
+  if i < 0 or e.bases[i].has_come
+    return
+  let b = e.bases[i]
+  empty_base(b)
+  let fine = read_pieces(b, what)
+  b.has_come = true
+  b.holds = holds
+  b.asked = holds
+  b.written = length(what)
+  if holds > 0 and (fine < length(what) or length(what) > 100000 and length(what) > b.size * 3)
+    save_whole(e.pages[0], b)
+
+fn file_grew(e: Engine, name: text, what: text)
+  let i = base_named(e, name)
+  if i < 0 or not e.bases[i].has_come
+    return
+  push(e.bases[i].grown, what)
+  e.bases[i].written += length(what)
+  sweep_deals(e)
+
+fn bases_listed(e: Engine, number: int, names: [text], versions: [int])
+  for one in e.base_lists
+    if one.number == number
+      one.names = copy(names)
+      one.versions = copy(versions)
+      push(e.pages[one.page].tasks, Task(what=Tasks.base_list, by=number))
+
+fn answer_base_list(e: Engine, number: int)
+  for i, one in e.base_lists
+    if one.number == number
+      let promise = one.promise
+      keep(e, promise)
+      let list = base_list(e, one.names, one.versions)
+      remove(e.base_lists, i)
+      resolve_promise(e, promise, list)
+      return
+
+fn hold_came(e: Engine, name: text, how: int)
+  let i = base_named(e, name)
+  if i >= 0
+    e.bases[i].holds = how
+    e.bases[i].asked = max(e.bases[i].asked, how)
+    e.bases[i].did_write = false
+
+fn hold_is_wanted(e: Engine, name: text)
+  let i = base_named(e, name)
+  if i >= 0 and e.bases[i].holds > 0
+    e.bases[i].gives_back = true
+    sweep_deals(e)
+
+fn base_word_came(e: Engine, name: text, words: text)
+  let i = base_named(e, name)
+  if i < 0
+    return
+  let b = e.bases[i]
+  if words == "stays"
+    b.others_stay = true
+  else if starts_with(words, "change ")
+    for o in b.links
+      push(e.pages[page_of(e, o)].tasks, Task(what=Tasks.base, target=o, by=base_change, words=slice(words, 7, length(words))))
+    # Those who still use it afterwards are in the way.
+    push(e.pages[0].tasks, Task(what=Tasks.base_stays, by=i))
+
+fn tell_stays(e: Engine, base: int)
+  let b = e.bases[base]
+  if b.in_use and length(b.links) > 0
+    push(e.pages[0].wants, Want(what=Wants.base_tell, address=b.name, words="stays"))
+
+# A page or worker ends, and what it was doing with it.
+fn end_bases(e: Engine, page: int)
+  for i in 0..length(e.deals)
+    if e.deals[i].page == page and e.deals[i].state != DealState.over
+      take_back(e.bases[e.deals[i].base], e.deals[i].undo, 0)
+      if e.deals[i].mode == deal_changes
+        read_shape(e.bases[e.deals[i].base])
+      e.deals[i].state = DealState.over
+  for b in e.bases
+    let at = 0
+    while at < length(b.links)
+      if page_of(e, b.links[at]) == page
+        set_field(e, b.links[at], 3, true_value)
+        remove(b.links, at)
+      else
+        at += 1
+    at = 0
+    while at < length(b.openings)
+      if b.openings[at].page == page
+        remove(b.openings, at)
+      else
+        at += 1
+
+fn mark_bases(e: Engine)
+  for one in e.base_lists
+    mark_value(e, one.promise)
+  for b in e.bases
+    for o in b.links
+      mark_value(e, o)
+    for one in b.openings
+      mark_value(e, one.request)
+      if one.link != 0
+        mark_value(e, one.link)
+  for one in e.deals
+    mark_value(e, one.object)
+    mark_value(e, one.link)
+    for what in one.errands
+      if what.request != 0
+        mark_value(e, what.request)
+      if what.cursor != 0
+        mark_value(e, what.cursor)
+
+# On the way of an event, a transaction is around its requests, and a database around its transactions.
+fn add_owners(e: Engine, p: Page, o: int, way: Way)
+  if not is_object(o) or not is_class(e, o, page_class)
+    return
+  let transaction = o
+  if is_named(e, p, o, "IDBRequest")
+    transaction = field(e, o, 3)
+    if not is_object(transaction)
+      return
+    add_owner(way, transaction)
+  else if not is_named(e, p, o, "IDBTransaction")
+    return
+  add_owner(way, field(e, transaction, 1))
+
+fn add_owner(way: Way, o: int)
+  push(way.places, o)
+  push(way.targets, undefined)
+  push(way.others, undefined)
+  push(way.marks, 0)

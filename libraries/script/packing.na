@@ -10,8 +10,11 @@ record Packer
   # Who gets it, as in `Wants.message`.
   to=0
   origin=""
+  # For something that stays with this website, such as a database, and may hold keys.
+  stays=false
 
 record Unpacker
+  stays=false
   what=""
   at=0
   seen:[int]
@@ -114,6 +117,19 @@ fn pack_object(e: Engine, p: Page, v: int, out: Packer)
       push(out.parts, "X")
       pack_text(out, text_from(e, to_text(e, field(e, v, 0))))
       pack_text(out, text_from(e, to_text(e, field(e, v, 1))))
+    else if name == "ImageData"
+      push(out.parts, f"I{field_int(e, v, 1)};{field_int(e, v, 2)};")
+      pack_part(e, p, field(e, v, 0), out)
+    else if number_fields(name) > 0
+      push(out.parts, "G")
+      pack_text(out, name)
+      for i in 0..number_fields(name)
+        pack_part(e, p, field(e, v, i), out)
+    else if name == "CryptoKey" and out.stays
+      push(out.parts, "K")
+      for i in 0..10
+        if i != k_algorithm and i != k_uses_list
+          pack_part(e, p, field(e, v, i), out)
     else
       throw_dom(e, p, "DataCloneError", "a " + name + " can't go to another website")
   else if class == list_class
@@ -123,6 +139,14 @@ fn pack_object(e: Engine, p: Page, v: int, out: Packer)
   else
     push(out.parts, "O")
     pack_members(e, p, v, own_keys(e, v), out)
+
+# How many fields an object has that is only made of numbers, or of points for a `DOMQuad`.
+fn number_fields(name: text) -> int
+  if contains(["DOMPoint", "DOMPointReadOnly", "DOMRect", "DOMRectReadOnly", "DOMQuad"], name)
+    return 4
+  if name == "DOMMatrix" or name == "DOMMatrixReadOnly"
+    return 17
+  return 0
 
 fn pack_members(e: Engine, p: Page, v: int, keys: [int], out: Packer)
   for key in keys
@@ -326,6 +350,40 @@ fn unpack_one(e: Engine, p: Page, r: Unpacker) -> int
         r.broke = true
         return undefined
       set_field(e, out, i, v)
+  else if kind == 71
+    # G
+    let name = unpack_text(r)
+    if number_fields(name) == 0
+      r.broke = true
+      return undefined
+    out = new_thing(e, p, name, number_fields(name))
+    keep(e, out)
+    r.seen[place] = out
+    for i in 0..number_fields(name)
+      let v = unpack_part(e, p, r)
+      let fine = not is_object(v) and not is_string(v) and not is_big(v) and v != undefined and v != null_value
+      if name == "DOMQuad"
+        fine = is_object(v) and is_class(e, v, page_class) and is_named(e, p, v, "DOMPoint")
+      if not fine
+        r.broke = true
+        return undefined
+      set_field(e, out, i, v)
+  else if kind == 73
+    # I
+    let w = unpack_int(r)
+    let h = unpack_int(r)
+    let data = unpack_part(e, p, r)
+    if r.broke or w < 1 or h < 1 or w > 100000 or h > 100000 or not is_object(data) or not is_class(e, data, typed_class) or kind_of_items(e, data) != int(Item.clamped) or typed_length(e, data) != w * h * 4
+      r.broke = true
+      return undefined
+    out = new_dots(e, p, data, w, h)
+  else if kind == 75 and r.stays
+    # K
+    out = new_thing(e, p, "CryptoKey", 10)
+    keep(e, out)
+    for i in 0..10
+      if i != k_algorithm and i != k_uses_list
+        set_field(e, out, i, unpack_part(e, p, r))
   else if kind == 88
     # X
     let name = unpack_text(r)

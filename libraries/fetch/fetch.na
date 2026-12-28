@@ -10,6 +10,7 @@ use curve
 use der
 use edwards
 use hash
+use keeper
 use keyforms
 use line
 use names
@@ -1647,3 +1648,57 @@ fn shared_with(kind: text, key: bytes, other: bytes) -> Bytes?
   if length(place) == 0
     return none
   return Bytes(b=place)
+
+# What websites keep in databases (`indexedDB`). One keeper is for all pages of a program or of a window with its own cookies, and with ""
+# as its folder it only remembers. Pages say what they want, this answers in `take_kept`, and both go to a page and back in their order.
+# `who` is a number for the process of a page. `origin` has to be what the program knows about that page, not what the page says.
+record KeptUser who=0 holds=0 is_asked=false
+record KeptWish who=0 how=0
+record KeptBase origin="" name="" size=0 is_broken=false pieces:[text] users:[KeptUser] waits:[int] wishes:[KeptWish]
+record KeptSite origin="" names:[text] versions:[int] sizes:[int]
+# `came`: all of a base in `words`, and `how` much of it the page holds. `grew`: more `words` for its end. `held`: it holds `how` much now.
+# `wanted`: somebody else would like to write. `told`: another page's `words`. `list`: `names` and `versions` for the question number `how`.
+enum KeptKinds came grew held wanted told list
+record KeptAnswer who=0 kind=KeptKinds.came name="" words="" how=0 names:[text] versions:[int]
+record Keeper folder="" bases:[KeptBase] sites:[KeptSite] answers:[KeptAnswer]
+
+fn new_keeper(folder: text) -> Keeper
+  return Keeper(folder=folder)
+
+fn open_kept(k: Keeper, who: int, origin: text, name: text)
+  open_base(k, who, origin, name)
+
+# Puts a piece at the end of a base. Only for who holds it.
+fn add_kept(k: Keeper, who: int, origin: text, name: text, what: text, version: int)
+  add_to_base(k, who, origin, name, what, version)
+
+# Puts all of a base in the place of what was there. Nothing deletes it.
+fn put_kept(k: Keeper, who: int, origin: text, name: text, what: text, version: int)
+  put_base(k, who, origin, name, what, version)
+
+# `how` is 1 to be the only one who writes, 2 to be the only one who has it open, and 0 for neither. `was` is what the page had until now.
+fn hold_kept(k: Keeper, who: int, origin: text, name: text, how: int, was: int)
+  hold_base(k, who, origin, name, how, was)
+
+# Says something to all others who have the base open.
+fn tell_kept(k: Keeper, who: int, origin: text, name: text, words: text)
+  tell_base(k, who, origin, name, words)
+
+fn close_kept(k: Keeper, who: int, origin: text, name: text)
+  close_base(k, who, origin, name)
+
+fn list_kept(k: Keeper, who: int, origin: text, number: int)
+  list_bases(k, who, origin, number)
+
+# For a process that ended, or that shows another website now.
+fn leave_kept(k: Keeper, who: int)
+  leave_bases(k, who)
+
+# Forgets all that a website keeps, for a button that clears its data.
+fn forget_kept(k: Keeper, origin: text)
+  forget_site(k, origin)
+
+fn take_kept(k: Keeper) -> [KeptAnswer]
+  let out = take k.answers
+  k.answers = []
+  return out

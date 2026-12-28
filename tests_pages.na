@@ -556,6 +556,7 @@ record World
   wanted:[script.Want]
   wanted_by:[int]
   is_done=false
+  keepers:[fetch.Keeper]
   # Milliseconds that went by only because something moved.
   moved=0
 
@@ -576,6 +577,7 @@ fn begin_engine(page: nonion.Document, root: text) -> script.Engine
     page.shelf = shelf
   let e = script.new_engine()
   e.asks_now = address_of(answer_now)
+  e.keeps_bases = true
   e.most_time = 5000.0
   e.takes_frames = true
   e.plays_films = true
@@ -624,6 +626,49 @@ fn run_whole(source: text, address: text, root: text, most: int, site: Site) -> 
         go_ahead(e, wait)
   return world
 
+# What pages write into databases goes to the keeper, and its answers to all pages, as in a browser with a process for each.
+fn keep_for(world: World, k: int, want: script.Want)
+  if length(world.keepers) == 0
+    push(world.keepers, fetch.new_keeper(""))
+  let keeper = world.keepers[0]
+  let from = world.links[k].origin
+  match want.what
+    script.Wants.base_open
+      fetch.open_kept(keeper, k, from, want.address)
+    script.Wants.base_add
+      fetch.add_kept(keeper, k, from, want.address, want.body, want.by)
+    script.Wants.base_set
+      fetch.put_kept(keeper, k, from, want.address, want.body, want.by)
+    script.Wants.base_hold
+      fetch.hold_kept(keeper, k, from, want.address, want.by, want.number)
+    script.Wants.base_tell
+      fetch.tell_kept(keeper, k, from, want.address, want.words)
+    script.Wants.base_close
+      fetch.close_kept(keeper, k, from, want.address)
+    script.Wants.base_list
+      fetch.list_kept(keeper, k, from, want.number)
+    else
+      return
+  hand_kept(world)
+
+fn hand_kept(world: World)
+  for keeper in world.keepers
+    for one in fetch.take_kept(keeper)
+      let e = world.engines[one.who]
+      match one.kind
+        fetch.KeptKinds.came
+          script.base_came(e, one.name, one.words, one.how)
+        fetch.KeptKinds.grew
+          script.base_grew(e, one.name, one.words)
+        fetch.KeptKinds.held
+          script.base_held(e, one.name, one.how)
+        fetch.KeptKinds.wanted
+          script.base_wanted(e, one.name)
+        fetch.KeptKinds.told
+          script.base_told(e, one.name, one.words)
+        fetch.KeptKinds.list
+          script.bases_are(e, one.how, one.names, one.versions)
+
 fn one_turn(world: World, k: int) -> bool or mistake
   let e = world.engines[k]
   let more = script.run_page(e, 30.0)
@@ -669,6 +714,8 @@ fn one_turn(world: World, k: int) -> bool or mistake
         push(world.wanted_by, world.links[k].parent)
       else if want.what == script.Wants.socket or want.what == script.Wants.socket_say or want.what == script.Wants.socket_end
         answer_line(world, e, k, want)
+      else if int(want.what) >= int(script.Wants.base_open)
+        keep_for(world, k, want)
       else if want.what == script.Wants.message
         carry(world, k, i, want)
       else if want.what == script.Wants.done and k > 0
@@ -725,9 +772,12 @@ fn carry(world: World, k: int, page: int, want: script.Want)
 
 # A frame gets a page of another website.
 fn begin_elsewhere(world: World, k: int, want: script.Want)
-  for one in world.links
+  for i, one in world.links
     if one.parent == k and one.frame == want.number
       one.ended = true
+      for keeper in world.keepers
+        fetch.leave_kept(keeper, i)
+  hand_kept(world)
   let e = world.engines[k]
   script.frame_elsewhere(e, want.number, want.by)
   let words = want.body

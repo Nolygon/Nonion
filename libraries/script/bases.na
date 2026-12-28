@@ -1,0 +1,386 @@
+# Where `indexedDB` keeps what it has: https://w3c.github.io/IndexedDB/
+#
+# A base is a few tables, and a table is a row of names in order with a value for each, both as bytes. Table 0 has what the base is made of,
+# under `s`, and the next number of each store under `g` and the number of its table. An object store has one table, with the packed values
+# under their keys, and each of its indexes has another: there the name is the key of the index with the key in the store behind it, and
+# the value is that second key.
+#
+# All of it is in memory while somebody uses the base. The program only keeps a file for each, see `Wants.base_open`: every transaction adds
+# a piece with what it changed to the end. A piece is its length, a sum over its bytes, and the changes. After a crash, the last one can be
+# cut off, and is left out then.
+
+# A table is cut into blocks, so that a new row only moves a few others.
+record Rows names:[text] values:[text]
+record Table blocks:[Rows] size=0
+
+# Where something is in a table.
+record Finger block=0 at=0 found=false there=false
+
+record Ordering id=0 name="" path="" unique=false multi=false
+record Shelf id=0 name="" path="" counts=false orders:[Ordering]
+
+# Someone who wants to open a base or to delete it, in turn.
+record Opening request=0 page=0 deletes=false version = -1 stage=0 link=0 deal=0 old=0
+
+record Database
+  in_use=true
+  origin=""
+  name=""
+  version=0
+  next_id=1
+  tables:{int: Table}
+  shelves:[Shelf]
+  # The open `IDBDatabase` objects.
+  links:[int]
+  openings:[Opening]
+  # Whether the file came, or was asked for.
+  has_come=false
+  was_asked=false
+  # The bytes of all rows, and those of the file.
+  size=0
+  written=0
+  # What this process may do: 0 only read, 1 write, 2 be alone with it. `asked` is what it asked for.
+  holds=0
+  asked=0
+  gives_back=false
+  did_write=false
+  # What other processes wrote while somebody here was reading.
+  grown:[text]
+  # Whether other processes know that somebody wants to be alone, and one has answered that it still uses the base.
+  told_others=false
+  others_stay=false
+
+# How to take back one change: a row had this value, there was no row, or the whole table was another one.
+enum Undoing had absent whole
+record Undo what=Undoing.absent table=0 name="" value="" old:[Table]
+
+fn is_smaller(a: text, b: text) -> bool
+  let count = min(length(a), length(b))
+  for i in 0..count
+    if a[i] != b[i]
+      return a[i] < b[i]
+  return length(a) < length(b)
+
+# The first row that isn't before `name`.
+fn seek_row(t: Table, name: text, s: Finger)
+  let low = 0
+  let high = length(t.blocks)
+  while high - low > 1
+    let middle = (low + high) // 2
+    if is_smaller(name, t.blocks[middle].names[0])
+      high = middle
+    else
+      low = middle
+  s.block = low
+  s.at = 0
+  s.found = false
+  s.there = low < length(t.blocks)
+  if not s.there
+    return
+  let rows = t.blocks[low]
+  let from = 0
+  let to = length(rows.names)
+  while from < to
+    let middle = (from + to) // 2
+    if is_smaller(rows.names[middle], name)
+      from = middle + 1
+    else
+      to = middle
+  s.at = from
+  if from < length(rows.names)
+    s.found = rows.names[from] == name
+  else
+    s.block = low + 1
+    s.at = 0
+    s.there = s.block < length(t.blocks)
+
+fn next_row(t: Table, s: Finger)
+  s.at += 1
+  if s.at >= length(t.blocks[s.block].names)
+    s.block += 1
+    s.at = 0
+    s.there = s.block < length(t.blocks)
+
+fn last_row(t: Table, s: Finger)
+  if not s.there
+    s.block = length(t.blocks)
+    s.at = 0
+  s.at -= 1
+  if s.at < 0
+    s.block -= 1
+    s.there = s.block >= 0
+    if s.there
+      s.at = length(t.blocks[s.block].names) - 1
+  else
+    s.there = true
+
+fn row_name(t: Table, s: Finger) -> text
+  return t.blocks[s.block].names[s.at]
+
+fn row_value(t: Table, s: Finger) -> text
+  return t.blocks[s.block].values[s.at]
+
+fn set_row(b: Database, t: Table, name: text, value: text)
+  let s = Finger()
+  seek_row(t, name, s)
+  if s.found
+    b.size += length(value) - length(row_value(t, s))
+    t.blocks[s.block].values[s.at] = value
+    return
+  b.size += length(name) + length(value)
+  t.size += 1
+  if length(t.blocks) == 0
+    push(t.blocks, Rows(names=[name], values=[value]))
+    return
+  # A new row goes to the end of a block rather than before the next one.
+  if s.at == 0 and s.block > 0
+    s.block -= 1
+    s.at = length(t.blocks[s.block].names)
+  let rows = t.blocks[s.block]
+  insert(rows.names, s.at, name)
+  insert(rows.values, s.at, value)
+  let count = length(rows.names)
+  if count > 256
+    let half = count // 2
+    if s.at == count - 1
+      # Rows that come in order fill their blocks.
+      half = count - 1
+    let more = Rows(names=slice(rows.names, half, count), values=slice(rows.values, half, count))
+    rows.names = slice(rows.names, 0, half)
+    rows.values = slice(rows.values, 0, half)
+    insert(t.blocks, s.block + 1, more)
+
+fn drop_row(b: Database, t: Table, name: text)
+  let s = Finger()
+  seek_row(t, name, s)
+  if not s.found
+    return
+  let rows = t.blocks[s.block]
+  b.size -= length(name) + length(rows.values[s.at])
+  t.size -= 1
+  remove(rows.names, s.at)
+  remove(rows.values, s.at)
+  if length(rows.names) == 0
+    remove(t.blocks, s.block)
+
+fn table_bytes(t: Table) -> int
+  let out = 0
+  for rows in t.blocks
+    for i in 0..length(rows.names)
+      out += length(rows.names[i]) + length(rows.values[i])
+  return out
+
+# Changes of a transaction, which can be taken back. `changes` is what goes into the file: `=` with the table, the name and the value, `-` with
+# the table and the name, or `0` with the table, which is empty then.
+
+fn field_bytes(what: text) -> text
+  return f"{length(what)};" + what
+
+fn write_row(b: Database, undo: [Undo], changes: [text], table: int, name: text, value: text)
+  if not contains(b.tables, table)
+    b.tables[table] = Table()
+  let t = b.tables[table]
+  let s = Finger()
+  seek_row(t, name, s)
+  if s.found
+    push(undo, Undo(what=Undoing.had, table=table, name=name, value=row_value(t, s)))
+  else
+    push(undo, Undo(what=Undoing.absent, table=table, name=name))
+  set_row(b, t, name, value)
+  push(changes, f"={table};", field_bytes(name), field_bytes(value))
+
+fn erase_row(b: Database, undo: [Undo], changes: [text], table: int, name: text)
+  if not contains(b.tables, table)
+    return
+  let t = b.tables[table]
+  let s = Finger()
+  seek_row(t, name, s)
+  if not s.found
+    return
+  push(undo, Undo(what=Undoing.had, table=table, name=name, value=row_value(t, s)))
+  drop_row(b, t, name)
+  push(changes, f"-{table};", field_bytes(name))
+
+fn empty_table(b: Database, undo: [Undo], changes: [text], table: int)
+  if not contains(b.tables, table)
+    return
+  let one = Undo(what=Undoing.whole, table=table)
+  b.size -= table_bytes(b.tables[table])
+  push(one.old, copy(b.tables[table]))
+  push(undo, one)
+  b.tables[table] = Table()
+  push(changes, f"0{table};")
+
+fn take_back(b: Database, undo: [Undo], until: int)
+  while length(undo) > until
+    let one = pop(undo)
+    if one.what == Undoing.whole
+      if contains(b.tables, one.table)
+        b.size -= table_bytes(b.tables[one.table])
+      b.size += table_bytes(one.old[0])
+      b.tables[one.table] = copy(one.old[0])
+    else if contains(b.tables, one.table)
+      if one.what == Undoing.had
+        set_row(b, b.tables[one.table], one.name, one.value)
+      else
+        drop_row(b, b.tables[one.table], one.name)
+
+# The file.
+
+fn sum_of(what: text) -> int
+  let out = 5381
+  for i in 0..length(what)
+    out = bit_and(out * 33 + what[i], 281474976710655)
+  return out
+
+fn one_piece(changes: [text]) -> text
+  let body = join(changes, "")
+  return f"{length(body)};{sum_of(body)};" + body
+
+fn change_base(b: Database, body: text)
+  let r = Unpacker(what=body)
+  while r.at < length(body) and not r.broke
+    let kind = unpack_letter(r)
+    let table = unpack_int(r)
+    if r.broke
+      return
+    if not contains(b.tables, table)
+      b.tables[table] = Table()
+    # = - 0
+    if kind == 61
+      let name = unpack_text(r)
+      let value = unpack_text(r)
+      if not r.broke
+        set_row(b, b.tables[table], name, value)
+    else if kind == 45
+      let name = unpack_text(r)
+      if not r.broke
+        drop_row(b, b.tables[table], name)
+    else if kind == 48
+      b.size -= table_bytes(b.tables[table])
+      b.tables[table] = Table()
+    else
+      return
+
+# Reads pieces for as long as they are whole, and gives back how many bytes that were.
+fn read_pieces(b: Database, what: text) -> int
+  let r = Unpacker(what=what)
+  let fine = 0
+  while r.at < length(what)
+    let count = unpack_int(r)
+    let sum = unpack_int(r)
+    if r.broke or count < 0 or r.at + count > length(what)
+      break
+    let body = slice(what, r.at, r.at + count)
+    if sum_of(body) != sum
+      break
+    change_base(b, body)
+    r.at += count
+    fine = r.at
+  read_shape(b)
+  return fine
+
+# The whole base as one piece.
+fn whole_base(b: Database) -> text
+  let changes: [text] = []
+  for table, t in b.tables
+    for rows in t.blocks
+      for i in 0..length(rows.names)
+        push(changes, f"={table};", field_bytes(rows.names[i]), field_bytes(rows.values[i]))
+  return one_piece(changes)
+
+# Takes a place that nobody uses for another database.
+fn begin_base(b: Database, origin: text, name: text)
+  empty_base(b)
+  b.in_use = true
+  b.origin = origin
+  b.name = name
+  b.has_come = false
+  b.was_asked = false
+  b.written = 0
+  b.holds = 0
+  b.asked = 0
+  b.gives_back = false
+  b.did_write = false
+  clear(b.grown)
+
+fn empty_base(b: Database)
+  b.tables = {}
+  b.shelves = []
+  b.version = 0
+  b.next_id = 1
+  b.size = 0
+
+# What the base is made of.
+fn shape_text(b: Database) -> text
+  let out: [text] = [f"{b.version};{b.next_id};{length(b.shelves)};"]
+  for one in b.shelves
+    push(out, f"{one.id};{as_int(one.counts)};{length(one.orders)};", field_bytes(one.name), field_bytes(one.path))
+    for order in one.orders
+      push(out, f"{order.id};{as_int(order.unique)};{as_int(order.multi)};", field_bytes(order.name), field_bytes(order.path))
+  return join(out, "")
+
+fn read_shape(b: Database)
+  b.shelves = []
+  b.version = 0
+  b.next_id = 1
+  if not contains(b.tables, 0)
+    return
+  let s = Finger()
+  seek_row(b.tables[0], "s", s)
+  if not s.found
+    return
+  let r = Unpacker(what=row_value(b.tables[0], s))
+  b.version = unpack_int(r)
+  b.next_id = unpack_int(r)
+  let count = unpack_int(r)
+  while count > 0 and not r.broke
+    count -= 1
+    let one = Shelf(id=unpack_int(r))
+    one.counts = unpack_int(r) == 1
+    let orders = unpack_int(r)
+    one.name = unpack_text(r)
+    one.path = unpack_text(r)
+    while orders > 0 and not r.broke
+      orders -= 1
+      let order = Ordering(id=unpack_int(r))
+      order.unique = unpack_int(r) == 1
+      order.multi = unpack_int(r) == 1
+      order.name = unpack_text(r)
+      order.path = unpack_text(r)
+      push(one.orders, order)
+    push(b.shelves, one)
+
+fn shelf_at(b: Database, id: int) -> int
+  for i, one in b.shelves
+    if one.id == id
+      return i
+  return -1
+
+fn shelf_named(b: Database, name: text) -> int
+  for i, one in b.shelves
+    if one.name == name
+      return i
+  return -1
+
+fn order_at(one: Shelf, id: int) -> int
+  for i, order in one.orders
+    if order.id == id
+      return i
+  return -1
+
+fn order_named(one: Shelf, name: text) -> int
+  for i, order in one.orders
+    if order.name == name
+      return i
+  return -1
+
+# The number that the next value without a key gets.
+fn next_count(b: Database, shelf: int) -> int
+  if not contains(b.tables, 0)
+    return 1
+  let s = Finger()
+  seek_row(b.tables[0], f"g{shelf}", s)
+  if not s.found
+    return 1
+  return int(row_value(b.tables[0], s)) else 1

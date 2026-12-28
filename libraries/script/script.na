@@ -96,6 +96,8 @@ use feeds
 use workers
 use sockets
 use hearing
+use bases
+use indexed
 use direct
 use secrets
 
@@ -243,6 +245,16 @@ record Engine
   new_workers: [NewWorker]
   worker_count = 0
   sockets: [Socket]
+  # What `indexedDB` has, and whether the program keeps it. Without that, it's gone with the engine.
+  keeps_bases=false
+  bases: [Database]
+  deals: [Deal]
+  deal_count=0
+  fresh_deals=false
+  base_lists: [BaseList]
+  base_asks=0
+  # How often somebody who listened threw something.
+  heard_mistakes=0
   socket_count = 0
   # Whether the last program had a mistake in its text.
   is_unread = false
@@ -382,7 +394,7 @@ record Timer
   kind=0
 
 # Something that has to happen soon: an event, a line of a link, a step in the history, a file that was read, or a picture in one.
-enum Tasks address frame fault channel socket hear fire send run history read toggle bitmap measured film
+enum Tasks address frame fault channel socket hear base base_stays base_list fire send run history read toggle bitmap measured film
 
 # What the page wants of a program that can play films. All of it is for the film with the number `film`. Times are whole numbers of 100
 # nanoseconds.
@@ -426,10 +438,21 @@ record Task what=Tasks.fire target=-1 value=-1 words="" by=0 more=""
 #             origin of the page. It is answered with `socket_opened`, `socket_heard`, `socket_sent` and `socket_ended`
 #   socket_say   to say `body` on the line `number`, as a text if `has_words` and as bytes otherwise
 #   socket_end   to end it with the number `by`, or without one for -1, and `words` as the reason. This can also come before it is open
+#   base_open  the file of the database `address` of this website, for `base_came`. These only come when the program has set `keeps_bases`
+#   base_add   to add `body` to the end of its file, and to tell other processes that have it open, with `base_grew`. `by` is its version
+#   base_set   to put `body` in the place of the file. Without any, the database is deleted. Nobody else has to hear of it
+#   base_hold  to be the only one who writes to it, for 1, or who has it open at all, for 2, and to let go of it, for 0. `number` is
+#              what it had before. The program asks whoever has it with `base_wanted`, and answers with `base_held` when it's free
+#   base_tell  to tell the other processes `words`, with `base_told`
+#   base_close  this process doesn't use it any more, until the next `base_open`
+#   base_list  the names and versions of all databases of this website, for `bases_are` with `number`
 # `frame` is the page of an `iframe`: `number` says which frame, and `by` which of its loads. See `begin_frame_page`. In a page that began with
 # `begin_page_in_frame`, `number` is 0 when that page itself wants to go somewhere, -1 for the page around it, and -2 for the one of the window.
 # `frame_gone` says that the frame `number`, which had a page of another website, went away or has a page of this website now.
-enum Wants load stop sheet picture open address history reload close print alert cookie store done frame frame_gone message socket socket_say socket_end
+enum Wants load stop sheet picture open address history reload close print alert cookie store done frame frame_gone message socket socket_say socket_end base_open base_add base_set base_hold base_tell base_close base_list
+
+# A promise for the names of all databases.
+record BaseList number=0 promise=0 page=0 names:[text] versions:[int]
 
 # A line that a page has open.
 record Socket number=0 object=0 page=0
@@ -824,6 +847,7 @@ record Page
   transfers: [Transfer]
   arrivals: [Arrival]
   hearings: [Hearing]
+  after_base=false
   adopted: [int]
   # The same for each shadow root that has some.
   adopted_in: {int: [int]}
@@ -1252,6 +1276,28 @@ fn socket_ended(e: Engine, number: int, code: int, reason: text, well: bool, pro
 
 fn lost_load(e: Engine, number: int)
   push(e.pages[e.realm].arrivals, Arrival(number=number, failed=true))
+
+# The file of a database, or "" for a new one. `holds` is 2 when nobody else has it open, and 0 otherwise. The program waits with this
+# answer while another process is alone with the database. `Keeper` in the library `fetch` does all of the program's side.
+fn base_came(e: Engine, name: text, what: text, holds: int)
+  file_came(e, name, what, holds)
+
+# Another process added this to the file.
+fn base_grew(e: Engine, name: text, what: text)
+  file_grew(e, name, what)
+
+fn base_held(e: Engine, name: text, how: int)
+  hold_came(e, name, how)
+
+# Another process wants to write. It gets its turn when this one says `base_hold` with 0.
+fn base_wanted(e: Engine, name: text)
+  hold_is_wanted(e, name)
+
+fn base_told(e: Engine, name: text, words: text)
+  base_word_came(e, name, words)
+
+fn bases_are(e: Engine, number: int, names: [text], versions: [int])
+  bases_listed(e, number, names, versions)
 
 # A style sheet came, by the name that the page has for it, or it can't be had. The other function also says where it came from in the end
 # and what the website said about it, which matters for sheets of other websites.

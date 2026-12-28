@@ -640,7 +640,18 @@ fn next_step(e: Engine, p: Page, d: nonion.Document) -> bool
   if length(p.films) + length(p.feeds) > 0 and step_films(e, p, d)
     after_callback(e, p)
     return true
-  return do_timer(e, p, d)
+  # Neither timers nor databases keep the others waiting for long.
+  if not p.after_base and step_bases(e, p, d)
+    p.after_base = true
+    after_callback(e, p)
+    return true
+  p.after_base = false
+  if do_timer(e, p, d)
+    return true
+  if step_bases(e, p, d)
+    after_callback(e, p)
+    return true
+  return false
 
 # A module that ran, or failed.
 fn look_at_modules(e: Engine, p: Page, d: nonion.Document) -> bool
@@ -756,6 +767,12 @@ fn do_task(e: Engine, p: Page, d: nonion.Document, one: Task)
       socket_step(e, p, d, one)
     Tasks.hear
       hear_step(e, p, d, one)
+    Tasks.base
+      base_task(e, p, d, one)
+    Tasks.base_stays
+      tell_stays(e, one.by)
+    Tasks.base_list
+      answer_base_list(e, one.by)
     Tasks.fault
       send_fault(e, p, d, one)
     Tasks.toggle

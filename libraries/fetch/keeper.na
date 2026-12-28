@@ -1,0 +1,356 @@
+# Keeps what websites write into databases, for the pages in all processes. Pages know what is in the pieces, and this only puts them into files.
+# Only one process at a time can write to a database, and only one that is alone with it can change its version.
+use cookies
+use hash
+use names
+use net
+use parts
+
+# A website can keep this many bytes, and one database this many. One that has more names than this can't make another one.
+const most_of_site = 4294967296
+const most_of_base = 1200000000
+const most_names = 1000
+
+fn hex_text(what: bytes, count: int) -> text
+  let digits = "0123456789abcdef"
+  let out = bytes(count * 2)
+  for i in 0..count
+    put_byte(out, i * 2, digits[shift_right(get_byte(what, i), 4)])
+    put_byte(out, i * 2 + 1, digits[bit_and(get_byte(what, i), 15)])
+  return text_of(out, 0, count * 2)
+
+fn unhex_text(what: text) -> text
+  let out: [int] = []
+  for i in 0..length(what) // 2
+    push(out, hex_value(what[i * 2]) * 16 + hex_value(what[i * 2 + 1]))
+  return from_bytes(out)
+
+fn name_as_file(what: text) -> text
+  return hex_text(hash_of(256, bytes_of(what)), 16)
+
+fn place_of_site(k: Keeper, origin: text) -> text
+  return k.folder + "/bases/" + name_as_file(origin)
+
+# The websites that have databases are read when a page first asks. Each has a folder with a list in it.
+fn kept_site(k: Keeper, origin: text) -> KeptSite
+  for s in k.sites
+    if s.origin == origin
+      return s
+  let s = KeptSite(origin=origin)
+  if k.folder != ""
+    let list = read_file(place_of_site(k, origin) + "/names.txt") else ""
+    for i, line in lines(list)
+      let parts = split(line, " ")
+      if i > 0 and length(parts) == 3 and length(s.names) < most_names
+        let version = int(parts[0]) else 0
+        let size = int(parts[1]) else 0
+        push(s.names, unhex_text(parts[2]))
+        push(s.versions, max(version, 0))
+        push(s.sizes, max(size, 0))
+  push(k.sites, s)
+  return s
+
+fn save_site(k: Keeper, s: KeptSite)
+  if k.folder == ""
+    return
+  let place = place_of_site(k, s.origin)
+  if length(s.names) == 0
+    delete_file(place + "/names.txt") else problem
+      return
+    return
+  let out = [hex_text(bytes_of(s.origin), length(s.origin)) + "\n"]
+  for i, name in s.names
+    push(out, f"{s.versions[i]} {s.sizes[i]} {hex_text(bytes_of(name), length(name))}\n")
+  create_folder(place) else problem
+    return
+  if platform() != "windows"
+    c_rights(k.folder + "/bases", 448)
+  save_closed(place + "/names.txt", join(out, "")) else problem
+    return
+
+fn index_of_name(s: KeptSite, name: text) -> int
+  for i, one in s.names
+    if one == name
+      return i
+  return -1
+
+fn file_of(k: Keeper, b: KeptBase) -> text
+  return place_of_site(k, b.origin) + "/" + name_as_file(b.name) + ".base"
+
+fn base_at(k: Keeper, origin: text, name: text) -> int
+  for i, b in k.bases
+    if b.name == name and b.origin == origin
+      return i
+  return -1
+
+fn user_at(b: KeptBase, who: int) -> int
+  for i, u in b.users
+    if u.who == who
+      return i
+  return -1
+
+fn all_of_base(k: Keeper, b: KeptBase) -> text
+  if k.folder == ""
+    let all = join(b.pieces, "")
+    clear(b.pieces)
+    push(b.pieces, all)
+    return all
+  return read_file(file_of(k, b)) else ""
+
+fn say_kept(k: Keeper, b: KeptBase, who: int, kind: KeptKinds, words: text, how: int)
+  push(k.answers, KeptAnswer(who=who, kind=kind, name=b.name, words=words, how=how))
+
+# What pages ask for.
+
+fn open_base(k: Keeper, who: int, origin: text, name: text)
+  let i = base_at(k, origin, name)
+  if i < 0
+    i = length(k.bases)
+    push(k.bases, KeptBase(origin=origin, name=name))
+  leave_base(k.bases[i], who)
+  push(k.bases[i].waits, who)
+  serve_base(k, k.bases[i])
+
+fn add_to_base(k: Keeper, who: int, origin: text, name: text, what: text, version: int)
+  let i = base_at(k, origin, name)
+  if i < 0
+    return
+  let b = k.bases[i]
+  let u = user_at(b, who)
+  if u < 0 or b.users[u].holds == 0 or b.is_broken or not has_room(k, b, length(what))
+    return
+  # The list knows a database before there is a file.
+  note_version(k, b, version, b.size + length(what))
+  if k.folder == ""
+    push(b.pieces, what)
+  else
+    append_kept(file_of(k, b), what, b.size == 0) else problem
+      # Half of a piece may be there now, and nothing after that would be read.
+      b.is_broken = true
+      return
+  b.size += length(what)
+  for one in b.users
+    if one.who != who
+      say_kept(k, b, one.who, KeptKinds.grew, what, 0)
+
+fn append_kept(path: text, what: text, is_new: bool) or mistake
+  if is_new
+    try write_file(path, "")
+    keep_private(path)
+  try append_file(path, what)
+
+fn put_base(k: Keeper, who: int, origin: text, name: text, what: text, version: int)
+  let i = base_at(k, origin, name)
+  if i < 0
+    return
+  let b = k.bases[i]
+  let u = user_at(b, who)
+  if u < 0 or b.users[u].holds == 0 or not has_room(k, b, length(what) - b.size)
+    return
+  if what == ""
+    forget_base(k, b)
+    return
+  note_version(k, b, version, length(what))
+  if k.folder == ""
+    clear(b.pieces)
+    push(b.pieces, what)
+  else
+    save_closed(file_of(k, b), what) else problem
+      return
+  b.size = length(what)
+  b.is_broken = false
+
+fn has_room(k: Keeper, b: KeptBase, more: int) -> bool
+  let s = kept_site(k, b.origin)
+  let sum = b.size + more
+  if sum > most_of_base or index_of_name(s, b.name) < 0 and length(s.names) >= most_names
+    return false
+  for i, name in s.names
+    if name != b.name
+      sum += s.sizes[i]
+  return sum <= most_of_site
+
+fn note_version(k: Keeper, b: KeptBase, version: int, size: int)
+  let s = kept_site(k, b.origin)
+  let i = index_of_name(s, b.name)
+  if i < 0
+    push(s.names, b.name)
+    push(s.versions, version)
+    push(s.sizes, size)
+    save_site(k, s)
+    return
+  s.sizes[i] = size
+  if s.versions[i] != version
+    s.versions[i] = version
+    save_site(k, s)
+
+fn forget_base(k: Keeper, b: KeptBase)
+  b.size = 0
+  b.is_broken = false
+  clear(b.pieces)
+  let s = kept_site(k, b.origin)
+  let i = index_of_name(s, b.name)
+  if i < 0
+    return
+  remove(s.names, i)
+  remove(s.versions, i)
+  remove(s.sizes, i)
+  if k.folder != ""
+    delete_file(file_of(k, b)) else problem
+      # It was never written.
+      b.size = 0
+  save_site(k, s)
+
+# `was` is what the process had when it said so. When it got more meanwhile, it doesn't know that yet, and will let go of that later.
+fn hold_base(k: Keeper, who: int, origin: text, name: text, how: int, was: int)
+  let i = base_at(k, origin, name)
+  if i < 0
+    return
+  let b = k.bases[i]
+  let u = user_at(b, who)
+  if u < 0
+    return
+  if how < was
+    if b.users[u].holds == was
+      b.users[u].holds = how
+      b.users[u].is_asked = false
+  else
+    let at = 0
+    while at < length(b.wishes)
+      if b.wishes[at].who == who
+        remove(b.wishes, at)
+      else
+        at += 1
+    push(b.wishes, KeptWish(who=who, how=how))
+  serve_base(k, b)
+
+fn tell_base(k: Keeper, who: int, origin: text, name: text, words: text)
+  let i = base_at(k, origin, name)
+  if i < 0 or user_at(k.bases[i], who) < 0
+    return
+  for one in k.bases[i].users
+    if one.who != who
+      say_kept(k, k.bases[i], one.who, KeptKinds.told, words, 0)
+
+fn close_base(k: Keeper, who: int, origin: text, name: text)
+  let i = base_at(k, origin, name)
+  if i >= 0
+    leave_base(k.bases[i], who)
+    serve_base(k, k.bases[i])
+    drop_base(k, i)
+
+fn list_bases(k: Keeper, who: int, origin: text, number: int)
+  let s = kept_site(k, origin)
+  let out = KeptAnswer(who=who, kind=KeptKinds.list, how=number)
+  for i, name in s.names
+    if s.versions[i] > 0
+      push(out.names, name)
+      push(out.versions, s.versions[i])
+  push(k.answers, out)
+
+# A process ended, or a page of another website is in it now.
+fn leave_bases(k: Keeper, who: int)
+  let i = length(k.bases) - 1
+  while i >= 0
+    if user_at(k.bases[i], who) >= 0 or contains(k.bases[i].waits, who)
+      leave_base(k.bases[i], who)
+      serve_base(k, k.bases[i])
+      drop_base(k, i)
+    i -= 1
+  i = 0
+  while i < length(k.answers)
+    if k.answers[i].who == who
+      remove(k.answers, i)
+    else
+      i += 1
+
+fn leave_base(b: KeptBase, who: int)
+  let u = user_at(b, who)
+  if u >= 0
+    remove(b.users, u)
+  let i = 0
+  while i < length(b.waits)
+    if b.waits[i] == who
+      remove(b.waits, i)
+    else
+      i += 1
+  i = 0
+  while i < length(b.wishes)
+    if b.wishes[i].who == who
+      remove(b.wishes, i)
+    else
+      i += 1
+
+# Nobody uses it, so only its file stays.
+fn drop_base(k: Keeper, i: int)
+  let b = k.bases[i]
+  if length(b.users) + length(b.waits) > 0
+    return
+  if k.folder == ""
+    if b.size > 0
+      return
+  else if b.size > 0
+    save_site(k, kept_site(k, b.origin))
+  remove(k.bases, i)
+
+# Gives everybody what can be given now, and asks for the rest.
+fn serve_base(k: Keeper, b: KeptBase)
+  let i = 0
+  while i < length(b.wishes)
+    let wish = copy(b.wishes[i])
+    let other = -1
+    for j, u in b.users
+      if u.who != wish.who and u.holds > 0
+        other = j
+    if other >= 0
+      ask_back(k, b, other)
+      i += 1
+    else if wish.how == 2 and length(b.users) > 1
+      i += 1
+    else
+      let u = user_at(b, wish.who)
+      b.users[u].holds = wish.how
+      b.users[u].is_asked = false
+      say_kept(k, b, wish.who, KeptKinds.held, "", wish.how)
+      remove(b.wishes, i)
+  while length(b.waits) > 0
+    for j, u in b.users
+      if u.holds == 2
+        ask_back(k, b, j)
+        return
+    # Who wants to be alone comes first.
+    for wish in b.wishes
+      if wish.how == 2
+        return
+    let who = b.waits[0]
+    remove(b.waits, 0)
+    let what = all_of_base(k, b)
+    b.size = length(what)
+    let holds = 0
+    if length(b.users) == 0
+      holds = 2
+      b.is_broken = false
+    push(b.users, KeptUser(who=who, holds=holds))
+    say_kept(k, b, who, KeptKinds.came, what, holds)
+
+fn ask_back(k: Keeper, b: KeptBase, i: int)
+  if not b.users[i].is_asked
+    b.users[i].is_asked = true
+    say_kept(k, b, b.users[i].who, KeptKinds.wanted, "", 0)
+
+# Forgets everything that a website keeps. Pages that are still open go on with what they have, but can't write any more.
+fn forget_site(k: Keeper, origin: text)
+  let i = length(k.bases) - 1
+  while i >= 0
+    if k.bases[i].origin == origin
+      forget_base(k, k.bases[i])
+      clear(k.bases[i].users)
+      clear(k.bases[i].wishes)
+      if length(k.bases[i].waits) == 0
+        remove(k.bases, i)
+      else
+        serve_base(k, k.bases[i])
+    i -= 1
+  let s = kept_site(k, origin)
+  while length(s.names) > 0
+    forget_base(k, KeptBase(origin=origin, name=s.names[0]))

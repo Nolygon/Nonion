@@ -270,3 +270,70 @@ fn test_keys_of_all_kinds()
           expect(false)
       else
         expect(false)
+
+fn kept_words(k: Keeper) -> text
+  let out: [text] = []
+  for one in take_kept(k)
+    push(out, f"{one.who} {one.kind} {one.words}{one.how}")
+  return join(out, ", ")
+
+fn take_turns(k: Keeper)
+  let o = "https://example.com"
+  open_kept(k, 1, o, "a b")
+  open_kept(k, 2, o, "a b")
+  # The first one is alone with it, so the second one has to wait.
+  expect_same(kept_words(k), "1 came 2, 1 wanted 0")
+  add_kept(k, 1, o, "a b", "one.", 3)
+  hold_kept(k, 1, o, "a b", 0, 2)
+  expect_same(kept_words(k), "2 came one.0")
+  # Only who holds it can write.
+  add_kept(k, 1, o, "a b", "no.", 3)
+  hold_kept(k, 2, o, "a b", 1, 0)
+  add_kept(k, 2, o, "a b", "two.", 3)
+  hold_kept(k, 1, o, "a b", 2, 0)
+  tell_kept(k, 1, o, "a b", "change")
+  expect_same(kept_words(k), "2 held 1, 1 grew two.0, 2 wanted 0, 2 told change0")
+  # A process that ends lets go.
+  leave_kept(k, 2)
+  expect_same(kept_words(k), "1 held 2")
+  # What it had was less than it has, so this comes from before.
+  hold_kept(k, 1, o, "a b", 0, 1)
+  add_kept(k, 1, o, "a b", "three.", 4)
+  open_kept(k, 3, "https://other.com", "a b")
+  expect_same(kept_words(k), "3 came 2")
+  leave_kept(k, 3)
+  close_kept(k, 1, o, "a b")
+  list_kept(k, 1, o, 7)
+  let all = take_kept(k)
+  expect(length(all) == 1 and all[0].how == 7 and join(all[0].names, "|") == "a b" and all[0].versions[0] == 4)
+
+fn expect_same(a: text, b: text)
+  if a != b
+    print(f"{a}\nand not\n{b}")
+  expect(a == b)
+
+fn test_databases_in_turn()
+  take_turns(new_keeper(""))
+
+fn test_databases_in_files()
+  let folder = "build/kept"
+  forget_kept(new_keeper(folder), "https://example.com")
+  take_turns(new_keeper(folder))
+  let k = new_keeper(folder)
+  let o = "https://example.com"
+  list_kept(k, 1, o, 7)
+  let there = take_kept(k)
+  expect(length(there) == 1 and join(there[0].names, "|") == "a b")
+  open_kept(k, 1, o, "a b")
+  expect_same(kept_words(k), "1 came one.two.three.2")
+  put_kept(k, 1, o, "a b", "all.", 5)
+  close_kept(k, 1, o, "a b")
+  open_kept(k, 1, o, "a b")
+  expect_same(kept_words(k), "1 came all.2")
+  put_kept(k, 1, o, "a b", "", 0)
+  close_kept(k, 1, o, "a b")
+  list_kept(new_keeper(folder), 1, o, 7)
+  expect(length(k.bases) == 0)
+  let sites = try list_folder(folder + "/bases")
+  let place = folder + "/bases/" + sites[0]
+  expect(length(try list_folder(place)) == 0)
