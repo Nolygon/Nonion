@@ -1,0 +1,222 @@
+# What scripts ask about styles and change in fields, for the functions at the end of `nonion.na`.
+
+fn cut_back(l: Looks, cuts: int, homes: int, source: int, made: int)
+  while length(l.cuts) > cuts
+    pop(l.cuts)
+  while length(l.homes) > homes
+    pop(l.homes)
+  l.source = slice(l.source, 0, source)
+  l.made = slice(l.made, 0, made)
+
+fn knows_declaration(d: Document, l: Looks, name: text, value: text) -> bool
+  if contains(value, ";") or contains(value, "}") or contains(value, "{") or trim(value) == ""
+    return false
+  let cuts = length(l.cuts)
+  let homes = length(l.homes)
+  let source = length(l.source)
+  let made = length(l.made)
+  let first = cut_css(l, name + ":" + value)
+  let out = read_test(l, d, first, length(l.cuts) - 1)
+  cut_back(l, cuts, homes, source, made)
+  return out
+
+fn fits_query(l: Looks, query: text) -> bool
+  let cuts = length(l.cuts)
+  let homes = length(l.homes)
+  let source = length(l.source)
+  let made = length(l.made)
+  let out = media_text_fits(l, query)
+  cut_back(l, cuts, homes, source, made)
+  return out
+
+fn custom_now(d: Document, looks: Looks, node: int, name: text) -> text
+  if d.stale < 3
+    return custom_in(d, looks, node, name)
+  renew_styles(d, looks)
+  let l = d.now_looks
+  if l
+    return custom_in(d, l, node, name)
+  return ""
+
+fn custom_in(d: Document, l: Looks, node: int, name: text) -> text
+  let id = get(d.ids, name, -1)
+  if id < 0 or node >= length(l.style_of)
+    return ""
+  let all = l.customs[l.styles[l.style_of[node]].customs]
+  if not contains(all.items, id)
+    return ""
+  let one = copy(all.items[id])
+  return trim(cuts_text(l, one.from, one.to))
+
+# The rules of a sheet, each with its block. Strings, comments and brackets inside of them don't end one.
+fn cut_rules(sheet: text) -> [text]
+  let out: [text] = []
+  let from = 0
+  let i = 0
+  let depth = 0
+  let end = length(sheet)
+  while i < end
+    let c = sheet[i]
+    if c == 47 and i + 1 < end and sheet[i + 1] == 42
+      let start = i
+      i += 2
+      while i + 1 < end and not (sheet[i] == 42 and sheet[i + 1] == 47)
+        i += 1
+      i += 2
+      if trim(slice(sheet, from, start)) == ""
+        from = min(i, end)
+      continue
+    if c == 92
+      i += 2
+      continue
+    if c == 34 or c == 39
+      i += 1
+      while i < end and sheet[i] != c and sheet[i] != 10
+        if sheet[i] == 92
+          i += 1
+        i += 1
+    else if c == 123 or c == 40 or c == 91
+      depth += 1
+    else if c == 125 or c == 41 or c == 93
+      depth = max(depth - 1, 0)
+      if c == 125 and depth == 0
+        push(out, trim(slice(sheet, from, i + 1)))
+        from = i + 1
+    else if c == 59 and depth == 0
+      let what = trim(slice(sheet, from, i + 1))
+      if starts_with(what, "@")
+        push(out, what)
+      from = i + 1
+    i += 1
+  let rest = trim(slice(sheet, min(from, end), end))
+  if contains(rest, "{") or starts_with(rest, "@")
+    push(out, rest)
+  return out
+
+fn change_tick(d: Document, node: int, on: bool)
+  if on and type_in(d, node) == "radio"
+    tick_radio(d, node)
+  else if is_ticked(d, node) != on or not contains(d.ticks, node)
+    d.ticks[node] = on
+    grow_stale(d, 3)
+
+fn choose_by_script(d: Document, select: int, option: int)
+  choose_option(d, select, option)
+  d.chosen[select] = option
+
+fn pick_by_script(d: Document, option: int, on: bool)
+  let select = select_of(d, option)
+  if select > 0 and not has_attribute(d, select, "multiple")
+    if on
+      choose_option(d, select, option)
+      return
+    if not is_picked(d, option)
+      return
+  d.picks[option] = on
+  if select > 0
+    forget_choice(d, select)
+  grow_stale(d, 3)
+
+# A value that doesn't fit the type of the field becomes the nearest one that does, or nothing.
+fn put_value(d: Document, node: int, given: text)
+  let value = given
+  if d.nodes[node].name == n_textarea
+    value = replace(replace(value, "\r\n", "\n"), "\r", "\n")
+  else
+    let type = type_in(d, node)
+    if type != "color" and type != "range"
+      value = replace(replace(value, "\r", ""), "\n", "")
+    if type == "email" or type == "url"
+      value = trim(value)
+    if type == "number" and not is_number(value) or takes_dates(type) and not is_date_text(type, value)
+      value = ""
+    if type == "range"
+      let least = number_said(d, node, "min", 0.0)
+      let most = max(number_said(d, node, "max", 100.0), least)
+      let there = (least + most) / 2.0
+      if is_number(value)
+        there = number(value) else there
+      value = number_words(fit_range(d, node, there))
+    if type == "color"
+      value = small_letters(trim(value))
+      let fine = length(value) == 7 and value[0] == 35
+      for i in 1..length(value)
+        if not (is_digit(value[i]) or value[i] >= 97 and value[i] <= 102)
+          fine = false
+      if not fine
+        value = "#000000"
+  let same = value == value_now(d, node)
+  d.typed[node] = value
+  if same
+    return
+  if d.focused == node
+    d.cursor = length(value)
+    d.mark = d.cursor
+  else
+    d.kept[node] = length(value)
+    d.kept_mark[node] = length(value)
+  grow_stale(d, 3)
+
+# `2026-12-28`, `23:59`, `2026-W05` and the like. Days that a month doesn't have aren't noticed.
+fn is_date_text(type: text, value: text) -> bool
+  if type == "date"
+    return length(value) >= 10 and fits_digits(value, "9999-99-99", 0) and in_months(value)
+  if type == "month"
+    return fits_digits(value, "9999-99", 0) and in_months(value)
+  if type == "week"
+    return fits_digits(value, "9999-W99", 0)
+  if type == "time"
+    return is_clock(value)
+  if type == "datetime-local"
+    return length(value) > 11 and fits_digits(slice(value, 0, 10), "9999-99-99", 0) and in_months(value) and (value[10] == 84 or value[10] == 32) and is_clock(slice(value, 11, length(value)))
+  return true
+
+fn in_months(value: text) -> bool
+  let month = int(slice(value, 5, 7)) else 0
+  if month < 1 or month > 12
+    return false
+  if length(value) < 10
+    return true
+  let day = int(slice(value, 8, 10)) else 0
+  return day >= 1 and day <= 31
+
+fn is_clock(value: text) -> bool
+  if length(value) < 5 or not fits_digits(slice(value, 0, 5), "99:99", 0)
+    return false
+  let hour = int(slice(value, 0, 2)) else 99
+  let minute = int(slice(value, 3, 5)) else 99
+  if hour > 23 or minute > 59
+    return false
+  return length(value) == 5 or length(value) >= 8 and fits_digits(slice(value, 5, 8), ":99", 0)
+
+# Whether a text has the form of another one, in which 9 stands for any digit.
+fn fits_digits(value: text, form: text, from: int) -> bool
+  if length(value) - from != length(form)
+    return false
+  for i in 0..length(form)
+    if form[i] == 57
+      if not is_digit(value[from + i])
+        return false
+    else if form[i] != value[from + i]
+      return false
+  return true
+
+fn put_selection(d: Document, node: int, mark: int, cursor: int)
+  if d.focused == node
+    d.mark = mark
+    d.cursor = cursor
+    d.seeks = true
+    d.stale = max(d.stale, 1)
+  else
+    d.kept[node] = cursor
+    d.kept_mark[node] = mark
+
+fn selected_in(d: Document, node: int, end: bool) -> int
+  let cursor = get(d.kept, node, 0)
+  let mark = get(d.kept_mark, node, 0)
+  if d.focused == node
+    cursor = d.cursor
+    mark = d.mark
+  if end
+    return max(cursor, mark)
+  return min(cursor, mark)

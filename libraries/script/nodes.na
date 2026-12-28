@@ -1,0 +1,1365 @@
+# Nodes and how scripts move them: https://dom.spec.whatwg.org/
+
+enum NodeDo
+  nodeType nodeName baseURI isConnected ownerDocument parentNode parentElement childNodes firstChild lastChild previousSibling nextSibling
+  nodeValue textContent getRootNode hasChildNodes normalize cloneNode isEqualNode isSameNode compareDocumentPosition containsNode lookupPrefix
+  lookupNamespaceURI isDefaultNamespace insertBefore appendChild replaceChild removeChild
+  children firstElementChild lastElementChild childElementCount previousElementSibling nextElementSibling
+  prependNodes appendNodes replaceChildren beforeNodes afterNodes replaceWith removeSelf querySelector querySelectorAll getElementById
+  data dataLength substringData appendData insertData deleteData replaceData splitText wholeText instructionTarget
+  doctypeName publicId systemId
+  attrSpace attrPrefix attrLocal attrName attrValue ownerElement specified
+  importNode adoptNode createElement createElementNS createDocumentFragment createTextNode createComment createCDATASection
+  createProcessingInstruction createAttribute createAttributeNS createDocumentType createDocument createHTMLDocument hasFeature
+  implementation doctype documentElement contentType compatMode parseFromString serializeToString
+  getElementsByTagName getElementsByTagNameNS getElementsByClassName getElementsByName
+  shadowMode shadowHost delegatesFocus slotAssignment
+  end_of_nodes
+
+const html_space = "http://www.w3.org/1999/xhtml"
+const svg_space = "http://www.w3.org/2000/svg"
+const math_space = "http://www.w3.org/1998/Math/MathML"
+const xlink_space = "http://www.w3.org/1999/xlink"
+const xml_space = "http://www.w3.org/XML/1998/namespace"
+const xmlns_space = "http://www.w3.org/2000/xmlns/"
+
+fn is_element(d: nonion.Document, n: int) -> bool
+  return d.nodes[n].kind == nonion.Kind.element
+
+fn is_html(d: nonion.Document, n: int, name: text) -> bool
+  return d.nodes[n].kind == nonion.Kind.element and d.nodes[n].space == nonion.Space.html and d.names[d.nodes[n].name] == name
+
+fn type_number(kind: nonion.Kind) -> int
+  match kind
+    nonion.Kind.element
+      return 1
+    nonion.Kind.words
+      return 3
+    nonion.Kind.instruction
+      return 7
+    nonion.Kind.comment
+      return 8
+    nonion.Kind.document
+      return 9
+    nonion.Kind.doctype
+      return 10
+    nonion.Kind.fragment
+      return 11
+
+# The document that a node belongs to.
+fn document_for(p: Page, d: nonion.Document, n: int) -> int
+  let at = n
+  while at > 0 and d.nodes[at].parent >= 0
+    at = d.nodes[at].parent
+  if at == 0 or d.nodes[at].kind == nonion.Kind.document
+    return at
+  return get(p.owners, at, 0)
+
+fn is_html_document(p: Page, document: int) -> bool
+  return document == 0 or get(p.document_types, document, "text/html") == "text/html"
+
+# A name with its prefix, as in `svg:rect`.
+fn full_name(p: Page, d: nonion.Document, n: int) -> text
+  let name = d.names[d.nodes[n].name]
+  let prefix = get(p.prefixes, n, "")
+  if prefix != ""
+    return prefix + ":" + name
+  return name
+
+# `DIV` for a `div` in a page.
+fn tag_name(e: Engine, p: Page, d: nonion.Document, n: int) -> int
+  let id = int(d.nodes[n].name)
+  if d.nodes[n].space == nonion.Space.html and not contains(p.prefixes, n) and is_html_document(p, document_for(p, d, n))
+    let there = get(p.names, id, 0)
+    if there != 0
+      return there
+    let v = atom(e, text_value(e, upper_ascii(d.names[id])))
+    p.names[id] = v
+    return v
+  let name = full_name(p, d, n)
+  if d.nodes[n].space == nonion.Space.html and is_html_document(p, document_for(p, d, n))
+    name = upper_ascii(name)
+  return text_value(e, name)
+
+fn upper_ascii(what: text) -> text
+  let out: [int] = []
+  for b_at in 0..length(what)
+    let b = what[b_at]
+    if b >= 97 and b <= 122
+      push(out, b - 32)
+    else
+      push(out, b)
+  return from_bytes(out)
+
+fn lower_ascii(what: text) -> text
+  let is_low = true
+  for b_at in 0..length(what)
+    let b = what[b_at]
+    if b >= 65 and b <= 90
+      is_low = false
+      break
+  if is_low
+    return what
+  let out: [int] = []
+  for b_at in 0..length(what)
+    let b = what[b_at]
+    if b >= 65 and b <= 90
+      push(out, b + 32)
+    else
+      push(out, b)
+  return from_bytes(out)
+
+fn space_uri(p: Page, d: nonion.Document, n: int) -> text
+  return uri_of(d.nodes[n].space, get(p.spaces, n, ""))
+
+fn uri_of(space: nonion.Space, other: text) -> text
+  match space
+    nonion.Space.html
+      return html_space
+    nonion.Space.svg
+      return svg_space
+    nonion.Space.math
+      return math_space
+    nonion.Space.xlink
+      return xlink_space
+    nonion.Space.xml
+      return xml_space
+    nonion.Space.xmlns
+      return xmlns_space
+    nonion.Space.plain
+      return other
+
+fn space_named(uri: text) -> nonion.Space
+  if uri == html_space
+    return nonion.Space.html
+  if uri == svg_space
+    return nonion.Space.svg
+  if uri == math_space
+    return nonion.Space.math
+  if uri == xlink_space
+    return nonion.Space.xlink
+  if uri == xml_space
+    return nonion.Space.xml
+  if uri == xmlns_space
+    return nonion.Space.xmlns
+  return nonion.Space.plain
+
+fn text_or_null(e: Engine, what: text) -> int
+  if what == ""
+    return null_value
+  return text_value(e, what)
+
+fn node_do(e: Engine, p: Page, d: nonion.Document, what: NodeDo, o: int, n: int, f: int) -> int
+  if n < 0
+    return other_node_do(e, p, d, what, o, f)
+  match what
+    NodeDo.nodeType
+      return whole_0 + type_number(d.nodes[n].kind)
+    NodeDo.nodeName
+      match d.nodes[n].kind
+        nonion.Kind.element
+          return tag_name(e, p, d, n)
+        nonion.Kind.words
+          return text_value(e, "#text")
+        nonion.Kind.comment
+          return text_value(e, "#comment")
+        nonion.Kind.document
+          return text_value(e, "#document")
+        nonion.Kind.fragment
+          return text_value(e, "#document-fragment")
+        else
+          return text_value(e, d.names[d.nodes[n].name])
+    NodeDo.baseURI
+      return text_value(e, nonion.base(d))
+    NodeDo.isConnected
+      return truth(is_connected(p, d, n))
+    NodeDo.ownerDocument
+      if d.nodes[n].kind == nonion.Kind.document
+        return null_value
+      return object_of(e, p, document_for(p, d, n))
+    NodeDo.parentNode
+      if n == 0 or d.nodes[n].parent < 0
+        return null_value
+      return object_of(e, p, d.nodes[n].parent)
+    NodeDo.parentElement
+      if n == 0 or d.nodes[n].parent <= 0 or not is_element(d, d.nodes[n].parent)
+        return null_value
+      return object_of(e, p, d.nodes[n].parent)
+    NodeDo.childNodes
+      return own_list(e, p, d, o, n, Extra.kids, Gather.kids, "NodeList")
+    NodeDo.firstChild
+      return object_or_null(e, p, first_child(d, n))
+    NodeDo.lastChild
+      return object_or_null(e, p, last_child(d, n))
+    NodeDo.previousSibling
+      return object_or_null(e, p, d.nodes[n].previous)
+    NodeDo.nextSibling
+      return object_or_null(e, p, d.nodes[n].next)
+    NodeDo.nodeValue
+      if has_data(d, n)
+        return text_value(e, nonion.text_of(d, n))
+      return null_value
+    NodeDo.data
+      return text_value(e, nonion.text_of(d, n))
+    NodeDo.textContent
+      if has_data(d, n)
+        return text_value(e, nonion.text_of(d, n))
+      if d.nodes[n].kind == nonion.Kind.document or d.nodes[n].kind == nonion.Kind.doctype
+        return null_value
+      return text_value(e, nonion.text_inside(d, n))
+    NodeDo.getRootNode
+      return object_of(e, p, root_of(p, d, n, option_on(e, arg(e, f, 0), "composed")))
+    NodeDo.hasChildNodes
+      return truth(first_child(d, n) > 0)
+    NodeDo.normalize
+      normalize_node(e, p, d, n)
+      return undefined
+    NodeDo.cloneNode
+      if d.nodes[n].kind == nonion.Kind.fragment and contains(p.shadow_hosts, n)
+        throw_dom(e, p, "NotSupportedError", "a shadow root can't be copied")
+        return undefined
+      return object_of(e, p, clone_node(e, p, d, n, to_bool(e, arg(e, f, 0)), document_for(p, d, n)))
+    NodeDo.isEqualNode
+      if is_nullish(arg(e, f, 0))
+        return false_value
+      let m = node_arg(e, p, f, 0)
+      if e.thrown
+        return undefined
+      return truth(same_trees(p, d, n, m))
+    NodeDo.isSameNode
+      return truth(o == arg(e, f, 0))
+    NodeDo.compareDocumentPosition
+      let m = node_arg(e, p, f, 0)
+      if e.thrown
+        return undefined
+      return whole_0 + place_beside(p, d, n, m)
+    NodeDo.containsNode
+      if is_nullish(arg(e, f, 0))
+        return false_value
+      if is_named(e, p, arg(e, f, 0), "Attr")
+        return false_value
+      let m = node_arg(e, p, f, 0)
+      if e.thrown
+        return undefined
+      return truth(is_inside(d, m, n))
+    NodeDo.lookupPrefix
+      return text_or_null(e, prefix_for(p, d, n, nullable_text(e, f, 0)))
+    NodeDo.lookupNamespaceURI
+      return text_or_null(e, space_for(p, d, n, nullable_text(e, f, 0)))
+    NodeDo.isDefaultNamespace
+      return truth(space_for(p, d, n, "") == nullable_text(e, f, 0))
+    NodeDo.appendChild
+      let m = node_arg(e, p, f, 0)
+      if e.thrown or not can_insert(e, p, d, m, n, 0, 0)
+        return undefined
+      insert_nodes(e, p, d, m, n, 0)
+      return arg(e, f, 0)
+    NodeDo.insertBefore
+      let m = node_arg(e, p, f, 0)
+      if e.thrown
+        return undefined
+      let before = 0
+      if not is_nullish(arg(e, f, 1))
+        before = node_arg(e, p, f, 1)
+        if e.thrown
+          return undefined
+      if before == 0 and node_in(e, arg(e, f, 1)) == 0
+        throw_dom(e, p, "NotFoundError", "the second node isn't a child of this one")
+        return undefined
+      if not can_insert(e, p, d, m, n, before, 0)
+        return undefined
+      if before == m
+        before = d.nodes[m].next
+      insert_nodes(e, p, d, m, n, before)
+      return arg(e, f, 0)
+    NodeDo.replaceChild
+      let m = node_arg(e, p, f, 0)
+      let old = node_arg(e, p, f, 1)
+      if e.thrown or not can_insert(e, p, d, m, n, old, old)
+        return undefined
+      if m != old
+        let before = int(d.nodes[old].next)
+        if before == m
+          before = d.nodes[m].next
+        replace_node(e, p, d, old, m, n, before)
+      return arg(e, f, 1)
+    NodeDo.removeChild
+      let m = node_arg(e, p, f, 0)
+      if e.thrown
+        return undefined
+      if m == 0 or d.nodes[m].parent != n
+        throw_dom(e, p, "NotFoundError", "this node isn't a child of the other one")
+        return undefined
+      remove_from(e, p, d, m)
+      return arg(e, f, 0)
+    NodeDo.children
+      return own_list(e, p, d, o, n, Extra.parts, Gather.parts, "HTMLCollection")
+    NodeDo.firstElementChild
+      let at = first_child(d, n)
+      while at > 0 and not is_element(d, at)
+        at = d.nodes[at].next
+      return object_or_null(e, p, at)
+    NodeDo.lastElementChild
+      let at = last_child(d, n)
+      while at > 0 and not is_element(d, at)
+        at = d.nodes[at].previous
+      return object_or_null(e, p, at)
+    NodeDo.childElementCount
+      let count = 0
+      let at = first_child(d, n)
+      while at > 0
+        if is_element(d, at)
+          count += 1
+        at = d.nodes[at].next
+      return whole_0 + count
+    NodeDo.previousElementSibling
+      let at = int(d.nodes[n].previous)
+      while at > 0 and not is_element(d, at)
+        at = d.nodes[at].previous
+      return object_or_null(e, p, at)
+    NodeDo.nextElementSibling
+      let at = int(d.nodes[n].next)
+      while at > 0 and not is_element(d, at)
+        at = d.nodes[at].next
+      return object_or_null(e, p, at)
+    NodeDo.prependNodes
+      let m = nodes_from(e, p, d, f, n)
+      if not e.thrown and can_insert(e, p, d, m, n, first_child(d, n), 0)
+        let before = first_child(d, n)
+        if before == m
+          before = d.nodes[m].next
+        insert_nodes(e, p, d, m, n, before)
+      return undefined
+    NodeDo.appendNodes
+      let m = nodes_from(e, p, d, f, n)
+      if not e.thrown and can_insert(e, p, d, m, n, 0, 0)
+        insert_nodes(e, p, d, m, n, 0)
+      return undefined
+    NodeDo.replaceChildren
+      let m = nodes_from(e, p, d, f, n)
+      if not e.thrown and can_insert(e, p, d, m, n, 0, 0)
+        replace_all(e, p, d, m, n)
+      return undefined
+    NodeDo.beforeNodes, NodeDo.afterNodes, NodeDo.replaceWith
+      let parent = int(d.nodes[n].parent)
+      if parent < 0 or n == 0
+        return undefined
+      let given: [int] = []
+      for i in 0..arg_count(e, f)
+        push(given, node_in(e, arg(e, f, i)))
+      # The first neighbour that isn't moved itself.
+      let beside = 0
+      if what == NodeDo.beforeNodes
+        beside = d.nodes[n].previous
+        while beside > 0 and contains(given, beside)
+          beside = d.nodes[beside].previous
+      else
+        beside = d.nodes[n].next
+        while beside > 0 and contains(given, beside)
+          beside = d.nodes[beside].next
+      let m = nodes_from(e, p, d, f, n)
+      if e.thrown
+        return undefined
+      if what == NodeDo.beforeNodes
+        if beside > 0
+          beside = d.nodes[beside].next
+        else
+          beside = first_child(d, parent)
+      if what == NodeDo.replaceWith and d.nodes[n].parent == parent
+        if can_insert(e, p, d, m, parent, n, n) and m != n
+          replace_node(e, p, d, n, m, parent, beside)
+      else if can_insert(e, p, d, m, parent, beside, 0)
+        if beside == m
+          beside = d.nodes[m].next
+        insert_nodes(e, p, d, m, parent, beside)
+      return undefined
+    NodeDo.removeSelf
+      if n > 0 and d.nodes[n].parent >= 0
+        remove_from(e, p, d, n)
+      return undefined
+    NodeDo.querySelector
+      return query(e, p, d, n, text_arg(e, f, 0), false)
+    NodeDo.querySelectorAll
+      return query(e, p, d, n, text_arg(e, f, 0), true)
+    NodeDo.getElementById
+      let id = text_arg(e, f, 0)
+      if e.thrown or id == ""
+        return null_value
+      if n == 0
+        return object_or_null(e, p, nonion.by_id(d, id))
+      let at = nonion.following(d, n, n)
+      while at > 0
+        if is_element(d, at) and nonion.attribute(d, at, "id") == id
+          return object_of(e, p, at)
+        at = nonion.following(d, at, n)
+      return null_value
+    NodeDo.dataLength
+      return whole_0 + letter_count(e, text_value(e, nonion.text_of(d, n)))
+    NodeDo.substringData
+      let v = text_value(e, nonion.text_of(d, n))
+      let from = data_place(e, p, f, 0, v)
+      if e.thrown
+        return undefined
+      let count = data_count(e, f, 1)
+      return slice_letters(e, v, from, min(letter_count(e, v), from + count))
+    NodeDo.appendData
+      let more = to_text(e, arg(e, f, 0))
+      if not e.thrown
+        change_data(e, p, d, n, -1, 0, more)
+      return undefined
+    NodeDo.insertData
+      let from = data_place(e, p, f, 0, text_value(e, nonion.text_of(d, n)))
+      let more = to_text(e, arg(e, f, 1))
+      if not e.thrown
+        change_data(e, p, d, n, from, 0, more)
+      return undefined
+    NodeDo.deleteData
+      let from = data_place(e, p, f, 0, text_value(e, nonion.text_of(d, n)))
+      if not e.thrown
+        change_data(e, p, d, n, from, data_count(e, f, 1), letters_of_nothing(e))
+      return undefined
+    NodeDo.replaceData
+      let from = data_place(e, p, f, 0, text_value(e, nonion.text_of(d, n)))
+      let more = to_text(e, arg(e, f, 2))
+      if not e.thrown
+        change_data(e, p, d, n, from, data_count(e, f, 1), more)
+      return undefined
+    NodeDo.splitText
+      let from = data_place(e, p, f, 0, text_value(e, nonion.text_of(d, n)))
+      if e.thrown
+        return undefined
+      return object_of(e, p, split_words(e, p, d, n, from))
+    NodeDo.wholeText
+      let at = n
+      while d.nodes[at].previous > 0 and d.nodes[d.nodes[at].previous].kind == nonion.Kind.words
+        at = d.nodes[at].previous
+      let out = ""
+      while at > 0 and d.nodes[at].kind == nonion.Kind.words
+        out += nonion.text_of(d, at)
+        at = d.nodes[at].next
+      return text_value(e, out)
+    NodeDo.instructionTarget, NodeDo.doctypeName
+      return text_value(e, d.names[d.nodes[n].name])
+    NodeDo.publicId
+      return text_value(e, doctype_part(p, d, n, 0))
+    NodeDo.systemId
+      return text_value(e, doctype_part(p, d, n, 1))
+    NodeDo.importNode
+      let m = node_arg(e, p, f, 0)
+      if e.thrown
+        return undefined
+      if d.nodes[m].kind == nonion.Kind.document or contains(p.shadow_hosts, m)
+        throw_dom(e, p, "NotSupportedError", "this node can't come into another document")
+        return undefined
+      return object_of(e, p, clone_node(e, p, d, m, to_bool(e, arg(e, f, 1)), n))
+    NodeDo.adoptNode
+      let m = node_arg(e, p, f, 0)
+      if e.thrown
+        return undefined
+      if d.nodes[m].kind == nonion.Kind.document
+        throw_dom(e, p, "NotSupportedError", "a document can't be in another one")
+        return undefined
+      if contains(p.shadow_hosts, m)
+        throw_dom(e, p, "HierarchyRequestError", "a shadow root stays with its element")
+        return undefined
+      if d.nodes[m].parent >= 0
+        remove_from(e, p, d, m)
+      set_owner(p, m, n)
+      return arg(e, f, 0)
+    NodeDo.createElement
+      let name = text_arg(e, f, 0)
+      if e.thrown
+        return undefined
+      if not is_element_name(name)
+        throw_dom(e, p, "InvalidCharacterError", "`" + name + "` can't be the name of an element")
+        return undefined
+      if is_html_document(p, n)
+        name = lower_ascii(name)
+      let is_known = is_html_document(p, n) or get(p.document_types, n, "") == "application/xhtml+xml"
+      let space = nonion.Space.html
+      if not is_known
+        space = nonion.Space.plain
+      let m = new_element(p, d, name, space, n)
+      let made = object_of(e, p, m)
+      make_custom(e, p, d, m, true)
+      return made
+    NodeDo.createElementNS
+      let uri = nullable_text(e, f, 0)
+      let name = text_arg(e, f, 1)
+      let parts = Parted()
+      if e.thrown or not part_name(e, p, uri, name, parts, true)
+        return undefined
+      let m = new_element(p, d, parts.local, space_named(uri), n)
+      if parts.prefix != ""
+        p.prefixes[m] = parts.prefix
+      if uri != "" and space_named(uri) == nonion.Space.plain
+        p.spaces[m] = uri
+      let made = object_of(e, p, m)
+      make_custom(e, p, d, m, true)
+      return made
+    NodeDo.createDocumentFragment
+      return object_of(e, p, new_node(p, d, nonion.Kind.fragment, "", "", n))
+    NodeDo.createTextNode
+      return made_node(e, p, d, f, 0, nonion.Kind.words, "", n)
+    NodeDo.createCDATASection
+      if is_html_document(p, n)
+        throw_dom(e, p, "NotSupportedError", "pages in HTML can't have such a part")
+        return undefined
+      return made_node(e, p, d, f, 0, nonion.Kind.words, "", n)
+    NodeDo.createComment
+      return made_node(e, p, d, f, 0, nonion.Kind.comment, "", n)
+    NodeDo.createProcessingInstruction
+      let name = text_arg(e, f, 0)
+      let words = text_arg(e, f, 1)
+      if e.thrown
+        return undefined
+      if not is_xml_name(name) or contains(words, "?>")
+        throw_dom(e, p, "InvalidCharacterError", "`" + name + "` can't be the name of an instruction")
+        return undefined
+      return made_node(e, p, d, f, 1, nonion.Kind.instruction, name, n)
+    NodeDo.createAttribute
+      let name = text_arg(e, f, 0)
+      if e.thrown
+        return undefined
+      if not is_attribute_name(name)
+        throw_dom(e, p, "InvalidCharacterError", "`" + name + "` can't be the name of an attribute")
+        return undefined
+      if is_html_document(p, n)
+        name = lower_ascii(name)
+      return new_attr(e, p, null_value, name, "", "", "")
+    NodeDo.createAttributeNS
+      let uri = nullable_text(e, f, 0)
+      let name = text_arg(e, f, 1)
+      let parts = Parted()
+      if e.thrown or not part_name(e, p, uri, name, parts, false)
+        return undefined
+      return new_attr(e, p, null_value, parts.local, uri, parts.prefix, "")
+    NodeDo.implementation
+      let there = extra(e, o, Extra.internals)
+      if there != undefined
+        return there
+      let out = new_thing(e, p, "DOMImplementation", 1)
+      set_field(e, out, 0, o)
+      set_extra(e, o, Extra.internals, out)
+      return out
+    NodeDo.doctype
+      let at = first_child(d, n)
+      while at > 0 and d.nodes[at].kind != nonion.Kind.doctype
+        at = d.nodes[at].next
+      return object_or_null(e, p, at)
+    NodeDo.documentElement
+      return object_or_null(e, p, root_element(d, n))
+    NodeDo.contentType
+      return text_value(e, get(p.document_types, n, "text/html"))
+    NodeDo.compatMode
+      if n == 0 and d.quirks == nonion.Quirks.full
+        return text_value(e, "BackCompat")
+      return text_value(e, "CSS1Compat")
+    NodeDo.getElementsByTagName
+      return found_list(e, p, d, o, Gather.tag, text_arg(e, f, 0), "")
+    NodeDo.getElementsByTagNameNS
+      return found_list(e, p, d, o, Gather.tag_in_space, text_arg(e, f, 1), nullable_text(e, f, 0))
+    NodeDo.getElementsByClassName
+      return found_list(e, p, d, o, Gather.class, text_arg(e, f, 0), "")
+    NodeDo.getElementsByName
+      return found_list(e, p, d, o, Gather.name, text_arg(e, f, 0), "")
+    NodeDo.shadowMode
+      if get(p.shadow_hosts, n, false)
+        return text_value(e, "open")
+      return text_value(e, "closed")
+    NodeDo.shadowHost
+      return object_or_null(e, p, get(p.hosts, n, 0))
+    NodeDo.delegatesFocus
+      return false_value
+    NodeDo.slotAssignment
+      return text_value(e, "named")
+    else
+      return undefined
+
+fn node_set(e: Engine, p: Page, d: nonion.Document, what: NodeDo, o: int, n: int, v: int)
+  if n < 0
+    # An attribute.
+    if what == NodeDo.attrValue or what == NodeDo.nodeValue or what == NodeDo.textContent
+      let words = letters_of_nothing(e)
+      if v != null_value or what == NodeDo.attrValue
+        words = to_text(e, v)
+      if not e.thrown
+        set_attr_value(e, p, d, o, words)
+    return
+  let words = letters_of_nothing(e)
+  if v != null_value and (v != undefined or what == NodeDo.data)
+    words = to_text(e, v)
+  if e.thrown
+    return
+  if has_data(d, n)
+    change_data(e, p, d, n, 0, letter_count(e, text_value(e, nonion.text_of(d, n))), words)
+    return
+  if what == NodeDo.textContent and (is_element(d, n) or d.nodes[n].kind == nonion.Kind.fragment)
+    let m = -1
+    if letter_count(e, words) > 0
+      m = new_node(p, d, nonion.Kind.words, "", text_from(e, words), document_for(p, d, n))
+    replace_all(e, p, d, m, n)
+
+fn has_data(d: nonion.Document, n: int) -> bool
+  let kind = d.nodes[n].kind
+  return kind == nonion.Kind.words or kind == nonion.Kind.comment or kind == nonion.Kind.instruction
+
+# The links of nodes with words mean something else.
+fn first_child(d: nonion.Document, n: int) -> int
+  if d.nodes[n].kind == nonion.Kind.words
+    return 0
+  return d.nodes[n].first
+
+fn last_child(d: nonion.Document, n: int) -> int
+  if d.nodes[n].kind == nonion.Kind.words
+    return 0
+  return d.nodes[n].last
+
+fn root_element(d: nonion.Document, n: int) -> int
+  let at = int(d.nodes[n].first)
+  while at > 0 and not is_element(d, at)
+    at = d.nodes[at].next
+  return at
+
+# Whether a node is in some document, also through shadows.
+fn is_connected(p: Page, d: nonion.Document, n: int) -> bool
+  let root = root_of(p, d, n, true)
+  return d.nodes[root].kind == nonion.Kind.document
+
+fn root_of(p: Page, d: nonion.Document, n: int, composed: bool) -> int
+  let at = n
+  while at > 0
+    let up = int(d.nodes[at].parent)
+    if up < 0
+      if not composed or not contains(p.shadow_hosts, at)
+        return at
+      up = p.hosts[at]
+    at = up
+  return 0
+
+# Whether `n` is `top` or in it.
+fn is_inside(d: nonion.Document, n: int, top: int) -> bool
+  let at = n
+  while at != top
+    if at <= 0
+      return false
+    at = d.nodes[at].parent
+  return true
+
+fn nullable_text(e: Engine, f: int, i: int) -> text
+  if is_nullish(arg(e, f, i))
+    return ""
+  return text_arg(e, f, i)
+
+# Making nodes.
+
+fn set_owner(p: Page, n: int, document: int)
+  if document != 0
+    p.owners[n] = document
+  else
+    forget_key(p.owners, n)
+
+fn new_element(p: Page, d: nonion.Document, name: text, space: nonion.Space, document: int) -> int
+  let n = nonion.make_element(d, name, space)
+  note_loose(p, d, n)
+  set_owner(p, n, document)
+  return n
+
+fn new_node(p: Page, d: nonion.Document, kind: nonion.Kind, name: text, what: text, document: int) -> int
+  let n = nonion.make_node(d, kind, name, what)
+  note_loose(p, d, n)
+  set_owner(p, n, document)
+  return n
+
+fn made_node(e: Engine, p: Page, d: nonion.Document, f: int, i: int, kind: nonion.Kind, name: text, document: int) -> int
+  let words = text_arg(e, f, i)
+  if e.thrown
+    return undefined
+  return object_of(e, p, new_node(p, d, kind, name, words, document))
+
+# What `append` and its relatives were given: one node, or a fragment with several. -1 after a mistake.
+fn nodes_from(e: Engine, p: Page, d: nonion.Document, f: int, n: int) -> int
+  let document = document_for(p, d, n)
+  let count = arg_count(e, f)
+  let nodes: [int] = []
+  for i in 0..count
+    let m = node_in(e, arg(e, f, i))
+    if m < 0
+      let words = text_arg(e, f, i)
+      if e.thrown
+        return -1
+      m = new_node(p, d, nonion.Kind.words, "", words, document)
+    push(nodes, m)
+  if count == 1
+    return nodes[0]
+  let out = new_node(p, d, nonion.Kind.fragment, "", "", document)
+  for m in nodes
+    if not can_insert(e, p, d, m, out, 0, 0)
+      return -1
+    insert_nodes(e, p, d, m, out, 0)
+  return out
+
+# Whether `node` may go into `parent`, in front of `before` or instead of `old`.
+fn can_insert(e: Engine, p: Page, d: nonion.Document, node: int, parent: int, before: int, old: int) -> bool
+  let there = d.nodes[parent].kind
+  if there != nonion.Kind.document and there != nonion.Kind.fragment and there != nonion.Kind.element
+    throw_dom(e, p, "HierarchyRequestError", "nothing can be in this node")
+    return false
+  let at = parent
+  while true
+    if at == node
+      throw_dom(e, p, "HierarchyRequestError", "a node can't be in itself")
+      return false
+    if at == 0
+      break
+    let up = int(d.nodes[at].parent)
+    if up < 0
+      up = get(p.hosts, at, -1)
+    if up < 0
+      break
+    at = up
+  if before > 0 and d.nodes[before].parent != parent
+    throw_dom(e, p, "NotFoundError", "the second node isn't a child of this one")
+    return false
+  let kind = d.nodes[node].kind
+  if kind == nonion.Kind.document or contains(p.shadow_hosts, node)
+    throw_dom(e, p, "HierarchyRequestError", "a document can't be in another node")
+    return false
+  if kind == nonion.Kind.words and there == nonion.Kind.document or kind == nonion.Kind.doctype and there != nonion.Kind.document
+    throw_dom(e, p, "HierarchyRequestError", "this node can't be there")
+    return false
+  if there != nonion.Kind.document
+    return true
+  # A document has at most one element, and one doctype in front of it.
+  let elements = 0
+  if kind == nonion.Kind.element
+    elements = 1
+  if kind == nonion.Kind.fragment
+    let child = first_child(d, node)
+    while child > 0
+      if d.nodes[child].kind == nonion.Kind.words
+        elements = 2
+      if is_element(d, child)
+        elements += 1
+      child = d.nodes[child].next
+  let bad = elements > 1
+  let child = first_child(d, parent)
+  let is_behind = false
+  while child > 0
+    if child == before
+      is_behind = true
+    if child != old
+      if elements == 1 and (is_element(d, child) or is_behind and before > 0 and d.nodes[child].kind == nonion.Kind.doctype)
+        bad = true
+      if kind == nonion.Kind.doctype and (d.nodes[child].kind == nonion.Kind.doctype or is_element(d, child) and not is_behind)
+        bad = true
+    child = d.nodes[child].next
+  if bad
+    throw_dom(e, p, "HierarchyRequestError", "a document can't have this node there")
+    return false
+  return true
+
+# Changing the tree. Everything that scripts move goes through `insert` and `remove_from`, so that those who watch hear of it.
+
+fn insert_nodes(e: Engine, p: Page, d: nonion.Document, node: int, parent: int, before: int)
+  let nodes: [int] = []
+  if d.nodes[node].kind == nonion.Kind.fragment
+    let child = first_child(d, node)
+    while child > 0
+      push(nodes, child)
+      child = d.nodes[child].next
+    if length(nodes) == 0
+      return
+    for one in nodes
+      take_away(e, p, d, one, true)
+    note_children(e, p, d, node, [], nodes, 0, 0)
+  else
+    if d.nodes[node].parent >= 0
+      remove_from(e, p, d, node)
+    push(nodes, node)
+  let previous = last_child(d, parent)
+  if before > 0
+    previous = d.nodes[before].previous
+  put_all(e, p, d, nodes, parent, before)
+  note_children(e, p, d, parent, nodes, [], previous, before)
+  arrived(e, p, d, nodes)
+
+fn put_all(e: Engine, p: Page, d: nonion.Document, nodes: [int], parent: int, before: int)
+  if length(p.ranges) > 0 and before > 0
+    ranges_before_insert(e, p, d, parent, child_index(d, before), length(nodes))
+  for one in nodes
+    if contains(p.owners, one)
+      remove(p.owners, one)
+    nonion.put_node(d, one, parent, before)
+
+# Takes a node out of its parent.
+fn remove_from(e: Engine, p: Page, d: nonion.Document, node: int)
+  let parent = int(d.nodes[node].parent)
+  let previous = int(d.nodes[node].previous)
+  let next = int(d.nodes[node].next)
+  take_away(e, p, d, node, false)
+  note_children(e, p, d, parent, [], [node], previous, next)
+
+fn take_away(e: Engine, p: Page, d: nonion.Document, node: int, quiet: bool)
+  let was_there = is_connected(p, d, node)
+  let parent = int(d.nodes[node].parent)
+  let document = document_for(p, d, node)
+  if length(p.ranges) > 0
+    ranges_before_remove(e, p, d, node, parent)
+  if length(p.iterators) > 0
+    iterators_before_remove(e, p, d, node)
+  if p.watchers > 0 and not quiet
+    follow_removed(e, p, d, node, parent)
+  nonion.take_out(d, node)
+  note_loose(p, d, node)
+  if document != 0
+    p.owners[node] = document
+  if was_there
+    left_page(e, p, d, node)
+
+# Puts `node` in the place of everything in `parent`, or nothing when it's -1.
+fn replace_all(e: Engine, p: Page, d: nonion.Document, node: int, parent: int)
+  let gone: [int] = []
+  let child = first_child(d, parent)
+  while child > 0
+    push(gone, child)
+    child = d.nodes[child].next
+  let nodes: [int] = []
+  if node >= 0
+    if d.nodes[node].kind == nonion.Kind.fragment
+      let one = first_child(d, node)
+      while one > 0
+        push(nodes, one)
+        one = d.nodes[one].next
+    else
+      push(nodes, node)
+      if d.nodes[node].parent >= 0 and d.nodes[node].parent != parent
+        remove_from(e, p, d, node)
+  for one in gone
+    take_away(e, p, d, one, false)
+  for one in nodes
+    if d.nodes[one].parent >= 0
+      take_away(e, p, d, one, true)
+  put_all(e, p, d, nodes, parent, 0)
+  if length(gone) + length(nodes) > 0
+    note_children(e, p, d, parent, nodes, gone, 0, 0)
+  arrived(e, p, d, nodes)
+
+# `node` instead of `old`, where `before` is what comes behind.
+fn replace_node(e: Engine, p: Page, d: nonion.Document, old: int, node: int, parent: int, before: int)
+  let previous = int(d.nodes[old].previous)
+  if previous == node
+    previous = d.nodes[node].previous
+  let nodes: [int] = []
+  if d.nodes[node].kind == nonion.Kind.fragment
+    let child = first_child(d, node)
+    while child > 0
+      push(nodes, child)
+      child = d.nodes[child].next
+    for one in nodes
+      take_away(e, p, d, one, true)
+    if length(nodes) > 0
+      note_children(e, p, d, node, [], nodes, 0, 0)
+  else
+    if d.nodes[node].parent >= 0
+      remove_from(e, p, d, node)
+    push(nodes, node)
+  if d.nodes[old].parent == parent
+    take_away(e, p, d, old, false)
+  put_all(e, p, d, nodes, parent, before)
+  note_children(e, p, d, parent, nodes, [old], previous, before)
+  arrived(e, p, d, nodes)
+
+fn child_index(d: nonion.Document, n: int) -> int
+  let out = 0
+  let at = int(d.nodes[n].previous)
+  while at > 0
+    out += 1
+    at = d.nodes[at].previous
+  return out
+
+fn child_at(d: nonion.Document, n: int, i: int) -> int
+  let at = first_child(d, n)
+  let left = i
+  while at > 0 and left > 0
+    at = d.nodes[at].next
+    left -= 1
+  return at
+
+fn child_count(d: nonion.Document, n: int) -> int
+  let out = 0
+  let at = first_child(d, n)
+  while at > 0
+    out += 1
+    at = d.nodes[at].next
+  return out
+
+# Texts.
+
+fn data_place(e: Engine, p: Page, f: int, i: int, v: int) -> int
+  let n = data_count(e, f, i)
+  if not e.thrown and n > letter_count(e, v)
+    throw_dom(e, p, "IndexSizeError", "the text isn't that long")
+  return n
+
+# A count as scripts give it to nodes, where -1 is the largest one.
+fn data_count(e: Engine, f: int, i: int) -> int
+  return bit_and(to_int32(e, arg(e, f, i)), 4294967295)
+
+# Changes the text of a node from `at` on, or behind its end when that is -1.
+fn change_data(e: Engine, p: Page, d: nonion.Document, n: int, at: int, count: int, more: int)
+  let old = text_value(e, nonion.text_of(d, n))
+  let size = letter_count(e, old)
+  let from = at
+  if at < 0
+    from = size
+  let end = min(size, from + count)
+  note_change(e, p, d, "characterData", n, "", "", old)
+  let out = more
+  if from > 0
+    out = join_letters(e, slice_letters(e, old, 0, from), out)
+  if end < size
+    out = join_letters(e, out, slice_letters(e, old, end, size))
+  nonion.put_text(d, n, text_from(e, out))
+  if length(p.ranges) > 0
+    ranges_after_data(e, p, n, from, end - from, letter_count(e, more))
+
+fn split_words(e: Engine, p: Page, d: nonion.Document, n: int, from: int) -> int
+  let old = text_value(e, nonion.text_of(d, n))
+  let size = letter_count(e, old)
+  let m = new_node(p, d, nonion.Kind.words, "", text_from(e, slice_letters(e, old, from, size)), document_for(p, d, n))
+  let parent = int(d.nodes[n].parent)
+  if parent >= 0
+    insert_nodes(e, p, d, m, parent, d.nodes[n].next)
+    if length(p.ranges) > 0
+      ranges_after_split(e, p, d, n, m, from, parent)
+  change_data(e, p, d, n, from, size - from, letters_of_nothing(e))
+  return m
+
+fn normalize_node(e: Engine, p: Page, d: nonion.Document, top: int)
+  let at = nonion.following(d, top, top)
+  while at > 0
+    let next = nonion.following(d, at, top)
+    if d.nodes[at].kind == nonion.Kind.words
+      let words = nonion.text_of(d, at)
+      if words == ""
+        remove_from(e, p, d, at)
+      else
+        let more = ""
+        let one = int(d.nodes[at].next)
+        while one > 0 and d.nodes[one].kind == nonion.Kind.words
+          more += nonion.text_of(d, one)
+          one = d.nodes[one].next
+        if d.nodes[at].next != one
+          let size = letter_count(e, text_value(e, words))
+          if more != ""
+            change_data(e, p, d, at, -1, 0, text_value(e, more))
+          while d.nodes[at].next != one
+            let gone = int(d.nodes[at].next)
+            if length(p.ranges) > 0
+              ranges_join(e, p, d, at, gone, size)
+              size += letter_count(e, text_value(e, nonion.text_of(d, gone)))
+            remove_from(e, p, d, gone)
+          next = nonion.following(d, at, top)
+    at = next
+
+# Copies.
+
+fn clone_node(e: Engine, p: Page, d: nonion.Document, n: int, deep: bool, document: int) -> int
+  if d.nodes[n].kind == nonion.Kind.document
+    let out = nonion.make_node(d, nonion.Kind.document, "", "")
+    note_loose(p, d, out)
+    p.document_types[out] = get(p.document_types, n, "text/html")
+    if deep
+      let child = first_child(d, n)
+      while child > 0
+        nonion.put_node(d, clone_node(e, p, d, child, true, out), out, 0)
+        child = d.nodes[child].next
+    return out
+  let out = nonion.copy_node(d, n, deep)
+  note_loose(p, d, out)
+  set_owner(p, out, document)
+  copy_more(p, d, n, out, deep)
+  if length(p.definitions) > 0
+    upgrade_tree(e, p, d, out)
+  return out
+
+# What a copy of a node takes along besides its attributes: https://html.spec.whatwg.org/#concept-node-clone-ext
+fn copy_more(p: Page, d: nonion.Document, from: int, to: int, deep: bool)
+  let a = from
+  let b = to
+  while a > 0 and b > 0
+    if contains(p.prefixes, a)
+      p.prefixes[b] = p.prefixes[a]
+    if contains(p.spaces, a)
+      p.spaces[b] = p.spaces[a]
+    if contains(d.typed, a)
+      d.typed[b] = d.typed[a]
+    if contains(d.ticks, a)
+      d.ticks[b] = d.ticks[a]
+    if get(p.script_state, a, 0) == script_done
+      p.script_state[b] = p.script_state[a]
+    if contains(p.doctype_parts, a)
+      p.doctype_parts[b] = p.doctype_parts[a]
+    if not deep
+      return
+    a = nonion.following(d, a, from)
+    b = nonion.following(d, b, to)
+
+# Comparing.
+
+fn same_trees(p: Page, d: nonion.Document, a: int, b: int) -> bool
+  if a == b
+    return true
+  if d.nodes[a].kind != d.nodes[b].kind or d.nodes[a].name != d.nodes[b].name or d.nodes[a].space != d.nodes[b].space
+    return false
+  if get(p.prefixes, a, "") != get(p.prefixes, b, "") or get(p.spaces, a, "") != get(p.spaces, b, "")
+    return false
+  if has_data(d, a) and nonion.text_of(d, a) != nonion.text_of(d, b)
+    return false
+  if d.nodes[a].kind == nonion.Kind.doctype
+    return doctype_part(p, d, a, 0) == doctype_part(p, d, b, 0) and doctype_part(p, d, a, 1) == doctype_part(p, d, b, 1)
+  if is_element(d, a)
+    let count = 0
+    let at = int(d.nodes[a].attributes)
+    while at > 0
+      let other = int(d.nodes[b].attributes)
+      while other > 0 and (d.attributes[other].name != d.attributes[at].name or d.attributes[other].space != d.attributes[at].space)
+        other = d.attributes[other].next
+      if other == 0 or nonion.attribute_value(d, at) != nonion.attribute_value(d, other)
+        return false
+      count += 1
+      at = d.attributes[at].next
+    let other = int(d.nodes[b].attributes)
+    while other > 0
+      count -= 1
+      other = d.attributes[other].next
+    if count != 0
+      return false
+  let x = first_child(d, a)
+  let y = first_child(d, b)
+  while x > 0 and y > 0
+    if not same_trees(p, d, x, y)
+      return false
+    x = d.nodes[x].next
+    y = d.nodes[y].next
+  return x == y
+
+# Where `m` is from `n`, as `compareDocumentPosition` says it.
+fn place_beside(p: Page, d: nonion.Document, n: int, m: int) -> int
+  if n == m
+    return 0
+  let above_n = ways_up(d, n)
+  let above_m = ways_up(d, m)
+  let i = length(above_n) - 1
+  let k = length(above_m) - 1
+  if above_n[i] != above_m[k]
+    if n < m
+      return 37
+    return 35
+  while i >= 0 and k >= 0 and above_n[i] == above_m[k]
+    i -= 1
+    k -= 1
+  if k < 0
+    return 10
+  if i < 0
+    return 20
+  let at = above_n[i]
+  while at > 0
+    if at == above_m[k]
+      return 4
+    at = d.nodes[at].next
+  return 2
+
+fn ways_up(d: nonion.Document, n: int) -> [int]
+  let out = [n]
+  let at = n
+  while at > 0 and d.nodes[at].parent >= 0
+    at = d.nodes[at].parent
+    push(out, at)
+  return out
+
+# Whether `a` comes before `b` in the same tree.
+fn is_before(p: Page, d: nonion.Document, a: int, b: int) -> bool
+  return bit_and(place_beside(p, d, a, b), 4) != 0
+
+# Names and their spaces.
+
+record Parted prefix="" local=""
+
+# Cuts a name such as `svg:rect`, and checks whether it fits its namespace.
+fn part_name(e: Engine, p: Page, uri: text, name: text, out: Parted, is_tag: bool) -> bool
+  let cut = -1
+  for i in 0..length(name)
+    if name[i] == 58
+      cut = i
+      break
+  out.local = name
+  if cut >= 0
+    out.prefix = slice(name, 0, cut)
+    out.local = slice(name, cut + 1, length(name))
+  let good = is_attribute_name(out.local)
+  if is_tag
+    good = is_element_name(out.local)
+  if cut == 0 or cut > 0 and not is_prefix(out.prefix) or not good
+    throw_dom(e, p, "InvalidCharacterError", "`" + name + "` can't be a name")
+    return false
+  let bad = out.prefix != "" and uri == "" or out.prefix == "xml" and uri != xml_space
+  let is_xmlns = name == "xmlns" or out.prefix == "xmlns"
+  if bad or is_xmlns != (uri == xmlns_space)
+    throw_dom(e, p, "NamespaceError", "`" + name + "` doesn't fit its namespace")
+    return false
+  return true
+
+fn is_prefix(name: text) -> bool
+  for c_at in 0..length(name)
+    let c = name[c_at]
+    if c <= 32 and (c == 32 or c == 0 or c >= 9 and c <= 13 and c != 11) or c == 47 or c == 62
+      return false
+  return length(name) > 0
+
+fn is_element_name(name: text) -> bool
+  if length(name) == 0
+    return false
+  let c = name[0]
+  if c >= 65 and c <= 90 or c >= 97 and c <= 122
+    return is_prefix(name)
+  if c != 58 and c != 95 and c < 128
+    return false
+  for b_at in 0..length(name)
+    let b = name[b_at]
+    if not (b >= 45 and b <= 58 and b != 47 or b >= 65 and b <= 90 or b == 95 or b >= 97 and b <= 122 or b >= 128)
+      return false
+  return true
+
+fn is_attribute_name(name: text) -> bool
+  if not is_prefix(name)
+    return false
+  return not contains(name, "=")
+
+fn is_xml_name(name: text) -> bool
+  if length(name) == 0
+    return false
+  for i, b in to_ints(name)
+    let good = b >= 65 and b <= 90 or b >= 97 and b <= 122 or b == 95 or b == 58 or b >= 128
+    if not good and (i == 0 or not (b >= 48 and b <= 58 or b == 45 or b == 46))
+      return false
+  # U+00B7 and U+00D7 can't begin one.
+  return not (starts_with(name, from_bytes([194, 183])) or starts_with(name, from_bytes([195, 151])))
+
+fn to_ints(what: text) -> [int]
+  let out: [int] = []
+  for b_at in 0..length(what)
+    let b = what[b_at]
+    push(out, b)
+  return out
+
+fn space_for(p: Page, d: nonion.Document, n: int, prefix: text) -> text
+  let at = n
+  if d.nodes[n].kind == nonion.Kind.document
+    at = root_element(d, n)
+    if at == 0
+      return ""
+  else if d.nodes[n].kind == nonion.Kind.doctype or d.nodes[n].kind == nonion.Kind.fragment
+    return ""
+  if prefix == "xml"
+    return xml_space
+  if prefix == "xmlns"
+    return xmlns_space
+  while at > 0
+    if is_element(d, at)
+      if space_uri(p, d, at) != "" and get(p.prefixes, at, "") == prefix
+        return space_uri(p, d, at)
+      let trait = int(d.nodes[at].attributes)
+      while trait > 0
+        if d.attributes[trait].space == nonion.Space.xmlns
+          let name = nonion.attribute_name(d, trait)
+          if prefix == "" and name == "xmlns" or prefix != "" and name == "xmlns:" + prefix
+            return nonion.attribute_value(d, trait)
+        trait = d.attributes[trait].next
+    at = d.nodes[at].parent
+  return ""
+
+fn prefix_for(p: Page, d: nonion.Document, n: int, uri: text) -> text
+  if uri == ""
+    return ""
+  let at = n
+  if d.nodes[n].kind == nonion.Kind.document
+    at = root_element(d, n)
+  else if d.nodes[n].kind == nonion.Kind.doctype or d.nodes[n].kind == nonion.Kind.fragment
+    return ""
+  while at > 0
+    if is_element(d, at)
+      if space_uri(p, d, at) == uri and get(p.prefixes, at, "") != ""
+        return p.prefixes[at]
+      let trait = int(d.nodes[at].attributes)
+      while trait > 0
+        if d.attributes[trait].space == nonion.Space.xmlns and nonion.attribute_value(d, trait) == uri
+          let name = nonion.attribute_name(d, trait)
+          if starts_with(name, "xmlns:")
+            return slice(name, 6, length(name))
+        trait = d.attributes[trait].next
+    at = d.nodes[at].parent
+  return ""
+
+fn doctype_part(p: Page, d: nonion.Document, n: int, i: int) -> text
+  if contains(p.doctype_parts, n)
+    return split(p.doctype_parts[n], "\n")[i]
+  if i == 0
+    return d.public_id
+  return d.system_id
+
+# Nodes that aren't in the tree: attributes, and what makes documents.
+fn other_node_do(e: Engine, p: Page, d: nonion.Document, what: NodeDo, o: int, f: int) -> int
+  match what
+    NodeDo.nodeType
+      return whole_0 + 2
+    NodeDo.nodeName, NodeDo.attrName
+      return attr_full_name(e, o)
+    NodeDo.attrLocal
+      return field(e, o, 1)
+    NodeDo.attrSpace
+      return field(e, o, 2)
+    NodeDo.attrPrefix
+      return field(e, o, 3)
+    NodeDo.attrValue, NodeDo.nodeValue, NodeDo.textContent
+      return attr_value(e, p, d, o)
+    NodeDo.ownerElement
+      return field(e, o, 0)
+    NodeDo.specified
+      return true_value
+    NodeDo.ownerDocument
+      if is_object(field(e, o, 0))
+        return object_of(e, p, document_for(p, d, node_in(e, field(e, o, 0))))
+      return object_of(e, p, 0)
+    NodeDo.isConnected
+      return truth(is_object(field(e, o, 0)) and is_connected(p, d, node_in(e, field(e, o, 0))))
+    NodeDo.baseURI
+      return text_value(e, nonion.base(d))
+    NodeDo.isSameNode
+      return truth(o == arg(e, f, 0))
+    NodeDo.isEqualNode
+      let other = arg(e, f, 0)
+      if not is_named(e, p, other, "Attr")
+        return false_value
+      return truth(same_letters(e, field(e, o, 1), field(e, other, 1)) and same_letters(e, attr_value(e, p, d, o), attr_value(e, p, d, other)))
+    NodeDo.getRootNode
+      return o
+    NodeDo.cloneNode
+      return new_attr(e, p, null_value, text_from(e, field(e, o, 1)), words_or_nothing(e, field(e, o, 2)), words_or_nothing(e, field(e, o, 3)), text_from(e, attr_value(e, p, d, o)))
+    NodeDo.hasChildNodes, NodeDo.containsNode
+      return false_value
+    NodeDo.appendChild, NodeDo.insertBefore, NodeDo.replaceChild, NodeDo.removeChild
+      throw_dom(e, p, "HierarchyRequestError", "nothing can be in an attribute")
+      return undefined
+    NodeDo.parentNode, NodeDo.parentElement, NodeDo.firstChild, NodeDo.lastChild, NodeDo.previousSibling, NodeDo.nextSibling
+      return null_value
+    NodeDo.lookupNamespaceURI
+      if is_object(field(e, o, 0))
+        return text_or_null(e, space_for(p, d, node_in(e, field(e, o, 0)), nullable_text(e, f, 0)))
+      return null_value
+    NodeDo.hasFeature
+      return true_value
+    NodeDo.createDocumentType
+      let name = text_arg(e, f, 0)
+      let public = text_arg(e, f, 1)
+      let system = text_arg(e, f, 2)
+      if e.thrown
+        return undefined
+      if name != "" and not is_prefix(name)
+        throw_dom(e, p, "InvalidCharacterError", "`" + name + "` can't be the name of a doctype")
+        return undefined
+      let n = new_node(p, d, nonion.Kind.doctype, name, "", max(node_in(e, field(e, o, 0)), 0))
+      p.doctype_parts[n] = public + "\n" + system
+      return object_of(e, p, n)
+    NodeDo.createDocument
+      let uri = nullable_text(e, f, 0)
+      let name = ""
+      if arg(e, f, 1) != null_value
+        name = text_arg(e, f, 1)
+      let parts = Parted()
+      if e.thrown or name != "" and not part_name(e, p, uri, name, parts, true)
+        return undefined
+      let type = "application/xml"
+      if uri == html_space
+        type = "application/xhtml+xml"
+      else if uri == svg_space
+        type = "image/svg+xml"
+      let out = new_document_node(p, d, type)
+      if not is_nullish(arg(e, f, 2))
+        let doctype = node_arg(e, p, f, 2)
+        if e.thrown
+          return undefined
+        insert_nodes(e, p, d, doctype, out, 0)
+      if name != ""
+        let n = new_element(p, d, parts.local, space_named(uri), out)
+        if parts.prefix != ""
+          p.prefixes[n] = parts.prefix
+        if uri != "" and space_named(uri) == nonion.Space.plain
+          p.spaces[n] = uri
+        insert_nodes(e, p, d, n, out, 0)
+      return object_of(e, p, out)
+    NodeDo.createHTMLDocument
+      let title = "\n"
+      if arg(e, f, 0) != undefined
+        title = text_arg(e, f, 0)
+      if e.thrown
+        return undefined
+      let out = new_document_node(p, d, "text/html")
+      let doctype = new_node(p, d, nonion.Kind.doctype, "html", "", out)
+      p.doctype_parts[doctype] = "\n"
+      nonion.put_node(d, doctype, out, 0)
+      let html = new_element(p, d, "html", nonion.Space.html, out)
+      nonion.put_node(d, html, out, 0)
+      let head = new_element(p, d, "head", nonion.Space.html, out)
+      nonion.put_node(d, head, html, 0)
+      if title != "\n"
+        let one = new_element(p, d, "title", nonion.Space.html, out)
+        nonion.put_node(d, one, head, 0)
+        nonion.put_node(d, new_node(p, d, nonion.Kind.words, "", title, out), one, 0)
+      nonion.put_node(d, new_element(p, d, "body", nonion.Space.html, out), html, 0)
+      return object_of(e, p, out)
+    NodeDo.parseFromString
+      let source = text_arg(e, f, 0)
+      let type = text_arg(e, f, 1)
+      if e.thrown
+        return undefined
+      if not contains(["text/html", "text/xml", "application/xml", "application/xhtml+xml", "image/svg+xml"], type)
+        throw_type(e, "`" + type + "` isn't a kind of document")
+        return undefined
+      let out = new_document_node(p, d, type)
+      if type == "text/html"
+        nonion.read_document(d, out, source)
+        quiet_scripts(p, d, out)
+      else
+        read_xml(e, p, d, out, source)
+      return object_of(e, p, out)
+    NodeDo.serializeToString
+      let n = node_arg(e, p, f, 0)
+      if e.thrown
+        return undefined
+      return text_value(e, xml_of(p, d, n, ""))
+    else
+      return undefined
+
+fn words_or_nothing(e: Engine, v: int) -> text
+  if is_string(v)
+    return text_from(e, v)
+  return ""
+
+fn new_document_node(p: Page, d: nonion.Document, type: text) -> int
+  let out = nonion.make_node(d, nonion.Kind.document, "", "")
+  note_loose(p, d, out)
+  p.document_types[out] = type
+  return out
+
+# Scripts in what a script reads as HTML never run.
+fn quiet_scripts(p: Page, d: nonion.Document, top: int)
+  let at = top
+  while at > 0
+    if is_element(d, at)
+      if d.names[d.nodes[at].name] == "script"
+        p.script_state[at] = script_done
+      else if is_html(d, at, "template") and d.nodes[at].from > 0
+        quiet_scripts(p, d, d.nodes[at].from)
+    at = nonion.following(d, at, top)

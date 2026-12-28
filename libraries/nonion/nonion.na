@@ -37,6 +37,7 @@ use tones
 use vectors
 use math
 use now
+use serve
 use shifts
 use forms
 use tables
@@ -201,6 +202,10 @@ record Document
   # Whether scripts run in the page, which the program sets before the first `make_plan`: then a plan also asks for the letters that new
   # words can be made of, and `current_extent` knows what was measured.
   scripted=false
+  # What scripts made of the sheets in `style` elements, by their node. 0 has those that a script adds to the page without an element.
+  sheets:{int: text}
+  # What still reads the page, while it isn't all there.
+  readers:[Parser]
   # Goes up with each change. Whoever changes the nodes without the functions here has to do that too.
   edits=0
   known:Measured
@@ -260,6 +265,8 @@ record Looks
   hint_ranks:[int]
   root=0
   root_style=0
+  # The element that `:scope` means while a script looks for something, or 0 for the first one of the page.
+  scope=0
 
   # What css.na cuts.
   source=""
@@ -787,6 +794,8 @@ record Extent
 # nothing changed since the last question, and leave `stale` as it is, so that the program still does its own steps later. `looks` and
 # `plan` are the last ones of the program. New words are as wide as their letters, without what the font does between two of them.
 fn current_value(page: Document, looks: Looks, node: int, property: text) -> text
+  if not contains(looks.properties, property)
+    return ""
   return told_now(page, looks, node, property)
 
 fn current_extent(page: Document, looks: Looks, plan: Plan, node: int) -> Extent
@@ -1007,3 +1016,154 @@ fn read_selectors_of(page: Document, looks: Looks, finder: Finder, selectors: te
 
 fn fits_selectors(page: Document, looks: Looks, selectors: int, node: int) -> bool
   return fits_known(page, looks, selectors, node)
+
+# Reads a whole page into a node of the kind `document`.
+fn read_document(page: Document, node: int, source: text)
+  let other = parse(source, false)
+  bring_children(page, other, 0, node)
+
+# Whether Nonion knows a property, and what its value would be. `looks` are only for this, as in `read_selectors_of`.
+fn knows_property(page: Document, looks: Looks, name: text) -> bool
+  return knows_declaration(page, looks, name, "inherit")
+
+fn understands(page: Document, looks: Looks, name: text, value: text) -> bool
+  return knows_declaration(page, looks, name, value)
+
+# Whether the window is as a media query wants it.
+fn fits_media(page: Document, looks: Looks, query: text) -> bool
+  return fits_query(looks, query)
+
+# The value of a property that a page made up, such as `--color`.
+fn current_custom(page: Document, looks: Looks, node: int, name: text) -> text
+  return custom_now(page, looks, node, name)
+
+# What a sheet has: each of its rules as a text, and what is in the block of a rule.
+fn rules_in(sheet: text) -> [text]
+  return cut_rules(sheet)
+
+# Fields and forms, for scripts.
+
+# The type of an `input`, or "" for any other element.
+fn field_type(page: Document, node: int) -> text
+  return type_in(page, node)
+
+fn set_tick(page: Document, node: int, on: bool)
+  change_tick(page, node, on)
+
+# The one that is ticked in the group of a radio button, or 0.
+fn ticked_in_group(page: Document, node: int) -> int
+  return group_choice(page, node)
+
+fn form_around(page: Document, node: int) -> int
+  return form_of(page, node)
+
+fn field_of_label(page: Document, label: int) -> int
+  return labeled(page, label)
+
+fn is_off(page: Document, node: int) -> bool
+  return is_disabled(page, node)
+
+# What is wrong with a field, or "".
+fn complaint_of(page: Document, node: int) -> text
+  return complaint(page, node)
+
+fn options_in(page: Document, select: int) -> [int]
+  return options_of(page, select)
+
+fn select_holding(page: Document, option: int) -> int
+  return select_of(page, option)
+
+fn is_chosen(page: Document, option: int) -> bool
+  return is_picked(page, option)
+
+# Chooses one option of a `select` and no other. 0 is none at all.
+fn choose_only(page: Document, select: int, option: int)
+  choose_by_script(page, select, option)
+
+fn choose_one(page: Document, option: int, on: bool)
+  pick_by_script(page, option, on)
+
+fn set_field(page: Document, node: int, value: text)
+  put_value(page, node, value)
+
+# What is selected in a field, in bytes: the end that stays, and the one with the cursor.
+fn select_in(page: Document, node: int, mark: int, cursor: int)
+  put_selection(page, node, mark, cursor)
+
+fn selection_in(page: Document, node: int, end: bool) -> int
+  return selected_in(page, node, end)
+
+fn can_have_keys(page: Document, node: int) -> bool
+  return can_focus(page, node)
+
+# Gives the keys to an element, or to none with 0.
+fn give_keys(page: Document, node: int)
+  focus_on(page, node, page.by_keys)
+
+fn is_first_summary_of(page: Document, node: int) -> bool
+  return is_first_summary(page, node)
+
+fn send_fields(page: Document, form: int, button: int)
+  send_now(page, form, button, 0.0, 0.0)
+
+# The names and values that a form would send, one after the other.
+fn fields_sent(page: Document, form: int, button: int) -> [text]
+  let out: [text] = []
+  for one in entries_of(page, form, button, 0.0, 0.0)
+    push(out, one.name, one.value)
+  return out
+
+fn reset_fields_of(page: Document, form: int)
+  reset_form(page, form)
+
+# Pages with scripts are read in steps, because each script runs before what follows it is there.
+
+fn begin_reading(source: text) -> Document
+  let d = new_document(clean_source(source))
+  push(d.readers, new_parser(d, true))
+  d.scripted = true
+  return d
+
+# Reads up to the end of the next script and gives back its node, 0 where the page goes on later, and -1 at its end.
+fn read_on(page: Document) -> int
+  if length(page.readers) == 0
+    return -1
+  let out = build_on(page.readers[0], page)
+  if out < 0
+    clear(page.readers)
+  page.edits += 1
+  page.stale = 3
+  return out
+
+fn is_read(page: Document) -> bool
+  return length(page.readers) == 0
+
+# Puts words where the page is read now, as `document.write` does. `read_on` only goes to their end then, until `leave_words`.
+fn put_words(page: Document, words: text)
+  let p = page.readers[0]
+  let what = clean_source(words)
+  for i in 0..length(p.limits)
+    if p.limits[i] >= 0
+      p.limits[i] += length(what)
+  p.source = slice(p.source, 0, p.at) + what + slice(p.source, p.at, length(p.source))
+  page.source = p.source
+  push(p.limits, p.limit)
+  if p.limit >= 0
+    p.limits[length(p.limits) - 1] += length(what)
+  p.limit = p.at + length(what)
+
+fn leave_words(page: Document)
+  if length(page.readers) > 0 and length(page.readers[0].limits) > 0
+    page.readers[0].limit = pop(page.readers[0].limits)
+
+# Begins a new page in place of this one, for `document.open`. It goes on until `end_writing`.
+fn begin_writing(page: Document)
+  clear(page.readers)
+  let p = new_parser(page, true)
+  p.at = length(page.source)
+  p.limit = p.at
+  push(page.readers, p)
+
+fn end_writing(page: Document)
+  if length(page.readers) > 0
+    page.readers[0].limit = -1

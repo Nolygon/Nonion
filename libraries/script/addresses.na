@@ -1,0 +1,1414 @@
+# Addresses for scripts: `URL` and `URLSearchParams`, after https://url.spec.whatwg.org/
+
+# An address in its parts. `port` is -1 when it's the usual one. `opaque` is for those like `mailto:`, whose path isn't made of steps.
+record Address
+  scheme=""
+  user=""
+  password=""
+  host=""
+  has_host=false
+  port=-1
+  steps: [text]
+  opaque=false
+  rest=""
+  query=""
+  has_query=false
+  fragment=""
+  has_fragment=false
+
+fn usual_port(scheme: text) -> int
+  if scheme == "http" or scheme == "ws"
+    return 80
+  if scheme == "https" or scheme == "wss"
+    return 443
+  if scheme == "ftp"
+    return 21
+  if scheme == "file"
+    return 0
+  return -1
+
+fn is_special(scheme: text) -> bool
+  return usual_port(scheme) >= 0
+
+fn is_letter_ascii(c: int) -> bool
+  return c >= 97 and c <= 122 or c >= 65 and c <= 90
+
+fn is_digit_ascii(c: int) -> bool
+  return c >= 48 and c <= 57
+
+fn hex_of_byte(c: int) -> int
+  if c >= 48 and c <= 57
+    return c - 48
+  let small = bit_or(c, 32)
+  if small >= 97 and small <= 102
+    return small - 87
+  return -1
+
+const stays_in_fragment = " \"<>`"
+const stays_in_query = " \"#<>"
+const stays_in_path = " \"#<>?^`{}"
+const stays_in_user = " \"#<>?`{}/:;=@[\\]^|"
+
+# Writes what isn't allowed as `%20`. `unsafe` has the letters of ASCII that aren't.
+fn percent_letters(what: text, unsafe: text) -> text
+  let fine = true
+  for c_at in 0..length(what)
+    let c = what[c_at]
+    if c <= 32 or c >= 127 or contains_byte(unsafe, c)
+      fine = false
+      break
+  if fine
+    return what
+  let out: [int] = []
+  for c_at in 0..length(what)
+    let c = what[c_at]
+    if c < 32 or c >= 127 or contains_byte(unsafe, c)
+      push(out, 37, hex_digit_of(shift_right(c, 4)), hex_digit_of(bit_and(c, 15)))
+    else
+      push(out, c)
+  return from_bytes(out)
+
+fn contains_byte(what: text, c: int) -> bool
+  for d_at in 0..length(what)
+    let d = what[d_at]
+    if c == d
+      return true
+  return false
+
+fn hex_digit_of(n: int) -> int
+  if n < 10
+    return 48 + n
+  return 55 + n
+
+fn percent_bytes(what: text) -> text
+  if not contains(what, "%")
+    return what
+  let out: [int] = []
+  let i = 0
+  while i < length(what)
+    if what[i] == 37 and i + 2 < length(what) and hex_of_byte(what[i + 1]) >= 0 and hex_of_byte(what[i + 2]) >= 0
+      push(out, hex_of_byte(what[i + 1]) * 16 + hex_of_byte(what[i + 2]))
+      i += 3
+    else
+      push(out, what[i])
+      i += 1
+  return from_bytes(out)
+
+# Reads one. False when it isn't one.
+fn read_address(source: text, base: [Address], out: Address) -> bool
+  let what = source
+  let from = 0
+  let to = length(what)
+  while from < to and what[from] <= 32
+    from += 1
+  while to > from and what[to - 1] <= 32
+    to -= 1
+  what = replace(replace(replace(slice(what, from, to), "\t", ""), "\n", ""), "\r", "")
+  let hash = find(what, "#")
+  if hash >= 0
+    out.has_fragment = true
+    out.fragment = percent_letters(slice(what, hash + 1, length(what)), stays_in_fragment)
+    what = slice(what, 0, hash)
+  let i = 0
+  if length(what) > 0 and is_letter_ascii(what[0])
+    while i < length(what) and (is_letter_ascii(what[i]) or is_digit_ascii(what[i]) or what[i] == 43 or what[i] == 45 or what[i] == 46)
+      i += 1
+  let has_scheme = i > 0 and i < length(what) and what[i] == 58
+  let has_base = length(base) > 0
+  if has_scheme
+    out.scheme = lower_ascii(slice(what, 0, i))
+    let rest = slice(what, i + 1, length(what))
+    if is_special(out.scheme)
+      if has_base and base[0].scheme == out.scheme and out.scheme != "file" and not starts_with(rest, "/") and not starts_with(rest, "\\")
+        return read_relative(rest, base[0], out)
+      if out.scheme == "file"
+        return read_file_address(rest, base, out)
+      let k = 0
+      while k < length(rest) and (rest[k] == 47 or rest[k] == 92)
+        k += 1
+      return read_host_part(slice(rest, k, length(rest)), out)
+    if starts_with(rest, "//")
+      return read_host_part(slice(rest, 2, length(rest)), out)
+    if starts_with(rest, "/")
+      read_path_part(rest, out)
+      return true
+    out.opaque = true
+    read_query_part(rest, out)
+    let path = rest
+    let mark = find(rest, "?")
+    if mark >= 0
+      path = slice(rest, 0, mark)
+    # A blank at the end would get lost, so it's written out.
+    if ends_with(path, " ") and (out.has_query or out.has_fragment)
+      path = slice(path, 0, length(path) - 1) + "%20"
+    out.rest = percent_letters(path, "")
+    return true
+  if not has_base
+    return false
+  if base[0].opaque
+    if what != "" or not out.has_fragment
+      return false
+    out.scheme = base[0].scheme
+    out.opaque = true
+    out.rest = base[0].rest
+    out.query = base[0].query
+    out.has_query = base[0].has_query
+    return true
+  out.scheme = base[0].scheme
+  if out.scheme == "file"
+    return read_file_address(what, base, out)
+  return read_relative(what, base[0], out)
+
+fn is_slash(c: int, special: bool) -> bool
+  return c == 47 or special and c == 92
+
+fn take_host(from: Address, out: Address)
+  out.user = from.user
+  out.password = from.password
+  out.host = from.host
+  out.has_host = from.has_host
+  out.port = from.port
+
+fn read_relative(what: text, base: Address, out: Address) -> bool
+  let special = is_special(out.scheme)
+  if length(what) > 1 and is_slash(what[0], special) and is_slash(what[1], special)
+    let k = 2
+    while special and k < length(what) and is_slash(what[k], true)
+      k += 1
+    return read_host_part(slice(what, k, length(what)), out)
+  take_host(base, out)
+  if length(what) > 0 and is_slash(what[0], special)
+    read_path_part(what, out)
+    return true
+  out.steps = copy(base.steps)
+  if what == ""
+    out.query = base.query
+    out.has_query = base.has_query
+    return true
+  if what[0] == 63
+    read_query_part(what, out)
+    return true
+  if length(out.steps) > 0
+    drop(out.steps)
+  read_path_part("/" + what, out)
+  return true
+
+fn drop(list: [text])
+  pop(list)
+
+fn read_query_part(what: text, out: Address)
+  let mark = find(what, "?")
+  if mark < 0
+    return
+  out.has_query = true
+  out.query = query_letters(slice(what, mark + 1, length(what)), out.scheme)
+
+fn query_letters(what: text, scheme: text) -> text
+  if is_special(scheme)
+    return percent_letters(what, " \"#<>'")
+  return percent_letters(what, stays_in_query)
+
+# The way from `/` on, behind the steps that are there already.
+fn read_path_part(given: text, out: Address)
+  let what = given
+  read_query_part(what, out)
+  let mark = find(what, "?")
+  if mark >= 0
+    what = slice(what, 0, mark)
+  let special = is_special(out.scheme)
+  let i = 0
+  if length(what) > 0 and is_slash(what[0], special)
+    i = 1
+  else if what == "" and not special
+    return
+  while true
+    let end = i
+    while end < length(what) and not is_slash(what[end], special)
+      end += 1
+    let step = slice(what, i, end)
+    let last = end >= length(what)
+    let small = replace(lower_ascii(step), "%2e", ".")
+    if small == ".."
+      if length(out.steps) > 0 and not (out.scheme == "file" and length(out.steps) == 1 and is_drive(out.steps[0], true))
+        drop(out.steps)
+      if last
+        push(out.steps, "")
+    else if small == "."
+      if last
+        push(out.steps, "")
+    else
+      if out.scheme == "file" and length(out.steps) == 0 and is_drive(step, false)
+        step = slice(step, 0, 1) + ":"
+      push(out.steps, percent_letters(step, stays_in_path))
+    if last
+      return
+    i = end + 1
+
+# `C:` or, as people also write it, `C|`.
+fn is_drive(what: text, only_right: bool) -> bool
+  return length(what) == 2 and is_letter_ascii(what[0]) and (what[1] == 58 or not only_right and what[1] == 124)
+
+fn begins_with_drive(what: text) -> bool
+  return length(what) >= 2 and is_drive(slice(what, 0, 2), false) and (length(what) == 2 or what[2] == 47 or what[2] == 92 or what[2] == 63)
+
+fn read_file_address(what: text, base: [Address], out: Address) -> bool
+  out.has_host = true
+  let from_base = length(base) > 0 and base[0].scheme == "file"
+  if length(what) > 0 and is_slash(what[0], true)
+    if length(what) > 1 and is_slash(what[1], true)
+      let end = 2
+      while end < length(what) and not is_slash(what[end], true) and what[end] != 63
+        end += 1
+      let host = slice(what, 2, end)
+      if is_drive(host, false)
+        read_path_part("/" + slice(what, 2, length(what)), out)
+        return true
+      if host != ""
+        let there = read_host(host, true)
+        if there == ""
+          return false
+        if there != "localhost"
+          out.host = there
+      let rest = slice(what, end, length(what))
+      if rest == "" or rest[0] == 63
+        rest = "/" + rest
+      read_path_part(rest, out)
+      return true
+    if from_base
+      out.host = base[0].host
+      if not begins_with_drive(slice(what, 1, length(what))) and length(base[0].steps) > 0 and is_drive(base[0].steps[0], true)
+        push(out.steps, base[0].steps[0])
+    read_path_part(what, out)
+    return true
+  if from_base
+    out.host = base[0].host
+    out.steps = copy(base[0].steps)
+    if what == ""
+      out.query = base[0].query
+      out.has_query = base[0].has_query
+      return true
+    if what[0] == 63
+      read_query_part(what, out)
+      return true
+    if begins_with_drive(what)
+      out.steps = []
+    else if length(out.steps) > 0 and not (length(out.steps) == 1 and is_drive(out.steps[0], true))
+      drop(out.steps)
+  read_path_part("/" + what, out)
+  return true
+
+fn read_host_part(what: text, out: Address) -> bool
+  let special = is_special(out.scheme)
+  let end = 0
+  while end < length(what) and not is_slash(what[end], special) and what[end] != 63
+    end += 1
+  let front = slice(what, 0, end)
+  let at = -1
+  for i in 0..length(front)
+    if front[i] == 64
+      at = i
+  if at >= 0
+    let who = slice(front, 0, at)
+    front = slice(front, at + 1, length(front))
+    if front == ""
+      return false
+    let colon = find(who, ":")
+    if colon >= 0
+      out.password = percent_letters(slice(who, colon + 1, length(who)), stays_in_user)
+      who = slice(who, 0, colon)
+    out.user = percent_letters(who, stays_in_user)
+  if not read_host_and_port(front, out, false)
+    return false
+  let rest = slice(what, end, length(what))
+  read_path_part(rest, out)
+  return true
+
+fn read_host_and_port(front: text, out: Address, only_host: bool) -> bool
+  let special = is_special(out.scheme)
+  let colon = -1
+  let inside = false
+  for i in 0..length(front)
+    if front[i] == 91
+      inside = true
+    else if front[i] == 93
+      inside = false
+    else if front[i] == 58 and not inside
+      colon = i
+      break
+  let host = front
+  let port = ""
+  if colon >= 0
+    host = slice(front, 0, colon)
+    port = slice(front, colon + 1, length(front))
+  if host == ""
+    if special or colon >= 0 or out.user != "" or out.password != ""
+      return false
+    out.has_host = true
+    out.host = ""
+    return true
+  let there = read_host(host, special)
+  if there == ""
+    return false
+  if only_host and colon >= 0 and port == ""
+    out.host = there
+    out.has_host = true
+    return true
+  if port != ""
+    let n = port_in(port)
+    if n < 0
+      if not only_host
+        return false
+    else
+      out.port = n
+      if n == usual_port(out.scheme)
+        out.port = -1
+  else if not only_host
+    out.port = -1
+  out.has_host = true
+  out.host = there
+  return true
+
+fn port_in(what: text) -> int
+  let n = 0
+  for c_at in 0..length(what)
+    let c = what[c_at]
+    if not is_digit_ascii(c)
+      return -1
+    n = n * 10 + c - 48
+    if n > 65535
+      return -1
+  return n
+
+# The host as it's written everywhere, or "" when it can't be one.
+fn read_host(what: text, special: bool) -> text
+  if starts_with(what, "[")
+    if not ends_with(what, "]")
+      return ""
+    let six = read_six(slice(what, 1, length(what) - 1))
+    if length(six) != 8
+      return ""
+    return "[" + six_text(six) + "]"
+  if not special
+    for c_at in 0..length(what)
+      let c = what[c_at]
+      if contains_byte("\t\n\r #/:<>?@[\\]^|", c) or c == 0
+        return ""
+    return percent_letters(what, "")
+  let name = host_in_ascii(percent_bytes(what))
+  if name == ""
+    return ""
+  for c_at in 0..length(name)
+    let c = name[c_at]
+    if c <= 32 or c == 127 or contains_byte("#/:<>?@[\\]^|%", c)
+      return ""
+  let parts = split(name, ".")
+  let last = parts[length(parts) - 1]
+  if last == "" and length(parts) > 1
+    last = parts[length(parts) - 2]
+  if is_number_part(last)
+    return read_four(name)
+  return name
+
+fn is_number_part(what: text) -> bool
+  if what == ""
+    return false
+  let digits = true
+  for c_at in 0..length(what)
+    let c = what[c_at]
+    if not is_digit_ascii(c)
+      digits = false
+  if digits
+    return true
+  if length(what) < 2 or what[0] != 48 or bit_or(what[1], 32) != 120
+    return false
+  for i in 2..length(what)
+    if hex_of_byte(what[i]) < 0
+      return false
+  return true
+
+fn read_four(name: text) -> text
+  let parts = split(name, ".")
+  if parts[length(parts) - 1] == "" and length(parts) > 1
+    drop(parts)
+  if length(parts) > 4
+    return ""
+  let out = 0
+  for i, part in parts
+    if not is_number_part(part)
+      return ""
+    let base = 10
+    let from = 0
+    if length(part) >= 2 and part[0] == 48
+      base = 8
+      from = 1
+      if bit_or(part[1], 32) == 120
+        base = 16
+        from = 2
+    let n = 0
+    for k in from..length(part)
+      let c = hex_of_byte(part[k])
+      if c < 0 or c >= base
+        return ""
+      n = min(n * base + c, 1099511627776)
+    if i < length(parts) - 1
+      if n > 255
+        return ""
+      out += shift_left(n, 8 * (3 - i))
+    else
+      if n >= shift_left(1, 8 * (5 - length(parts)))
+        return ""
+      out += n
+  return f"{shift_right(out, 24)}.{bit_and(shift_right(out, 16), 255)}.{bit_and(shift_right(out, 8), 255)}.{bit_and(out, 255)}"
+
+fn read_six(what: text) -> [int]
+  let out: [int] = []
+  let gap = -1
+  let i = 0
+  if starts_with(what, "::")
+    gap = 0
+    i = 2
+  else if starts_with(what, ":")
+    return []
+  while i < length(what)
+    if length(out) == 8
+      return []
+    if what[i] == 58
+      if gap >= 0
+        return []
+      gap = length(out)
+      i += 1
+      continue
+    let n = 0
+    let count = 0
+    let from = i
+    while i < length(what) and count < 4 and hex_of_byte(what[i]) >= 0
+      n = n * 16 + hex_of_byte(what[i])
+      i += 1
+      count += 1
+    if i < length(what) and what[i] == 46
+      # The old kind at the end.
+      if count == 0 or length(out) > 6
+        return []
+      let parts = split(slice(what, from, length(what)), ".")
+      if length(parts) != 4
+        return []
+      let four = 0
+      for part in parts
+        if part == "" or length(part) > 3 or length(part) > 1 and part[0] == 48
+          return []
+        let v = 0
+        for c_at in 0..length(part)
+          let c = part[c_at]
+          if not is_digit_ascii(c)
+            return []
+          v = v * 10 + c - 48
+        if v > 255
+          return []
+        four = four * 256 + v
+      push(out, shift_right(four, 16), bit_and(four, 65535))
+      i = length(what)
+      break
+    if count == 0
+      return []
+    push(out, n)
+    if i < length(what)
+      if what[i] != 58
+        return []
+      i += 1
+      if i == length(what)
+        return []
+  if gap >= 0
+    if length(out) == 8
+      return []
+    let whole = slice(out, 0, gap)
+    while length(whole) + length(out) - gap < 8
+      push(whole, 0)
+    push_all(whole, slice(out, gap, length(out)))
+    return whole
+  return out
+
+fn six_text(parts: [int]) -> text
+  let best = -1
+  let most = 1
+  let i = 0
+  while i < 8
+    let k = i
+    while k < 8 and parts[k] == 0
+      k += 1
+    if k - i > most
+      most = k - i
+      best = i
+    i = max(k, i + 1)
+  let out = ""
+  i = 0
+  while i < 8
+    if i == best
+      if i == 0
+        out += ":"
+      out += ":"
+      i += most
+      continue
+    out += number_in_base(number64(parts[i]), 16)
+    if i < 7
+      out += ":"
+    i += 1
+  return out
+
+# Names of hosts in other letters are sent in ASCII: `bücher` as `xn--bcher-kva`.
+fn host_in_ascii(name: text) -> text
+  let plain = true
+  for c_at in 0..length(name)
+    let c = name[c_at]
+    if c >= 128
+      plain = false
+  if plain
+    let small = lower_ascii(name)
+    if contains(small, "xn--")
+      for label in split(small, ".")
+        if starts_with(label, "xn--")
+          let inner = from_puny(slice(label, 4, length(label)))
+          if inner == "" or host_label(inner) != label
+            return ""
+    return small
+  let words = code_points(name)
+  let out = ""
+  let label = ""
+  for c in words
+    let small = c
+    if c == 173 or c >= 65024 and c <= 65039 or c == 8203 or c == 8288
+      continue
+    if c == 12290 or c == 65294 or c == 65377
+      small = 46
+    if c == 65533
+      return ""
+    if small == 46
+      out += host_label(label) + "."
+      label = ""
+      continue
+    if small >= 65281 and small <= 65374
+      small -= 65248
+    label += letter_text(small)
+  return out + host_label(label)
+
+fn host_label(label: text) -> text
+  let small = small_words(label)
+  let plain = true
+  for c_at in 0..length(small)
+    let c = small[c_at]
+    if c >= 128
+      plain = false
+  if plain
+    return small
+  return "xn--" + to_puny(code_points(small))
+
+fn code_points(what: text) -> [int]
+  let out: [int] = []
+  let i = 0
+  while i < length(what)
+    let c = what[i]
+    let more = 0
+    if c >= 240
+      c = bit_and(c, 7)
+      more = 3
+    else if c >= 224
+      c = bit_and(c, 15)
+      more = 2
+    else if c >= 192
+      c = bit_and(c, 31)
+      more = 1
+    i += 1
+    while more > 0 and i < length(what) and bit_and(what[i], 192) == 128
+      c = c * 64 + bit_and(what[i], 63)
+      i += 1
+      more -= 1
+    push(out, c)
+  return out
+
+fn letter_text(c: int) -> text
+  if c < 128
+    return from_bytes([c])
+  if c < 2048
+    return from_bytes([192 + shift_right(c, 6), 128 + bit_and(c, 63)])
+  if c < 65536
+    return from_bytes([224 + shift_right(c, 12), 128 + bit_and(shift_right(c, 6), 63), 128 + bit_and(c, 63)])
+  return from_bytes([240 + shift_right(c, 18), 128 + bit_and(shift_right(c, 12), 63), 128 + bit_and(shift_right(c, 6), 63), 128 + bit_and(c, 63)])
+
+# https://www.rfc-editor.org/rfc/rfc3492
+fn puny_bias(given: int, count: int, first: bool) -> int
+  let delta = given // 2
+  if first
+    delta = given // 700
+  delta += delta // count
+  let k = 0
+  while delta > 455
+    delta = delta // 35
+    k += 36
+  return k + 36 * delta // (delta + 38)
+
+fn puny_digit(n: int) -> int
+  if n < 26
+    return 97 + n
+  return 22 + n
+
+fn to_puny(points: [int]) -> text
+  let out: [int] = []
+  for c in points
+    if c < 128
+      push(out, c)
+  let basic = length(out)
+  let done = basic
+  if basic > 0
+    push(out, 45)
+  let n = 128
+  let delta = 0
+  let bias = 72
+  while done < length(points)
+    let next = 1114112
+    for c in points
+      if c >= n
+        next = min(next, c)
+    delta += (next - n) * (done + 1)
+    n = next
+    for c in points
+      if c < n
+        delta += 1
+      if c == n
+        let q = delta
+        let k = 36
+        while true
+          let t = clamp(k - bias, 1, 26)
+          if q < t
+            break
+          push(out, puny_digit(t + (q - t) % (36 - t)))
+          q = (q - t) // (36 - t)
+          k += 36
+        push(out, puny_digit(q))
+        bias = puny_bias(delta, done + 1, done == basic)
+        delta = 0
+        done += 1
+    delta += 1
+    n += 1
+  return from_bytes(out)
+
+fn from_puny(what: text) -> text
+  let out: [int] = []
+  let line = -1
+  for i in 0..length(what)
+    if what[i] == 45
+      line = i
+  for i in 0..max(line, 0)
+    push(out, what[i])
+  let i = 0
+  let n = 128
+  let bias = 72
+  let at = line + 1
+  while at < length(what)
+    let old = i
+    let weight = 1
+    let k = 36
+    while true
+      if at >= length(what)
+        return ""
+      let c = what[at]
+      at += 1
+      let digit = -1
+      if c >= 48 and c <= 57
+        digit = c - 22
+      else if c >= 97 and c <= 122
+        digit = c - 97
+      if digit < 0 or i > 1000000000
+        return ""
+      i += digit * weight
+      let t = clamp(k - bias, 1, 26)
+      if digit < t
+        break
+      weight = min(weight * (36 - t), 1000000000)
+      k += 36
+    let count = length(out) + 1
+    bias = puny_bias(i - old, count, old == 0)
+    n += i // count
+    i = i % count
+    if n > 1114111
+      return ""
+    insert_int(out, i, n)
+    i += 1
+  let words = ""
+  for c in out
+    words += letter_text(c)
+  return words
+
+fn insert_int(list: [int], at: int, v: int)
+  push(list, 0)
+  let i = length(list) - 1
+  while i > at
+    list[i] = list[i - 1]
+    i -= 1
+  list[at] = v
+
+fn port_text(a: Address) -> text
+  if a.port < 0
+    return ""
+  return text(a.port)
+
+fn path_text(a: Address) -> text
+  if a.opaque
+    return a.rest
+  if length(a.steps) == 0
+    return ""
+  return "/" + join(a.steps, "/")
+
+fn host_text(a: Address) -> text
+  if a.port < 0
+    return a.host
+  return a.host + ":" + text(a.port)
+
+fn address_text(a: Address) -> text
+  let out = a.scheme + ":"
+  if a.has_host
+    out += "//"
+    if a.user != "" or a.password != ""
+      out += a.user
+      if a.password != ""
+        out += ":" + a.password
+      out += "@"
+    out += host_text(a)
+  else if not a.opaque and length(a.steps) > 1 and a.steps[0] == ""
+    out += "/."
+  out += path_text(a)
+  if a.has_query
+    out += "?" + a.query
+  if a.has_fragment
+    out += "#" + a.fragment
+  return out
+
+fn origin_text(a: Address) -> text
+  if a.scheme == "blob"
+    let inner = Address()
+    if read_address(path_text(a), [], inner) and (inner.scheme == "http" or inner.scheme == "https")
+      return origin_text(inner)
+    return "null"
+  if a.scheme == "file" or not is_special(a.scheme)
+    return "null"
+  return a.scheme + "://" + host_text(a)
+
+# One of the parts, as `location`, links and `URL` name them.
+enum Piece href origin protocol user password host hostname port path search hash
+
+fn piece_of(a: Address, what: Piece) -> text
+  match what
+    Piece.href
+      return address_text(a)
+    Piece.origin
+      return origin_text(a)
+    Piece.protocol
+      return a.scheme + ":"
+    Piece.user
+      return a.user
+    Piece.password
+      return a.password
+    Piece.host
+      return host_text(a)
+    Piece.hostname
+      return a.host
+    Piece.port
+      return port_text(a)
+    Piece.path
+      return path_text(a)
+    Piece.search
+      if a.query == ""
+        return ""
+      return "?" + a.query
+    Piece.hash
+      if a.fragment == ""
+        return ""
+      return "#" + a.fragment
+
+# Sets a part. What can't be is left as it was.
+fn set_piece(a: Address, what: Piece, given: text)
+  let value = replace(replace(replace(given, "\t", ""), "\n", ""), "\r", "")
+  let no_host = a.host == "" or a.scheme == "file"
+  match what
+    Piece.protocol
+      let i = 0
+      while i < length(value) and value[i] != 58
+        let c = value[i]
+        if not (is_letter_ascii(c) or i > 0 and (is_digit_ascii(c) or c == 43 or c == 45 or c == 46))
+          return
+        i += 1
+      let scheme = lower_ascii(slice(value, 0, i))
+      if scheme == "" or is_special(scheme) != is_special(a.scheme)
+        return
+      if scheme == "file" and (a.user != "" or a.password != "" or a.port >= 0) or a.scheme == "file" and a.host == ""
+        return
+      a.scheme = scheme
+      if a.port == usual_port(scheme)
+        a.port = -1
+    Piece.user
+      if not no_host
+        a.user = percent_letters(given, stays_in_user)
+    Piece.password
+      if not no_host
+        a.password = percent_letters(given, stays_in_user)
+    Piece.host, Piece.hostname
+      if a.opaque
+        return
+      let end = 0
+      let special = is_special(a.scheme)
+      let inside = false
+      while end < length(value) and not is_slash(value[end], special) and value[end] != 63 and value[end] != 35
+        if value[end] == 91
+          inside = true
+        else if value[end] == 93
+          inside = false
+        if what == Piece.hostname and value[end] == 58 and not inside
+          if end == 0
+            return
+          return
+        end += 1
+      let front = slice(value, 0, end)
+      if contains(front, "@")
+        return
+      if a.scheme == "file"
+        if front == ""
+          a.host = ""
+          return
+        let there = read_host(front, true)
+        if there != "" and not contains(front, ":")
+          a.host = there
+          if there == "localhost"
+            a.host = ""
+        return
+      if front == "" and (special or a.user != "" or a.password != "" or a.port >= 0)
+        return
+      if what == Piece.host
+        # Letters behind the digits of a port don't count.
+        let colon = -1
+        inside = false
+        for i in 0..length(front)
+          if front[i] == 91
+            inside = true
+          else if front[i] == 93
+            inside = false
+          else if front[i] == 58 and not inside and colon < 0
+            colon = i
+        if colon >= 0
+          let k = colon + 1
+          while k < length(front) and is_digit_ascii(front[k])
+            k += 1
+          front = slice(front, 0, k)
+      let old_port = a.port
+      if not read_host_and_port(front, a, true)
+        a.port = old_port
+    Piece.port
+      if no_host
+        return
+      if value == ""
+        a.port = -1
+        return
+      let k = 0
+      while k < length(value) and is_digit_ascii(value[k])
+        k += 1
+      if k == 0
+        return
+      let n = port_in(slice(value, 0, k))
+      if n >= 0
+        a.port = n
+        if n == usual_port(a.scheme)
+          a.port = -1
+    Piece.path
+      if a.opaque
+        return
+      a.steps = []
+      let query = a.query
+      let has_query = a.has_query
+      let path = replace(replace(value, "?", "%3F"), "#", "%23")
+      if not (length(path) > 0 and is_slash(path[0], is_special(a.scheme))) and (path != "" or is_special(a.scheme))
+        path = "/" + path
+      read_path_part(path, a)
+      a.query = query
+      a.has_query = has_query
+    Piece.search
+      if value == ""
+        a.has_query = false
+        a.query = ""
+        return
+      if value[0] == 63
+        value = slice(value, 1, length(value))
+      a.has_query = true
+      a.query = query_letters(value, a.scheme)
+    Piece.hash
+      if value == ""
+        a.has_fragment = false
+        a.fragment = ""
+        return
+      if value[0] == 35
+        value = slice(value, 1, length(value))
+      a.has_fragment = true
+      a.fragment = percent_letters(value, stays_in_fragment)
+    else
+      return
+
+fn address_from(what: text, base: text, out: Address) -> bool
+  let around: [Address] = []
+  if base != ""
+    let one = Address()
+    if not read_address(base, [], one)
+      return false
+    push(around, one)
+  return read_address(what, around, out)
+
+# The whole address behind one that an attribute has, or that one itself when it can't be read.
+fn full_address(p: Page, d: nonion.Document, what: text) -> text
+  let out = Address()
+  if not address_from(what, base_of(p, d), out)
+    return what
+  return address_text(out)
+
+# What addresses on the page begin from.
+fn base_of(p: Page, d: nonion.Document) -> text
+  if p.base_for != d.version * 1000003 + d.traits or p.base_address != d.address
+    p.base_for = d.version * 1000003 + d.traits
+    p.base_address = d.address
+    p.base = nonion.base(d)
+    if p.base == ""
+      p.base = page_address(d)
+  return p.base
+
+fn page_address(d: nonion.Document) -> text
+  if d.address == ""
+    return "about:blank"
+  return d.address
+
+# Links and areas.
+
+fn link_address(p: Page, d: nonion.Document, n: int, out: Address) -> bool
+  let words = nonion.attribute(d, n, "href")
+  if not nonion.has_attribute(d, n, "href")
+    return false
+  return address_from(words, base_of(p, d), out)
+
+fn link_part(e: Engine, p: Page, d: nonion.Document, what: FieldDo, n: int) -> int
+  let one = Address()
+  let fine = link_address(p, d, n, one)
+  if not fine
+    if (what == FieldDo.linkHref or what == FieldDo.linkText) and nonion.has_attribute(d, n, "href")
+      return text_value(e, nonion.attribute(d, n, "href"))
+    if what == FieldDo.linkProtocol
+      return text_value(e, ":")
+    return letters_of_nothing(e)
+  return text_value(e, piece_of(one, link_piece(what)))
+
+fn link_piece(what: FieldDo) -> Piece
+  if what == FieldDo.linkHref or what == FieldDo.linkText
+    return Piece.href
+  return Piece(int(what) - int(FieldDo.linkOrigin) + 1)
+
+fn set_link_part(e: Engine, p: Page, d: nonion.Document, what: FieldDo, n: int, v: int)
+  let words = text_from(e, to_text(e, v))
+  if e.thrown
+    return
+  if what == FieldDo.linkHref
+    change_attribute(e, p, d, n, "href", nonion.Space.plain, words)
+    return
+  let one = Address()
+  if not link_address(p, d, n, one)
+    return
+  set_piece(one, link_piece(what), words)
+  change_attribute(e, p, d, n, "href", nonion.Space.plain, address_text(one))
+
+# `URL`. Its field 0 is the whole address as a text, and 1 its `searchParams`. Those have 0 a list of names and values, and 1 their `URL`.
+
+fn new_url(e: Engine, p: Page, a: Address) -> int
+  let out = new_thing(e, p, "URL", 2)
+  set_field(e, out, 0, text_value(e, address_text(a)))
+  return out
+
+fn url_parts(e: Engine, o: int) -> Address
+  let out = Address()
+  if not read_address(text_from(e, field(e, o, 0)), [], out)
+    return Address()
+  return out
+
+fn make_url(e: Engine, p: Page, f: int) -> int
+  let words = text_arg(e, f, 0)
+  let base = ""
+  if arg(e, f, 1) != undefined and not e.thrown
+    base = text_arg(e, f, 1)
+    if base == "" and not e.thrown
+      throw_type(e, "this isn't an address: " + base)
+  if e.thrown
+    return undefined
+  let one = Address()
+  if not address_from(words, base, one)
+    return absent
+  return new_url(e, p, one)
+
+fn read_pairs(e: Engine, words: text) -> int
+  let out = new_list_with(e, 4)
+  for part in split(words, "&")
+    if part == ""
+      continue
+    let cut = find(part, "=")
+    let name = part
+    let value = ""
+    if cut >= 0
+      name = slice(part, 0, cut)
+      value = slice(part, cut + 1, length(part))
+    push_to_list(e, out, text_value(e, clean_text(percent_bytes(replace(name, "+", " ")))))
+    push_to_list(e, out, text_value(e, clean_text(percent_bytes(replace(value, "+", " ")))))
+  return out
+
+fn write_pairs(e: Engine, pairs: int) -> text
+  let out: [text] = []
+  let all = items_of(e, pairs)
+  for i in 0..length(all) // 2
+    push(out, sent_word(text_from(e, all[i * 2])) + "=" + sent_word(text_from(e, all[i * 2 + 1])))
+  return join(out, "&")
+
+fn sent_word(what: text) -> text
+  return replace(percent_letters(what, "!\"#$%&'()+,/:;<=>?@[\\]^`{|}~"), " ", "+")
+
+# After a change of the parameters, their address changes too.
+fn pairs_changed(e: Engine, o: int)
+  let url = field(e, o, 1)
+  if url == undefined
+    return
+  let one = url_parts(e, url)
+  one.query = write_pairs(e, field(e, o, 0))
+  one.has_query = one.query != ""
+  set_field(e, url, 0, text_value(e, address_text(one)))
+
+fn new_params(e: Engine, p: Page, pairs: int, url: int) -> int
+  let out = new_thing(e, p, "URLSearchParams", 2)
+  set_field(e, out, 0, pairs)
+  set_field(e, out, 1, url)
+  return out
+
+# From what the maker was given: a text, pairs in lists, or an object.
+fn pairs_from(e: Engine, p: Page, v: int) -> int
+  if v == undefined
+    return new_list_with(e, 2)
+  if not is_object(v)
+    let words = text_from(e, to_text(e, v))
+    if starts_with(words, "?")
+      words = slice(words, 1, length(words))
+    return read_pairs(e, words)
+  return named_values(e, v, false)
+
+# Names and values one after the other, from lists of two or from the properties of an object.
+fn named_values(e: Engine, v: int, bytes_only: bool) -> int
+  let out = new_list_with(e, 4)
+  let walk = get_from(e, v, built(e, Built.sym_iterator), v)
+  if e.thrown
+    return out
+  if not is_nullish(walk)
+    let all = list_from_walk(e, v)
+    if e.thrown
+      return out
+    keep(e, all)
+    keep(e, out)
+    for one in items_of(e, all)
+      if not is_object(one)
+        throw_type(e, "this needs pairs of a name and a value")
+        return out
+      let pair = list_from_walk(e, one)
+      if e.thrown
+        return out
+      keep(e, pair)
+      if length(items_of(e, pair)) != 2
+        throw_type(e, "this needs pairs of a name and a value")
+        return out
+      for word in items_of(e, pair)
+        push_to_list(e, out, well_formed(e, to_text(e, word)))
+        if e.thrown
+          return out
+    return out
+  for key in own_keys(e, v)
+    let found = Found()
+    if not find_own(e, v, key, found) or bit_and(found.flags, can_see) == 0
+      continue
+    if is_symbol(key)
+      throw_type(e, "a name can't be a symbol")
+      return out
+    let value = to_text(e, get_from(e, v, key, v))
+    if e.thrown
+      return out
+    keep(e, value)
+    push_to_list(e, out, well_formed(e, key_as_text(e, key)))
+    push_to_list(e, out, well_formed(e, value))
+  return out
+
+fn well_formed(e: Engine, v: int) -> int
+  if e.thrown
+    return undefined
+  return text_value(e, text_from(e, v))
+
+fn key_as_text(e: Engine, key: int) -> int
+  if is_whole(key)
+    return text_of_number(e, key)
+  return key
+
+fn url_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, f: int) -> int
+  match what
+    WindowDo.urlString
+      return field(e, o, 0)
+    WindowDo.searchParams
+      let there = field(e, o, 1)
+      if there != undefined
+        return there
+      let out = new_params(e, p, read_pairs(e, url_parts(e, o).query), o)
+      set_field(e, o, 1, out)
+      return out
+    WindowDo.urlCanParse
+      return truth(make_url(e, p, f) != absent and not e.thrown)
+    WindowDo.urlParse
+      let out = make_url(e, p, f)
+      if out == absent
+        return null_value
+      return out
+    WindowDo.createObjectURL
+      let blob = arg(e, f, 0)
+      if not is_named(e, p, blob, "Blob")
+        throw_type(e, "this needs a Blob")
+        return undefined
+      let origin = Address()
+      let front = "null"
+      if read_address(page_address(d), [], origin)
+        front = origin_text(origin)
+      let out = "blob:" + front + "/" + random_id(e)
+      p.blobs[out] = blob
+      return text_value(e, out)
+    WindowDo.revokeObjectURL
+      let words = text_arg(e, f, 0)
+      if contains(p.blobs, words)
+        remove(p.blobs, words)
+      return undefined
+    else
+      return text_value(e, piece_of(url_parts(e, o), Piece(int(what) - int(WindowDo.urlHref))))
+
+fn url_put(e: Engine, p: Page, what: WindowDo, o: int, v: int)
+  let words = text_from(e, to_text(e, v))
+  if e.thrown
+    return
+  let one = Address()
+  if what == WindowDo.urlHref
+    if not read_address(words, [], one)
+      throw_type(e, "this isn't an address: " + words)
+      return
+  else
+    one = url_parts(e, o)
+    set_piece(one, Piece(int(what) - int(WindowDo.urlHref)), words)
+  set_field(e, o, 0, text_value(e, address_text(one)))
+  let params = field(e, o, 1)
+  if params != undefined and (what == WindowDo.urlHref or what == WindowDo.urlSearch)
+    set_field(e, params, 0, read_pairs(e, one.query))
+
+# Lists of pairs, which `URLSearchParams`, `FormData` and `Headers` all are. Field 0 has the names and values in turn.
+
+enum PairDo append delete get all has set sort each entries keys values text
+
+fn pair_do(e: Engine, p: Page, d: nonion.Document, what: PairDo, o: int, f: int) -> int
+  let is_header = is_named(e, p, o, "Headers")
+  let is_form = is_named(e, p, o, "FormData")
+  if what == PairDo.each
+    if not need_function(e, arg(e, f, 0), "forEach")
+      return undefined
+    let i = 0
+    while i + 1 < length(items_of(e, pairs_shown(e, o, is_header)))
+      let all = items_of(e, pairs_shown(e, o, is_header))
+      call(e, arg(e, f, 0), arg(e, f, 1), [all[i + 1], all[i], o])
+      if e.thrown
+        return undefined
+      i += 2
+    return undefined
+  if what == PairDo.entries or what == PairDo.keys or what == PairDo.values
+    return pair_walk(e, p, o, int(what) - int(PairDo.entries))
+  if what == PairDo.text
+    return text_value(e, write_pairs(e, field(e, o, 0)))
+  if what == PairDo.sort
+    sort_pairs(e, field(e, o, 0), false)
+    pairs_changed(e, o)
+    return undefined
+  let name = well_formed(e, to_text(e, arg(e, f, 0)))
+  if e.thrown
+    return undefined
+  keep(e, name)
+  if is_header
+    let small = lower_ascii(text_from(e, name))
+    if not is_header_name(small)
+      throw_type(e, "`" + small + "` can't be the name of a header")
+      return undefined
+    name = text_value(e, small)
+  name = atom(e, name)
+  let value = undefined
+  if what == PairDo.append or what == PairDo.set or arg_count(e, f) > 1 and arg(e, f, 1) != undefined and not is_form and not is_header
+    value = arg(e, f, 1)
+    if is_form and is_named(e, p, value, "Blob")
+      value = as_file(e, p, value, f)
+    else if is_form and arg_count(e, f) > 2
+      throw_type(e, "only a Blob has the name of a file")
+    else
+      value = well_formed(e, to_text(e, value))
+    if e.thrown
+      return undefined
+    keep(e, value)
+    if is_header
+      let words = trim_header(text_from(e, value))
+      for c_at in 0..length(words)
+        let c = words[c_at]
+        if c == 0 or c == 10 or c == 13
+          throw_type(e, "a header can't have this value")
+          return undefined
+      value = text_value(e, words)
+      if field(e, o, 1) != undefined and field(e, o, 1) == text_value(e, "immutable")
+        throw_type(e, "these headers can't be changed")
+        return undefined
+  let list = field(e, o, 0)
+  let all = items_of(e, list)
+  match what
+    PairDo.append
+      push_to_list(e, list, name)
+      push_to_list(e, list, value)
+      pairs_changed(e, o)
+    PairDo.get
+      let words = ""
+      let any = false
+      for i in 0..length(all) // 2
+        if same_strictly(e, all[i * 2], name)
+          if not is_header
+            return all[i * 2 + 1]
+          if any
+            words += ", "
+          words += text_from(e, all[i * 2 + 1])
+          any = true
+      if any
+        return text_value(e, words)
+      return null_value
+    PairDo.all
+      let out: [int] = []
+      for i in 0..length(all) // 2
+        if same_strictly(e, all[i * 2], name)
+          push(out, all[i * 2 + 1])
+      return new_list_object(e, out)
+    PairDo.has
+      for i in 0..length(all) // 2
+        if same_strictly(e, all[i * 2], name) and (value == undefined or same_strictly(e, all[i * 2 + 1], value))
+          return true_value
+      return false_value
+    else
+      let left = new_list_with(e, 4)
+      let is_set = what == PairDo.set
+      let done = false
+      for i in 0..length(all) // 2
+        if not same_strictly(e, all[i * 2], name) or not is_set and value != undefined and not same_strictly(e, all[i * 2 + 1], value)
+          push_to_list(e, left, all[i * 2])
+          push_to_list(e, left, all[i * 2 + 1])
+        else if is_set and not done
+          done = true
+          push_to_list(e, left, name)
+          push_to_list(e, left, value)
+      if is_set and not done
+        push_to_list(e, left, name)
+        push_to_list(e, left, value)
+      set_field(e, o, 0, left)
+      pairs_changed(e, o)
+  return undefined
+
+fn trim_header(what: text) -> text
+  let from = 0
+  let to = length(what)
+  while from < to and (what[from] == 32 or what[from] == 9 or what[from] == 10 or what[from] == 13)
+    from += 1
+  while to > from and (what[to - 1] == 32 or what[to - 1] == 9 or what[to - 1] == 10 or what[to - 1] == 13)
+    to -= 1
+  return slice(what, from, to)
+
+fn is_header_name(what: text) -> bool
+  if what == ""
+    return false
+  for c_at in 0..length(what)
+    let c = what[c_at]
+    if c <= 32 or c >= 127 or contains_byte("\"(),/:;<=>?@[\\]{}", c)
+      return false
+  return true
+
+# Headers show themselves in the order of their names, with those of one name together.
+fn pairs_shown(e: Engine, o: int, is_header: bool) -> int
+  if not is_header
+    return field(e, o, 0)
+  let out = new_list_with(e, 4)
+  push_all_to(e, out, items_of(e, field(e, o, 0)))
+  sort_pairs(e, out, true)
+  return out
+
+fn push_all_to(e: Engine, list: int, values: [int])
+  for v in values
+    push_to_list(e, list, v)
+
+fn sort_pairs(e: Engine, list: int, joins: bool)
+  let all = items_of(e, list)
+  let names: [int] = []
+  let values: [int] = []
+  for i in 0..length(all) // 2
+    let name = all[i * 2]
+    let at = length(names)
+    while at > 0 and compare_units(e, name, names[at - 1]) < 0
+      at -= 1
+    if joins and at > 0 and same_strictly(e, name, names[at - 1]) and text_from(e, name) != "set-cookie"
+      values[at - 1] = text_value(e, text_from(e, values[at - 1]) + ", " + text_from(e, all[i * 2 + 1]))
+      continue
+    insert_int(names, at, name)
+    insert_int(values, at, all[i * 2 + 1])
+  clear_list(e, list)
+  for i in 0..length(names)
+    push_to_list(e, list, names[i])
+    push_to_list(e, list, values[i])
+
+# A walk through pairs. Its fields: 0 what it goes through, 1 the place, 2 whether it's for 0 both, 1 names or 2 values.
+fn pair_walk(e: Engine, p: Page, o: int, kind: int) -> int
+  let out = new_thing(e, p, "PairIterator", 3)
+  set_field(e, out, 0, o)
+  set_field(e, out, 1, whole_0)
+  set_field(e, out, 2, whole_0 + kind)
+  return out
+
+fn pair_next(e: Engine, p: Page, o: int) -> int
+  let from = field(e, o, 0)
+  let i = field_int(e, o, 1)
+  let all: [int] = []
+  if from != undefined
+    all = items_of(e, pairs_shown(e, from, is_named(e, p, from, "Headers")))
+  if i + 1 >= length(all)
+    set_field(e, o, 0, undefined)
+    return iter_result(e, undefined, true)
+  set_field(e, o, 1, whole_0 + i + 2)
+  let kind = field_int(e, o, 2)
+  if kind == 1
+    return iter_result(e, all[i], false)
+  if kind == 2
+    return iter_result(e, all[i + 1], false)
+  return iter_result(e, new_list_object(e, [all[i], all[i + 1]]), false)
+
+# Which of two texts comes first, by their units.
+fn compare_units(e: Engine, a: int, b: int) -> int
+  let x = units_of(e, a)
+  let y = units_of(e, b)
+  for i in 0..min(length(x), length(y))
+    if x[i] != y[i]
+      return x[i] - y[i]
+  return length(x) - length(y)
+
+fn clear_list(e: Engine, list: int)
+  let at = list - object_0
+  e.cells[at + 4] = 0
+  let items = e.cells[at + 3]
+  if items != 0
+    e.cells[items + 1] = 0
+    for i in items + 2..items + size_at(e, items)
+      e.cells[i] = nothing
+
+fn small_words(what: text) -> text
+  let out: [text] = []
+  for c in code_points(what)
+    push(out, letter_text(small_letter(c)))
+  return join(out, "")

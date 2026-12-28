@@ -1,0 +1,778 @@
+# Events and those who listen: https://dom.spec.whatwg.org/#events
+
+enum EventDo
+  addEventListener removeEventListener dispatchEvent
+  eventType eventTarget currentTarget composedPath eventPhase stopPropagation cancelBubble stopImmediatePropagation bubbles cancelable
+  eventReturn preventDefault defaultPrevented composed isTrusted timeStamp initEvent initCustomEvent initUIEvent initMouseEvent initKeyboardEvent
+  getModifierState getCoalescedEvents x y pageX pageY offsetX offsetY which
+  eventDetail view relatedTarget screenX screenY clientX clientY movementX movementY ctrlKey shiftKey altKey metaKey eventButton buttons
+  pointerId pointerWidth pointerHeight pressure pointerType isPrimary deltaX deltaY deltaZ deltaMode
+  eventKey eventCode eventLocation repeat isComposing charCode keyCode eventData eventInputType dataTransfer submitter
+  eventOrigin lastEventId eventSource ports eventMessage filename lineno colno eventError promise reason lengthComputable loaded total
+  oldURL newURL eventState persisted oldValue newValue eventUrl storageArea propertyName elapsedTime pseudoElement animationName
+  eventMedia eventMatches wasClean
+  end_of_events
+
+# What an event remembers in its fields.
+const ev_type = 0
+const ev_target = 1
+const ev_current = 2
+const ev_phase = 3
+const ev_bits = 4
+const ev_time = 5
+# Whom it visits: a block of numbers of nodes and of objects.
+const ev_path = 6
+# An object with everything that only some events have, by the names of `EventDo`.
+const ev_more = 7
+# The node that it is about before shadows hide it.
+const ev_real = 8
+const ev_fields = 9
+
+const bit_bubbles = 1
+const bit_cancelable = 2
+const bit_composed = 4
+const bit_stopped = 8
+const bit_stopped_now = 16
+const bit_prevented = 32
+const bit_passive = 64
+const bit_trusted = 128
+const bit_busy = 256
+const bit_ready = 512
+
+# A listener is a block: 1 the type, 2 what to call, 3 its bits, and 4 the object whose `handleEvent` it is or undefined.
+const lis_capture = 1
+const lis_once = 2
+const lis_passive = 4
+# From `onclick`, and whether that is still a text.
+const lis_handler = 8
+const lis_text = 16
+const lis_gone = 32
+
+const window_events = " blur error focus load resize scroll afterprint beforeprint beforeunload hashchange languagechange message messageerror offline online pagehide pageshow popstate rejectionhandled storage unhandledrejection unload "
+
+fn event_names(which: text) -> [text]
+  if which == "*"
+    let out = split("abort auxclick beforeinput beforematch beforetoggle blur cancel canplay canplaythrough change click close contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select slotchange stalled submit suspend timeupdate toggle volumechange waiting wheel")
+    push_all(out, split("animationstart animationend animationiteration animationcancel transitionrun transitionstart transitionend transitioncancel pointerover pointerenter pointerdown pointermove pointerup pointercancel pointerout pointerleave gotpointercapture lostpointercapture touchstart touchend touchmove touchcancel selectstart selectionchange webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend"))
+    return out
+  if which == "window"
+    return split("afterprint beforeprint beforeunload hashchange languagechange message messageerror offline online pagehide pageshow popstate rejectionhandled storage unhandledrejection unload")
+  return split(which, ",")
+
+fn new_event(e: Engine, p: Page, interface: text, type: text, bits: int) -> int
+  let out = new_thing(e, p, interface, ev_fields)
+  set_field(e, out, ev_type, atom(e, text_value(e, type)))
+  set_field(e, out, ev_target, null_value)
+  set_field(e, out, ev_current, null_value)
+  set_field(e, out, ev_phase, whole_0)
+  set_field(e, out, ev_bits, whole_0 + bits + bit_ready)
+  set_field(e, out, ev_time, number_value(page_time(p)))
+  return out
+
+fn event_bits(e: Engine, event: int) -> int
+  return field_int(e, event, ev_bits)
+
+fn add_event_bit(e: Engine, event: int, bit: int)
+  set_field(e, event, ev_bits, whole_0 + bit_or(event_bits(e, event), bit))
+
+fn drop_event_bit(e: Engine, event: int, bit: int)
+  set_field(e, event, ev_bits, whole_0 + bit_and(event_bits(e, event), -1 - bit))
+
+# What only some events have, such as the place of the mouse.
+fn event_more(e: Engine, event: int, what: EventDo) -> int
+  let more = field(e, event, ev_more)
+  if is_object(more)
+    let there = find_name(e, e.cells[more - object_0 + 1], named(e, text(what)))
+    if there >= 0
+      return e.cells[e.cells[more - object_0 + 2] + shift_right(there, 4)]
+  return absent
+
+fn set_event_more(e: Engine, event: int, what: EventDo, v: int)
+  let more = field(e, event, ev_more)
+  if not is_object(more)
+    more = new_object(e, null_value, plain_class)
+    set_field(e, event, ev_more, more)
+  put_named(e, more, text(what), v, all_flags)
+
+# `key` for `eventKey`: what scripts call it.
+fn event_word(what: EventDo) -> text
+  let name = text(what)
+  if starts_with(name, "event") and name != "eventPhase"
+    return script_first(slice(name, 5, length(name)))
+  if starts_with(name, "pointer") and (name == "pointerWidth" or name == "pointerHeight")
+    return script_first(slice(name, 7, length(name)))
+  return name
+
+fn script_first(name: text) -> text
+  return lower_ascii(slice(name, 0, 1)) + slice(name, 1, length(name))
+
+fn event_default(e: Engine, what: EventDo, interface: text) -> int
+  if contains([EventDo.screenX, EventDo.screenY, EventDo.clientX, EventDo.clientY, EventDo.movementX, EventDo.movementY, EventDo.eventButton, EventDo.buttons, EventDo.pointerId, EventDo.pressure, EventDo.deltaX, EventDo.deltaY, EventDo.deltaZ, EventDo.deltaMode, EventDo.eventLocation, EventDo.charCode, EventDo.keyCode, EventDo.lineno, EventDo.colno, EventDo.loaded, EventDo.total, EventDo.elapsedTime, EventDo.which], what)
+    return whole_0
+  if what == EventDo.pointerWidth or what == EventDo.pointerHeight
+    return whole_0 + 1
+  if contains([EventDo.ctrlKey, EventDo.shiftKey, EventDo.altKey, EventDo.metaKey, EventDo.isPrimary, EventDo.repeat, EventDo.isComposing, EventDo.lengthComputable, EventDo.persisted, EventDo.eventMatches, EventDo.wasClean], what)
+    return false_value
+  if what == EventDo.eventDetail and interface != "CustomEvent" or what == EventDo.eventCode and interface == "CloseEvent"
+    return whole_0
+  if what == EventDo.eventError or what == EventDo.reason and interface != "CloseEvent" or what == EventDo.promise
+    return undefined
+  if what == EventDo.eventData and interface == "CompositionEvent"
+    return letters_of_nothing(e)
+  if contains([EventDo.eventDetail, EventDo.view, EventDo.relatedTarget, EventDo.eventData, EventDo.dataTransfer, EventDo.submitter, EventDo.eventSource, EventDo.eventState, EventDo.oldValue, EventDo.newValue, EventDo.storageArea], what)
+    return null_value
+  if what == EventDo.eventKey and interface == "StorageEvent"
+    return null_value
+  if what == EventDo.ports
+    return new_list_with(e, 0)
+  return letters_of_nothing(e)
+
+# Takes what an event has from the second value of its maker. `f` is where that was called.
+fn fill_event(e: Engine, p: Page, event: int, how: int)
+  if is_nullish(how)
+    return
+  if not is_object(how)
+    throw_type(e, "an event needs an object with its options")
+    return
+  if option_on(e, how, "bubbles")
+    add_event_bit(e, event, bit_bubbles)
+  if option_on(e, how, "cancelable")
+    add_event_bit(e, event, bit_cancelable)
+  if option_on(e, how, "composed")
+    add_event_bit(e, event, bit_composed)
+  let interface = interface_of(e, event)
+  while interface >= 0 and p.interfaces[interface].name != "Event" and not e.thrown
+    let name = p.interfaces[interface].name
+    for i in 0..length(p.how)
+      if p.whose[i] != interface or p.how[i] != int(Member.getter) or shift_right(p.does[i], 10) != int(Area.event)
+        continue
+      let what = EventDo(bit_and(p.does[i], 1023))
+      let v = option(e, how, event_word(what))
+      if e.thrown
+        return
+      if v == undefined
+        continue
+      let default = event_default(e, what, name)
+      if default == whole_0 or default == whole_0 + 1
+        let n = to_number(e, v)
+        if n != n
+          n = 0.0
+        if what != EventDo.deltaX and what != EventDo.deltaY and what != EventDo.deltaZ and what != EventDo.pressure and what != EventDo.elapsedTime and what != EventDo.clientX and what != EventDo.clientY and what != EventDo.screenX and what != EventDo.screenY and what != EventDo.loaded and what != EventDo.total
+          n = cut_off(n)
+        v = number_value(n)
+      else if default == false_value
+        v = truth(to_bool(e, v))
+      else if is_string(default)
+        v = to_text(e, v)
+      else if what == EventDo.view and v != null_value and v != e.global
+        throw_type(e, "`view` has to be a window")
+      else if what == EventDo.relatedTarget and v != null_value and interface_of(e, v) < 0
+        throw_type(e, "`relatedTarget` can't be this")
+      if e.thrown
+        return
+      set_event_more(e, event, what, v)
+    interface = p.interfaces[interface].parent
+
+# Listening.
+
+fn listeners_of(e: Engine, o: int) -> int
+  return own_cell(e, o, 2)
+
+fn add_listener(e: Engine, p: Page, o: int, type: int, callback: int, bits: int)
+  let list = own_cell(e, o, 2)
+  if list == undefined
+    list = new_list_with(e, 2)
+    set_own_cell(e, o, 2, list)
+  if bit_and(bits, lis_handler) == 0
+    for one in items_of(e, list)
+      let at = one - block_0
+      if e.cells[at + 1] == type and e.cells[at + 2] == callback and bit_and(whole_of(e.cells[at + 3]), lis_capture + lis_gone + lis_handler) == bit_and(bits, lis_capture)
+        return
+  let one = new_values(e, 4, undefined)
+  e.cells[one + 1] = type
+  e.cells[one + 2] = callback
+  e.cells[one + 3] = whole_0 + bits
+  push_to_list(e, list, one + block_0)
+  p.heard[type] = true
+
+fn remove_listener(e: Engine, o: int, type: int, callback: int, capture: int)
+  let list = own_cell(e, o, 2)
+  if list == undefined
+    return
+  let left = new_list_with(e, 2)
+  for one in items_of(e, list)
+    let at = one - block_0
+    let bits = whole_of(e.cells[at + 3])
+    if e.cells[at + 1] == type and e.cells[at + 2] == callback and bit_and(bits, lis_capture + lis_handler) == capture
+      e.cells[at + 3] = whole_0 + bit_or(bits, lis_gone)
+    else
+      push_to_list(e, left, one)
+  set_own_cell(e, o, 2, left)
+
+fn drop_listener(e: Engine, o: int, gone: int)
+  let list = own_cell(e, o, 2)
+  let left = new_list_with(e, 2)
+  e.cells[gone - block_0 + 3] = whole_0 + bit_or(whole_of(e.cells[gone - block_0 + 3]), lis_gone)
+  for one in items_of(e, list)
+    if one != gone
+      push_to_list(e, left, one)
+  set_own_cell(e, o, 2, left)
+
+# `onclick` and the like. A listener for it keeps its place among the others.
+
+fn handler_entry(e: Engine, o: int, type: int) -> int
+  let list = own_cell(e, o, 2)
+  if list == undefined
+    return undefined
+  for one in items_of(e, list)
+    if e.cells[one - block_0 + 1] == type and bit_and(whole_of(e.cells[one - block_0 + 3]), lis_handler) != 0
+      return one
+  return undefined
+
+# Those of `body` that belong to the window.
+fn handler_home(e: Engine, p: Page, d: nonion.Document, o: int, name: text) -> int
+  let n = node_in(e, o)
+  if n > 0 and (is_html(d, n, "body") or is_html(d, n, "frameset")) and contains(window_events, " " + name + " ")
+    return e.global
+  return o
+
+fn set_handler(e: Engine, p: Page, d: nonion.Document, given: int, name: text, v: int)
+  let o = handler_home(e, p, d, given, name)
+  put_handler(e, p, o, name, v, 0)
+
+fn put_handler(e: Engine, p: Page, o: int, name: text, v: int, bits: int)
+  let type = atom(e, text_value(e, name))
+  let there = handler_entry(e, o, type)
+  if not is_object(v) and bits == 0
+    if there != undefined
+      drop_listener(e, o, there)
+    return
+  if there != undefined
+    e.cells[there - block_0 + 2] = v
+    e.cells[there - block_0 + 3] = whole_0 + lis_handler + bits
+  else
+    add_listener(e, p, o, type, v, lis_handler + bits)
+
+fn get_handler(e: Engine, p: Page, d: nonion.Document, given: int, name: text) -> int
+  let o = handler_home(e, p, d, given, name)
+  let there = handler_entry(e, o, atom(e, text_value(e, name)))
+  if there == undefined
+    return null_value
+  return handler_function(e, p, d, given, there)
+
+# The function of a handler, which is made from its text when it is needed for the first time.
+fn handler_function(e: Engine, p: Page, d: nonion.Document, o: int, entry: int) -> int
+  let at = entry - block_0
+  let bits = whole_of(e.cells[at + 3])
+  if bit_and(bits, lis_text) == 0
+    return e.cells[at + 2]
+  let name = "on" + text_from(e, e.cells[at + 1])
+  let words = "event"
+  if name == "onerror" and o == e.global
+    words = "event, source, lineno, colno, error"
+  let n = node_in(e, o)
+  let body = text_from(e, e.cells[at + 2])
+  let source = "(function (d, f, el) { with (d) with (f) with (el) return function " + name + "(" + words + ") {\n" + body + "\n} })"
+  if n <= 0
+    source = "(function (d, f, el) { return function " + name + "(" + words + ") {\n" + body + "\n} })"
+  let was = e.thrown
+  e.thrown = false
+  let out = null_value
+  let maker = run_source(e, source, page_address(d))
+  if not e.thrown
+    let form = plain_object(e)
+    let around = plain_object(e)
+    if n > 0
+      around = o
+      let belongs = nonion.form_around(d, n)
+      if belongs > 0
+        form = object_of(e, p, belongs)
+    out = call(e, maker, undefined, [object_of(e, p, 0), form, around])
+  if e.thrown
+    report(e, p, e.error)
+    out = null_value
+  e.thrown = was
+  e.cells[at + 2] = out
+  e.cells[at + 3] = whole_0 + bits - lis_text
+  return out
+
+fn handler_from_attribute(e: Engine, p: Page, d: nonion.Document, n: int, name: text, value: text)
+  if not contains(p.handler_names, name)
+    return
+  let o = handler_home(e, p, d, object_of(e, p, n), name)
+  put_handler(e, p, o, name, text_value(e, value), lis_text)
+
+fn drop_handler(e: Engine, p: Page, n: int, name: text)
+  if n < length(p.objects) and p.objects[n] != 0
+    let there = handler_entry(e, p.objects[n], atom(e, text_value(e, name)))
+    if there != undefined
+      drop_listener(e, p.objects[n], there)
+
+# Looks for `onclick` and its relatives in what the parser just made.
+fn find_handlers(e: Engine, p: Page, d: nonion.Document, n: int)
+  let at = int(d.nodes[n].attributes)
+  while at > 0
+    let name = d.names[d.attributes[at].name]
+    if length(name) > 2 and name[0] == 111 and name[1] == 110 and d.attributes[at].space == nonion.Space.plain
+      let word = slice(name, 2, length(name))
+      if n >= length(p.objects) or p.objects[n] == 0 or handler_entry(e, p.objects[n], atom(e, text_value(e, word))) == undefined
+        handler_from_attribute(e, p, d, n, word, nonion.attribute_value(d, at))
+    at = d.attributes[at].next
+
+# The way of an event.
+
+# Whether anybody ever listened for this type. Saves the work for moves of the mouse and the like.
+fn is_heard(e: Engine, p: Page, type: text) -> bool
+  return get(p.heard, atom(e, text_value(e, type)), false)
+
+# Sends an event to a node, or to another object when `n` is -1. False when somebody prevented what usually follows.
+fn send_event(e: Engine, p: Page, d: nonion.Document, event: int, o: int) -> bool
+  keep(e, event)
+  keep(e, o)
+  add_event_bit(e, event, bit_busy)
+  set_field(e, event, ev_target, o)
+  set_field(e, event, ev_real, o)
+  let type = field(e, event, ev_type)
+  let bits = event_bits(e, event)
+  let composed = bit_and(bits, bit_composed) != 0
+  let path: [int] = []
+  let n = node_in(e, o)
+  if n < 0
+    push(path, o)
+  else
+    let at = n
+    while true
+      push(path, whole_0 + at)
+      if at == 0
+        break
+      let up = int(d.nodes[at].parent)
+      if up < 0
+        if composed and contains(p.shadow_hosts, at)
+          up = p.hosts[at]
+        else
+          break
+      at = up
+    if at == 0 and text_from(e, type) != "load"
+      push(path, e.global)
+  let block = new_values(e, length(path) + 1, undefined)
+  for i, one in path
+    e.cells[block + 1 + i] = one
+  set_field(e, event, ev_path, block + block_0)
+  if get(p.heard, type, false)
+    let last = length(path) - 1
+    while last >= 0
+      if bit_and(event_bits(e, event), bit_stopped) != 0
+        break
+      visit(e, p, d, event, path[last], n, last == 0, true)
+      last -= 1
+    for i in 0..length(path)
+      if bit_and(event_bits(e, event), bit_stopped) != 0
+        break
+      if i > 0 and bit_and(bits, bit_bubbles) == 0
+        # A host is a target too, when the event comes out of its shadow.
+        if not is_target(e, p, d, path[i], n)
+          continue
+      visit(e, p, d, event, path[i], n, i == 0, false)
+  set_field(e, event, ev_phase, whole_0)
+  set_field(e, event, ev_current, null_value)
+  set_field(e, event, ev_path, undefined)
+  drop_event_bit(e, event, bit_busy + bit_stopped + bit_stopped_now)
+  if n > 0 and in_shadow(p, d, n)
+    set_field(e, event, ev_target, retarget(e, p, d, n, 0))
+  return bit_and(event_bits(e, event), bit_prevented) == 0
+
+fn in_shadow(p: Page, d: nonion.Document, n: int) -> bool
+  return length(p.shadow_hosts) > 0 and contains(p.shadow_hosts, root_of(p, d, n, false))
+
+fn is_target(e: Engine, p: Page, d: nonion.Document, place: int, n: int) -> bool
+  if n < 0 or not is_whole(place) or not contains(p.shadows, whole_of(place))
+    return false
+  return node_in(e, retarget(e, p, d, n, whole_of(place))) == whole_of(place)
+
+# What somebody at `at` sees as the target: the host, when the real one is in a shadow that `at` isn't in.
+fn retarget(e: Engine, p: Page, d: nonion.Document, n: int, at: int) -> int
+  let out = n
+  while true
+    let root = root_of(p, d, out, false)
+    if not contains(p.shadow_hosts, root)
+      return object_of(e, p, out)
+    let one = at
+    while one > 0 and root_of(p, d, one, false) != root
+      let top = root_of(p, d, one, false)
+      if not contains(p.shadow_hosts, top)
+        one = 0
+      else
+        one = p.hosts[top]
+    if one > 0
+      return object_of(e, p, out)
+    out = p.hosts[root]
+  return undefined
+
+fn visit(e: Engine, p: Page, d: nonion.Document, event: int, place: int, n: int, first: bool, capture: bool)
+  let o = place
+  if is_whole(place)
+    let at = whole_of(place)
+    # Whoever has no object has no listeners.
+    if at >= length(p.objects) or p.objects[at] == 0
+      return
+    o = p.objects[at]
+  let list = own_cell(e, o, 2)
+  if list == undefined
+    return
+  let phase = 3
+  if first or is_target(e, p, d, place, n)
+    phase = 2
+  else if capture
+    phase = 1
+  if length(p.shadow_hosts) > 0 and n > 0
+    let at = 0
+    if is_whole(place)
+      at = whole_of(place)
+    set_field(e, event, ev_target, retarget(e, p, d, n, at))
+  set_field(e, event, ev_phase, whole_0 + phase)
+  set_field(e, event, ev_current, o)
+  let type = field(e, event, ev_type)
+  for one in items_of(e, list)
+    keep(e, one)
+    let at = one - block_0
+    let bits = whole_of(e.cells[at + 3])
+    if e.cells[at + 1] != type or bit_and(bits, lis_gone) != 0 or (bit_and(bits, lis_capture) != 0) != capture
+      continue
+    if bit_and(bits, lis_once) != 0
+      drop_listener(e, o, one)
+    hear(e, p, d, event, o, one, bits)
+    if e.stopped or bit_and(event_bits(e, event), bit_stopped_now) != 0
+      return
+
+fn hear(e: Engine, p: Page, d: nonion.Document, event: int, o: int, entry: int, bits: int)
+  let f = e.cells[entry - block_0 + 2]
+  if bit_and(bits, lis_text) != 0
+    f = handler_function(e, p, d, o, entry)
+  if not is_object(f)
+    return
+  if bit_and(bits, lis_passive) != 0
+    add_event_bit(e, event, bit_passive)
+  let old = p.event
+  p.event = event
+  let out = undefined
+  let is_mistake = bit_and(bits, lis_handler) != 0 and o == e.global and is_named(e, p, event, "ErrorEvent")
+  if is_mistake and is_function(e, f)
+    out = call(e, f, o, [more_or(e, event, EventDo.eventMessage), more_or(e, event, EventDo.filename), more_or(e, event, EventDo.lineno), more_or(e, event, EventDo.colno), more_or(e, event, EventDo.eventError)])
+  else if is_function(e, f)
+    out = call(e, f, o, [event])
+  else if bit_and(bits, lis_handler) == 0
+    let how = get_from(e, f, named(e, "handleEvent"), f)
+    if not e.thrown and not is_function(e, how)
+      throw_type(e, "`handleEvent` isn't a function")
+    if not e.thrown
+      out = call(e, how, f, [event])
+  p.event = old
+  drop_event_bit(e, event, bit_passive)
+  if e.stopped
+    return
+  if e.thrown
+    e.thrown = false
+    report(e, p, e.error)
+  else if bit_and(bits, lis_handler) != 0
+    if is_mistake and out == true_value or not is_mistake and out == false_value
+      prevent(e, event)
+    else if text_from(e, field(e, event, ev_type)) == "beforeunload" and not is_nullish(out)
+      prevent(e, event)
+  after_callback(e, p)
+
+fn more_or(e: Engine, event: int, what: EventDo) -> int
+  let v = event_more(e, event, what)
+  if v == absent
+    return event_default(e, what, "ErrorEvent")
+  return v
+
+fn prevent(e: Engine, event: int)
+  let bits = event_bits(e, event)
+  if bit_and(bits, bit_cancelable) != 0 and bit_and(bits, bit_passive) == 0
+    add_event_bit(e, event, bit_prevented)
+
+# Jobs run after each callback, but not in the middle of a script.
+fn after_callback(e: Engine, p: Page)
+  if e.depth == 0
+    do_jobs(e)
+
+# Sends a simple event that the page itself makes.
+fn fire(e: Engine, p: Page, d: nonion.Document, o: int, type: text, bits: int) -> bool
+  if not get(p.heard, atom(e, text_value(e, type)), false)
+    return true
+  return send_event(e, p, d, new_event(e, p, "Event", type, bits + bit_trusted), o)
+
+# A mistake that nobody caught goes to the window, and else to the program.
+fn report(e: Engine, p: Page, mistake: int)
+  keep(e, mistake)
+  let message = "Uncaught " + mistake_line(e, mistake)
+  if not p.reporting and is_heard(e, p, "error")
+    p.reporting = true
+    let event = new_event(e, p, "ErrorEvent", "error", bit_cancelable + bit_trusted)
+    set_event_more(e, event, EventDo.eventMessage, text_value(e, message))
+    set_event_more(e, event, EventDo.eventError, mistake)
+    let place = Spotted()
+    find_mistake(e, mistake, place)
+    set_event_more(e, event, EventDo.filename, text_value(e, place.name))
+    set_event_more(e, event, EventDo.lineno, whole_0 + place.line)
+    set_event_more(e, event, EventDo.colno, whole_0 + place.column)
+    let quiet = not send_event(e, p, p.documents[0], event, e.global)
+    p.reporting = false
+    if quiet
+      return
+  say(p, "error", message + shown_stack(e, mistake))
+
+record Spotted name="" line=0 column=0
+
+fn mistake_line(e: Engine, v: int) -> text
+  let was = e.thrown
+  e.thrown = false
+  let out = ""
+  if is_object(v)
+    let words = to_text(e, v)
+    if not e.thrown
+      out = text_from(e, words)
+  else
+    out = shown_simple(e, v)
+    if is_string(v)
+      out = text_from(e, v)
+  e.thrown = was
+  return out
+
+fn shown_stack(e: Engine, v: int) -> text
+  if not is_object(v)
+    return ""
+  let was = e.thrown
+  e.thrown = false
+  let stack = get_from(e, v, built(e, Built.key_stack), v)
+  let out = ""
+  if not e.thrown and is_string(stack)
+    out = text_from(e, stack)
+    let line = find(out, "\n")
+    if line >= 0
+      out = slice(out, line, length(out))
+    else
+      out = ""
+  e.thrown = was
+  return out
+
+# Where a mistake comes from, from the first line of its `stack` with a place: `at f (page.js:3:7)`.
+fn find_mistake(e: Engine, v: int, out: Spotted)
+  let line = shown_stack(e, v)
+  let open = find(line, "(")
+  let close = find(line, ")")
+  if open < 0 or close < open
+    return
+  let parts = split(slice(line, open + 1, close), ":")
+  let count = length(parts)
+  if count < 3
+    return
+  out.column = int(parts[count - 1]) else 0
+  out.line = int(parts[count - 2]) else 0
+  out.name = join(slice(parts, 0, count - 2), ":")
+
+fn event_do(e: Engine, p: Page, d: nonion.Document, what: EventDo, o: int, n: int, f: int) -> int
+  match what
+    EventDo.addEventListener
+      let type = to_text(e, arg(e, f, 0))
+      let callback = arg(e, f, 1)
+      let how = arg(e, f, 2)
+      let bits = 0
+      if is_object(how)
+        if option_on(e, how, "capture")
+          bits += lis_capture
+        if option_on(e, how, "once")
+          bits += lis_once
+        if option_on(e, how, "passive")
+          bits += lis_passive
+        let signal = option(e, how, "signal")
+        if signal != undefined and not e.thrown
+          if not is_named(e, p, signal, "AbortSignal")
+            throw_type(e, "`signal` has to be an AbortSignal")
+            return undefined
+          if field(e, signal, 0) == true_value
+            return undefined
+          if is_object(callback)
+            on_abort(e, signal, o, type, callback, bit_and(bits, lis_capture))
+      else if to_bool(e, how)
+        bits = lis_capture
+      if e.thrown or is_nullish(callback)
+        return undefined
+      if not is_object(callback)
+        throw_type(e, "a listener has to be a function or an object")
+        return undefined
+      add_listener(e, p, o, atom(e, type), callback, bits)
+      return undefined
+    EventDo.removeEventListener
+      let type = to_text(e, arg(e, f, 0))
+      let how = arg(e, f, 2)
+      let capture = 0
+      if is_object(how) and option_on(e, how, "capture") or not is_object(how) and to_bool(e, how)
+        capture = lis_capture
+      if not e.thrown and is_object(arg(e, f, 1))
+        remove_listener(e, o, atom(e, type), arg(e, f, 1), capture)
+      return undefined
+    EventDo.dispatchEvent
+      let event = arg(e, f, 0)
+      if not is_named(e, p, event, "Event")
+        throw_type(e, "this needs an event")
+        return undefined
+      let bits = event_bits(e, event)
+      if bit_and(bits, bit_busy) != 0 or bit_and(bits, bit_ready) == 0
+        throw_dom(e, p, "InvalidStateError", "this event isn't ready to be sent")
+        return undefined
+      drop_event_bit(e, event, bit_trusted)
+      if n > 0 and is_named(e, p, event, "MouseEvent") and text_from(e, field(e, event, ev_type)) == "click"
+        return truth(send_click(e, p, d, event, n))
+      return truth(send_event(e, p, d, event, o))
+    EventDo.eventType
+      return field(e, o, ev_type)
+    EventDo.eventTarget
+      return field(e, o, ev_target)
+    EventDo.currentTarget
+      return field(e, o, ev_current)
+    EventDo.composedPath
+      return event_path(e, p, d, o)
+    EventDo.eventPhase
+      return field(e, o, ev_phase)
+    EventDo.stopPropagation
+      add_event_bit(e, o, bit_stopped)
+      return undefined
+    EventDo.cancelBubble
+      return truth(bit_and(event_bits(e, o), bit_stopped) != 0)
+    EventDo.stopImmediatePropagation
+      add_event_bit(e, o, bit_stopped + bit_stopped_now)
+      return undefined
+    EventDo.bubbles
+      return truth(bit_and(event_bits(e, o), bit_bubbles) != 0)
+    EventDo.cancelable
+      return truth(bit_and(event_bits(e, o), bit_cancelable) != 0)
+    EventDo.composed
+      return truth(bit_and(event_bits(e, o), bit_composed) != 0)
+    EventDo.isTrusted
+      return truth(bit_and(event_bits(e, o), bit_trusted) != 0)
+    EventDo.eventReturn
+      return truth(bit_and(event_bits(e, o), bit_prevented) == 0)
+    EventDo.defaultPrevented
+      return truth(bit_and(event_bits(e, o), bit_prevented) != 0)
+    EventDo.preventDefault
+      prevent(e, o)
+      return undefined
+    EventDo.timeStamp
+      return field(e, o, ev_time)
+    EventDo.initEvent, EventDo.initCustomEvent, EventDo.initUIEvent, EventDo.initMouseEvent, EventDo.initKeyboardEvent
+      if bit_and(event_bits(e, o), bit_busy) != 0
+        return undefined
+      let type = to_text(e, arg(e, f, 0))
+      if e.thrown
+        return undefined
+      let bits = bit_ready
+      if to_bool(e, arg(e, f, 1))
+        bits += bit_bubbles
+      if to_bool(e, arg(e, f, 2))
+        bits += bit_cancelable
+      set_field(e, o, ev_type, atom(e, type))
+      set_field(e, o, ev_bits, whole_0 + bits)
+      set_field(e, o, ev_target, null_value)
+      if what == EventDo.initCustomEvent
+        let v = arg(e, f, 3)
+        if arg_count(e, f) < 4
+          v = null_value
+        set_event_more(e, o, EventDo.eventDetail, v)
+      else if what == EventDo.initMouseEvent
+        for i, one in [EventDo.view, EventDo.eventDetail, EventDo.screenX, EventDo.screenY, EventDo.clientX, EventDo.clientY, EventDo.ctrlKey, EventDo.altKey, EventDo.shiftKey, EventDo.metaKey, EventDo.eventButton, EventDo.relatedTarget]
+          if arg(e, f, 3 + i) != undefined
+            let v = arg(e, f, 3 + i)
+            if i >= 6 and i <= 9
+              v = truth(to_bool(e, v))
+            set_event_more(e, o, one, v)
+      else if what == EventDo.initUIEvent and arg_count(e, f) > 3
+        set_event_more(e, o, EventDo.view, arg(e, f, 3))
+        if arg_count(e, f) > 4
+          set_event_more(e, o, EventDo.eventDetail, whole_0 + to_int32(e, arg(e, f, 4)))
+      return undefined
+    EventDo.getModifierState
+      let word = text_arg(e, f, 0)
+      for pair in [EventDo.ctrlKey, EventDo.shiftKey, EventDo.altKey, EventDo.metaKey]
+        if lower_ascii(word) + "Key" == text(pair) or word == "Control" and pair == EventDo.ctrlKey
+          return truth(event_more(e, o, pair) == true_value)
+      return false_value
+    EventDo.getCoalescedEvents
+      return new_list_with(e, 0)
+    EventDo.x
+      return event_do(e, p, d, EventDo.clientX, o, n, f)
+    EventDo.y
+      return event_do(e, p, d, EventDo.clientY, o, n, f)
+    EventDo.pageX
+      return event_do(e, p, d, EventDo.clientX, o, n, f)
+    EventDo.pageY
+      return number_value(as_number64(event_do(e, p, d, EventDo.clientY, o, n, f)) + number64(d.top))
+    EventDo.offsetX, EventDo.offsetY
+      let is_x = what == EventDo.offsetX
+      let v = EventDo.clientY
+      if is_x
+        v = EventDo.clientX
+      let at = as_number64(event_do(e, p, d, v, o, n, f))
+      let target = node_in(e, field(e, o, ev_target))
+      if target > 0
+        let place = extent_of(p, d, target)
+        if is_x
+          return number_value(at - number64(place.left + place.line_left))
+        return number_value(at - number64(place.top - d.top + place.line_top))
+      return number_value(at)
+    EventDo.which
+      let v = event_more(e, o, EventDo.which)
+      if v != absent
+        return v
+      if is_named(e, p, o, "MouseEvent")
+        return whole_0 + 1 + whole_of(event_do(e, p, d, EventDo.eventButton, o, n, f))
+      v = event_more(e, o, EventDo.keyCode)
+      if v == absent
+        return whole_0
+      return v
+    else
+      let v = event_more(e, o, what)
+      if v != absent
+        return v
+      return event_default(e, what, p.interfaces[interface_of(e, o)].name)
+
+fn event_set(e: Engine, p: Page, d: nonion.Document, what: EventDo, o: int, n: int, v: int)
+  if what == EventDo.cancelBubble and to_bool(e, v)
+    add_event_bit(e, o, bit_stopped)
+  else if what == EventDo.eventReturn and not to_bool(e, v)
+    prevent(e, o)
+
+fn event_path(e: Engine, p: Page, d: nonion.Document, event: int) -> int
+  let out = new_list_with(e, 4)
+  let block = field(e, event, ev_path)
+  if block == undefined
+    return out
+  let here = node_in(e, field(e, event, ev_current))
+  let at = block - block_0
+  for i in 1..size_at(e, at)
+    let v = e.cells[at + i]
+    if is_whole(v)
+      let n = whole_of(v)
+      # What is in a closed shadow stays hidden from those outside of it.
+      let root = root_of(p, d, n, false)
+      if contains(p.shadow_hosts, root) and not p.shadow_hosts[root] and (here < 0 or root_of(p, d, here, false) != root)
+        continue
+      push_to_list(e, out, object_of(e, p, n))
+    else
+      push_to_list(e, out, v)
+  return out
+
+# `document.createEvent("MouseEvents")`.
+fn old_event(e: Engine, p: Page, name: text) -> int
+  let word = lower_ascii(name)
+  let interface = ""
+  for one in split("event:Event events:Event htmlevents:Event svgevents:Event customevent:CustomEvent uievent:UIEvent uievents:UIEvent mouseevent:MouseEvent mouseevents:MouseEvent keyboardevent:KeyboardEvent focusevent:FocusEvent messageevent:MessageEvent hashchangeevent:HashChangeEvent storageevent:StorageEvent compositionevent:CompositionEvent")
+    let parts = split(one, ":")
+    if parts[0] == word
+      interface = parts[1]
+  if interface == ""
+    throw_dom(e, p, "NotSupportedError", "`" + name + "` isn't an old kind of event")
+    return undefined
+  let out = new_event(e, p, interface, "", 0)
+  drop_event_bit(e, out, bit_ready)
+  return out

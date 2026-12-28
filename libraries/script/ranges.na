@@ -1,0 +1,910 @@
+# Ranges, what is selected, and walks through the tree.
+#
+# A range has 0 and 1 where it begins, as a node and a place in it, and 2 and 3 where it ends. `Page.ranges` has all that are still used, and
+# each change of the tree moves them along: https://dom.spec.whatwg.org/#ranges
+
+fn new_range(e: Engine, p: Page, start: int, from: int, end: int, to: int) -> int
+  let out = new_thing(e, p, "Range", 4)
+  set_field(e, out, 0, object_of(e, p, start))
+  set_field(e, out, 1, whole_0 + from)
+  set_field(e, out, 2, object_of(e, p, end))
+  set_field(e, out, 3, whole_0 + to)
+  push(p.ranges, out)
+  return out
+
+fn edge_node(e: Engine, r: int, end: int) -> int
+  return node_in(e, field(e, r, end * 2))
+
+fn edge_place(e: Engine, r: int, end: int) -> int
+  return whole_of(field(e, r, end * 2 + 1))
+
+fn set_edge(e: Engine, p: Page, r: int, end: int, n: int, at: int)
+  set_field(e, r, end * 2, object_of(e, p, n))
+  set_field(e, r, end * 2 + 1, whole_0 + at)
+
+# How many places a node has.
+fn node_size(e: Engine, d: nonion.Document, n: int) -> int
+  if d.nodes[n].kind == nonion.Kind.doctype
+    return 0
+  if has_data(d, n)
+    return letter_count(e, text_value(e, nonion.text_of(d, n)))
+  return child_count(d, n)
+
+# -1, 0 or 1 for a place before, at or behind another one in the same tree.
+fn compare_places(p: Page, d: nonion.Document, a: int, i: int, b: int, k: int) -> int
+  if a == b
+    if i < k
+      return -1
+    if i > k
+      return 1
+    return 0
+  let beside = place_beside(p, d, a, b)
+  if bit_and(beside, 2) != 0
+    return -compare_places(p, d, b, k, a, i)
+  if bit_and(beside, 16) != 0
+    let child = b
+    while d.nodes[child].parent != a
+      child = d.nodes[child].parent
+    if child_index(d, child) < i
+      return 1
+  return -1
+
+fn ranges_before_insert(e: Engine, p: Page, d: nonion.Document, parent: int, at: int, count: int)
+  for r in p.ranges
+    for end in 0..2
+      if edge_node(e, r, end) == parent and edge_place(e, r, end) > at
+        set_field(e, r, end * 2 + 1, whole_0 + edge_place(e, r, end) + count)
+
+fn ranges_before_remove(e: Engine, p: Page, d: nonion.Document, node: int, parent: int)
+  let at = child_index(d, node)
+  for r in p.ranges
+    for end in 0..2
+      let there = edge_node(e, r, end)
+      if is_inside(d, there, node)
+        set_edge(e, p, r, end, parent, at)
+      else if there == parent and edge_place(e, r, end) > at
+        set_field(e, r, end * 2 + 1, whole_0 + edge_place(e, r, end) - 1)
+
+fn ranges_after_data(e: Engine, p: Page, n: int, from: int, count: int, more: int)
+  for r in p.ranges
+    for end in 0..2
+      if edge_node(e, r, end) == n
+        let at = edge_place(e, r, end)
+        if at > from and at <= from + count
+          set_field(e, r, end * 2 + 1, whole_0 + from)
+        else if at > from + count
+          set_field(e, r, end * 2 + 1, whole_0 + at + more - count)
+
+fn ranges_after_split(e: Engine, p: Page, d: nonion.Document, n: int, m: int, from: int, parent: int)
+  let index = child_index(d, n)
+  for r in p.ranges
+    for end in 0..2
+      let there = edge_node(e, r, end)
+      let at = edge_place(e, r, end)
+      if there == n and at > from
+        set_edge(e, p, r, end, m, at - from)
+      else if there == parent and at == index + 1
+        set_field(e, r, end * 2 + 1, whole_0 + at + 1)
+
+fn ranges_join(e: Engine, p: Page, d: nonion.Document, n: int, gone: int, size: int)
+  let parent = int(d.nodes[gone].parent)
+  let index = child_index(d, gone)
+  for r in p.ranges
+    for end in 0..2
+      if edge_node(e, r, end) == gone
+        set_edge(e, p, r, end, n, size + edge_place(e, r, end))
+      else if edge_node(e, r, end) == parent and edge_place(e, r, end) == index
+        set_edge(e, p, r, end, n, size)
+
+fn set_range_edge(e: Engine, p: Page, d: nonion.Document, r: int, end: int, n: int, at: int)
+  if d.nodes[n].kind == nonion.Kind.doctype
+    throw_dom(e, p, "InvalidNodeTypeError", "a range can't be in a doctype")
+    return
+  if at > node_size(e, d, n)
+    throw_dom(e, p, "IndexSizeError", "the node isn't that long")
+    return
+  let other = 1 - end
+  set_edge(e, p, r, end, n, at)
+  let same_tree = root_of(p, d, n, false) == root_of(p, d, edge_node(e, r, other), false)
+  if not same_tree
+    set_edge(e, p, r, other, n, at)
+    return
+  let order = compare_places(p, d, edge_node(e, r, 0), edge_place(e, r, 0), edge_node(e, r, 1), edge_place(e, r, 1))
+  if order > 0
+    set_edge(e, p, r, other, n, at)
+
+fn range_common(e: Engine, d: nonion.Document, r: int) -> int
+  let at = edge_node(e, r, 0)
+  while not is_inside(d, edge_node(e, r, 1), at)
+    at = d.nodes[at].parent
+  return at
+
+fn need_node(e: Engine, p: Page, d: nonion.Document, f: int, i: int, needs_parent: bool) -> int
+  let n = node_arg(e, p, f, i)
+  if not e.thrown and needs_parent and (n == 0 or d.nodes[n].parent < 0)
+    throw_dom(e, p, "InvalidNodeTypeError", "this node isn't in anything")
+  return n
+
+fn range_do(e: Engine, p: Page, d: nonion.Document, what: WatchDo, o: int, n: int, f: int) -> int
+  if int(what) >= int(WatchDo.createTreeWalker)
+    return walker_do(e, p, d, what, o, n, f)
+  if int(what) >= int(WatchDo.getSelection)
+    return selection_do(e, p, d, what, o, n, f)
+  match what
+    WatchDo.createRange
+      return new_range(e, p, n, 0, n, 0)
+    WatchDo.startContainer
+      return field(e, o, 0)
+    WatchDo.startOffset
+      return field(e, o, 1)
+    WatchDo.endContainer
+      return field(e, o, 2)
+    WatchDo.endOffset
+      return field(e, o, 3)
+    WatchDo.collapsed
+      return truth(field(e, o, 0) == field(e, o, 2) and field(e, o, 1) == field(e, o, 3))
+    WatchDo.commonAncestorContainer
+      return object_of(e, p, range_common(e, d, o))
+    WatchDo.setStart, WatchDo.setEnd
+      let m = need_node(e, p, d, f, 0, false)
+      let at = data_count(e, f, 1)
+      if not e.thrown
+        set_range_edge(e, p, d, o, as_int(what == WatchDo.setEnd), m, at)
+      return undefined
+    WatchDo.setStartBefore, WatchDo.setStartAfter, WatchDo.setEndBefore, WatchDo.setEndAfter
+      let m = need_node(e, p, d, f, 0, true)
+      if e.thrown
+        return undefined
+      let at = child_index(d, m)
+      if what == WatchDo.setStartAfter or what == WatchDo.setEndAfter
+        at += 1
+      set_range_edge(e, p, d, o, as_int(what == WatchDo.setEndBefore or what == WatchDo.setEndAfter), d.nodes[m].parent, at)
+      return undefined
+    WatchDo.collapse
+      if to_bool(e, arg(e, f, 0))
+        set_field(e, o, 2, field(e, o, 0))
+        set_field(e, o, 3, field(e, o, 1))
+      else
+        set_field(e, o, 0, field(e, o, 2))
+        set_field(e, o, 1, field(e, o, 3))
+      return undefined
+    WatchDo.selectNode
+      let m = need_node(e, p, d, f, 0, true)
+      if e.thrown
+        return undefined
+      let at = child_index(d, m)
+      set_edge(e, p, o, 0, d.nodes[m].parent, at)
+      set_edge(e, p, o, 1, d.nodes[m].parent, at + 1)
+      return undefined
+    WatchDo.selectNodeContents
+      let m = need_node(e, p, d, f, 0, false)
+      if e.thrown
+        return undefined
+      if d.nodes[m].kind == nonion.Kind.doctype
+        throw_dom(e, p, "InvalidNodeTypeError", "a range can't be in a doctype")
+        return undefined
+      set_edge(e, p, o, 0, m, 0)
+      set_edge(e, p, o, 1, m, node_size(e, d, m))
+      return undefined
+    WatchDo.compareBoundaryPoints
+      let how = bit_and(to_int32(e, arg(e, f, 0)), 65535)
+      let other = arg(e, f, 1)
+      if e.thrown
+        return undefined
+      if not is_named(e, p, other, "Range")
+        throw_type(e, "this needs a range")
+        return undefined
+      if how > 3
+        throw_dom(e, p, "NotSupportedError", "this isn't a way to compare")
+        return undefined
+      if root_of(p, d, edge_node(e, o, 0), false) != root_of(p, d, edge_node(e, other, 0), false)
+        throw_dom(e, p, "WrongDocumentError", "the ranges are in other trees")
+        return undefined
+      # 0 compares both beginnings, 1 the other's beginning with this end, 2 both ends, and 3 the other way round.
+      let mine = as_int(how == 1 or how == 2)
+      let its = as_int(how == 2 or how == 3)
+      return whole_0 + compare_places(p, d, edge_node(e, o, mine), edge_place(e, o, mine), edge_node(e, other, its), edge_place(e, other, its))
+    WatchDo.isPointInRange, WatchDo.comparePoint
+      let m = node_arg(e, p, f, 0)
+      let at = data_count(e, f, 1)
+      if e.thrown
+        return undefined
+      let is_question = what == WatchDo.isPointInRange
+      if root_of(p, d, m, false) != root_of(p, d, edge_node(e, o, 0), false)
+        if is_question
+          return false_value
+        throw_dom(e, p, "WrongDocumentError", "the node is in another tree")
+        return undefined
+      if d.nodes[m].kind == nonion.Kind.doctype
+        throw_dom(e, p, "InvalidNodeTypeError", "a place can't be in a doctype")
+        return undefined
+      if at > node_size(e, d, m)
+        throw_dom(e, p, "IndexSizeError", "the node isn't that long")
+        return undefined
+      let out = 0
+      if compare_places(p, d, m, at, edge_node(e, o, 0), edge_place(e, o, 0)) < 0
+        out = -1
+      else if compare_places(p, d, m, at, edge_node(e, o, 1), edge_place(e, o, 1)) > 0
+        out = 1
+      if is_question
+        return truth(out == 0)
+      return whole_0 + out
+    WatchDo.intersectsNode
+      let m = node_arg(e, p, f, 0)
+      if e.thrown
+        return undefined
+      if root_of(p, d, m, false) != root_of(p, d, edge_node(e, o, 0), false)
+        return false_value
+      if m == 0 or d.nodes[m].parent < 0
+        return true_value
+      let at = child_index(d, m)
+      let parent = int(d.nodes[m].parent)
+      return truth(compare_places(p, d, parent, at, edge_node(e, o, 1), edge_place(e, o, 1)) < 0 and compare_places(p, d, parent, at + 1, edge_node(e, o, 0), edge_place(e, o, 0)) > 0)
+    WatchDo.cloneRange
+      return new_range(e, p, edge_node(e, o, 0), edge_place(e, o, 0), edge_node(e, o, 1), edge_place(e, o, 1))
+    WatchDo.rangeText
+      return text_value(e, range_text(e, p, d, o))
+    WatchDo.deleteContents
+      take_range(e, p, d, o, 0)
+      return undefined
+    WatchDo.extractContents
+      return object_or_null(e, p, take_range(e, p, d, o, 1))
+    WatchDo.cloneContents
+      return object_or_null(e, p, take_range(e, p, d, o, 2))
+    WatchDo.insertNode
+      let m = node_arg(e, p, f, 0)
+      if not e.thrown
+        insert_in_range(e, p, d, o, m)
+      return undefined
+    WatchDo.surroundContents
+      let m = node_arg(e, p, f, 0)
+      if e.thrown
+        return undefined
+      let common = range_common(e, d, o)
+      for end in 0..2
+        let at = edge_node(e, o, end)
+        while at != common
+          if d.nodes[at].kind != nonion.Kind.words
+            throw_dom(e, p, "InvalidStateError", "the range only has a part of an element")
+            return undefined
+          at = d.nodes[at].parent
+      let kind = d.nodes[m].kind
+      if kind == nonion.Kind.document or kind == nonion.Kind.doctype or kind == nonion.Kind.fragment
+        throw_dom(e, p, "InvalidNodeTypeError", "nothing can be put around a range with this node")
+        return undefined
+      let part = take_range(e, p, d, o, 1)
+      if e.thrown
+        return undefined
+      if first_child(d, m) > 0
+        replace_all(e, p, d, -1, m)
+      insert_in_range(e, p, d, o, m)
+      if e.thrown or not can_insert(e, p, d, part, m, 0, 0)
+        return undefined
+      insert_nodes(e, p, d, part, m, 0)
+      set_edge(e, p, o, 0, d.nodes[m].parent, child_index(d, m))
+      set_edge(e, p, o, 1, d.nodes[m].parent, child_index(d, m) + 1)
+      return undefined
+    WatchDo.createContextualFragment
+      let source = text_arg(e, f, 0)
+      if e.thrown
+        return undefined
+      let around = edge_node(e, o, 0)
+      while around > 0 and not is_element(d, around)
+        around = d.nodes[around].parent
+      if around <= 0 or is_html(d, around, "html")
+        around = new_element(p, d, "body", nonion.Space.html, 0)
+      let part = parse_for(e, p, d, around, source)
+      if part < 0
+        return undefined
+      # These scripts may run.
+      let at = part
+      while at > 0
+        forget_key(p.script_state, at)
+        at = nonion.following(d, at, part)
+      return object_of(e, p, part)
+    WatchDo.rangeRect
+      let rects = range_rects(e, p, d, o)
+      if length(rects) == 0
+        return new_rect(e, p, 0.0, 0.0, 0.0, 0.0)
+      let left = rects[0].left
+      let top = rects[0].top
+      let right = rects[0].left + rects[0].w
+      let bottom = rects[0].top + rects[0].h
+      for one in rects
+        left = min(left, one.left)
+        top = min(top, one.top)
+        right = max(right, one.left + one.w)
+        bottom = max(bottom, one.top + one.h)
+      return new_rect(e, p, left, top - d.top, right - left, bottom - top)
+    WatchDo.rangeRects
+      let out = new_host(e, p, "DOMRectList", list_fields)
+      let items: [int] = []
+      for one in range_rects(e, p, d, o)
+        push(items, new_rect(e, p, one.left, one.top - d.top, one.w, one.h))
+      fix_list(e, out, items)
+      return out
+    else
+      return undefined
+
+# Where the elements in a range are. Words count as the element around them.
+fn range_rects(e: Engine, p: Page, d: nonion.Document, r: int) -> [nonion.Extent]
+  let out: [nonion.Extent] = []
+  let from = edge_node(e, r, 0)
+  let to = edge_node(e, r, 1)
+  if has_data(d, from) and d.nodes[from].parent > 0
+    let x = extent_of(p, d, d.nodes[from].parent)
+    if x.shown
+      push(out, x)
+    if from == to
+      return out
+  let at = from
+  if not has_data(d, from)
+    at = child_at(d, from, edge_place(e, r, 0))
+  while at > 0
+    let parent = int(d.nodes[at].parent)
+    if parent >= 0 and compare_places(p, d, parent, child_index(d, at) + 1, to, edge_place(e, r, 1)) > 0
+      break
+    if is_element(d, at)
+      let x = extent_of(p, d, at)
+      if x.shown
+        push(out, x)
+    at = nonion.following(d, at, 0)
+  return out
+
+fn insert_in_range(e: Engine, p: Page, d: nonion.Document, r: int, m: int)
+  let start = edge_node(e, r, 0)
+  let kind = d.nodes[start].kind
+  if kind == nonion.Kind.instruction or kind == nonion.Kind.comment or kind == nonion.Kind.words and d.nodes[start].parent < 0 or start == m
+    throw_dom(e, p, "HierarchyRequestError", "a node can't be put there")
+    return
+  let before = 0
+  if kind == nonion.Kind.words
+    before = start
+  else
+    before = child_at(d, start, edge_place(e, r, 0))
+  let parent = start
+  if before > 0
+    parent = d.nodes[before].parent
+  if not can_insert(e, p, d, m, parent, before, 0)
+    return
+  if kind == nonion.Kind.words
+    before = split_words(e, p, d, start, edge_place(e, r, 0))
+  if before == m
+    before = d.nodes[m].next
+  if d.nodes[m].parent >= 0
+    remove_from(e, p, d, m)
+  let at = child_count(d, parent)
+  if before > 0
+    at = child_index(d, before)
+  if d.nodes[m].kind == nonion.Kind.fragment
+    at += child_count(d, m)
+  else
+    at += 1
+  insert_nodes(e, p, d, m, parent, before)
+  if field(e, r, 0) == field(e, r, 2) and field(e, r, 1) == field(e, r, 3)
+    set_edge(e, p, r, 1, parent, at)
+
+fn range_text(e: Engine, p: Page, d: nonion.Document, r: int) -> text
+  let start = edge_node(e, r, 0)
+  let end = edge_node(e, r, 1)
+  let from = edge_place(e, r, 0)
+  let to = edge_place(e, r, 1)
+  if start == end and d.nodes[start].kind == nonion.Kind.words
+    return text_from(e, slice_letters(e, text_value(e, nonion.text_of(d, start)), from, to))
+  let out = ""
+  if d.nodes[start].kind == nonion.Kind.words
+    let v = text_value(e, nonion.text_of(d, start))
+    out = text_from(e, slice_letters(e, v, from, letter_count(e, v)))
+  let top = range_common(e, d, r)
+  let at = nonion.following(d, top, top)
+  while at > 0
+    if d.nodes[at].kind == nonion.Kind.words and is_whole_in(p, d, at, start, from, end, to)
+      out += nonion.text_of(d, at)
+    at = nonion.following(d, at, top)
+  if d.nodes[end].kind == nonion.Kind.words
+    out += text_from(e, slice_letters(e, text_value(e, nonion.text_of(d, end)), 0, to))
+  return out
+
+# Whether all of a node is between two places.
+fn is_whole_in(p: Page, d: nonion.Document, n: int, start: int, from: int, end: int, to: int) -> bool
+  if n == start or n == end or d.nodes[n].parent < 0
+    return false
+  let parent = int(d.nodes[n].parent)
+  let at = child_index(d, n)
+  return compare_places(p, d, parent, at, start, from) >= 0 and compare_places(p, d, parent, at + 1, end, to) <= 0
+
+# Takes what is in a range away (0), into a new fragment (1), or copies it into one (2).
+fn take_range(e: Engine, p: Page, d: nonion.Document, r: int, how: int) -> int
+  let start = edge_node(e, r, 0)
+  let end = edge_node(e, r, 1)
+  let from = edge_place(e, r, 0)
+  let to = edge_place(e, r, 1)
+  let out = 0
+  if how > 0
+    out = new_node(p, d, nonion.Kind.fragment, "", "", document_for(p, d, start))
+  if start == end and from == to
+    return out
+  if how > 0
+    # A doctype can't go along.
+    let top = range_common(e, d, r)
+    let child = first_child(d, top)
+    while child > 0
+      if d.nodes[child].kind == nonion.Kind.doctype and is_whole_in(p, d, child, start, from, end, to)
+        throw_dom(e, p, "HierarchyRequestError", "a doctype can't be in a fragment")
+        return -1
+      child = d.nodes[child].next
+  let common = range_common(e, d, r)
+  take_part(e, p, d, common, start, from, end, to, how, out)
+  if how < 2
+    # Where the range is empty afterwards.
+    if is_inside(d, end, start)
+      set_edge(e, p, r, 0, start, from)
+      set_edge(e, p, r, 1, start, from)
+    else
+      let at = start
+      while d.nodes[at].parent >= 0 and not is_inside(d, end, d.nodes[at].parent)
+        at = d.nodes[at].parent
+      if d.nodes[at].parent >= 0
+        let parent = int(d.nodes[at].parent)
+        let place = child_index(d, at) + 1
+        set_edge(e, p, r, 0, parent, place)
+        set_edge(e, p, r, 1, parent, place)
+  return out
+
+# The same for what is in `n`, which the range has in part or whole.
+fn take_part(e: Engine, p: Page, d: nonion.Document, n: int, start: int, from: int, end: int, to: int, how: int, out: int)
+  if has_data(d, n)
+    let v = text_value(e, nonion.text_of(d, n))
+    let a = 0
+    let b = letter_count(e, v)
+    if n == start
+      a = from
+    if n == end
+      b = to
+    if how > 0
+      let part = nonion.make_node(d, d.nodes[n].kind, d.names[d.nodes[n].name], text_from(e, slice_letters(e, v, a, b)))
+      nonion.put_node(d, part, out, 0)
+    if how < 2 and (b > a or n == start or n == end)
+      change_data(e, p, d, n, a, b - a, letters_of_nothing(e))
+    return
+  let child = first_child(d, n)
+  let kids: [int] = []
+  while child > 0
+    push(kids, child)
+    child = d.nodes[child].next
+  let partly: [bool] = []
+  let mine: [int] = []
+  for one in kids
+    if is_whole_in(p, d, one, start, from, end, to)
+      push(mine, one)
+      push(partly, false)
+    else if is_inside(d, start, one) or is_inside(d, end, one)
+      push(mine, one)
+      push(partly, true)
+  for i, one in mine
+    if partly[i]
+      if has_data(d, one)
+        take_part(e, p, d, one, start, from, end, to, how, out)
+      else
+        let copy = 0
+        if how > 0
+          copy = clone_node(e, p, d, one, false, document_for(p, d, n))
+          insert_nodes(e, p, d, copy, out, 0)
+        take_part(e, p, d, one, start, from, end, to, how, copy)
+    else if how == 2
+      insert_nodes(e, p, d, clone_node(e, p, d, one, true, document_for(p, d, n)), out, 0)
+    else if how == 1
+      insert_nodes(e, p, d, one, out, 0)
+    else
+      remove_from(e, p, d, one)
+
+# What is selected: 0 its range or null, and 1 whether it goes backwards.
+
+fn the_selection(e: Engine, p: Page) -> int
+  if p.selection == undefined
+    p.selection = new_thing(e, p, "Selection", 2)
+    set_field(e, p.selection, 0, null_value)
+  return p.selection
+
+fn selected_edge(e: Engine, o: int, focus: bool) -> int
+  return as_int((field(e, o, 1) == true_value) != focus)
+
+fn selection_do(e: Engine, p: Page, d: nonion.Document, what: WatchDo, o: int, n: int, f: int) -> int
+  let r = null_value
+  if what == WatchDo.getSelection
+    if n > 0
+      return null_value
+    return the_selection(e, p)
+  r = field(e, o, 0)
+  let is_empty = r == null_value
+  match what
+    WatchDo.anchorNode, WatchDo.focusNode
+      if is_empty
+        return null_value
+      return field(e, r, selected_edge(e, o, what == WatchDo.focusNode) * 2)
+    WatchDo.anchorOffset, WatchDo.focusOffset
+      if is_empty
+        return whole_0
+      return field(e, r, selected_edge(e, o, what == WatchDo.focusOffset) * 2 + 1)
+    WatchDo.isCollapsed
+      return truth(is_empty or field(e, r, 0) == field(e, r, 2) and field(e, r, 1) == field(e, r, 3))
+    WatchDo.rangeCount
+      return whole_0 + as_int(not is_empty)
+    WatchDo.selectionType
+      if is_empty
+        return text_value(e, "None")
+      if field(e, r, 0) == field(e, r, 2) and field(e, r, 1) == field(e, r, 3)
+        return text_value(e, "Caret")
+      return text_value(e, "Range")
+    WatchDo.selectionDirectionWord
+      if is_empty
+        return text_value(e, "none")
+      if field(e, o, 1) == true_value
+        return text_value(e, "backward")
+      return text_value(e, "forward")
+    WatchDo.getRangeAt
+      if is_empty or to_int(e, arg(e, f, 0)) != 0
+        throw_dom(e, p, "IndexSizeError", "nothing is selected there")
+        return undefined
+      return r
+    WatchDo.addRange
+      if not is_named(e, p, arg(e, f, 0), "Range")
+        throw_type(e, "this needs a range")
+        return undefined
+      if is_empty and root_of(p, d, edge_node(e, arg(e, f, 0), 0), true) == 0
+        set_field(e, o, 0, arg(e, f, 0))
+        set_field(e, o, 1, false_value)
+        selection_changed(e, p)
+      return undefined
+    WatchDo.removeRange
+      if arg(e, f, 0) != r
+        throw_dom(e, p, "NotFoundError", "this range isn't selected")
+        return undefined
+      set_field(e, o, 0, null_value)
+      selection_changed(e, p)
+      return undefined
+    WatchDo.removeAllRanges
+      if not is_empty
+        set_field(e, o, 0, null_value)
+        selection_changed(e, p)
+      return undefined
+    WatchDo.selectionCollapse
+      if is_nullish(arg(e, f, 0))
+        set_field(e, o, 0, null_value)
+        selection_changed(e, p)
+        return undefined
+      let m = node_arg(e, p, f, 0)
+      let at = data_count(e, f, 1)
+      if not e.thrown
+        select_places(e, p, d, o, m, at, m, at)
+      return undefined
+    WatchDo.collapseToStart, WatchDo.collapseToEnd
+      if is_empty
+        throw_dom(e, p, "InvalidStateError", "nothing is selected")
+        return undefined
+      let end = as_int(what == WatchDo.collapseToEnd)
+      select_places(e, p, d, o, edge_node(e, r, end), edge_place(e, r, end), edge_node(e, r, end), edge_place(e, r, end))
+      return undefined
+    WatchDo.selectionExtend
+      let m = node_arg(e, p, f, 0)
+      let at = data_count(e, f, 1)
+      if e.thrown
+        return undefined
+      if is_empty
+        throw_dom(e, p, "InvalidStateError", "nothing is selected")
+        return undefined
+      let end = selected_edge(e, o, false)
+      select_places(e, p, d, o, edge_node(e, r, end), edge_place(e, r, end), m, at)
+      return undefined
+    WatchDo.setBaseAndExtent
+      let a = node_arg(e, p, f, 0)
+      let i = data_count(e, f, 1)
+      let b = node_arg(e, p, f, 2)
+      let k = data_count(e, f, 3)
+      if not e.thrown
+        select_places(e, p, d, o, a, i, b, k)
+      return undefined
+    WatchDo.selectAllChildren
+      let m = node_arg(e, p, f, 0)
+      if not e.thrown
+        select_places(e, p, d, o, m, 0, m, child_count(d, m))
+      return undefined
+    WatchDo.deleteFromDocument
+      if not is_empty
+        take_range(e, p, d, r, 0)
+      return undefined
+    WatchDo.selectionContains
+      let m = node_arg(e, p, f, 0)
+      if e.thrown or is_empty
+        return false_value
+      if to_bool(e, arg(e, f, 1))
+        return range_do(e, p, d, WatchDo.intersectsNode, r, n, f)
+      return truth(is_whole_in(p, d, m, edge_node(e, r, 0), edge_place(e, r, 0), edge_node(e, r, 1), edge_place(e, r, 1)))
+    WatchDo.selectionText
+      if is_empty
+        return letters_of_nothing(e)
+      return text_value(e, range_text(e, p, d, r))
+    else
+      return undefined
+
+fn select_places(e: Engine, p: Page, d: nonion.Document, o: int, a: int, i: int, b: int, k: int)
+  if i > node_size(e, d, a) or k > node_size(e, d, b)
+    throw_dom(e, p, "IndexSizeError", "the node isn't that long")
+    return
+  if root_of(p, d, a, true) != 0 or root_of(p, d, b, true) != 0
+    return
+  let backwards = compare_places(p, d, a, i, b, k) > 0
+  let r = 0
+  if backwards
+    r = new_range(e, p, b, k, a, i)
+  else
+    r = new_range(e, p, a, i, b, k)
+  set_field(e, o, 0, r)
+  set_field(e, o, 1, truth(backwards))
+  selection_changed(e, p)
+
+fn selection_changed(e: Engine, p: Page)
+  p.selected_anew = true
+
+# Walkers have 0 their root, 1 what they show, 2 the filter, and 3 where they are. For an iterator, 4 says whether it stands before that node.
+
+fn new_walker(e: Engine, p: Page, f: int, interface: text) -> int
+  let out = new_thing(e, p, interface, 5)
+  let root = node_arg(e, p, f, 0)
+  if e.thrown
+    return undefined
+  set_field(e, out, 0, object_of(e, p, root))
+  let show = 4294967295
+  if arg(e, f, 1) != undefined
+    show = bit_and(to_int32(e, arg(e, f, 1)), 4294967295)
+  set_field(e, out, 1, whole_0 + show)
+  let filter = arg(e, f, 2)
+  if is_nullish(filter)
+    filter = null_value
+  else if not is_object(filter)
+    throw_type(e, "a filter has to be a function or an object")
+  set_field(e, out, 2, filter)
+  set_field(e, out, 3, field(e, out, 0))
+  set_field(e, out, 4, true_value)
+  if interface == "NodeIterator"
+    push(p.iterators, out)
+  return out
+
+# 1 to take a node, 2 to leave it out with all in it, and 3 to leave out only it.
+fn filtered(e: Engine, p: Page, d: nonion.Document, o: int, n: int) -> int
+  if p.filtering == o
+    throw_dom(e, p, "InvalidStateError", "the filter is running already")
+    return 3
+  if bit_and(whole_of(field(e, o, 1)), shift_left(1, type_number(d.nodes[n].kind) - 1)) == 0
+    return 3
+  let filter = field(e, o, 2)
+  if filter == null_value
+    return 1
+  let old = p.filtering
+  p.filtering = o
+  let out = undefined
+  if is_function(e, filter)
+    out = call(e, filter, undefined, [object_of(e, p, n)])
+  else
+    let how = get_from(e, filter, named(e, "acceptNode"), filter)
+    if not e.thrown and not is_function(e, how)
+      throw_type(e, "`acceptNode` isn't a function")
+    out = call(e, how, filter, [object_of(e, p, n)])
+  p.filtering = old
+  if e.thrown
+    return 3
+  if out == true_value
+    return 1
+  return to_int32(e, out)
+
+fn go_to(e: Engine, p: Page, o: int, n: int) -> int
+  let v = object_of(e, p, n)
+  set_field(e, o, 3, v)
+  return v
+
+fn walker_do(e: Engine, p: Page, d: nonion.Document, what: WatchDo, o: int, n: int, f: int) -> int
+  match what
+    WatchDo.createTreeWalker
+      return new_walker(e, p, f, "TreeWalker")
+    WatchDo.createNodeIterator
+      return new_walker(e, p, f, "NodeIterator")
+    WatchDo.walkerRoot
+      return field(e, o, 0)
+    WatchDo.whatToShow
+      return field(e, o, 1)
+    WatchDo.walkerFilter
+      return field(e, o, 2)
+    WatchDo.currentNode, WatchDo.referenceNode
+      return field(e, o, 3)
+    WatchDo.pointerBeforeReferenceNode
+      return field(e, o, 4)
+    WatchDo.walkUp
+      let root = node_in(e, field(e, o, 0))
+      let at = node_in(e, field(e, o, 3))
+      while at != root and at > 0 and d.nodes[at].parent >= 0
+        at = d.nodes[at].parent
+        if filtered(e, p, d, o, at) == 1
+          return go_to(e, p, o, at)
+        if e.thrown
+          return undefined
+      return null_value
+    WatchDo.walkFirst, WatchDo.walkLast
+      return walk_into(e, p, d, o, what == WatchDo.walkFirst)
+    WatchDo.walkNext, WatchDo.walkPrevious
+      return walk_beside(e, p, d, o, what == WatchDo.walkNext)
+    WatchDo.walkOn
+      let root = node_in(e, field(e, o, 0))
+      let at = node_in(e, field(e, o, 3))
+      let how = 1
+      while true
+        while how != 2 and first_child(d, at) > 0
+          at = first_child(d, at)
+          how = filtered(e, p, d, o, at)
+          if e.thrown
+            return undefined
+          if how == 1
+            return go_to(e, p, o, at)
+        let next = 0
+        let up = at
+        while up >= 0
+          if up == root
+            return null_value
+          next = d.nodes[up].next
+          if next > 0
+            break
+          if up == 0
+            break
+          up = d.nodes[up].parent
+        if next <= 0
+          return null_value
+        at = next
+        how = filtered(e, p, d, o, at)
+        if e.thrown
+          return undefined
+        if how == 1
+          return go_to(e, p, o, at)
+      return null_value
+    WatchDo.walkBack
+      let root = node_in(e, field(e, o, 0))
+      let at = node_in(e, field(e, o, 3))
+      while at != root
+        let beside = int(d.nodes[at].previous)
+        while beside > 0
+          at = beside
+          let how = filtered(e, p, d, o, at)
+          if e.thrown
+            return undefined
+          while how != 2 and last_child(d, at) > 0
+            at = last_child(d, at)
+            how = filtered(e, p, d, o, at)
+            if e.thrown
+              return undefined
+          if how == 1
+            return go_to(e, p, o, at)
+          beside = d.nodes[at].previous
+        if at == root or at <= 0 or d.nodes[at].parent < 0
+          return null_value
+        at = d.nodes[at].parent
+        if filtered(e, p, d, o, at) == 1
+          return go_to(e, p, o, at)
+        if e.thrown
+          return undefined
+      return null_value
+    WatchDo.iterateOn, WatchDo.iterateBack
+      let root = node_in(e, field(e, o, 0))
+      let at = node_in(e, field(e, o, 3))
+      let before = field(e, o, 4) == true_value
+      let forwards = what == WatchDo.iterateOn
+      while true
+        if forwards
+          if before
+            before = false
+          else
+            at = nonion.following(d, at, root)
+            if at <= 0
+              return null_value
+        else if not before
+          before = true
+        else
+          if at == root
+            return null_value
+          at = node_ahead(d, at)
+        let how = filtered(e, p, d, o, at)
+        if e.thrown
+          return undefined
+        if how == 1
+          set_field(e, o, 4, truth(before))
+          return go_to(e, p, o, at)
+      return null_value
+    else
+      return undefined
+
+# The node in front of this one in the order of the page.
+fn node_ahead(d: nonion.Document, n: int) -> int
+  let at = int(d.nodes[n].previous)
+  if at <= 0
+    return d.nodes[n].parent
+  while last_child(d, at) > 0
+    at = last_child(d, at)
+  return at
+
+fn walk_into(e: Engine, p: Page, d: nonion.Document, o: int, forwards: bool) -> int
+  let root = node_in(e, field(e, o, 0))
+  let current = node_in(e, field(e, o, 3))
+  let at = last_child(d, current)
+  if forwards
+    at = first_child(d, current)
+  while at > 0
+    let how = filtered(e, p, d, o, at)
+    if e.thrown
+      return undefined
+    if how == 1
+      return go_to(e, p, o, at)
+    if how == 3
+      let inner = last_child(d, at)
+      if forwards
+        inner = first_child(d, at)
+      if inner > 0
+        at = inner
+        continue
+    while at > 0
+      let beside = int(d.nodes[at].previous)
+      if forwards
+        beside = d.nodes[at].next
+      if beside > 0
+        at = beside
+        break
+      let up = int(d.nodes[at].parent)
+      if up < 0 or up == root or up == current
+        return null_value
+      at = up
+  return null_value
+
+fn walk_beside(e: Engine, p: Page, d: nonion.Document, o: int, forwards: bool) -> int
+  let root = node_in(e, field(e, o, 0))
+  let at = node_in(e, field(e, o, 3))
+  if at == root
+    return null_value
+  while true
+    let beside = int(d.nodes[at].previous)
+    if forwards
+      beside = d.nodes[at].next
+    while beside > 0
+      at = beside
+      let how = filtered(e, p, d, o, at)
+      if e.thrown
+        return undefined
+      if how == 1
+        return go_to(e, p, o, at)
+      beside = last_child(d, at)
+      if forwards
+        beside = first_child(d, at)
+      if how == 2 or beside <= 0
+        beside = d.nodes[at].previous
+        if forwards
+          beside = d.nodes[at].next
+    if at <= 0 or d.nodes[at].parent < 0
+      return null_value
+    at = d.nodes[at].parent
+    if at == root
+      return null_value
+    if filtered(e, p, d, o, at) == 1
+      return null_value
+    if e.thrown
+      return undefined
+  return null_value
+
+# Iterators step aside when their node goes.
+fn iterators_before_remove(e: Engine, p: Page, d: nonion.Document, node: int)
+  for o in p.iterators
+    let root = node_in(e, field(e, o, 0))
+    let at = node_in(e, field(e, o, 3))
+    if node == root or not is_inside(d, at, node) or not is_inside(d, node, root)
+      continue
+    if field(e, o, 4) == true_value
+      let next = nonion.following_behind(d, node, root)
+      if next > 0
+        set_field(e, o, 3, object_of(e, p, next))
+        continue
+      set_field(e, o, 4, false_value)
+    set_field(e, o, 3, object_of(e, p, node_ahead(d, node)))

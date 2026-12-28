@@ -1,0 +1,772 @@
+# Those who watch the page: observers of changes, sizes and sight, elements that pages define themselves, and signals to stop.
+
+enum WatchDo
+  watchChanges stopWatching takeChanges changeType changeTarget addedNodes removedNodes changePrevious changeNext attributeName attributeNamespace changeOld
+  watchRoot rootMargin thresholds watchSight unwatchSight endSight takeSight watchSize unwatchSize endSize
+  defineElement definedElement definedName whenDefined upgradeElements attachInternals internalsRoot internalsForm setFormValue setValidity internalsValid
+  signal abortNow aborted abortReason throwIfAborted abortedSignal timeoutSignal anySignal
+  createRange startContainer startOffset endContainer endOffset collapsed commonAncestorContainer setStart setEnd setStartBefore setStartAfter
+  setEndBefore setEndAfter collapse selectNode selectNodeContents compareBoundaryPoints deleteContents extractContents cloneContents insertNode
+  surroundContents cloneRange isPointInRange comparePoint intersectsNode rangeText createContextualFragment rangeRect rangeRects
+  getSelection anchorNode anchorOffset focusNode focusOffset isCollapsed rangeCount selectionType selectionDirectionWord getRangeAt addRange
+  removeRange removeAllRanges selectionCollapse collapseToStart collapseToEnd selectionExtend setBaseAndExtent selectAllChildren
+  deleteFromDocument selectionContains selectionText
+  createTreeWalker createNodeIterator walkerRoot whatToShow walkerFilter currentNode walkUp walkFirst walkLast walkPrevious walkNext walkBack walkOn
+  referenceNode pointerBeforeReferenceNode iterateOn iterateBack nothing
+  end_of_watching
+
+fn watch_do(e: Engine, p: Page, d: nonion.Document, what: WatchDo, o: int, n: int, f: int) -> int
+  if int(what) >= int(WatchDo.createRange)
+    return range_do(e, p, d, what, o, n, f)
+  match what
+    WatchDo.watchChanges
+      watch_changes(e, p, d, o, f)
+      return undefined
+    WatchDo.stopWatching
+      for one in items_of(e, field(e, o, 2))
+        forget_observer(e, p, one, o, false)
+      set_field(e, o, 2, new_list_with(e, 1))
+      set_field(e, o, 1, new_list_with(e, 1))
+      return undefined
+    WatchDo.takeChanges
+      let out = field(e, o, 1)
+      set_field(e, o, 1, new_list_with(e, 1))
+      return out
+    WatchDo.changeType, WatchDo.changeTarget, WatchDo.addedNodes, WatchDo.removedNodes, WatchDo.changePrevious, WatchDo.changeNext, WatchDo.attributeName, WatchDo.attributeNamespace, WatchDo.changeOld
+      let i = int(what) - int(WatchDo.changeType)
+      if field(e, o, i) == undefined and (what == WatchDo.addedNodes or what == WatchDo.removedNodes)
+        set_field(e, o, i, fixed_nodes(e, p, [], "NodeList"))
+      return field(e, o, i)
+    WatchDo.watchRoot
+      return field(e, o, 3)
+    WatchDo.rootMargin
+      return field(e, o, 4)
+    WatchDo.thresholds
+      return field(e, o, 5)
+    WatchDo.watchSight, WatchDo.watchSize
+      let target = arg(e, f, 0)
+      let m = node_in(e, target)
+      if m <= 0 or not is_element(d, m)
+        throw_type(e, "this needs an element to watch")
+        return undefined
+      if not contains(items_of(e, field(e, o, 1)), target)
+        push_to_list(e, field(e, o, 1), target)
+        push_to_list(e, field(e, o, 2), undefined)
+      if not contains(p.watching, o)
+        push(p.watching, o)
+      return undefined
+    WatchDo.unwatchSight, WatchDo.unwatchSize
+      let targets = items_of(e, field(e, o, 1))
+      let last = items_of(e, field(e, o, 2))
+      let at = find(targets, arg(e, f, 0))
+      if at >= 0
+        remove(targets, at)
+        remove(last, at)
+        set_field(e, o, 1, new_list_object(e, targets))
+        set_field(e, o, 2, new_list_object(e, last))
+      return undefined
+    WatchDo.endSight, WatchDo.endSize
+      set_field(e, o, 1, new_list_with(e, 1))
+      set_field(e, o, 2, new_list_with(e, 1))
+      let at = find(p.watching, o)
+      if at >= 0
+        remove(p.watching, at)
+      return undefined
+    WatchDo.takeSight
+      return new_list_with(e, 0)
+    WatchDo.defineElement
+      define_element(e, p, d, f)
+      return undefined
+    WatchDo.definedElement
+      let at = definition_named(p, text_arg(e, f, 0))
+      if at < 0
+        return undefined
+      return p.definitions[at].maker
+    WatchDo.definedName
+      for one in p.definitions
+        if one.maker == arg(e, f, 0)
+          return text_value(e, one.name)
+      return null_value
+    WatchDo.whenDefined
+      let name = text_arg(e, f, 0)
+      if e.thrown
+        return undefined
+      if not is_custom_name(name)
+        let failed = new_promise(e)
+        reject_promise(e, failed, new_mistake(e, p, "SyntaxError", "`" + name + "` can't be the name of an own element"))
+        return failed
+      let at = definition_named(p, name)
+      if at >= 0
+        let done = new_promise(e)
+        resolve_promise(e, done, p.definitions[at].maker)
+        return done
+      if contains(p.awaited, name)
+        return p.awaited[name]
+      let out = new_promise(e)
+      p.awaited[name] = out
+      return out
+    WatchDo.upgradeElements
+      let m = node_arg(e, p, f, 0)
+      if not e.thrown
+        upgrade_tree(e, p, d, m)
+      return undefined
+    WatchDo.attachInternals
+      if not contains(p.custom, n)
+        throw_dom(e, p, "NotSupportedError", "only own elements have these")
+        return undefined
+      if extra(e, o, Extra.internals) != undefined
+        throw_dom(e, p, "NotSupportedError", "this element has its internals already")
+        return undefined
+      let out = new_thing(e, p, "ElementInternals", 2)
+      set_field(e, out, 0, o)
+      set_extra(e, o, Extra.internals, out)
+      return out
+    WatchDo.internalsRoot
+      return object_or_null(e, p, get(p.shadows, node_in(e, field(e, o, 0)), 0))
+    WatchDo.internalsForm
+      return object_or_null(e, p, nonion.form_around(d, node_in(e, field(e, o, 0))))
+    WatchDo.setFormValue, WatchDo.setValidity
+      return undefined
+    WatchDo.internalsValid
+      return true_value
+    WatchDo.signal
+      return field(e, o, 0)
+    WatchDo.abortNow
+      let reason = arg(e, f, 0)
+      if reason == undefined
+        reason = new_mistake(e, p, "AbortError", "it was stopped")
+      abort_signal(e, p, d, field(e, o, 0), reason)
+      return undefined
+    WatchDo.aborted
+      return truth(field(e, o, 0) == true_value)
+    WatchDo.abortReason
+      return field(e, o, 1)
+    WatchDo.throwIfAborted
+      if field(e, o, 0) == true_value
+        throw_value(e, field(e, o, 1))
+      return undefined
+    WatchDo.abortedSignal
+      let out = new_signal(e, p)
+      let reason = arg(e, f, 0)
+      if reason == undefined
+        reason = new_mistake(e, p, "AbortError", "it was stopped")
+      set_field(e, out, 0, true_value)
+      set_field(e, out, 1, reason)
+      return out
+    WatchDo.timeoutSignal
+      let out = new_signal(e, p)
+      add_timer(e, p, out, to_number(e, arg(e, f, 0)), false, [])
+      return out
+    WatchDo.anySignal
+      let out = new_signal(e, p)
+      let all = new_list_with(e, 2)
+      spread_into(e, all, arg(e, f, 0))
+      if e.thrown
+        return undefined
+      for one in items_of(e, all)
+        if not is_named(e, p, one, "AbortSignal")
+          throw_type(e, "this needs AbortSignals")
+          return undefined
+        if field(e, one, 0) == true_value and field(e, out, 0) != true_value
+          set_field(e, out, 0, true_value)
+          set_field(e, out, 1, field(e, one, 1))
+      if field(e, out, 0) != true_value
+        for one in items_of(e, all)
+          push_to_list(e, field(e, one, 3), out)
+      return out
+    else
+      return undefined
+
+fn watch_set(e: Engine, p: Page, d: nonion.Document, what: WatchDo, o: int, n: int, v: int)
+  if what == WatchDo.currentNode
+    if node_in(e, v) < 0
+      throw_type(e, "`currentNode` has to be a node")
+    else
+      set_field(e, o, 3, v)
+
+# Signals: 0 whether it was stopped, 1 why, 2 who has to know: listeners that end, or things such as a load, and 3 signals that follow it.
+
+fn new_signal(e: Engine, p: Page) -> int
+  let out = new_thing(e, p, "AbortSignal", 4)
+  set_field(e, out, 0, false_value)
+  set_field(e, out, 2, new_list_with(e, 1))
+  set_field(e, out, 3, new_list_with(e, 1))
+  return out
+
+fn on_abort(e: Engine, signal: int, o: int, type: int, callback: int, capture: int)
+  let one = new_values(e, 5, undefined)
+  e.cells[one + 1] = o
+  e.cells[one + 2] = type
+  e.cells[one + 3] = callback
+  e.cells[one + 4] = whole_0 + capture
+  push_to_list(e, field(e, signal, 2), one + block_0)
+
+fn abort_signal(e: Engine, p: Page, d: nonion.Document, signal: int, reason: int)
+  if field(e, signal, 0) == true_value
+    return
+  keep(e, signal)
+  keep(e, reason)
+  set_field(e, signal, 0, true_value)
+  set_field(e, signal, 1, reason)
+  let others = items_of(e, field(e, signal, 3))
+  for one in items_of(e, field(e, signal, 2))
+    let at = one - block_0
+    if e.cells[at + 2] == undefined
+      stop_load(e, p, e.cells[at + 1], reason)
+    else
+      remove_listener(e, e.cells[at + 1], atom(e, e.cells[at + 2]), e.cells[at + 3], whole_of(e.cells[at + 4]))
+  set_field(e, signal, 2, new_list_with(e, 1))
+  fire(e, p, d, signal, "abort", 0)
+  for one in others
+    abort_signal(e, p, d, one, reason)
+
+# Changes of the tree. An observer has 0 what to call, 1 its records, and 2 the objects of the nodes that it watches. Such a node has a
+# list of blocks: 1 the observer, 2 bits, 3 a list of the attributes that count, and 4 whether it's only there until the next call.
+const sees_children = 1
+const sees_attributes = 2
+const sees_data = 4
+const sees_below = 8
+const keeps_attribute = 16
+const keeps_data = 32
+
+fn watch_changes(e: Engine, p: Page, d: nonion.Document, o: int, f: int)
+  let target = arg(e, f, 0)
+  let how = arg(e, f, 1)
+  if node_in(e, target) < 0
+    throw_type(e, "this needs a node to watch")
+    return
+  let bits = 0
+  if option_on(e, how, "childList")
+    bits += sees_children
+  if option_on(e, how, "subtree")
+    bits += sees_below
+  let filter = option(e, how, "attributeFilter")
+  let attributes = option(e, how, "attributes")
+  let data = option(e, how, "characterData")
+  let old_attribute = option_on(e, how, "attributeOldValue")
+  let old_data = option_on(e, how, "characterDataOldValue")
+  if to_bool(e, attributes) or attributes == undefined and (filter != undefined or option(e, how, "attributeOldValue") != undefined)
+    bits += sees_attributes
+  if to_bool(e, data) or data == undefined and option(e, how, "characterDataOldValue") != undefined
+    bits += sees_data
+  if old_attribute
+    bits += keeps_attribute
+  if old_data
+    bits += keeps_data
+  if e.thrown
+    return
+  if bit_and(bits, sees_children + sees_attributes + sees_data) == 0 or bit_and(bits, sees_attributes) == 0 and (old_attribute or filter != undefined) or bit_and(bits, sees_data) == 0 and old_data
+    throw_type(e, "these options don't say what to watch")
+    return
+  let names = undefined
+  if filter != undefined
+    names = new_list_with(e, 2)
+    spread_into(e, names, filter)
+    let texts = new_list_with(e, 2)
+    for one in items_of(e, names)
+      push_to_list(e, texts, to_text(e, one))
+    names = texts
+    if e.thrown
+      return
+  let list = extra(e, target, Extra.observed)
+  if list == undefined
+    list = new_list_with(e, 1)
+    set_extra(e, target, Extra.observed, list)
+  forget_observer(e, p, target, o, false)
+  list = extra(e, target, Extra.observed)
+  let one = new_values(e, 5, undefined)
+  e.cells[one + 1] = o
+  e.cells[one + 2] = whole_0 + bits
+  e.cells[one + 3] = names
+  push_to_list(e, list, one + block_0)
+  if not contains(items_of(e, field(e, o, 2)), target)
+    push_to_list(e, field(e, o, 2), target)
+  p.watchers += 1
+
+# Takes an observer off a node, or only what it got there until the next call.
+fn forget_observer(e: Engine, p: Page, target: int, o: int, only_short: bool)
+  let list = extra(e, target, Extra.observed)
+  if list == undefined
+    return
+  let left = new_list_with(e, 1)
+  for one in items_of(e, list)
+    let at = one - block_0
+    if e.cells[at + 1] == o and (not only_short or e.cells[at + 4] == true_value)
+      if e.cells[at + 4] != true_value
+        p.watchers -= 1
+    else
+      push_to_list(e, left, one)
+  set_extra(e, target, Extra.observed, left)
+
+# What leaves a watched part of the page is watched until the observer was called.
+fn follow_removed(e: Engine, p: Page, d: nonion.Document, node: int, parent: int)
+  let at = parent
+  while at >= 0
+    if at < length(p.objects) and p.objects[at] != 0
+      let list = extra(e, p.objects[at], Extra.observed)
+      if list != undefined
+        for one in items_of(e, list)
+          let from = one - block_0
+          if bit_and(whole_of(e.cells[from + 2]), sees_below) != 0
+            let o = object_of(e, p, node)
+            let more = new_values(e, 5, undefined)
+            for i in 1..4
+              e.cells[more + i] = e.cells[from + i]
+            e.cells[more + 4] = true_value
+            let mine = extra(e, o, Extra.observed)
+            if mine == undefined
+              mine = new_list_with(e, 1)
+              set_extra(e, o, Extra.observed, mine)
+            push_to_list(e, mine, more + block_0)
+            push_to_list(e, field(e, e.cells[from + 1], 3), o)
+    if at == 0
+      break
+    at = d.nodes[at].parent
+
+fn note_children(e: Engine, p: Page, d: nonion.Document, n: int, added: [int], removed: [int], previous: int, next: int)
+  words_changed(e, p, d, n)
+  if p.watchers == 0
+    return
+  tell_observers(e, p, d, "childList", n, "", "", undefined, added, removed, previous, next)
+
+fn note_change(e: Engine, p: Page, d: nonion.Document, type: text, n: int, name: text, uri: text, old: int)
+  if type == "characterData" and d.nodes[n].parent > 0
+    words_changed(e, p, d, int(d.nodes[n].parent))
+  if p.watchers == 0
+    return
+  tell_observers(e, p, d, type, n, name, uri, old, [], [], 0, 0)
+
+fn tell_observers(e: Engine, p: Page, d: nonion.Document, type: text, n: int, name: text, uri: text, old: int, added: [int], removed: [int], previous: int, next: int)
+  let who: [int] = []
+  let keeps: [bool] = []
+  let at = n
+  while at >= 0
+    if at < length(p.objects) and p.objects[at] != 0
+      let list = extra(e, p.objects[at], Extra.observed)
+      if list != undefined
+        for one in items_of(e, list)
+          let from = one - block_0
+          let bits = whole_of(e.cells[from + 2])
+          if at != n and bit_and(bits, sees_below) == 0
+            continue
+          let wants_old = false
+          if type == "childList"
+            if bit_and(bits, sees_children) == 0
+              continue
+          else if type == "attributes"
+            if bit_and(bits, sees_attributes) == 0
+              continue
+            wants_old = bit_and(bits, keeps_attribute) != 0
+            if e.cells[from + 3] != undefined
+              let fits = false
+              for word in items_of(e, e.cells[from + 3])
+                if text_from(e, word) == name and uri == ""
+                  fits = true
+              if not fits
+                continue
+          else
+            if bit_and(bits, sees_data) == 0
+              continue
+            wants_old = bit_and(bits, keeps_data) != 0
+          let place = find(who, e.cells[from + 1])
+          if place < 0
+            push(who, e.cells[from + 1])
+            push(keeps, wants_old)
+          else if wants_old
+            keeps[place] = true
+    if at == 0
+      break
+    at = d.nodes[at].parent
+  if length(who) == 0
+    return
+  let added_list = undefined
+  let removed_list = undefined
+  if length(added) > 0
+    added_list = fixed_nodes(e, p, added, "NodeList")
+  if length(removed) > 0
+    removed_list = fixed_nodes(e, p, removed, "NodeList")
+  for i, o in who
+    let change = new_thing(e, p, "MutationRecord", 9)
+    set_field(e, change, 0, text_value(e, type))
+    set_field(e, change, 1, object_of(e, p, n))
+    set_field(e, change, 2, added_list)
+    set_field(e, change, 3, removed_list)
+    set_field(e, change, 4, object_or_null(e, p, previous))
+    set_field(e, change, 5, object_or_null(e, p, next))
+    set_field(e, change, 6, text_or_null(e, name))
+    set_field(e, change, 7, text_or_null(e, uri))
+    set_field(e, change, 8, null_value)
+    if keeps[i]
+      set_field(e, change, 8, old)
+    push_to_list(e, field(e, o, 1), change)
+    if not contains(p.pending, o)
+      push(p.pending, o)
+  if not p.will_tell
+    p.will_tell = true
+    add_job(e, for_page, undefined, undefined, 0, undefined)
+
+# Calls the observers that something happened for.
+fn call_observers(e: Engine, p: Page, d: nonion.Document)
+  p.will_tell = false
+  let who = copy(p.pending)
+  clear(p.pending)
+  for o in who
+    keep(e, o)
+  for o in who
+    let records = field(e, o, 1)
+    set_field(e, o, 1, new_list_with(e, 1))
+    for one in items_of(e, field(e, o, 3))
+      forget_observer(e, p, one, o, true)
+    set_field(e, o, 3, new_list_with(e, 1))
+    if length_of(e, records) > 0
+      call(e, field(e, o, 0), o, [records, o])
+      if e.stopped
+        return
+      if e.thrown
+        e.thrown = false
+        report(e, p, e.error)
+
+# A job of the page: what `queueMicrotask` was given, or the observers.
+fn page_job(e: Engine, callback: int)
+  let p = e.pages[0]
+  if callback == undefined
+    call_observers(e, p, p.documents[0])
+    return
+  call(e, callback, undefined, [])
+  if e.thrown and not e.stopped
+    e.thrown = false
+    report(e, p, e.error)
+
+# Sizes and sight, looked at once in each frame. 0 what to call, 1 the elements, 2 what they were like the last time as a text, 3 to 5 the
+# options, and 6 whether it's about sight.
+fn look_around(e: Engine, p: Page, d: nonion.Document)
+  let all = copy(p.watching)
+  for o in all
+    keep(e, o)
+    let targets = items_of(e, field(e, o, 1))
+    let last = items_of(e, field(e, o, 2))
+    let entries = new_list_with(e, 1)
+    let is_sight = field(e, o, 6) == true_value
+    for i, target in targets
+      let n = node_in(e, target)
+      let x = extent_of(p, d, n)
+      if is_sight
+        let more = pixels(first_word(text_from(e, field(e, o, 4))))
+        let top = -more
+        let bottom = p.looks[0].height + more
+        let left = -more
+        let right = p.looks[0].width + more
+        let root = node_in(e, field(e, o, 3))
+        if root > 0
+          let around = extent_of(p, d, root)
+          left = around.left - more
+          right = around.left + around.w + more
+          top = around.top - d.top - more
+          bottom = around.top - d.top + around.h + more
+        let y = x.top - d.top
+        let seen_w = min(x.left + x.w, right) - max(x.left, left)
+        let seen_h = min(y + x.h, bottom) - max(y, top)
+        let is_seen = x.shown and seen_w >= 0.0 and seen_h >= 0.0
+        let part = 0.0
+        if is_seen
+          if x.w * x.h > 0.0
+            part = min(seen_w * seen_h / (x.w * x.h), 1.0)
+          else
+            part = 1.0
+        let step = 0
+        for v in items_of(e, field(e, o, 5))
+          if is_seen and part >= number(as_number64(v))
+            step += 1
+        let sign = whole_0 + step * 2 + as_int(is_seen)
+        if last[i] == sign
+          continue
+        last[i] = sign
+        let entry = plain_object(e)
+        put_named(e, entry, "target", target, all_flags)
+        put_named(e, entry, "isIntersecting", truth(is_seen), all_flags)
+        put_named(e, entry, "intersectionRatio", number_value(number64(part)), all_flags)
+        put_named(e, entry, "time", number_value(page_time(p)), all_flags)
+        put_named(e, entry, "boundingClientRect", new_rect(e, p, x.left, y, x.w, x.h), all_flags)
+        put_named(e, entry, "rootBounds", new_rect(e, p, left, top, right - left, bottom - top), all_flags)
+        if is_seen
+          put_named(e, entry, "intersectionRect", new_rect(e, p, max(x.left, left), max(y, top), seen_w, seen_h), all_flags)
+        else
+          put_named(e, entry, "intersectionRect", new_rect(e, p, 0.0, 0.0, 0.0, 0.0), all_flags)
+        push_to_list(e, entries, entry)
+      else
+        let w = x.inner_w
+        let h = x.inner_h
+        for side in ["left", "right"]
+          w -= pixels(style_now(p, d, n, "padding-" + side))
+        for side in ["top", "bottom"]
+          h -= pixels(style_now(p, d, n, "padding-" + side))
+        if not x.shown
+          w = 0.0
+          h = 0.0
+        let sign = whole_0 + int(w * 64.0) * 16777216 + int(h * 64.0)
+        if last[i] == sign or last[i] == undefined and w == 0.0 and h == 0.0 and not x.shown
+          continue
+        last[i] = sign
+        let entry = plain_object(e)
+        put_named(e, entry, "target", target, all_flags)
+        put_named(e, entry, "contentRect", new_rect(e, p, pixels(style_now(p, d, n, "padding-left")), pixels(style_now(p, d, n, "padding-top")), w, h), all_flags)
+        put_named(e, entry, "contentBoxSize", size_list(e, w, h), all_flags)
+        put_named(e, entry, "borderBoxSize", size_list(e, x.w, x.h), all_flags)
+        put_named(e, entry, "devicePixelContentBoxSize", size_list(e, w * p.looks[0].dots, h * p.looks[0].dots), all_flags)
+        push_to_list(e, entries, entry)
+    set_field(e, o, 2, new_list_object(e, last))
+    if length_of(e, entries) > 0
+      call(e, field(e, o, 0), o, [entries, o])
+      if e.stopped
+        return
+      if e.thrown
+        e.thrown = false
+        report(e, p, e.error)
+      after_callback(e, p)
+
+fn first_word(what: text) -> text
+  let parts = split(what)
+  if length(parts) == 0
+    return ""
+  return parts[0]
+
+fn size_list(e: Engine, w: number, h: number) -> int
+  let one = plain_object(e)
+  put_named(e, one, "inlineSize", number_value(number64(w)), all_flags)
+  put_named(e, one, "blockSize", number_value(number64(h)), all_flags)
+  return new_list_object(e, [one])
+
+# Elements that pages define: https://html.spec.whatwg.org/#custom-elements
+
+fn definition_named(p: Page, name: text) -> int
+  for i, one in p.definitions
+    if one.name == name
+      return i
+  return -1
+
+fn definition_for(p: Page, d: nonion.Document, n: int) -> int
+  if length(p.definitions) == 0 or d.nodes[n].kind != nonion.Kind.element or d.nodes[n].space != nonion.Space.html
+    return -1
+  let name = d.names[d.nodes[n].name]
+  let is = ""
+  if not contains(name, "-")
+    is = nonion.attribute(d, n, "is")
+    if is == ""
+      return -1
+  for i, one in p.definitions
+    if is == "" and one.name == name and one.local == name or is != "" and one.name == is and one.local == name
+      return i
+  return -1
+
+fn define_element(e: Engine, p: Page, d: nonion.Document, f: int)
+  let name = text_arg(e, f, 0)
+  let maker = arg(e, f, 1)
+  if e.thrown
+    return
+  if not is_maker(e, maker)
+    throw_type(e, "an own element needs a class")
+    return
+  if not is_custom_name(name)
+    throw_dom(e, p, "SyntaxError", "`" + name + "` can't be the name of an own element")
+    return
+  for one in p.definitions
+    if one.name == name or one.maker == maker
+      throw_dom(e, p, "NotSupportedError", "`" + name + "` or its class is defined already")
+      return
+  let out = Definition(name=name, local=name, maker=maker)
+  let base = option(e, arg(e, f, 2), "extends")
+  if not is_nullish(base)
+    out.local = text_from(e, to_text(e, base))
+  let proto = get_named(e, maker, Built.key_prototype)
+  if not e.thrown and not is_object(proto)
+    throw_type(e, "the class has no prototype")
+  if e.thrown
+    return
+  for word in ["connectedCallback", "disconnectedCallback", "adoptedCallback", "attributeChangedCallback"]
+    let one = option(e, proto, word)
+    if not e.thrown and one != undefined and not is_function(e, one)
+      throw_type(e, "`" + word + "` isn't a function")
+    if e.thrown
+      return
+    push(out.calls, one)
+  if out.calls[3] != undefined
+    let names = option(e, maker, "observedAttributes")
+    if names != undefined
+      let list = new_list_with(e, 2)
+      spread_into(e, list, names)
+      for one in items_of(e, list)
+        push(out.observed, text_from(e, to_text(e, one)))
+    if e.thrown
+      return
+  push(p.definitions, out)
+  let found: [int] = []
+  gather_custom(p, d, 0, length(p.definitions) - 1, found)
+  for n in found
+    upgrade(e, p, d, n, length(p.definitions) - 1)
+  if contains(p.awaited, name)
+    let promise = p.awaited[name]
+    remove(p.awaited, name)
+    resolve_promise(e, promise, maker)
+
+# All elements in a tree, also in its shadows, that a definition is for.
+fn gather_custom(p: Page, d: nonion.Document, top: int, which: int, out: [int])
+  let at = top
+  while true
+    if at > 0 and is_element(d, at)
+      if definition_for(p, d, at) == which and not contains(p.custom, at)
+        push(out, at)
+      if contains(p.shadows, at)
+        gather_custom(p, d, p.shadows[at], which, out)
+    at = nonion.following(d, at, top)
+    if at <= 0
+      return
+
+# Makes an own element out of one that is there: its class gets to work on it.
+fn upgrade(e: Engine, p: Page, d: nonion.Document, n: int, which: int)
+  if contains(p.custom, n)
+    return
+  p.custom[n] = which
+  let maker = p.definitions[which].maker
+  push(p.building, n)
+  let o = object_of(e, p, n)
+  let made = construct(e, maker, [], maker)
+  pop(p.building)
+  if not e.thrown and made != o
+    throw_type(e, "the class of an own element has to give back that element")
+  if e.stopped
+    return
+  if e.thrown
+    e.thrown = false
+    p.custom[n] = -1
+    report(e, p, e.error)
+    return
+  let one = p.definitions[which]
+  if length(one.observed) > 0
+    for name in copy(one.observed)
+      let at = nonion.attribute_at(d, n, name, nonion.Space.plain)
+      if at > 0
+        tell_custom(e, p, d, n, name, null_value, text_value(e, nonion.attribute_value(d, at)), nonion.Space.plain)
+  if is_connected(p, d, n)
+    call_custom(e, p, n, 0, [])
+
+fn upgrade_tree(e: Engine, p: Page, d: nonion.Document, top: int)
+  if length(p.definitions) == 0
+    return
+  for which in 0..length(p.definitions)
+    let found: [int] = []
+    gather_custom(p, d, top, which, found)
+    for n in found
+      upgrade(e, p, d, n, which)
+
+fn make_custom(e: Engine, p: Page, d: nonion.Document, n: int, now: bool)
+  let which = definition_for(p, d, n)
+  if which >= 0
+    upgrade(e, p, d, n, which)
+
+fn call_custom(e: Engine, p: Page, n: int, which: int, args: [int])
+  let at = get(p.custom, n, -1)
+  if at < 0
+    return
+  let f = p.definitions[at].calls[which]
+  if f == undefined
+    return
+  call(e, f, object_of(e, p, n), args)
+  if e.thrown and not e.stopped
+    e.thrown = false
+    report(e, p, e.error)
+
+fn tell_custom(e: Engine, p: Page, d: nonion.Document, n: int, name: text, old: int, new: int, space: nonion.Space)
+  if length(p.definitions) == 0
+    return
+  let at = get(p.custom, n, -1)
+  if at >= 0 and contains(p.definitions[at].observed, name)
+    call_custom(e, p, n, 3, [text_value(e, name), old, new, text_or_null(e, uri_of(space, ""))])
+
+# `new MyElement()`, or the part of it that `super()` does.
+fn make_own_element(e: Engine, p: Page, d: nonion.Document, f: int) -> int
+  let target = e.stack[f + 3]
+  let which = -1
+  for i, one in p.definitions
+    if one.maker == target
+      which = i
+  if which < 0
+    throw_type(e, "this class can't make elements before it's defined")
+    return undefined
+  let proto = get_named(e, target, Built.key_prototype)
+  if e.thrown
+    return undefined
+  let count = length(p.building)
+  if count > 0 and p.building[count - 1] > 0 and get(p.custom, p.building[count - 1], -1) == which
+    let o = object_of(e, p, p.building[count - 1])
+    if is_object(proto)
+      give_proto(e, o - object_0, proto)
+    p.building[count - 1] = 0
+    return o
+  let n = new_element(p, d, p.definitions[which].local, nonion.Space.html, 0)
+  if p.definitions[which].local != p.definitions[which].name
+    nonion.put_attribute(d, n, "is", nonion.Space.plain, p.definitions[which].name)
+  p.custom[n] = which
+  let o = object_of(e, p, n)
+  if is_object(proto)
+    give_proto(e, o - object_0, proto)
+  return o
+
+# Nodes that came into some place. If that is in a document, elements begin to do what they do.
+fn arrived(e: Engine, p: Page, d: nonion.Document, nodes: [int])
+  if length(nodes) == 0 or not is_connected(p, d, nodes[0])
+    return
+  let scripts: [int] = []
+  let own: [int] = []
+  let others: [int] = []
+  for one in nodes
+    gather_arrived(p, d, one, scripts, own, others)
+  for n in own
+    keep(e, object_of(e, p, n))
+  for n in own
+    if e.stopped
+      return
+    if contains(p.custom, n)
+      if is_connected(p, d, n)
+        call_custom(e, p, n, 0, [])
+    else
+      upgrade(e, p, d, n, definition_for(p, d, n))
+  for n in others
+    element_arrived(e, p, d, n)
+  for n in scripts
+    if is_connected(p, d, n)
+      script_arrived(e, p, d, n)
+
+fn gather_arrived(p: Page, d: nonion.Document, top: int, scripts: [int], own: [int], others: [int])
+  let any = length(p.definitions) > 0
+  let at = top
+  while at > 0
+    if d.nodes[at].kind == nonion.Kind.element
+      let name = d.names[d.nodes[at].name]
+      if any and definition_for(p, d, at) >= 0
+        push(own, at)
+      if name == "script"
+        push(scripts, at)
+      else if name == "iframe" or name == "link" or name == "style" or name == "img" or name == "frame"
+        push(others, at)
+      if contains(p.shadows, at)
+        gather_arrived(p, d, p.shadows[at], scripts, own, others)
+    at = nonion.following(d, at, top)
+
+fn left_page(e: Engine, p: Page, d: nonion.Document, node: int)
+  if length(p.definitions) == 0
+    return
+  let own: [int] = []
+  gather_left(p, d, node, own)
+  for n in own
+    keep(e, object_of(e, p, n))
+  for n in own
+    call_custom(e, p, n, 1, [])
+
+fn gather_left(p: Page, d: nonion.Document, top: int, own: [int])
+  let at = top
+  while at > 0
+    if contains(p.custom, at)
+      push(own, at)
+    if contains(p.shadows, at)
+      gather_left(p, d, p.shadows[at], own)
+    at = nonion.following(d, at, top)

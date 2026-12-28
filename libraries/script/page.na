@@ -1,0 +1,744 @@
+# How scripts reach the page. `interfaces.txt` has everything that they find there, and each name in it is a value of one of the enums
+# whose names end with `Do`. What such a value does is in the function next to its enum.
+#
+# A node gets an object the first time a script sees it, and keeps it. The own cells of such an object are
+#   0   the number of the node, as a whole number, or a block with what the object remembers, for everything that isn't a node
+#   1   the number of its interface
+#   2   a list with its event listeners, or undefined
+#   3   a block with other objects that belong to it, such as `classList`, or undefined
+#
+# Memory: whoever can reach one node of a tree can reach all, so `mark_trees` marks the objects of all of them. A tree that isn't in the
+# page and that no script can reach any more goes back once no script runs, in `free_dead`.
+
+const page_class = 35
+# The numbers of functions of the page begin here: twice the place in the lists of members, and one more for what sets it.
+const page_first = 10240
+
+enum Member method getter flag words whole address handler style maker constant fast
+
+# The areas. Each has an enum of what it can do.
+enum Area node element watch event window field
+
+# Gives the engine a page. The program keeps the styles and places in it up to date.
+fn set_up_page(e: Engine, take page: nonion.Document, take looks: nonion.Looks)
+  let p = Page()
+  page.scripted = true
+  push(p.finder, nonion.Finder())
+  push(p.finder_looks, nonion.new_looks(looks.width, looks.height))
+  push(p.documents, page)
+  push(p.looks, looks)
+  push(e.pages, p)
+  let q = e.pages[0]
+  read_interfaces(e, q)
+  let window = e.global
+  give_proto(e, window - object_0, q.interfaces[q.numbers["Window"]].proto)
+  set_own_cell(e, window, 0, undefined)
+  set_own_cell(e, window, 1, whole_0 + q.numbers["Window"])
+  q.began = time_now()
+  set_up_window(e, q)
+  e.fresh_at = 0
+
+record Line name="" parent="" tags:[text] members:[text] number=-1
+
+# What a member is while the table is read.
+record Entry how=Member.method does=0 count=0 name="" word="" sets=false
+
+fn read_interfaces(e: Engine, p: Page)
+  let known: {text: int} = {}
+  add_area(known, Area.node, int(NodeDo.end_of_nodes))
+  add_area(known, Area.element, int(ElementDo.end_of_elements))
+  add_area(known, Area.watch, int(WatchDo.end_of_watching))
+  add_area(known, Area.event, int(EventDo.end_of_events))
+  add_area(known, Area.window, int(WindowDo.end_of_window))
+  add_area(known, Area.field, int(FieldDo.end_of_fields))
+  let all: [Line] = []
+  for line in lines(embed("interfaces.txt"))
+    if line == "" or line[0] == 35
+      continue
+    let parts = split(line)
+    if line[0] != 32
+      push(all, Line(name=parts[0], parent=parts[1], tags=slice(parts, 2, length(parts))))
+    else
+      push(all[length(all) - 1].members, line)
+  let below: {text: [int]} = {}
+  for i, line in all
+    if not contains(below, line.parent)
+      below[line.parent] = []
+    push(below[line.parent], i)
+  p.interfaces = filled_interfaces(length(all))
+  number_interfaces(p, all, below, "-", -1, 0)
+  for line in all
+    for tag in line.tags
+      p.tags[tag] = line.number
+  let order = filled(length(all), 0)
+  for i, line in all
+    order[line.number] = i
+  for number in 0..length(all)
+    let line = all[order[number]]
+    let one = p.interfaces[number]
+    let proto_parent = built(e, Built.object_proto)
+    let maker_parent = built(e, Built.function_proto)
+    if one.parent >= 0
+      proto_parent = p.interfaces[one.parent].proto
+      maker_parent = p.interfaces[one.parent].maker
+    else if line.name == "DOMException"
+      proto_parent = built(e, Built.error_proto)
+    let proto = new_object(e, proto_parent, plain_class)
+    push(e.kept, proto)
+    one.proto = proto
+    set_tag(e, proto, line.name)
+    let maker = add_member(e, p, Entry(how=Member.maker, name=line.name), number)
+    let f = new_native(e, maker)
+    push(e.kept, f)
+    add_flag(e, f, can_make)
+    dress_function(e, f)
+    give_proto(e, f - object_0, maker_parent)
+    put(e, f, built(e, Built.key_prototype), proto, 0)
+    put(e, proto, built(e, Built.key_constructor), f, hidden_flags)
+    put_named(e, e.global, line.name, f, hidden_flags)
+    one.maker = f
+    for members in line.members
+      read_members(e, p, known, members, number)
+    e.fresh_at = 0
+  let values = get_from(e, built(e, Built.list_proto), built(e, Built.sym_iterator), undefined)
+  for name in ["NodeList", "HTMLCollection", "NamedNodeMap", "DOMTokenList", "DOMRectList", "DOMStringList", "FileList", "CSSStyleDeclaration"]
+    if contains(p.numbers, name)
+      let proto = p.interfaces[p.numbers[name]].proto
+      put(e, proto, built(e, Built.sym_iterator), values, hidden_flags)
+      if name == "NodeList" or name == "DOMTokenList"
+        for word in ["forEach", "entries", "keys", "values"]
+          put_named(e, proto, word, get_named_text(e, built(e, Built.list_proto), word), all_flags)
+
+fn filled_interfaces(count: int) -> [Interface]
+  let out: [Interface] = []
+  for i in 0..count
+    push(out, Interface())
+  return out
+
+fn number_interfaces(p: Page, all: [Line], below: {text: [int]}, parent: text, parent_number: int, first: int) -> int
+  let next = first
+  if not contains(below, parent)
+    return next
+  for i in below[parent]
+    let number = next
+    all[i].number = number
+    p.numbers[all[i].name] = number
+    p.interfaces[number].name = all[i].name
+    p.interfaces[number].parent = parent_number
+    next = number_interfaces(p, all, below, all[i].name, number, number + 1)
+    p.interfaces[number].last = next - 1
+  return next
+
+fn add_area(known: {text: int}, area: Area, count: int)
+  for i in 0..count
+    let name = area_word(area, i)
+    if not contains(known, name)
+      known[name] = int(area) * 1024 + i
+
+fn area_word(area: Area, i: int) -> text
+  match area
+    Area.node
+      return text(NodeDo(i))
+    Area.element
+      return text(ElementDo(i))
+    Area.watch
+      return text(WatchDo(i))
+    Area.event
+      return text(EventDo(i))
+    Area.window
+      return text(WindowDo(i))
+    Area.field
+      return text(FieldDo(i))
+
+# Adds one to the lists of members, and gives back the number of its function.
+fn add_member(e: Engine, p: Page, one: Entry, interface: int) -> int
+  push(p.how, int(one.how))
+  push(p.does, one.does)
+  push(p.whose, interface)
+  push(p.counts, one.count)
+  push(p.shown, one.name)
+  push(p.words, one.word)
+  return page_first + (length(p.how) - 1) * 2
+
+fn read_members(e: Engine, p: Page, known: {text: int}, line: text, interface: int)
+  let proto = p.interfaces[interface].proto
+  let is_static = false
+  # Members of the window belong to it, and not to its prototype.
+  let is_window = p.interfaces[interface].name == "Window"
+  for word in split(line)
+    if word == "static"
+      is_static = true
+      continue
+    let to = proto
+    if is_static
+      to = p.interfaces[interface].maker
+    else if is_window
+      to = e.global
+    if word[0] == 37
+      for name in event_names(slice(word, 1, length(word)))
+        add_pair(e, p, to, Entry(how=Member.handler, name="on" + name, word=name, sets=true), interface)
+      continue
+    let one = Entry()
+    let mark = mark_in(word)
+    if mark > 0
+      one.name = slice(word, 0, mark)
+      one.word = slice(word, mark + 1, length(word))
+      let sign = word[mark]
+      if sign == 33
+        let whole = int(one.word) else 0
+        let v = int_value(whole)
+        put_named(e, proto, one.name, v, can_see)
+        put_named(e, p.interfaces[interface].maker, one.name, v, can_see)
+        continue
+      one.sets = true
+      one.how = Member.words
+      if sign == 63
+        one.how = Member.flag
+      else if sign == 126
+        one.how = Member.address
+      else if sign == 35
+        one.how = Member.whole
+        let cut = split(one.word, ",")
+        one.word = cut[0]
+        if length(cut) > 1
+          one.count = int(cut[1]) else 0
+      add_pair(e, p, to, one, interface)
+      continue
+    let reads = word[0] == 46 or word[0] == 43
+    one.sets = word[0] == 43
+    if reads
+      one.how = Member.getter
+      word = slice(word, 1, length(word))
+    let does = ""
+    let same = split(word, "=")
+    if length(same) > 1
+      does = same[1]
+    let parts = split(same[0], ":")
+    one.name = parts[0]
+    if length(parts) > 1
+      one.count = int(parts[1]) else 0
+    if does == ""
+      does = one.name
+    one.does = get(known, does, -1)
+    if one.does < 0
+      # Not there yet. Pages can ask whether it is.
+      if e.is_testing
+        push(e.says, "missing: " + p.interfaces[interface].name + "." + one.name + " (" + does + ")")
+      continue
+    if reads
+      add_pair(e, p, to, one, interface)
+    else
+      let f = new_native(e, add_member(e, p, one, interface))
+      put_named(e, to, one.name, f, all_flags)
+
+fn mark_in(word: text) -> int
+  for i in 1..length(word)
+    let c = word[i]
+    if c == 61 or c == 58
+      return -1
+    if c == 33 or c == 35 or c == 63 or c == 64 or c == 126
+      return i
+  return -1
+
+fn add_pair(e: Engine, p: Page, to: int, one: Entry, interface: int)
+  let id = add_member(e, p, one, interface)
+  let setter = undefined
+  if one.sets
+    setter = new_native(e, id + 1)
+  put_pair(e, to, named(e, one.name), new_native(e, id), setter, can_see + can_change)
+
+fn page_function_name(e: Engine, id: int) -> text
+  let p = e.pages[0]
+  let i = (id - page_first) // 2
+  if id % 2 == 1
+    return "set " + p.shown[i]
+  if p.how[i] == int(Member.method) or p.how[i] == int(Member.maker)
+    return p.shown[i]
+  return "get " + p.shown[i]
+
+fn page_function_count(e: Engine, id: int) -> int
+  let p = e.pages[0]
+  let i = (id - page_first) // 2
+  if id % 2 == 1
+    return 1
+  if p.how[i] == int(Member.method)
+    return p.counts[i]
+  return 0
+
+# Objects.
+
+# The number of the interface of an object, or -1 when it isn't one of the page.
+fn interface_of(e: Engine, o: int) -> int
+  if not is_object(o)
+    return -1
+  let class = class_of(e, o)
+  if class != page_class and class != host_class
+    return -1
+  let i = own_cell(e, o, 1)
+  if not is_whole(i)
+    return -1
+  return whole_of(i)
+
+fn is_a(e: Engine, p: Page, o: int, interface: int) -> bool
+  let i = interface_of(e, o)
+  return i >= interface and i <= p.interfaces[interface].last
+
+fn is_named(e: Engine, p: Page, o: int, name: text) -> bool
+  return is_a(e, p, o, p.numbers[name])
+
+fn new_page_object(e: Engine, p: Page, interface: int, class: int, what: int) -> int
+  let at = new_place(e, first_shape(e, p.interfaces[interface].proto), class, 0)
+  e.cells[at + 4] = what
+  e.cells[at + 5] = whole_0 + interface
+  if class == host_class
+    e.cells[at] += is_strange
+  return at + object_0
+
+# An object that isn't a node, with room for `count` values that only `field` and `set_field` see.
+fn new_thing(e: Engine, p: Page, name: text, count: int) -> int
+  return new_page_object(e, p, p.numbers[name], page_class, new_values(e, count + 1, undefined) + block_0)
+
+# The same for one that has an answer to each name, such as a list.
+fn new_host(e: Engine, p: Page, name: text, count: int) -> int
+  return new_page_object(e, p, p.numbers[name], host_class, new_values(e, count + 1, undefined) + block_0)
+
+fn field(e: Engine, o: int, i: int) -> int
+  return e.cells[e.cells[o - object_0 + 4] - block_0 + 1 + i]
+
+fn set_field(e: Engine, o: int, i: int, v: int)
+  e.cells[e.cells[o - object_0 + 4] - block_0 + 1 + i] = v
+
+fn field_int(e: Engine, o: int, i: int) -> int
+  let v = field(e, o, i)
+  if is_whole(v)
+    return whole_of(v)
+  return 0
+
+# Other objects that belong to this one, such as its `style`. They stay the same for as long as it's there.
+enum Extra kids parts style classes dataset traits rels sheet shadow options fields rows cells bodies sizes sandbox chosen labels areas outputs elements internals files validity observed definition events streams
+
+fn extra(e: Engine, o: int, what: Extra) -> int
+  let block = own_cell(e, o, 3)
+  if block == undefined
+    return undefined
+  let at = block - block_0
+  let i = 1
+  while i + 1 < size_at(e, at)
+    if e.cells[at + i] == whole_0 + int(what)
+      return e.cells[at + i + 1]
+    i += 2
+  return undefined
+
+fn set_extra(e: Engine, o: int, what: Extra, v: int)
+  let block = own_cell(e, o, 3)
+  let size = 1
+  if block != undefined
+    let at = block - block_0
+    size = size_at(e, at)
+    let i = 1
+    while i + 1 < size
+      if e.cells[at + i] == whole_0 + int(what) or e.cells[at + i] == undefined
+        e.cells[at + i] = whole_0 + int(what)
+        e.cells[at + i + 1] = v
+        return
+      i += 2
+  let more = new_values(e, size + 4, undefined)
+  for i in 1..size
+    e.cells[more + i] = e.cells[block - block_0 + i]
+  e.cells[more + size] = whole_0 + int(what)
+  e.cells[more + size + 1] = v
+  set_own_cell(e, o, 3, more + block_0)
+
+# The number of the node behind an object, or -1 when it isn't one.
+fn node_in(e: Engine, o: int) -> int
+  if not is_object(o) or class_of(e, o) != page_class
+    return -1
+  let n = own_cell(e, o, 0)
+  if not is_whole(n)
+    return -1
+  return whole_of(n)
+
+# The object of a node.
+fn object_of(e: Engine, p: Page, n: int) -> int
+  if n < length(p.objects)
+    let there = p.objects[n]
+    if there != 0
+      return there
+  while length(p.objects) <= n
+    push(p.objects, 0)
+  let o = new_page_object(e, p, interface_for(p, p.documents[0], n), page_class, whole_0 + n)
+  p.objects[n] = o
+  return o
+
+# The same for a link to another node, where 0 is none.
+fn object_or_null(e: Engine, p: Page, n: int) -> int
+  if n <= 0
+    return null_value
+  return object_of(e, p, n)
+
+fn interface_for(p: Page, d: nonion.Document, n: int) -> int
+  let kind = d.nodes[n].kind
+  if kind == nonion.Kind.element
+    let id = int(d.nodes[n].name)
+    let space = d.nodes[n].space
+    let key = id * 8 + int(space)
+    let there = get(p.tag_known, key, -1)
+    if there >= 0
+      return there
+    let name = d.names[id]
+    let out = p.numbers["Element"]
+    if space == nonion.Space.html
+      out = get(p.tags, name, -1)
+      if out < 0
+        out = p.numbers["HTMLUnknownElement"]
+        if is_custom_name(name)
+          out = p.numbers["HTMLElement"]
+    else if space == nonion.Space.svg
+      out = get(p.tags, "svg:" + name, p.numbers["SVGElement"])
+    else if space == nonion.Space.math
+      out = p.numbers["MathMLElement"]
+    p.tag_known[key] = out
+    return out
+  if kind == nonion.Kind.words
+    return p.numbers["Text"]
+  if kind == nonion.Kind.comment
+    return p.numbers["Comment"]
+  if kind == nonion.Kind.document
+    if n == 0 or get(p.document_types, n, "text/html") == "text/html"
+      return p.numbers["HTMLDocument"]
+    return p.numbers["XMLDocument"]
+  if kind == nonion.Kind.fragment
+    if contains(p.shadow_hosts, n)
+      return p.numbers["ShadowRoot"]
+    return p.numbers["DocumentFragment"]
+  if kind == nonion.Kind.doctype
+    return p.numbers["DocumentType"]
+  return p.numbers["ProcessingInstruction"]
+
+fn is_custom_name(name: text) -> bool
+  if not contains(name, "-") or name[0] < 97 or name[0] > 122
+    return false
+  for b_at in 0..length(name)
+    let b = name[b_at]
+    if b >= 65 and b <= 90
+      return false
+  return not contains(["annotation-xml", "color-profile", "font-face", "font-face-src", "font-face-uri", "font-face-format", "font-face-name", "missing-glyph"], name)
+
+# Calls.
+
+fn page_call(e: Engine, id: int, f: int) -> int
+  let p = e.pages[0]
+  let d = p.documents[0]
+  let i = (id - page_first) // 2
+  let sets = id % 2 == 1
+  let how = Member(p.how[i])
+  let interface = p.whose[i]
+  if how == Member.maker
+    return make_thing(e, p, d, interface, f)
+  let o = e.stack[f + 1]
+  let is_static = false
+  if is_nullish(o)
+    o = e.global
+  if not is_a(e, p, o, interface)
+    is_static = o == p.interfaces[interface].maker
+    if not is_static
+      throw_type(e, "`" + p.shown[i] + "` only works for a " + p.interfaces[interface].name)
+      return undefined
+  let n = -1
+  let own = own_cell(e, o, 0)
+  if is_whole(own) and not is_static
+    n = own - whole_0
+  if how == Member.getter or how == Member.method
+    if how == Member.method and e.stack[f + 6] < p.counts[i]
+      throw_type(e, "`" + p.shown[i] + f"` needs {p.counts[i]} values, not {e.stack[f + 6]}")
+      return undefined
+    let what = p.does[i]
+    let v = undefined
+    if sets
+      v = arg(e, f, 0)
+    match Area(shift_right(what, 10))
+      Area.node
+        if sets
+          node_set(e, p, d, NodeDo(bit_and(what, 1023)), o, n, v)
+          return undefined
+        return node_do(e, p, d, NodeDo(bit_and(what, 1023)), o, n, f)
+      Area.element
+        if sets
+          element_set(e, p, d, ElementDo(bit_and(what, 1023)), o, n, v)
+          return undefined
+        return element_do(e, p, d, ElementDo(bit_and(what, 1023)), o, n, f)
+      Area.watch
+        if sets
+          watch_set(e, p, d, WatchDo(bit_and(what, 1023)), o, n, v)
+          return undefined
+        return watch_do(e, p, d, WatchDo(bit_and(what, 1023)), o, n, f)
+      Area.event
+        if sets
+          event_set(e, p, d, EventDo(bit_and(what, 1023)), o, n, v)
+          return undefined
+        return event_do(e, p, d, EventDo(bit_and(what, 1023)), o, n, f)
+      Area.window
+        if sets
+          window_set(e, p, d, WindowDo(bit_and(what, 1023)), o, n, v)
+          return undefined
+        return window_do(e, p, d, WindowDo(bit_and(what, 1023)), o, n, f)
+      Area.field
+        if sets
+          field_set(e, p, d, FieldDo(bit_and(what, 1023)), o, n, v)
+          return undefined
+        return field_do(e, p, d, FieldDo(bit_and(what, 1023)), o, n, f)
+  if how == Member.handler
+    if sets
+      set_handler(e, p, d, o, p.words[i], arg(e, f, 0))
+      return undefined
+    return get_handler(e, p, d, o, p.words[i])
+  let name = p.words[i]
+  if sets
+    return reflect_attribute(e, p, d, n, how, name, arg(e, f, 0), p.counts[i])
+  let at = nonion.attribute_at(d, n, name, nonion.Space.plain)
+  if how == Member.flag
+    return truth(at > 0)
+  if how == Member.whole
+    if at == 0
+      return whole_0 + p.counts[i]
+    return whole_0 + whole_in(nonion.attribute_value(d, at), p.counts[i])
+  if at == 0
+    return letters_of_nothing(e)
+  let v = nonion.attribute_value(d, at)
+  if how == Member.address and v != ""
+    v = nonion.resolve(nonion.base(d), v)
+  return text_value(e, v)
+
+fn reflect_attribute(e: Engine, p: Page, d: nonion.Document, n: int, how: Member, name: text, v: int, default: int) -> int
+  if how == Member.flag
+    if to_bool(e, v)
+      if nonion.attribute_at(d, n, name, nonion.Space.plain) == 0
+        change_attribute(e, p, d, n, name, nonion.Space.plain, "")
+    else
+      lose_attribute(e, p, d, n, name, nonion.Space.plain)
+    return undefined
+  if how == Member.whole
+    let count = to_int32(e, v)
+    if e.thrown
+      return undefined
+    if default == -1 and count < 0
+      throw_dom(e, p, "IndexSizeError", "this can't be less than 0")
+      return undefined
+    change_attribute(e, p, d, n, name, nonion.Space.plain, text(count))
+    return undefined
+  let words = text_from(e, to_text(e, v))
+  if not e.thrown
+    change_attribute(e, p, d, n, name, nonion.Space.plain, words)
+  return undefined
+
+# The whole number at the beginning of an attribute, by the rules of HTML.
+fn whole_in(what: text, default: int) -> int
+  let i = 0
+  while i < length(what) and (what[i] == 32 or what[i] >= 9 and what[i] <= 13 and what[i] != 11)
+    i += 1
+  let minus = false
+  if i < length(what) and (what[i] == 45 or what[i] == 43)
+    minus = what[i] == 45
+    i += 1
+  let out = 0
+  let from = i
+  while i < length(what) and what[i] >= 48 and what[i] <= 57
+    if out < 100000000000
+      out = out * 10 + what[i] - 48
+    i += 1
+  if i == from or out > 2147483647
+    return default
+  if minus
+    if default == -1
+      return default
+    return -out
+  return out
+
+# What functions were called with.
+
+fn text_arg(e: Engine, f: int, i: int) -> text
+  let v = to_text(e, arg(e, f, i))
+  if e.thrown
+    return ""
+  return text_from(e, v)
+
+# The node that a function was given, or -1 after a mistake.
+fn node_arg(e: Engine, p: Page, f: int, i: int) -> int
+  let v = arg(e, f, i)
+  let n = node_in(e, v)
+  if n < 0
+    throw_type(e, "this needs a node, not " + shown_simple(e, v))
+  return n
+
+fn number_arg(e: Engine, f: int, i: int) -> number
+  let v = arg(e, f, i)
+  if v == undefined
+    return 0.0
+  let n = to_number(e, v)
+  if n != n
+    return 0.0
+  return number(n)
+
+# A property of what functions take as their options, or `undefined`.
+fn option(e: Engine, o: int, name: text) -> int
+  if not is_object(o) or e.thrown
+    return undefined
+  let v = get_from(e, o, named(e, name), o)
+  keep(e, v)
+  return v
+
+fn option_on(e: Engine, o: int, name: text) -> bool
+  return to_bool(e, option(e, o, name))
+
+const mistake_words = "IndexSizeError:1 HierarchyRequestError:3 WrongDocumentError:4 InvalidCharacterError:5 NoModificationAllowedError:7 NotFoundError:8 NotSupportedError:9 InUseAttributeError:10 InvalidStateError:11 SyntaxError:12 InvalidModificationError:13 NamespaceError:14 InvalidAccessError:15 TypeMismatchError:17 SecurityError:18 NetworkError:19 AbortError:20 URLMismatchError:21 QuotaExceededError:22 TimeoutError:23 InvalidNodeTypeError:24 DataCloneError:25"
+
+fn new_mistake(e: Engine, p: Page, name: text, message: text) -> int
+  let o = new_thing(e, p, "DOMException", 3)
+  set_field(e, o, 0, text_value(e, name))
+  set_field(e, o, 1, text_value(e, message))
+  let code = 0
+  for part in split(mistake_words)
+    if starts_with(part, name + ":")
+      code = int(slice(part, length(name) + 1, length(part))) else 0
+  set_field(e, o, 2, whole_0 + code)
+  add_stack(e, o, true)
+  return o
+
+fn throw_dom(e: Engine, p: Page, name: text, message: text)
+  if not e.thrown
+    throw_value(e, new_mistake(e, p, name, message))
+
+# Memory.
+
+# The top of the tree that a node is in, where 0 is the page. What is in a template or a shadow belongs to the same tree.
+fn top_of_tree(p: Page, d: nonion.Document, n: int) -> int
+  let at = n
+  while at > 0
+    if bit_and(d.nodes[at].flags, nonion.flag_inside) != 0
+      return 0
+    let up = int(d.nodes[at].parent)
+    if up < 0
+      up = get(p.hosts, at, -1)
+      if up < 0
+        return at
+    at = up
+  return 0
+
+# What the page itself keeps, before `clean_up` follows anything.
+fn mark_page(e: Engine)
+  let p = e.pages[0]
+  let d = p.documents[0]
+  clear(p.found)
+  p.alive = {}
+  for v in p.held
+    mark_value(e, v)
+  for key, v in p.names
+    mark_value(e, v)
+  for n in 0..length(p.objects)
+    if p.objects[n] != 0 and (n == 0 or top_of_tree(p, d, n) == 0)
+      mark_value(e, p.objects[n])
+  mark_window(e, p)
+
+# Marks the objects of all nodes in the trees that were found since the last time, and says whether there were any.
+fn mark_trees(e: Engine) -> bool
+  let p = e.pages[0]
+  let d = p.documents[0]
+  let any = false
+  while length(p.found) > 0
+    let top = top_of_tree(p, d, pop(p.found))
+    if top == 0 or contains(p.alive, top)
+      continue
+    p.alive[top] = true
+    any = true
+    let owner = get(p.owners, top, 0)
+    if owner > 0
+      push(p.found, owner)
+    mark_tree(e, p, d, top)
+  return any
+
+fn mark_tree(e: Engine, p: Page, d: nonion.Document, top: int)
+  let at = top
+  while at > 0
+    if at < length(p.objects) and p.objects[at] != 0
+      mark_value(e, p.objects[at])
+    if d.nodes[at].kind == nonion.Kind.element
+      let inner = int(d.nodes[at].from)
+      if inner > 0 and d.nodes[inner].kind == nonion.Kind.fragment
+        mark_tree(e, p, d, inner)
+      let shadow = get(p.shadows, at, 0)
+      if shadow > 0
+        mark_tree(e, p, d, shadow)
+    at = nonion.following(d, at, top)
+
+# After all marks: forgets objects that nobody has, and finds the trees that can go.
+fn sweep_page(e: Engine)
+  let p = e.pages[0]
+  let d = p.documents[0]
+  for n in 0..length(p.objects)
+    let o = p.objects[n]
+    if o != 0 and not is_marked(e, o - object_0)
+      p.objects[n] = 0
+  let left: [int] = []
+  for n in p.loose
+    if bit_and(d.nodes[n].flags, nonion.flag_free) != 0
+      continue
+    let top = top_of_tree(p, d, n)
+    if top == 0
+      d.nodes[n].flags = bit_and(d.nodes[n].flags, -1 - nonion.flag_seen)
+      continue
+    push(left, n)
+    if not contains(p.alive, top)
+      push(p.dead, top)
+      p.alive[top] = false
+  p.loose = left
+
+# Notes a node that isn't in anything, so that its place can be used again some day.
+fn note_loose(p: Page, d: nonion.Document, n: int)
+  if n > 0 and bit_and(d.nodes[n].flags, nonion.flag_seen) == 0
+    d.nodes[n].flags += nonion.flag_seen
+    push(p.loose, n)
+
+# Gives trees back that nobody can reach. Only when no script runs, because functions here hold on to numbers of nodes.
+fn free_dead(p: Page, d: nonion.Document)
+  for top in p.dead
+    if bit_and(d.nodes[top].flags, nonion.flag_free) == 0 and top_of_tree(p, d, top) == top and not has_objects(p, d, top)
+      forget_tree(p, d, top)
+      nonion.free_node(d, top)
+  clear(p.dead)
+
+fn has_objects(p: Page, d: nonion.Document, top: int) -> bool
+  let at = top
+  while at > 0
+    if at < length(p.objects) and p.objects[at] != 0
+      return true
+    let shadow = get(p.shadows, at, 0)
+    if shadow > 0 and has_objects(p, d, shadow)
+      return true
+    if d.nodes[at].kind == nonion.Kind.element and d.nodes[at].from > 0 and d.nodes[d.nodes[at].from].kind == nonion.Kind.fragment and has_objects(p, d, d.nodes[at].from)
+      return true
+    at = nonion.following(d, at, top)
+  return false
+
+fn forget_tree(p: Page, d: nonion.Document, top: int)
+  let at = top
+  while at > 0
+    forget_key(p.owners, at)
+    forget_key(p.hosts, at)
+    if contains(p.shadows, at)
+      let shadow = p.shadows[at]
+      remove(p.shadows, at)
+      forget_tree(p, d, shadow)
+      nonion.free_node(d, shadow)
+    if contains(p.shadow_hosts, at)
+      remove(p.shadow_hosts, at)
+    if contains(p.prefixes, at)
+      remove(p.prefixes, at)
+    if contains(p.spaces, at)
+      remove(p.spaces, at)
+    if contains(p.document_types, at)
+      remove(p.document_types, at)
+    at = nonion.following(d, at, top)
+
+fn forget_key(from: {int: int}, key: int)
+  if contains(from, key)
+    remove(from, key)

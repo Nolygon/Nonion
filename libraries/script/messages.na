@@ -1,0 +1,226 @@
+# Copies of values that go somewhere else, and the messages that bring them: https://html.spec.whatwg.org/#structured-data
+
+# Copies a value with all that is in it. `moved` is a list of what goes along instead of being copied, or `undefined`.
+fn clone_value(e: Engine, p: Page, v: int, moved: int) -> int
+  let seen: {int: int} = {}
+  if is_object(moved)
+    let list = new_list_with(e, 2)
+    spread_into(e, list, moved)
+    if e.thrown
+      return undefined
+    for one in items_of(e, list)
+      if is_class(e, one, buffer_class)
+        let bytes = bytes_seen(e, one)
+        keep(e, bytes)
+        seen[one] = buffer_of(e, bytes)
+        detach(e, one)
+      else if is_named(e, p, one, "MessagePort")
+        seen[one] = one
+      else
+        throw_dom(e, p, "DataCloneError", "this can't be handed over")
+        return undefined
+  return clone_part(e, p, v, seen, 0)
+
+fn clone_part(e: Engine, p: Page, v: int, seen: {int: int}, depth: int) -> int
+  if is_symbol(v)
+    throw_dom(e, p, "DataCloneError", "a symbol can't be copied")
+    return undefined
+  if not is_object(v) or e.thrown
+    return v
+  if contains(seen, v)
+    return seen[v]
+  if depth > 2000
+    throw_range(e, "this is too deep to be copied")
+    return undefined
+  let class = class_of(e, v)
+  let out = undefined
+  if is_function(e, v)
+    throw_dom(e, p, "DataCloneError", "a function can't be copied")
+    return undefined
+  if class == bool_class or class == number_class or class == text_class or class == big_class
+    out = to_object(e, own_cell(e, v, 0))
+    seen[v] = out
+    return out
+  if class == date_class
+    out = new_object(e, built(e, Built.date_proto), date_class)
+    set_own_cell(e, out, 0, own_cell(e, v, 0))
+    seen[v] = out
+    return out
+  if class == pattern_class
+    let source = get_named(e, v, Built.key_source)
+    let flags = get_named(e, v, Built.key_flags)
+    out = construct(e, get_key(e, built(e, Built.pattern_proto), built(e, Built.key_constructor)), [source, flags], get_key(e, built(e, Built.pattern_proto), built(e, Built.key_constructor)))
+    seen[v] = out
+    return out
+  if class == buffer_class
+    out = buffer_of(e, bytes_seen(e, v))
+    seen[v] = out
+    return out
+  if class == typed_class or class == view_class
+    let buffer = clone_part(e, p, own_cell(e, v, 0), seen, depth + 1)
+    if e.thrown
+      return undefined
+    out = new_object(e, plain_proto(e, v - object_0), class)
+    add_flag(e, out, is_strange)
+    for i in 1..4
+      set_own_cell(e, out, i, own_cell(e, v, i))
+    set_own_cell(e, out, 0, buffer)
+    seen[v] = out
+    return out
+  if class == map_class or class == set_class
+    let proto = Built.map_proto
+    if class == set_class
+      proto = Built.set_proto
+    out = new_map(e, 0, proto, class)
+    keep(e, out)
+    seen[v] = out
+    let all = new_list_with(e, 4)
+    spread_into(e, all, v)
+    keep(e, all)
+    for one in items_of(e, all)
+      if class == set_class
+        put_in_map(e, out, clone_part(e, p, one, seen, depth + 1), undefined)
+      else
+        let pair = items_of(e, one)
+        put_in_map(e, out, clone_part(e, p, pair[0], seen, depth + 1), clone_part(e, p, pair[1], seen, depth + 1))
+      if e.thrown
+        return undefined
+    return out
+  if class == error_class
+    out = new_object(e, plain_proto(e, v - object_0), error_class)
+    seen[v] = out
+    for name in ["name", "message", "stack", "cause"]
+      let found = Found()
+      if find_own(e, v, named(e, name), found) and bit_and(found.flags, has_calls) == 0
+        put_named(e, out, name, clone_part(e, p, found.value, seen, depth + 1), hidden_flags)
+    return out
+  if class == page_class
+    if is_named(e, p, v, "Blob")
+      out = new_thing(e, p, p.interfaces[interface_of(e, v)].name, 4)
+      for i in 0..4
+        set_field(e, out, i, field(e, v, i))
+      seen[v] = out
+      return out
+    if is_named(e, p, v, "DOMException")
+      return new_mistake(e, p, text_from(e, field(e, v, 0)), text_from(e, field(e, v, 1)))
+    throw_dom(e, p, "DataCloneError", "a " + p.interfaces[max(interface_of(e, v), 0)].name + " can't be copied")
+    return undefined
+  if class == list_class
+    out = new_list_of_length(e, length_of(e, v))
+  else if class == plain_class or class == arguments_class
+    out = plain_object(e)
+  else
+    throw_dom(e, p, "DataCloneError", "this can't be copied")
+    return undefined
+  keep(e, out)
+  seen[v] = out
+  for key in own_keys(e, v)
+    let found = Found()
+    if is_symbol(key) or not find_own(e, v, key, found) or bit_and(found.flags, can_see) == 0
+      continue
+    let one = found.value
+    if bit_and(found.flags, has_calls) != 0
+      one = get_from(e, v, key, v)
+    if e.thrown
+      return undefined
+    keep(e, one)
+    let part = clone_part(e, p, one, seen, depth + 1)
+    if e.thrown
+      return undefined
+    create(e, out, key, part)
+  return out
+
+# `window.postMessage`. There is only one window here, so the message always goes to the page itself.
+fn post_message(e: Engine, p: Page, d: nonion.Document, target: int, source: int, f: int) -> int
+  let origin = "/"
+  let moved = arg(e, f, 2)
+  if is_object(arg(e, f, 1))
+    let v = option(e, arg(e, f, 1), "targetOrigin")
+    if v != undefined
+      origin = text_from(e, to_text(e, v))
+    moved = option(e, arg(e, f, 1), "transfer")
+  else if arg(e, f, 1) != undefined
+    origin = text_arg(e, f, 1)
+  if e.thrown
+    return undefined
+  let here = origin_text(page_parts(d))
+  if origin != "*" and origin != "/"
+    let one = Address()
+    if not read_address(origin, [], one)
+      throw_dom(e, p, "SyntaxError", "this isn't an address: " + origin)
+      return undefined
+    origin = origin_text(one)
+  let data = clone_value(e, p, arg(e, f, 0), moved)
+  if e.thrown or origin != "*" and origin != "/" and origin != here
+    return undefined
+  let event = new_event(e, p, "MessageEvent", "message", bit_trusted)
+  set_event_more(e, event, EventDo.eventData, data)
+  set_event_more(e, event, EventDo.eventOrigin, text_value(e, here))
+  set_event_more(e, event, EventDo.eventSource, source)
+  set_event_more(e, event, EventDo.ports, ports_in(e, p, moved))
+  send_later(e, p, target, event)
+  return undefined
+
+fn ports_in(e: Engine, p: Page, moved: int) -> int
+  let out: [int] = []
+  if is_object(moved)
+    let list = new_list_with(e, 2)
+    spread_into(e, list, moved)
+    for one in items_of(e, list)
+      if is_named(e, p, one, "MessagePort")
+        push(out, one)
+  return new_list_object(e, out)
+
+# Ports: 0 the other end, 1 whether it listens, 2 messages that wait until it does, and 3 whether it's closed. A channel has its two in 0 and 1.
+fn new_channel(e: Engine, p: Page) -> int
+  let out = new_thing(e, p, "MessageChannel", 2)
+  let ports: [int] = []
+  for i in 0..2
+    let one = new_thing(e, p, "MessagePort", 4)
+    set_field(e, one, 1, false_value)
+    set_field(e, one, 2, new_list_with(e, 1))
+    set_field(e, one, 3, false_value)
+    set_field(e, out, i, one)
+    push(ports, one)
+  set_field(e, ports[0], 0, ports[1])
+  set_field(e, ports[1], 0, ports[0])
+  return out
+
+fn port_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, f: int) -> int
+  match what
+    WindowDo.port1
+      return field(e, o, 0)
+    WindowDo.port2
+      return field(e, o, 1)
+    WindowDo.portPost
+      let moved = arg(e, f, 1)
+      if is_object(moved) and not is_list(e, moved)
+        moved = option(e, moved, "transfer")
+      let data = clone_value(e, p, arg(e, f, 0), moved)
+      if e.thrown
+        return undefined
+      let other = field(e, o, 0)
+      if field(e, o, 3) == true_value or field(e, other, 3) == true_value
+        return undefined
+      let event = new_event(e, p, "MessageEvent", "message", bit_trusted)
+      set_event_more(e, event, EventDo.eventData, data)
+      set_event_more(e, event, EventDo.ports, ports_in(e, p, moved))
+      if field(e, other, 1) == true_value
+        send_later(e, p, other, event)
+      else
+        push_to_list(e, field(e, other, 2), event)
+      return undefined
+    WindowDo.portStart
+      start_port(e, p, o)
+      return undefined
+    else
+      set_field(e, o, 3, true_value)
+      return undefined
+
+fn start_port(e: Engine, p: Page, o: int)
+  if field(e, o, 1) == true_value
+    return
+  set_field(e, o, 1, true_value)
+  for event in items_of(e, field(e, o, 2))
+    send_later(e, p, o, event)
+  set_field(e, o, 2, new_list_with(e, 1))

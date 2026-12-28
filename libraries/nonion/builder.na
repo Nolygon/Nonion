@@ -500,6 +500,42 @@ fn build(p: Parser, d: Document)
     if p.token == Token.finish
       return
 
+# The same for a page with scripts: stops behind each of them and gives back its node, or 0 at the limit and -1 at the end of the page.
+fn build_on(p: Parser, d: Document) -> int
+  p.script = 0
+  # Scripts may have made attributes since then.
+  p.spare = 0
+  while p.script == 0
+    let from = p.at
+    let reading = p.reading
+    if p.limit >= 0 and from >= p.limit
+      return 0
+    read_token(p, d)
+    if p.limit >= 0 and p.at > p.limit
+      if p.token == Token.words and p.from >= 0 and p.from < p.limit
+        p.size = p.limit - p.from
+        p.at = p.limit
+      else
+        # Half a tag. The rest of it may come later.
+        p.at = from
+        p.reading = reading
+        p.spare = 0
+        return 0
+    if p.token == Token.words
+      if p.skip_line
+        p.skip_line = false
+        if letter_of(d, p.from) == line_feed
+          skip_words(p, 1)
+          if p.size == 0
+            continue
+      use_words(p, d)
+      continue
+    p.skip_line = false
+    use_token(p, d)
+    if p.token == Token.finish
+      return -1
+  return p.script
+
 fn letter_of(d: Document, from: int) -> int
   if from >= 0
     return d.source[from]
@@ -1192,6 +1228,8 @@ fn in_raw(p: Parser, d: Document) -> bool
   if p.token == Token.words
     add_text(p, d, p.from, p.size)
     return true
+  if p.token == Token.end and p.name == n_script
+    p.script = current(p)
   pop_open(p, d)
   p.mode = p.original
   return p.token != Token.finish

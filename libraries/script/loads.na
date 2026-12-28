@@ -1,0 +1,1515 @@
+# Bytes and loads: `Blob`, `FormData`, `fetch`, `XMLHttpRequest`, `TextDecoder` and their relatives.
+#
+# Bytes are kept as texts of the engine with one letter for each byte. The page can't load anything by itself. It asks the program with a
+# `Want`, and `got_load` in window.na's neighbour `starting.na` brings what came back.
+
+# A text of the engine from the bytes of one of Noira, without reading them as letters.
+fn byte_letters(e: Engine, what: text) -> int
+  let size = length(what)
+  if size == 0
+    return letters_of_nothing(e)
+  if size == 1
+    return one_letter(e, what[0])
+  let at = new_letters(e, size, false)
+  let i = 0
+  let place = at + 3
+  while i < size
+    e.cells[place] = eight_bytes(what, i)
+    place += 1
+    i += 8
+  return at + text_0
+
+fn bytes_out(e: Engine, v: int) -> text
+  return from_bytes(units_of(e, v))
+
+fn buffer_of(e: Engine, v: int) -> int
+  let count = letter_count(e, v)
+  let out = new_buffer(e, count)
+  if e.thrown or count == 0
+    return out
+  keep(e, v)
+  let from = flat(e, v)
+  let to = own_cell(e, out, 0) - block_0
+  if count < 8 or bit_and(e.cells[from], wide_text) != 0
+    for i in 0..count
+      write_bits(e, to, i, 1, unit_at(e, from, i))
+    return out
+  for k in 0..(count + 7) // 8
+    e.cells[to + 1 + k] = e.cells[from + 3 + k]
+  return out
+
+# The bytes of a buffer, or of a list or view that looks into one, or -1.
+fn bytes_seen(e: Engine, v: int) -> int
+  if not is_object(v)
+    return -1
+  let buffer = v
+  let from = 0
+  let count = 0
+  let class = class_of(e, v)
+  if class == typed_class or class == view_class
+    buffer = own_cell(e, v, 0)
+    from = whole_of(own_cell(e, v, 1))
+    count = max(count_now(e, v), 0)
+    if class == typed_class
+      count *= item_size(kind_of_items(e, v))
+  else if class == buffer_class or class == shared_class
+    if own_cell(e, v, 0) == undefined
+      return letters_of_nothing(e)
+    count = bytes_in(e, v)
+  else
+    return -1
+  if count == 0 or own_cell(e, buffer, 0) == undefined
+    return letters_of_nothing(e)
+  let at = own_cell(e, buffer, 0) - block_0
+  if count == 1
+    return one_letter(e, read_bits(e, at, from, 1))
+  let out = new_letters(e, count, false)
+  if from % 8 == 0
+    for k in 0..(count + 7) // 8
+      e.cells[out + 3 + k] = e.cells[at + 1 + from // 8 + k]
+    let over = count % 8
+    if over > 0
+      let last = out + 3 + count // 8
+      e.cells[last] = bit_and(e.cells[last], shift_left(1, over * 8) - 1)
+    return out + text_0
+  for i in 0..(count + 7) // 8
+    e.cells[out + 3 + i] = 0
+  for i in 0..count
+    put_unit(e, out, i, read_bits(e, at, from + i, 1))
+  return out + text_0
+
+fn utf8_bytes(e: Engine, v: int) -> int
+  return byte_letters(e, clean_halves(text_from(e, v)))
+
+# Halves of pairs that stand alone become the sign for letters that nobody knows.
+fn clean_halves(what: text) -> text
+  let any = false
+  for i in 0..length(what)
+    if what[i] == 237 and i + 1 < length(what) and what[i + 1] >= 160
+      any = true
+      break
+  if not any
+    return what
+  let out: [int] = []
+  let i = 0
+  while i < length(what)
+    if what[i] == 237 and i + 1 < length(what) and what[i + 1] >= 160
+      push(out, 239, 191, 189)
+      i += 3
+    else
+      push(out, what[i])
+      i += 1
+  return from_bytes(out)
+
+# Bytes as letters, with that sign for what can't be one: https://encoding.spec.whatwg.org/#utf-8-decoder
+fn clean_text(what: text) -> text
+  let i = 0
+  let size = length(what)
+  while i < size and what[i] < 128
+    i += 1
+  if i == size
+    return what
+  let out: [int] = []
+  let from = 0
+  while i < size
+    let good = good_letter(what, i)
+    if good > 0
+      i += good
+      continue
+    while from < i
+      push(out, what[from])
+      from += 1
+    push(out, 239, 191, 189)
+    i -= good
+    from = i
+  if from == 0
+    return what
+  while from < size
+    push(out, what[from])
+    from += 1
+  return from_bytes(out)
+
+# How many bytes the letter here has, or how many bytes of a wrong one stand for one sign, as a number below 0.
+fn good_letter(what: text, i: int) -> int
+  let b = what[i]
+  if b < 128
+    return 1
+  let need = 0
+  let least = 128
+  let most = 191
+  if b >= 194 and b <= 223
+    need = 1
+  else if b >= 224 and b <= 239
+    need = 2
+    if b == 224
+      least = 160
+    if b == 237
+      most = 159
+  else if b >= 240 and b <= 244
+    need = 3
+    if b == 240
+      least = 144
+    if b == 244
+      most = 143
+  if need == 0
+    return -1
+  for k in 1..need + 1
+    if i + k >= length(what) or what[i + k] < least or what[i + k] > most
+      return -k
+    least = 128
+    most = 191
+  return need + 1
+
+# Whether the bytes end in the middle of a letter, and how many belong to it.
+fn open_end(what: text) -> int
+  let size = length(what)
+  for back in 1..4
+    if back > size
+      return 0
+    let b = what[size - back]
+    if b >= 192
+      if good_letter(what, size - back) == -back
+        return back
+      return 0
+    if b < 128
+      return 0
+  return 0
+
+const base64_letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fn base64_text(bytes: [int]) -> text
+  let out: [int] = []
+  let letters = base64_letters
+  let i = 0
+  while i < length(bytes)
+    let a = bytes[i]
+    let b = 0
+    let c = 0
+    if i + 1 < length(bytes)
+      b = bytes[i + 1]
+    if i + 2 < length(bytes)
+      c = bytes[i + 2]
+    push(out, letters[shift_right(a, 2)], letters[bit_and(a, 3) * 16 + shift_right(b, 4)])
+    if i + 1 < length(bytes)
+      push(out, letters[bit_and(b, 15) * 4 + shift_right(c, 6)])
+    else
+      push(out, 61)
+    if i + 2 < length(bytes)
+      push(out, letters[bit_and(c, 63)])
+    else
+      push(out, 61)
+    i += 3
+  return from_bytes(out)
+
+fn from_base64_text(e: Engine, p: Page, f: int) -> int
+  let v = to_text(e, arg(e, f, 0))
+  if e.thrown
+    return undefined
+  let units: [int] = []
+  for u in units_of(e, v)
+    if u != 32 and u != 9 and u != 10 and u != 12 and u != 13
+      push(units, u)
+  let count = length(units)
+  if count % 4 == 0 and count > 0 and units[count - 1] == 61
+    count -= 1
+    if units[count - 1] == 61
+      count -= 1
+  let out: [int] = []
+  let bits = 0
+  let some = 0
+  let fine = count % 4 != 1
+  for i in 0..count
+    let n = -1
+    if units[i] < 128
+      n = base64_value(units[i], false)
+    if n < 0
+      fine = false
+      break
+    bits = bit_and(bits, 4095) * 64 + n
+    some += 6
+    if some >= 8
+      some -= 8
+      push(out, bit_and(shift_right(bits, some), 255))
+  if not fine
+    throw_dom(e, p, "InvalidCharacterError", "this isn't base64")
+    return undefined
+  return letters_from(e, out)
+
+fn random_id(e: Engine) -> text
+  let out: [int] = []
+  for i in 0..36
+    if i == 8 or i == 13 or i == 18 or i == 23
+      push(out, 45)
+      continue
+    let n = int(next_random(e) * 16.0)
+    if i == 14
+      n = 4
+    if i == 19
+      n = 8 + n % 4
+    if n < 10
+      push(out, 48 + n)
+    else
+      push(out, 87 + n)
+  return from_bytes(out)
+
+# Blobs: 0 their bytes, 1 their type, and for files 2 their name and 3 when they were changed.
+
+fn new_blob(e: Engine, p: Page, bytes: int, type: text) -> int
+  let out = new_thing(e, p, "Blob", 4)
+  set_field(e, out, 0, bytes)
+  set_field(e, out, 1, text_value(e, type))
+  return out
+
+fn new_file(e: Engine, p: Page, bytes: int, type: int, name: int) -> int
+  let out = new_thing(e, p, "File", 4)
+  set_field(e, out, 0, bytes)
+  set_field(e, out, 1, type)
+  set_field(e, out, 2, name)
+  set_field(e, out, 3, number_value(floor_of(time_now())))
+  return out
+
+fn blob_type(what: text) -> text
+  for c_at in 0..length(what)
+    let c = what[c_at]
+    if c < 32 or c > 126
+      return ""
+  return lower_ascii(what)
+
+fn make_blob(e: Engine, p: Page, f: int, is_file: bool) -> int
+  let parts = arg(e, f, 0)
+  let bytes = letters_of_nothing(e)
+  if parts != undefined or is_file
+    if not is_object(parts)
+      throw_type(e, "a Blob needs a list of parts")
+      return undefined
+    let list = new_list_with(e, 4)
+    spread_into(e, list, parts)
+    if e.thrown
+      return undefined
+    for one in items_of(e, list)
+      let more = bytes_seen(e, one)
+      if more == -1
+        if is_named(e, p, one, "Blob")
+          more = field(e, one, 0)
+        else
+          let words = to_text(e, one)
+          if e.thrown
+            return undefined
+          more = utf8_bytes(e, words)
+      bytes = join_letters(e, bytes, more)
+  let options = arg(e, f, 1)
+  let name = undefined
+  if is_file
+    name = well_formed(e, to_text(e, arg(e, f, 1)))
+    options = arg(e, f, 2)
+  if e.thrown
+    return undefined
+  let type = ""
+  let said = option(e, options, "type")
+  if said != undefined and not e.thrown
+    type = blob_type(text_from(e, to_text(e, said)))
+  if e.thrown
+    return undefined
+  bytes = flat(e, bytes) + text_0
+  if not is_file
+    return new_blob(e, p, bytes, type)
+  let out = new_file(e, p, bytes, text_value(e, type), name)
+  let when = option(e, options, "lastModified")
+  if when != undefined and not e.thrown
+    set_field(e, out, 3, number_value(cut_off(to_number(e, when))))
+  return out
+
+# What a form gets for a Blob: a file with a name.
+fn as_file(e: Engine, p: Page, blob: int, f: int) -> int
+  let name = undefined
+  if arg_count(e, f) > 2
+    name = to_text(e, arg(e, f, 2))
+    if e.thrown
+      return undefined
+  if is_named(e, p, blob, "File")
+    if name == undefined
+      return blob
+  else if name == undefined
+    name = text_value(e, "blob")
+  return new_file(e, p, field(e, blob, 0), field(e, blob, 1), name)
+
+fn fine_promise(e: Engine, v: int) -> int
+  let out = new_promise(e)
+  if e.thrown
+    e.thrown = false
+    reject_promise(e, out, e.error)
+  else
+    resolve_promise(e, out, v)
+  return out
+
+fn refused_promise(e: Engine, v: int) -> int
+  let out = new_promise(e)
+  reject_promise(e, out, v)
+  return out
+
+# A mistake that a function threw becomes a promise that failed.
+fn as_promise(e: Engine) -> int
+  e.thrown = false
+  return refused_promise(e, e.error)
+
+# Everything that `body` can be: its bytes, and the type that goes with it.
+record Body bytes=-1 type=""
+
+fn body_from(e: Engine, p: Page, v: int, out: Body)
+  if is_nullish(v)
+    return
+  let seen = bytes_seen(e, v)
+  if seen != -1
+    out.bytes = seen
+  else if is_named(e, p, v, "Blob")
+    out.bytes = field(e, v, 0)
+    out.type = text_from(e, field(e, v, 1))
+  else if is_named(e, p, v, "FormData")
+    let line = "----NonionFormBoundary" + replace(random_id(e), "-", "")
+    out.bytes = form_bytes(e, p, v, line)
+    out.type = "multipart/form-data; boundary=" + line
+  else if is_named(e, p, v, "URLSearchParams")
+    out.bytes = text_value(e, write_pairs(e, field(e, v, 0)))
+    out.type = "application/x-www-form-urlencoded;charset=UTF-8"
+  else
+    let words = to_text(e, v)
+    if e.thrown
+      return
+    out.bytes = utf8_bytes(e, words)
+    out.type = "text/plain;charset=UTF-8"
+
+fn form_bytes(e: Engine, p: Page, form: int, line: text) -> int
+  let out = letters_of_nothing(e)
+  let all = items_of(e, field(e, form, 0))
+  for i in 0..length(all) // 2
+    let name = part_name_text(text_from(e, all[i * 2]))
+    let front = "--" + line + "\r\nContent-Disposition: form-data; name=\"" + name + "\""
+    let v = all[i * 2 + 1]
+    if is_object(v)
+      let type = text_from(e, field(e, v, 1))
+      if type == ""
+        type = "application/octet-stream"
+      front += "; filename=\"" + part_name_text(text_from(e, field(e, v, 2))) + "\"\r\nContent-Type: " + type + "\r\n\r\n"
+      out = join_letters(e, join_letters(e, out, byte_letters(e, front)), field(e, v, 0))
+    else
+      let words = replace(replace(replace(text_from(e, v), "\r\n", "\n"), "\r", "\n"), "\n", "\r\n")
+      out = join_letters(e, out, byte_letters(e, front + "\r\n\r\n" + words))
+    out = join_letters(e, out, text_value(e, "\r\n"))
+  return flat(e, join_letters(e, out, byte_letters(e, "--" + line + "--\r\n"))) + text_0
+
+fn part_name_text(what: text) -> text
+  return replace(replace(replace(replace(what, "\r\n", "\n"), "\r", "%0D"), "\n", "%0A"), "\"", "%22")
+
+# Reads what a form sent, in one of its two ways.
+fn form_from(e: Engine, p: Page, bytes: int, type: text) -> int
+  let out = new_thing(e, p, "FormData", 1)
+  let small = lower_ascii(type)
+  if starts_with(small, "application/x-www-form-urlencoded")
+    set_field(e, out, 0, read_pairs(e, bytes_out(e, bytes)))
+    return out
+  set_field(e, out, 0, new_list_with(e, 4))
+  let at = find(small, "boundary=")
+  if not starts_with(small, "multipart/form-data") or at < 0
+    throw_type(e, "this isn't a form")
+    return undefined
+  let line = "--" + replace(slice(type, at + 9, length(type)), "\"", "")
+  let cut = find(line, ";")
+  if cut >= 0
+    line = slice(line, 0, cut)
+  let parts = split("\r\n" + bytes_out(e, bytes), "\r\n" + line)
+  for i in 1..length(parts)
+    if starts_with(parts[i], "--")
+      break
+    let head_end = find(parts[i], "\r\n\r\n")
+    if head_end < 0
+      continue
+    let head = slice(parts[i], 0, head_end)
+    let body = slice(parts[i], head_end + 4, length(parts[i]))
+    let name = quoted_after(head, "name=\"")
+    push_to_list(e, field(e, out, 0), text_value(e, clean_text(name)))
+    if contains(head, "filename=\"")
+      let part_type = "text/plain"
+      for row in split(head, "\r\n")
+        if starts_with(lower_ascii(row), "content-type:")
+          part_type = trim(slice(row, 13, length(row)))
+      push_to_list(e, field(e, out, 0), new_file(e, p, byte_letters(e, body), text_value(e, part_type), text_value(e, clean_text(quoted_after(head, "filename=\"")))))
+    else
+      push_to_list(e, field(e, out, 0), text_value(e, clean_text(body)))
+  return out
+
+fn quoted_after(what: text, mark: text) -> text
+  let at = 0
+  while true
+    let next = find(slice(what, at, length(what)), mark)
+    if next < 0
+      return ""
+    at += next
+    if at == 0 or what[at - 1] == 32 or what[at - 1] == 59
+      break
+    at += length(mark)
+  let rest = slice(what, at + length(mark), length(what))
+  let end = find(rest, "\"")
+  if end < 0
+    return rest
+  return replace(replace(replace(slice(rest, 0, end), "%22", "\""), "%0D", "\r"), "%0A", "\n")
+
+# Requests and answers: 0 the method or the status, 1 the address, 2 the headers, 3 the bytes of the body or null, 4 whether it was read, 5 the
+# type of an answer or the mode of a request, 6 the words of the status, 7 whether it went over another address, 8 a signal, 9 whether cookies go
+# along, 10 what to do when the server names another address, 11 how to use what was kept, 12 a hash, 13 the referrer.
+const request_fields = 14
+
+fn new_headers(e: Engine, p: Page, pairs: int) -> int
+  let out = new_thing(e, p, "Headers", 2)
+  set_field(e, out, 0, pairs)
+  return out
+
+fn fill_headers(e: Engine, p: Page, headers: int, from: int)
+  if from == undefined
+    return
+  if not is_object(from)
+    throw_type(e, "headers come from an object or a list")
+    return
+  let pairs = 0
+  if is_named(e, p, from, "Headers")
+    pairs = pairs_shown(e, from, true)
+  else
+    pairs = named_values(e, from, true)
+  if e.thrown
+    return
+  let all = items_of(e, pairs)
+  for i in 0..length(all) // 2
+    let name = lower_ascii(text_from(e, all[i * 2]))
+    if not is_header_name(name)
+      throw_type(e, "`" + name + "` can't be the name of a header")
+      return
+    let value = trim_header(text_from(e, all[i * 2 + 1]))
+    if contains(value, "\n") or contains(value, "\r")
+      throw_type(e, "a header can't have this value")
+      return
+    push_to_list(e, field(e, headers, 0), named(e, name))
+    push_to_list(e, field(e, headers, 0), text_value(e, value))
+
+fn header_in(e: Engine, headers: int, name: text) -> text
+  let out = ""
+  let any = false
+  let all = items_of(e, field(e, headers, 0))
+  for i in 0..length(all) // 2
+    if text_from(e, all[i * 2]) == name
+      if any
+        out += ", "
+      out += text_from(e, all[i * 2 + 1])
+      any = true
+  return out
+
+fn has_header(e: Engine, headers: int, name: text) -> bool
+  let all = items_of(e, field(e, headers, 0))
+  for i in 0..length(all) // 2
+    if text_from(e, all[i * 2]) == name
+      return true
+  return false
+
+# `new Request(...)`, and the first half of `fetch`.
+fn make_request(e: Engine, p: Page, d: nonion.Document, from: int, how: int) -> int
+  let out = new_thing(e, p, "Request", request_fields)
+  let headers = new_headers(e, p, new_list_with(e, 4))
+  set_field(e, out, 2, headers)
+  set_field(e, out, 0, text_value(e, "GET"))
+  set_field(e, out, 3, null_value)
+  set_field(e, out, 4, false_value)
+  set_field(e, out, 5, text_value(e, "cors"))
+  set_field(e, out, 9, text_value(e, "same-origin"))
+  set_field(e, out, 10, text_value(e, "follow"))
+  set_field(e, out, 11, text_value(e, "default"))
+  set_field(e, out, 12, letters_of_nothing(e))
+  set_field(e, out, 13, text_value(e, "about:client"))
+  if is_named(e, p, from, "Request")
+    for i in 0..request_fields
+      if i != 2
+        set_field(e, out, i, field(e, from, i))
+    push_all_to(e, field(e, headers, 0), items_of(e, field(e, field(e, from, 2), 0)))
+    if field(e, from, 3) != null_value and (not is_object(how) or option(e, how, "body") == undefined)
+      if field(e, from, 4) == true_value
+        throw_type(e, "the body of this request was read already")
+        return undefined
+      set_field(e, from, 4, true_value)
+  else
+    let words = to_text(e, from)
+    if e.thrown
+      return undefined
+    let to = Address()
+    if not address_from(text_from(e, words), base_of(p, d), to)
+      throw_type(e, "this isn't an address: " + text_from(e, words))
+      return undefined
+    if to.user != "" or to.password != ""
+      throw_type(e, "an address for `fetch` can't have a name or a password in it")
+      return undefined
+    set_field(e, out, 1, text_value(e, address_text(to)))
+  if not is_nullish(how) and not is_object(how)
+    throw_type(e, "the options of a request have to be an object")
+  if not is_object(how) or e.thrown
+    if e.thrown
+      return undefined
+    return out
+  let method = option(e, how, "method")
+  if method != undefined
+    let word = text_from(e, to_text(e, method))
+    let big = upper_ascii(word)
+    if contains(["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"], big)
+      word = big
+    if not is_header_name(word) or big == "CONNECT" or big == "TRACE" or big == "TRACK"
+      throw_type(e, "`" + word + "` can't be the method of a request")
+    set_field(e, out, 0, text_value(e, word))
+  let given = option(e, how, "headers")
+  if given != undefined
+    set_field(e, headers, 0, new_list_with(e, 4))
+    fill_headers(e, p, headers, given)
+  for pair in [["mode", "5"], ["credentials", "9"], ["redirect", "10"], ["cache", "11"], ["integrity", "12"], ["referrer", "13"]]
+    let v = option(e, how, pair[0])
+    if v != undefined and not e.thrown
+      let word = to_text(e, v)
+      let known = [""]
+      if pair[0] == "mode"
+        known = ["cors", "no-cors", "same-origin", "navigate"]
+      else if pair[0] == "credentials"
+        known = ["omit", "same-origin", "include"]
+      else if pair[0] == "redirect"
+        known = ["follow", "error", "manual"]
+      else if pair[0] == "cache"
+        known = ["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"]
+      if not e.thrown and length(known) > 1 and not contains(known, text_from(e, word))
+        throw_type(e, "`" + pair[0] + "` can't be `" + text_from(e, word) + "`")
+      if not e.thrown
+        let place = int(pair[1]) else 0
+        set_field(e, out, place, word)
+  let signal = option(e, how, "signal")
+  if signal != undefined
+    if signal != null_value and not is_named(e, p, signal, "AbortSignal")
+      throw_type(e, "`signal` has to be an AbortSignal")
+    set_field(e, out, 8, signal)
+  let body = option(e, how, "body")
+  if e.thrown
+    return undefined
+  if not is_nullish(body)
+    let word = text_from(e, field(e, out, 0))
+    if word == "GET" or word == "HEAD"
+      throw_type(e, "a request with GET or HEAD can't have a body")
+      return undefined
+    let read = Body()
+    body_from(e, p, body, read)
+    if e.thrown
+      return undefined
+    set_field(e, out, 3, read.bytes)
+    if read.type != "" and not has_header(e, headers, "content-type")
+      push_to_list(e, field(e, headers, 0), named(e, "content-type"))
+      push_to_list(e, field(e, headers, 0), text_value(e, read.type))
+  return out
+
+fn new_response(e: Engine, p: Page, status: int, words: text, bytes: int) -> int
+  let out = new_thing(e, p, "Response", request_fields)
+  set_field(e, out, 0, whole_0 + status)
+  set_field(e, out, 1, letters_of_nothing(e))
+  set_field(e, out, 2, new_headers(e, p, new_list_with(e, 4)))
+  set_field(e, out, 3, bytes)
+  set_field(e, out, 4, false_value)
+  set_field(e, out, 5, text_value(e, "default"))
+  set_field(e, out, 6, text_value(e, words))
+  set_field(e, out, 7, false_value)
+  return out
+
+fn make_response(e: Engine, p: Page, body: int, how: int) -> int
+  let status = 200
+  let words = ""
+  if is_object(how)
+    let v = option(e, how, "status")
+    if v != undefined
+      status = to_int(e, v)
+    v = option(e, how, "statusText")
+    if v != undefined
+      words = text_from(e, to_text(e, v))
+  if e.thrown
+    return undefined
+  if status < 200 or status > 599
+    throw_range(e, "the status of an answer is between 200 and 599")
+    return undefined
+  let read = Body()
+  if not is_nullish(body)
+    if status == 204 or status == 205 or status == 304
+      throw_type(e, "an answer with this status can't have a body")
+      return undefined
+    body_from(e, p, body, read)
+  if e.thrown
+    return undefined
+  let bytes = null_value
+  if read.bytes != -1
+    bytes = read.bytes
+  let out = new_response(e, p, status, words, bytes)
+  let headers = field(e, out, 2)
+  if is_object(how)
+    fill_headers(e, p, headers, option(e, how, "headers"))
+  if read.type != "" and not e.thrown and not has_header(e, headers, "content-type")
+    push_to_list(e, field(e, headers, 0), named(e, "content-type"))
+    push_to_list(e, field(e, headers, 0), text_value(e, read.type))
+  return out
+
+fn copy_thing(e: Engine, p: Page, o: int, name: text) -> int
+  if field(e, o, 4) == true_value
+    throw_type(e, "this was read already")
+    return undefined
+  let out = new_thing(e, p, name, request_fields)
+  for i in 0..request_fields
+    set_field(e, out, i, field(e, o, i))
+  let pairs = new_list_with(e, 4)
+  push_all_to(e, pairs, items_of(e, field(e, field(e, o, 2), 0)))
+  set_field(e, out, 2, new_headers(e, p, pairs))
+  return out
+
+# The letters of a text with bytes, without the mark that some files begin with.
+fn letters_in_bytes(e: Engine, bytes: int) -> int
+  let what = clean_text(bytes_out(e, bytes))
+  if starts_with(what, from_bytes([239, 187, 191]))
+    what = slice(what, 3, length(what))
+  return text_value(e, what)
+
+fn read_whole_body(e: Engine, p: Page, o: int, what: WindowDo) -> int
+  if field(e, o, 4) == true_value and field(e, o, 3) != null_value
+    throw_type(e, "this was read already")
+    return as_promise(e)
+  let bytes = field(e, o, 3)
+  if bytes == null_value
+    bytes = letters_of_nothing(e)
+  else
+    set_field(e, o, 4, true_value)
+  let out = undefined
+  match what
+    WindowDo.bodyText
+      out = letters_in_bytes(e, bytes)
+    WindowDo.bodyJson
+      out = parse_json(e, letters_in_bytes(e, bytes), undefined)
+    WindowDo.bodyBuffer
+      out = buffer_of(e, bytes)
+    WindowDo.bodyBytes
+      out = byte_list(e, bytes)
+    WindowDo.bodyBlob
+      out = new_blob(e, p, bytes, header_in(e, field(e, o, 2), "content-type"))
+    else
+      out = form_from(e, p, bytes, header_in(e, field(e, o, 2), "content-type"))
+  return fine_promise(e, out)
+
+fn byte_list(e: Engine, bytes: int) -> int
+  let buffer = buffer_of(e, bytes)
+  let out = new_object(e, built(e, Built.uint8_proto), typed_class)
+  add_flag(e, out, is_strange)
+  look_into(e, out, buffer, 0, whole_0 + letter_count(e, bytes), int(Item.uint8))
+  return out
+
+# Loads.
+
+fn start_fetch(e: Engine, p: Page, d: nonion.Document, f: int) -> int
+  let request = make_request(e, p, d, arg(e, f, 0), arg(e, f, 1))
+  if e.thrown
+    return as_promise(e)
+  let out = new_promise(e)
+  let signal = field(e, request, 8)
+  if is_object(signal) and field(e, signal, 0) == true_value
+    reject_promise(e, out, field(e, signal, 1))
+    return out
+  let one = Transfer(what=Transfers.fetch, target=out, value=request)
+  let method = text_from(e, field(e, request, 0))
+  let headers: [text] = []
+  let all = items_of(e, field(e, field(e, request, 2), 0))
+  for v in all
+    push(headers, text_from(e, v))
+  let body = ""
+  if field(e, request, 3) != null_value
+    body = bytes_out(e, field(e, request, 3))
+  let number = begin_load(e, p, d, one, method, text_from(e, field(e, request, 1)), headers, body, text_from(e, field(e, request, 5)), text_from(e, field(e, request, 9)), text_from(e, field(e, request, 10)))
+  if is_object(signal) and number > 0
+    on_abort(e, signal, whole_0 + number, undefined, undefined, 0)
+  return out
+
+fn send_beacon(e: Engine, p: Page, f: int) -> bool
+  let d = p.documents[0]
+  let to = Address()
+  let words = text_arg(e, f, 0)
+  if e.thrown or not address_from(words, base_of(p, d), to)
+    throw_type(e, "this isn't an address: " + words)
+    return false
+  let read = Body()
+  body_from(e, p, arg(e, f, 1), read)
+  if e.thrown
+    return false
+  let headers: [text] = []
+  if read.type != ""
+    headers = ["content-type", read.type]
+  let body = ""
+  if read.bytes != -1
+    body = bytes_out(e, read.bytes)
+  begin_load(e, p, d, Transfer(what=Transfers.nothing, target=undefined, value=undefined), "POST", address_text(to), headers, body, "no-cors", "include", "follow")
+  return true
+
+# Hands a load to the program. What stands in the address itself or in a Blob needs no program.
+fn begin_load(e: Engine, p: Page, d: nonion.Document, take one: Transfer, method: text, to: text, headers: [text], body: text, mode: text, credentials: text, redirects: text) -> int
+  p.last_load += 1
+  let number = p.last_load
+  one.number = number
+  one.address = to
+  one.mode = mode
+  if starts_with(to, "blob:")
+    let blob = get(p.blobs, before_hash(to), 0)
+    if blob == 0
+      push(p.arrivals, Arrival(number=number, failed=true))
+    else
+      push(p.arrivals, Arrival(number=number, status=200, words="OK", address=to, headers=["content-type", text_from(e, field(e, blob, 1)), "content-length", text(letter_count(e, field(e, blob, 0)))], body=bytes_out(e, field(e, blob, 0))))
+    push(p.transfers, one)
+    return number
+  if starts_with(to, "data:")
+    let cut = find(to, ",")
+    if cut < 0
+      push(p.arrivals, Arrival(number=number, failed=true))
+    else
+      let type = slice(to, 5, cut)
+      if ends_with(type, ";base64")
+        type = slice(type, 0, length(type) - 7)
+      if type == ""
+        type = "text/plain;charset=US-ASCII"
+      push(p.arrivals, Arrival(number=number, status=200, words="OK", address=to, headers=["content-type", type], body=nonion.data_of(to)))
+    push(p.transfers, one)
+    return number
+  let there = Address()
+  let fine = read_address(to, [], there) and (there.scheme == "http" or there.scheme == "https" or there.scheme == page_parts(d).scheme)
+  let here = page_parts(d)
+  let other = origin_text(there) != origin_text(here) or origin_text(here) == "null"
+  one.is_other = other
+  if not fine or other and mode == "same-origin"
+    push(p.arrivals, Arrival(number=number, failed=true))
+    push(p.transfers, one)
+    return number
+  let sends = credentials == "include" or credentials == "same-origin" and not other
+  one.with_cookies = sends
+  let want = Want(what=Wants.load, number=number, address=address_text(there), method=method, headers=copy(headers), body=body, words=one_word(one.what), sends_cookies=sends, redirects=redirects)
+  if other and mode == "cors" or method != "GET" and method != "HEAD"
+    push(want.headers, "origin", origin_text(here))
+  let special: [text] = []
+  if other and mode == "cors"
+    for i in 0..length(headers) // 2
+      if not is_plain_header(headers[i * 2], headers[i * 2 + 1])
+        push(special, headers[i * 2])
+  if length(special) > 0 or other and mode == "cors" and method != "GET" and method != "HEAD" and method != "POST"
+    # The server is asked first whether it takes this.
+    let ask = Want(what=Wants.load, number=number, address=want.address, method="OPTIONS", words=want.words, redirects="error")
+    ask.headers = ["origin", origin_text(here), "access-control-request-method", method]
+    if length(special) > 0
+      sort(special)
+      push(ask.headers, "access-control-request-headers", join(special, ","))
+    one.asks_first = true
+    push(one.later, want)
+    push(p.wants, ask)
+  else
+    push(p.wants, want)
+  push(p.transfers, one)
+  return number
+
+fn one_word(what: Transfers) -> text
+  return text(what)
+
+fn is_plain_header(name: text, value: text) -> bool
+  if length(value) > 128
+    return false
+  if name == "accept" or name == "accept-language" or name == "content-language"
+    return true
+  if name == "content-type"
+    let type = lower_ascii(trim(split(value, ";")[0]))
+    return type == "application/x-www-form-urlencoded" or type == "multipart/form-data" or type == "text/plain"
+  return false
+
+fn transfer_at(p: Page, number: int) -> int
+  for i, one in p.transfers
+    if one.number == number
+      return i
+  return -1
+
+# A signal ends a load.
+fn stop_load(e: Engine, p: Page, number: int, reason: int)
+  let i = transfer_at(p, whole_of(number))
+  if i < 0
+    return
+  let target = p.transfers[i].target
+  let what = p.transfers[i].what
+  push(p.wants, Want(what=Wants.stop, number=whole_of(number)))
+  remove(p.transfers, i)
+  if what == Transfers.fetch
+    reject_promise(e, target, reason)
+
+fn arrival_header(one: Arrival, name: text) -> text
+  let out = ""
+  let any = false
+  for i in 0..length(one.headers) // 2
+    if lower_ascii(one.headers[i * 2]) == name
+      if any
+        out += ", "
+      out += one.headers[i * 2 + 1]
+      any = true
+  return out
+
+fn allows_other(p: Page, d: nonion.Document, t: Transfer, one: Arrival) -> bool
+  let origin = trim(arrival_header(one, "access-control-allow-origin"))
+  if origin != origin_text(page_parts(d)) and (origin != "*" or t.with_cookies)
+    return false
+  return not t.with_cookies or arrival_header(one, "access-control-allow-credentials") == "true"
+
+# One load came back, or nothing did.
+fn arrive(e: Engine, p: Page, d: nonion.Document, take one: Arrival)
+  let i = transfer_at(p, one.number)
+  if i < 0
+    return
+  if p.transfers[i].asks_first
+    if not one.failed and allows_other(p, d, p.transfers[i], one) and one.status >= 200 and one.status < 300 and allows_request(p.transfers[i].later[0], one)
+      p.transfers[i].asks_first = false
+      push(p.wants, copy(p.transfers[i].later[0]))
+      return
+    one.failed = true
+  let t = copy(p.transfers[i])
+  remove(p.transfers, i)
+  keep(e, t.target)
+  keep(e, t.value)
+  if not one.failed and one.address != "" and t.mode == "cors" and not starts_with(one.address, "data:") and not starts_with(one.address, "blob:")
+    let there = Address()
+    if read_address(one.address, [], there) and origin_text(there) != origin_text(page_parts(d))
+      t.is_other = true
+    if t.is_other and not allows_other(p, d, t, one)
+      one.failed = true
+      say(p, "error", "the server doesn't let this page read " + one.address)
+  match t.what
+    Transfers.fetch
+      if one.failed
+        throw_type(e, "Failed to fetch")
+        e.thrown = false
+        reject_promise(e, t.target, e.error)
+        return
+      let opaque = t.mode == "no-cors" and t.is_other
+      let body = null_value
+      if not opaque and one.status != 204 and one.status != 205 and one.status != 304
+        body = byte_letters(e, one.body)
+      let out = new_response(e, p, one.status, one.words, body)
+      if opaque
+        set_field(e, out, 0, whole_0)
+        set_field(e, out, 5, text_value(e, "opaque"))
+        set_field(e, out, 6, letters_of_nothing(e))
+      else
+        set_field(e, out, 1, text_value(e, before_hash(one.address)))
+        set_field(e, out, 7, truth(before_hash(one.address) != before_hash(t.address)))
+        if t.is_other
+          set_field(e, out, 5, text_value(e, "cors"))
+        else
+          set_field(e, out, 5, text_value(e, "basic"))
+        take_headers(e, p, field(e, field(e, out, 2), 0), one, t.is_other)
+      resolve_promise(e, t.target, out)
+    Transfers.ask
+      ask_arrived(e, p, d, t, one)
+    Transfers.nothing
+      return
+    else
+      part_arrived(e, p, d, t, one)
+
+fn allows_request(want: Want, one: Arrival) -> bool
+  let methods = split(replace(arrival_header(one, "access-control-allow-methods"), " ", ""), ",")
+  if want.method != "GET" and want.method != "HEAD" and want.method != "POST" and not contains(methods, want.method) and not contains(methods, "*")
+    return false
+  let names = split(replace(lower_ascii(arrival_header(one, "access-control-allow-headers")), " ", ""), ",")
+  for i in 0..length(want.headers) // 2
+    let name = want.headers[i * 2]
+    if name != "origin" and not is_plain_header(name, want.headers[i * 2 + 1]) and not contains(names, name) and (not contains(names, "*") or name == "authorization")
+      return false
+  return true
+
+fn take_headers(e: Engine, p: Page, list: int, one: Arrival, is_other: bool)
+  let shown = split(replace(lower_ascii(arrival_header(one, "access-control-expose-headers")), " ", ""), ",")
+  for i in 0..length(one.headers) // 2
+    let name = lower_ascii(one.headers[i * 2])
+    if name == "set-cookie" or name == "set-cookie2"
+      continue
+    if is_other and not contains(shown, name) and not contains(shown, "*") and not contains(["cache-control", "content-language", "content-length", "content-type", "expires", "last-modified", "pragma"], name)
+      continue
+    push_to_list(e, list, named(e, name))
+    push_to_list(e, list, text_value(e, clean_text(one.headers[i * 2 + 1])))
+
+fn load_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: int, f: int) -> int
+  if int(what) >= int(WindowDo.askState) and int(what) <= int(WindowDo.responseXML)
+    return ask_do(e, p, d, what, o, f)
+  match what
+    WindowDo.blobSize
+      return whole_0 + letter_count(e, field(e, o, 0))
+    WindowDo.blobType
+      return field(e, o, 1)
+    WindowDo.fileName
+      return field(e, o, 2)
+    WindowDo.fileModified
+      return field(e, o, 3)
+    WindowDo.webkitRelativePath
+      return letters_of_nothing(e)
+    WindowDo.blobSlice
+      let count = letter_count(e, field(e, o, 0))
+      let from = place_from(e, arg(e, f, 0), count, 0)
+      let to = place_from(e, arg(e, f, 1), count, count)
+      let type = ""
+      if arg(e, f, 2) != undefined
+        type = blob_type(text_arg(e, f, 2))
+      if e.thrown
+        return undefined
+      return new_blob(e, p, slice_letters(e, field(e, o, 0), from, max(from, to)), type)
+    WindowDo.blobText
+      return fine_promise(e, letters_in_bytes(e, field(e, o, 0)))
+    WindowDo.blobBuffer
+      return fine_promise(e, buffer_of(e, field(e, o, 0)))
+    WindowDo.blobBytes
+      return fine_promise(e, byte_list(e, field(e, o, 0)))
+    WindowDo.requestMethod, WindowDo.responseStatus
+      return field(e, o, 0)
+    WindowDo.requestUrl, WindowDo.responseUrl
+      return field(e, o, 1)
+    WindowDo.bodyHeaders
+      return field(e, o, 2)
+    WindowDo.requestMode, WindowDo.responseType
+      return field(e, o, 5)
+    WindowDo.responseWords
+      return field(e, o, 6)
+    WindowDo.redirected
+      return field(e, o, 7)
+    WindowDo.requestSignal
+      if not is_object(field(e, o, 8))
+        set_field(e, o, 8, new_signal(e, p))
+      return field(e, o, 8)
+    WindowDo.credentials
+      return field(e, o, 9)
+    WindowDo.redirect
+      return field(e, o, 10)
+    WindowDo.requestCache
+      return field(e, o, 11)
+    WindowDo.requestIntegrity
+      return field(e, o, 12)
+    WindowDo.requestReferrer
+      return field(e, o, 13)
+    WindowDo.destination
+      return letters_of_nothing(e)
+    WindowDo.keepalive
+      return false_value
+    WindowDo.ok
+      let status = field_int(e, o, 0)
+      return truth(status >= 200 and status < 300)
+    WindowDo.cloneRequest
+      return copy_thing(e, p, o, "Request")
+    WindowDo.cloneResponse
+      return copy_thing(e, p, o, "Response")
+    WindowDo.errorResponse
+      let out = new_response(e, p, 0, "", null_value)
+      set_field(e, out, 5, text_value(e, "error"))
+      return out
+    WindowDo.redirectResponse
+      let to = Address()
+      let status = 302
+      if arg(e, f, 1) != undefined
+        status = to_int(e, arg(e, f, 1))
+      let words = text_arg(e, f, 0)
+      if e.thrown
+        return undefined
+      if not address_from(words, base_of(p, d), to)
+        throw_type(e, "this isn't an address: " + words)
+        return undefined
+      if not contains([301, 302, 303, 307, 308], status)
+        throw_range(e, "this isn't the status of a new address")
+        return undefined
+      let out = new_response(e, p, status, "", null_value)
+      push_to_list(e, field(e, field(e, out, 2), 0), named(e, "location"))
+      push_to_list(e, field(e, field(e, out, 2), 0), text_value(e, address_text(to)))
+      return out
+    WindowDo.jsonResponse
+      let words = json_text(e, arg(e, f, 0), undefined, undefined)
+      if e.thrown
+        return undefined
+      if words == undefined
+        throw_type(e, "this can't be JSON")
+        return undefined
+      let out = make_response(e, p, words, arg(e, f, 1))
+      if e.thrown
+        return undefined
+      let list = field(e, field(e, out, 2), 0)
+      let all = items_of(e, list)
+      for i in 0..length(all) // 2
+        if text_from(e, all[i * 2]) == "content-type" and text_from(e, all[i * 2 + 1]) == "text/plain;charset=UTF-8"
+          set_place(e, list, i * 2 + 1, text_value(e, "application/json"))
+      return out
+    WindowDo.bodyStream
+      return null_value
+    WindowDo.bodyUsed
+      return field(e, o, 4)
+    WindowDo.bodyBuffer, WindowDo.bodyBlob, WindowDo.bodyForm, WindowDo.bodyJson, WindowDo.bodyText, WindowDo.bodyBytes
+      return read_whole_body(e, p, o, what)
+    WindowDo.readAsArrayBuffer, WindowDo.readAsBinaryString, WindowDo.readAsText, WindowDo.readAsDataURL
+      let blob = arg(e, f, 0)
+      if not is_named(e, p, blob, "Blob")
+        throw_type(e, "this needs a Blob")
+        return undefined
+      if field(e, o, 0) == whole_0 + 1
+        throw_dom(e, p, "InvalidStateError", "this is still reading something else")
+        return undefined
+      set_field(e, o, 0, whole_0 + 1)
+      set_field(e, o, 1, null_value)
+      push(p.tasks, Task(what=Tasks.read, target=o, value=blob, by=int(what)))
+      return undefined
+    WindowDo.readerResult
+      return field(e, o, 1)
+    WindowDo.readerError
+      return null_value
+    WindowDo.utfWord
+      return text_value(e, "utf-8")
+    WindowDo.encodeText
+      let words = letters_of_nothing(e)
+      if arg(e, f, 0) != undefined
+        words = to_text(e, arg(e, f, 0))
+      if e.thrown
+        return undefined
+      return byte_list(e, utf8_bytes(e, words))
+    WindowDo.encodeInto
+      return encode_into(e, f)
+    WindowDo.decoderWord
+      return field(e, o, 0)
+    WindowDo.fatal
+      return field(e, o, 1)
+    WindowDo.ignoreBOM
+      return field(e, o, 2)
+    WindowDo.decodeText
+      return decode_with(e, o, f)
+    WindowDo.getRandomValues
+      let list = arg(e, f, 0)
+      if not is_object(list) or class_of(e, list) != typed_class or kind_of_items(e, list) == int(Item.float32) or kind_of_items(e, list) == int(Item.float64) or kind_of_items(e, list) == int(Item.float16)
+        throw_dom(e, p, "TypeMismatchError", "this needs a list of whole numbers")
+        return undefined
+      let count = typed_length(e, list) * item_size(kind_of_items(e, list))
+      if count > 65536
+        throw_dom(e, p, "QuotaExceededError", "that are more than 65536 bytes")
+        return undefined
+      let at = own_cell(e, own_cell(e, list, 0), 0) - block_0
+      let from = whole_of(own_cell(e, list, 1))
+      for i in 0..count
+        write_bits(e, at, from + i, 1, int(next_random(e) * 256.0))
+      return list
+    WindowDo.randomUUID
+      return text_value(e, random_id(e))
+    else
+      return undefined
+
+fn encode_into(e: Engine, f: int) -> int
+  let words = to_text(e, arg(e, f, 0))
+  if e.thrown
+    return undefined
+  let list = arg(e, f, 1)
+  if not is_object(list) or class_of(e, list) != typed_class or kind_of_items(e, list) != int(Item.uint8)
+    throw_type(e, "this needs a Uint8Array")
+    return undefined
+  let what = clean_halves(text_from(e, words))
+  let room = typed_length(e, list)
+  let read = 0
+  let i = 0
+  while i < length(what)
+    let size = max(good_letter(what, i), 1)
+    if i + size > room
+      break
+    for k in i..i + size
+      put_typed(e, list, k, whole_0 + what[k])
+    i += size
+    read += 1 + as_int(size == 4)
+  let out = plain_object(e)
+  put_named(e, out, "read", whole_0 + read, all_flags)
+  put_named(e, out, "written", whole_0 + i, all_flags)
+  return out
+
+# Decoders: 0 the name of their letters, 1 and 2 their options, 3 bytes that wait for the rest of their letter, and 4 whether the beginning is
+# past.
+fn make_decoder(e: Engine, p: Page, f: int) -> int
+  let name = "utf-8"
+  if arg(e, f, 0) != undefined
+    name = lower_ascii(trim(text_arg(e, f, 0)))
+  if name == "utf8" or name == "unicode-1-1-utf-8" or name == "x-unicode20utf8"
+    name = "utf-8"
+  else if contains(["latin1", "iso-8859-1", "ascii", "us-ascii", "windows-1252", "l1", "cp1252"], name)
+    name = "windows-1252"
+  else if name == "utf-16"
+    name = "utf-16le"
+  if e.thrown
+    return undefined
+  if not contains(["utf-8", "windows-1252", "utf-16le", "utf-16be"], name)
+    throw_range(e, "nobody here knows the letters `" + name + "`")
+    return undefined
+  let out = new_thing(e, p, "TextDecoder", 5)
+  set_field(e, out, 0, text_value(e, name))
+  set_field(e, out, 1, truth(option_on(e, arg(e, f, 1), "fatal")))
+  set_field(e, out, 2, truth(option_on(e, arg(e, f, 1), "ignoreBOM")))
+  set_field(e, out, 3, letters_of_nothing(e))
+  set_field(e, out, 4, false_value)
+  return out
+
+fn decode_with(e: Engine, o: int, f: int) -> int
+  let bytes = letters_of_nothing(e)
+  if arg(e, f, 0) != undefined
+    bytes = bytes_seen(e, arg(e, f, 0))
+    if bytes == -1
+      throw_type(e, "this needs a buffer")
+      return undefined
+  let stays_open = option_on(e, arg(e, f, 1), "stream")
+  if e.thrown
+    return undefined
+  bytes = join_letters(e, field(e, o, 3), bytes)
+  set_field(e, o, 3, letters_of_nothing(e))
+  let name = text_from(e, field(e, o, 0))
+  if name == "windows-1252"
+    let units = units_of(e, bytes)
+    for i, u in units
+      if u >= 128 and u < 160
+        units[i] = windows_letters()[u - 128]
+    return letters_from(e, units)
+  if name != "utf-8"
+    let units = units_of(e, bytes)
+    let pairs: [int] = []
+    for i in 0..length(units) // 2
+      if name == "utf-16le"
+        push(pairs, units[i * 2] + units[i * 2 + 1] * 256)
+      else
+        push(pairs, units[i * 2] * 256 + units[i * 2 + 1])
+    if length(units) % 2 == 1
+      if stays_open
+        set_field(e, o, 3, one_letter(e, units[length(units) - 1]))
+      else
+        push(pairs, 65533)
+    if length(pairs) > 0 and pairs[0] == 65279 and field(e, o, 2) != true_value and field(e, o, 4) != true_value
+      pairs = slice(pairs, 1, length(pairs))
+    set_field(e, o, 4, truth(stays_open))
+    return letters_from(e, pairs)
+  let what = bytes_out(e, bytes)
+  if stays_open
+    let open = open_end(what)
+    if open > 0
+      set_field(e, o, 3, byte_letters(e, slice(what, length(what) - open, length(what))))
+      what = slice(what, 0, length(what) - open)
+  let clean = clean_text(what)
+  if field(e, o, 1) == true_value and clean != what
+    throw_type(e, "these bytes aren't right as UTF-8")
+    return undefined
+  if starts_with(clean, from_bytes([239, 187, 191])) and field(e, o, 2) != true_value and field(e, o, 4) != true_value
+    clean = slice(clean, 3, length(clean))
+  set_field(e, o, 4, truth(stays_open and (clean != "" or field(e, o, 4) == true_value)))
+  return text_value(e, clean)
+
+fn windows_letters() -> [int]
+  return [8364, 129, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 141, 381, 143, 144, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 157, 382, 376]
+
+# A FileReader is done.
+fn finish_reading(e: Engine, p: Page, d: nonion.Document, o: int, blob: int, how: WindowDo)
+  let bytes = field(e, blob, 0)
+  let type = text_from(e, field(e, blob, 1))
+  let out = undefined
+  match how
+    WindowDo.readAsArrayBuffer
+      out = buffer_of(e, bytes)
+    WindowDo.readAsBinaryString
+      out = bytes
+    WindowDo.readAsText
+      out = letters_in_bytes(e, bytes)
+    else
+      if type == ""
+        type = "application/octet-stream"
+      out = text_value(e, "data:" + type + ";base64," + base64_text(units_of(e, bytes)))
+  set_field(e, o, 0, whole_0 + 2)
+  set_field(e, o, 1, out)
+  let count = letter_count(e, bytes)
+  progress(e, p, d, o, "loadstart", 0, count)
+  progress(e, p, d, o, "progress", count, count)
+  progress(e, p, d, o, "load", count, count)
+  progress(e, p, d, o, "loadend", count, count)
+
+fn progress(e: Engine, p: Page, d: nonion.Document, o: int, type: text, loaded: int, total: int)
+  if not is_heard(e, p, type) or e.stopped
+    return
+  let event = new_event(e, p, "ProgressEvent", type, bit_trusted)
+  set_event_more(e, event, EventDo.lengthComputable, truth(total > 0))
+  set_event_more(e, event, EventDo.loaded, whole_0 + loaded)
+  set_event_more(e, event, EventDo.total, whole_0 + total)
+  send_event(e, p, d, event, o)
+
+# XMLHttpRequest: 0 how far it is, 1 the method, 2 the address, 3 its headers, 4 the number of its load, 5 the status, 6 its words, 7 the headers
+# that came, 8 the bytes, 9 what the answer should be, 10 how long to wait, 11 whether cookies go along, 12 its `upload`, 13 a type that
+# replaces the server's, 14 where the answer came from, 15 the answer once it was read, and 16 the timer for the waiting.
+const ask_fields = 17
+
+fn new_ask(e: Engine, p: Page) -> int
+  let out = new_thing(e, p, "XMLHttpRequest", ask_fields)
+  clear_ask(e, out)
+  set_field(e, out, 0, whole_0)
+  set_field(e, out, 9, letters_of_nothing(e))
+  set_field(e, out, 10, whole_0)
+  set_field(e, out, 11, false_value)
+  return out
+
+fn clear_ask(e: Engine, o: int)
+  set_field(e, o, 4, whole_0)
+  set_field(e, o, 5, whole_0)
+  set_field(e, o, 6, letters_of_nothing(e))
+  set_field(e, o, 7, new_list_with(e, 4))
+  set_field(e, o, 8, letters_of_nothing(e))
+  set_field(e, o, 14, letters_of_nothing(e))
+  set_field(e, o, 15, undefined)
+
+fn ask_state(e: Engine, p: Page, d: nonion.Document, o: int, state: int)
+  set_field(e, o, 0, whole_0 + state)
+  fire(e, p, d, o, "readystatechange", 0)
+
+fn ask_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, f: int) -> int
+  match what
+    WindowDo.askState
+      return field(e, o, 0)
+    WindowDo.askOpen
+      let method = text_arg(e, f, 0)
+      let words = text_arg(e, f, 1)
+      if e.thrown
+        return undefined
+      let to = Address()
+      if not address_from(words, base_of(p, d), to)
+        throw_dom(e, p, "SyntaxError", "this isn't an address: " + words)
+        return undefined
+      if not is_header_name(method)
+        throw_dom(e, p, "SyntaxError", "`" + method + "` can't be the method of a request")
+        return undefined
+      if arg_count(e, f) > 2 and not to_bool(e, arg(e, f, 2))
+        say(p, "warn", "Nonion can't wait for an XMLHttpRequest, so this one answers later")
+      let old = field_int(e, o, 4)
+      if old > 0
+        drop_transfer(p, old)
+      let big = upper_ascii(method)
+      if contains(["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"], big)
+        method = big
+      clear_ask(e, o)
+      set_field(e, o, 1, text_value(e, method))
+      set_field(e, o, 2, text_value(e, address_text(to)))
+      set_field(e, o, 3, new_list_with(e, 4))
+      if field(e, o, 0) != whole_0 + 1
+        ask_state(e, p, d, o, 1)
+      return undefined
+    WindowDo.askHeader
+      if field(e, o, 0) != whole_0 + 1 or field_int(e, o, 4) > 0
+        throw_dom(e, p, "InvalidStateError", "headers come between `open` and `send`")
+        return undefined
+      let name = lower_ascii(text_arg(e, f, 0))
+      let value = trim_header(text_arg(e, f, 1))
+      if e.thrown
+        return undefined
+      if not is_header_name(name) or contains(value, "\n") or contains(value, "\r")
+        throw_dom(e, p, "SyntaxError", "this can't be a header")
+        return undefined
+      let list = field(e, o, 3)
+      let all = items_of(e, list)
+      for i in 0..length(all) // 2
+        if text_from(e, all[i * 2]) == name
+          set_place(e, list, i * 2 + 1, text_value(e, text_from(e, all[i * 2 + 1]) + ", " + value))
+          return undefined
+      push_to_list(e, list, named(e, name))
+      push_to_list(e, list, text_value(e, value))
+      return undefined
+    WindowDo.askTimeout
+      return field(e, o, 10)
+    WindowDo.withCredentials
+      return field(e, o, 11)
+    WindowDo.upload
+      if field(e, o, 12) == undefined
+        set_field(e, o, 12, new_thing(e, p, "XMLHttpRequestUpload", 1))
+      return field(e, o, 12)
+    WindowDo.askSend
+      if field(e, o, 0) != whole_0 + 1 or field_int(e, o, 4) > 0
+        throw_dom(e, p, "InvalidStateError", "`open` comes before `send`")
+        return undefined
+      let read = Body()
+      let method = text_from(e, field(e, o, 1))
+      if method != "GET" and method != "HEAD"
+        body_from(e, p, arg(e, f, 0), read)
+      if e.thrown
+        return undefined
+      let headers: [text] = []
+      for v in items_of(e, field(e, o, 3))
+        push(headers, text_from(e, v))
+      if read.type != "" and not contains(headers, "content-type")
+        push(headers, "content-type", read.type)
+      let body = ""
+      if read.bytes != -1
+        body = bytes_out(e, read.bytes)
+      let credentials = "same-origin"
+      if field(e, o, 11) == true_value
+        credentials = "include"
+      let number = begin_load(e, p, d, Transfer(what=Transfers.ask, target=o, value=undefined), method, text_from(e, field(e, o, 2)), headers, body, "cors", credentials, "follow")
+      set_field(e, o, 4, whole_0 + number)
+      let wait = to_number(e, field(e, o, 10))
+      if wait > 0.0
+        add_timer(e, p, o, wait, false, [whole_0 + number])
+      progress(e, p, d, o, "loadstart", 0, 0)
+      return undefined
+    WindowDo.askAbort
+      let number = field_int(e, o, 4)
+      if number > 0 and transfer_at(p, number) >= 0
+        drop_transfer(p, number)
+        clear_ask(e, o)
+        ask_failed(e, p, d, o, "abort")
+      set_field(e, o, 4, whole_0)
+      if field(e, o, 0) == whole_0 + 4
+        set_field(e, o, 0, whole_0)
+      return undefined
+    WindowDo.responseURL
+      return field(e, o, 14)
+    WindowDo.askStatus
+      return field(e, o, 5)
+    WindowDo.askWords
+      return field(e, o, 6)
+    WindowDo.getResponseHeader
+      let name = lower_ascii(text_arg(e, f, 0))
+      let out = ""
+      let any = false
+      let all = items_of(e, field(e, o, 7))
+      for i in 0..length(all) // 2
+        if text_from(e, all[i * 2]) == name
+          if any
+            out += ", "
+          any = true
+          out += text_from(e, all[i * 2 + 1])
+      if not any
+        return null_value
+      return text_value(e, out)
+    WindowDo.getAllResponseHeaders
+      let list = new_list_with(e, 4)
+      push_all_to(e, list, items_of(e, field(e, o, 7)))
+      sort_pairs(e, list, true)
+      let out = ""
+      let all = items_of(e, list)
+      for i in 0..length(all) // 2
+        out += text_from(e, all[i * 2]) + ": " + text_from(e, all[i * 2 + 1]) + "\r\n"
+      return text_value(e, out)
+    WindowDo.overrideMimeType
+      set_field(e, o, 13, to_text(e, arg(e, f, 0)))
+      return undefined
+    WindowDo.askType
+      return field(e, o, 9)
+    WindowDo.response, WindowDo.responseText, WindowDo.responseXML
+      return ask_answer(e, p, d, what, o)
+    else
+      return undefined
+
+fn drop_transfer(p: Page, number: int)
+  let i = transfer_at(p, number)
+  if i >= 0
+    push(p.wants, Want(what=Wants.stop, number=number))
+    remove(p.transfers, i)
+
+fn ask_set(e: Engine, p: Page, what: WindowDo, o: int, v: int)
+  match what
+    WindowDo.askTimeout
+      set_field(e, o, 10, number_value(to_number(e, v)))
+    WindowDo.withCredentials
+      set_field(e, o, 11, truth(to_bool(e, v)))
+    WindowDo.askType
+      let words = text_from(e, to_text(e, v))
+      if field_int(e, o, 0) >= 3
+        throw_dom(e, p, "InvalidStateError", "this comes too late")
+      else if contains(["", "text", "json", "blob", "arraybuffer", "document"], words)
+        set_field(e, o, 9, text_value(e, words))
+    else
+      return
+
+fn ask_answer(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int) -> int
+  let type = text_from(e, field(e, o, 9))
+  let done = field(e, o, 0) == whole_0 + 4
+  if what == WindowDo.responseText
+    if type != "" and type != "text"
+      throw_dom(e, p, "InvalidStateError", "`responseText` is only for texts")
+      return undefined
+    type = "text"
+  if what == WindowDo.responseXML
+    if type != "" and type != "document"
+      throw_dom(e, p, "InvalidStateError", "`responseXML` is only for documents")
+      return undefined
+    type = "document"
+    let server = ask_type(e, o)
+    if not contains(server, "xml") and not contains(server, "html")
+      return null_value
+  if type == "" or type == "text"
+    if field_int(e, o, 0) < 3
+      return letters_of_nothing(e)
+    return letters_in_bytes(e, field(e, o, 8))
+  if not done or field_int(e, o, 5) == 0
+    return null_value
+  if field(e, o, 15) != undefined
+    return field(e, o, 15)
+  let out = null_value
+  let bytes = field(e, o, 8)
+  if type == "json"
+    out = parse_json(e, letters_in_bytes(e, bytes), undefined)
+    if e.thrown
+      e.thrown = false
+      out = null_value
+  else if type == "arraybuffer"
+    out = buffer_of(e, bytes)
+  else if type == "blob"
+    out = new_blob(e, p, bytes, ask_type(e, o))
+  else
+    let kind = "text/html"
+    if contains(ask_type(e, o), "xml")
+      kind = "application/xml"
+    let node = new_document_node(p, d, kind)
+    let source = text_from(e, letters_in_bytes(e, bytes))
+    if kind == "text/html"
+      nonion.read_document(d, node, source)
+      quiet_scripts(p, d, node)
+    else
+      read_xml(e, p, d, node, source)
+    out = object_of(e, p, node)
+  set_field(e, o, 15, out)
+  return out
+
+fn ask_type(e: Engine, o: int) -> text
+  if is_string(field(e, o, 13))
+    return text_from(e, field(e, o, 13))
+  let all = items_of(e, field(e, o, 7))
+  for i in 0..length(all) // 2
+    if text_from(e, all[i * 2]) == "content-type"
+      return lower_ascii(text_from(e, all[i * 2 + 1]))
+  return "text/xml"
+
+fn ask_failed(e: Engine, p: Page, d: nonion.Document, o: int, type: text)
+  ask_state(e, p, d, o, 4)
+  progress(e, p, d, o, type, 0, 0)
+  progress(e, p, d, o, "loadend", 0, 0)
+
+fn ask_arrived(e: Engine, p: Page, d: nonion.Document, t: Transfer, one: Arrival)
+  let o = t.target
+  if field_int(e, o, 4) != t.number
+    return
+  set_field(e, o, 4, whole_0)
+  if one.failed
+    clear_ask(e, o)
+    ask_failed(e, p, d, o, "error")
+    return
+  let count = length(one.body)
+  if is_object(field(e, o, 12))
+    for type in ["loadstart", "progress", "load", "loadend"]
+      progress(e, p, d, field(e, o, 12), type, 0, 0)
+  set_field(e, o, 5, whole_0 + one.status)
+  set_field(e, o, 6, text_value(e, one.words))
+  set_field(e, o, 14, text_value(e, before_hash(one.address)))
+  take_headers(e, p, field(e, o, 7), one, t.is_other)
+  ask_state(e, p, d, o, 2)
+  if field_int(e, o, 0) != 2 or e.stopped
+    return
+  set_field(e, o, 8, byte_letters(e, one.body))
+  ask_state(e, p, d, o, 3)
+  if field_int(e, o, 0) != 3 or e.stopped
+    return
+  progress(e, p, d, o, "progress", count, count)
+  ask_state(e, p, d, o, 4)
+  if field_int(e, o, 0) != 4 or e.stopped
+    return
+  progress(e, p, d, o, "load", count, count)
+  progress(e, p, d, o, "loadend", count, count)

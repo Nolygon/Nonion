@@ -1,0 +1,345 @@
+# Style sheets for scripts: https://drafts.csswg.org/cssom/
+#
+# A sheet has 0 its element or null, 1 a list of its rules, 2 the text that they were read from, 3 what `cssRules` gives, and 4 whether it's off.
+# A rule has 0 its sheet, 1 what stands in front of its block, 2 its `style`, 3 a list of the rules in it, 4 its whole text when it has no
+# block that anybody here understands, 5 what kind it is, and 6 what `cssRules` gives.
+
+fn new_sheet(e: Engine, p: Page, owner: int) -> int
+  let out = new_thing(e, p, "CSSStyleSheet", 5)
+  set_field(e, out, 0, owner)
+  set_field(e, out, 1, new_list_with(e, 4))
+  set_field(e, out, 4, false_value)
+  return out
+
+# The sheet of a `style` or `link` element, or null.
+fn sheet_of(e: Engine, p: Page, d: nonion.Document, o: int, n: int) -> int
+  if not nonion.is_there(d, n)
+    return null_value
+  if is_html(d, n, "link")
+    let rel = lower_ascii(nonion.attribute(d, n, "rel"))
+    if not has_word(rel, "stylesheet") or get(p.looks[0].files, trim(nonion.attribute(d, n, "href")), "\n") == "\n"
+      return null_value
+  let there = extra(e, o, Extra.sheet)
+  if there == undefined
+    there = new_sheet(e, p, o)
+    set_extra(e, o, Extra.sheet, there)
+  return there
+
+fn sheet_source(e: Engine, p: Page, d: nonion.Document, o: int) -> text
+  let n = node_in(e, field(e, o, 0))
+  if n <= 0
+    return ""
+  if is_html(d, n, "link")
+    return get(p.looks[0].files, trim(nonion.attribute(d, n, "href")), "")
+  if contains(d.sheets, n)
+    return d.sheets[n]
+  return own_words_of(d, n)
+
+# The rules of a sheet as a list, read again when the text of its element is another one.
+fn sheet_rules(e: Engine, p: Page, d: nonion.Document, o: int) -> int
+  if field(e, o, 0) == null_value
+    return field(e, o, 1)
+  let source = text_value(e, sheet_source(e, p, d, o))
+  if field(e, o, 2) != undefined and same_strictly(e, field(e, o, 2), source)
+    return field(e, o, 1)
+  set_field(e, o, 2, source)
+  let list = new_list_with(e, 4)
+  read_rule_list(e, p, d, o, text_from(e, source), list)
+  set_field(e, o, 1, list)
+  set_field(e, o, 3, undefined)
+  return list
+
+fn read_rule_list(e: Engine, p: Page, d: nonion.Document, sheet: int, source: text, list: int)
+  for words in nonion.rules_in(source)
+    push_to_list(e, list, new_rule(e, p, d, sheet, words))
+
+fn block_start(words: text) -> int
+  let i = 0
+  while i < length(words)
+    if words[i] == 34 or words[i] == 39
+      let c = words[i]
+      i += 1
+      while i < length(words) and words[i] != c
+        if words[i] == 92
+          i += 1
+        i += 1
+    else if words[i] == 123
+      return i
+    i += 1
+  return -1
+
+fn new_rule(e: Engine, p: Page, d: nonion.Document, sheet: int, words: text) -> int
+  let open = block_start(words)
+  let front = words
+  let inner = ""
+  if open >= 0
+    front = trim(slice(words, 0, open))
+    inner = slice(words, open + 1, length(words))
+    if ends_with(inner, "}")
+      inner = slice(inner, 0, length(inner) - 1)
+  let kind = 1
+  let name = "CSSStyleRule"
+  let small = lower_ascii(slice(front, 0, min(20, length(front))))
+  if starts_with(small, "@media")
+    kind = 4
+    name = "CSSMediaRule"
+  else if starts_with(small, "@supports")
+    kind = 12
+    name = "CSSSupportsRule"
+  else if starts_with(small, "@import")
+    kind = 3
+    name = "CSSImportRule"
+  else if starts_with(small, "@font-face")
+    kind = 5
+    name = "CSSFontFaceRule"
+  else if starts_with(small, "@keyframes") or starts_with(small, "@-webkit-keyframes")
+    kind = 7
+    name = "CSSKeyframesRule"
+  else if starts_with(small, "@layer") and open >= 0 or starts_with(small, "@container") or starts_with(small, "@scope")
+    kind = 0
+    name = "CSSGroupingRule"
+  else if starts_with(small, "@")
+    kind = 0
+    name = "CSSRule"
+  let out = new_thing(e, p, name, 7)
+  set_field(e, out, 0, sheet)
+  set_field(e, out, 1, text_value(e, front))
+  set_field(e, out, 5, whole_0 + kind)
+  if kind == 1 or kind == 5
+    let style = new_host(e, p, "CSSStyleDeclaration", 3)
+    set_field(e, style, 0, whole_0 + int(Host.rule_style))
+    set_field(e, style, 1, out)
+    set_field(e, style, 2, text_value(e, inner))
+    set_field(e, out, 2, style)
+  else if name == "CSSMediaRule" or name == "CSSSupportsRule" or name == "CSSGroupingRule"
+    let list = new_list_with(e, 4)
+    set_field(e, out, 3, list)
+    read_rule_list(e, p, d, sheet, inner, list)
+  else
+    set_field(e, out, 4, text_value(e, words))
+  return out
+
+fn rule_text(e: Engine, d: nonion.Document, rule: int) -> text
+  if field(e, rule, 4) != undefined
+    return text_from(e, field(e, rule, 4))
+  let front = text_from(e, field(e, rule, 1))
+  if field(e, rule, 2) != undefined
+    let inner = style_source(style_words(e, d, field(e, rule, 2)))
+    if inner == ""
+      return front + " { }"
+    return front + " { " + inner + " }"
+  let out = front + " {\n"
+  for one in items_of(e, field(e, rule, 3))
+    out += "  " + rule_text(e, d, one) + "\n"
+  return out + "}"
+
+# Gives the page the rules of a sheet again after a script changed one of them.
+fn rule_changed(e: Engine, p: Page, d: nonion.Document, rule: int)
+  write_sheet(e, p, d, field(e, rule, 0))
+
+fn write_sheet(e: Engine, p: Page, d: nonion.Document, sheet: int)
+  if sheet == undefined or sheet == null_value
+    return
+  let out: [text] = []
+  for one in items_of(e, field(e, sheet, 1))
+    push(out, rule_text(e, d, one))
+  let source = join(out, "\n")
+  let n = node_in(e, field(e, sheet, 0))
+  if n > 0
+    if is_html(d, n, "link")
+      # Its file stays as it is, so what a script changes there is lost.
+      set_field(e, sheet, 2, text_value(e, sheet_source(e, p, d, sheet)))
+      return
+    d.sheets[n] = source
+    set_field(e, sheet, 2, text_value(e, source))
+    styles_changed(d)
+  else if contains(p.adopted, sheet)
+    write_adopted(e, p, d)
+
+fn styles_changed(d: nonion.Document)
+  d.stale = 3
+  d.edits += 1
+
+fn write_adopted(e: Engine, p: Page, d: nonion.Document)
+  let out: [text] = []
+  for sheet in p.adopted
+    for one in items_of(e, field(e, sheet, 1))
+      push(out, rule_text(e, d, one))
+  d.sheets[0] = join(out, "\n")
+  styles_changed(d)
+
+# The text in an element is another one now. For `style` that ends what a script made of its rules, and a script can begin with it.
+fn words_changed(e: Engine, p: Page, d: nonion.Document, n: int)
+  if n <= 0 or d.nodes[n].kind != nonion.Kind.element
+    return
+  if length(d.sheets) > 0 and contains(d.sheets, n)
+    remove(d.sheets, n)
+  if d.nodes[n].first > 0 and d.names[d.nodes[n].name] == "script" and not contains(p.script_state, n) and is_connected(p, d, n)
+    script_arrived(e, p, d, n)
+
+fn rule_list(e: Engine, p: Page, o: int, at: int, list: int) -> int
+  let there = field(e, o, at)
+  if there == undefined
+    there = new_host(e, p, "CSSRuleList", list_fields)
+    set_field(e, o, at, there)
+  fix_list(e, there, items_of(e, list))
+  return there
+
+fn sheet_list(e: Engine, p: Page, d: nonion.Document, o: int, n: int) -> int
+  let out: [int] = []
+  let at = nonion.following(d, n, n)
+  while at > 0
+    if is_html(d, at, "style") or is_html(d, at, "link")
+      let sheet = sheet_of(e, p, d, object_of(e, p, at), at)
+      if sheet != null_value
+        push(out, sheet)
+    at = nonion.following(d, at, n)
+  let there = extra(e, o, Extra.sheet)
+  if there == undefined
+    there = new_host(e, p, "StyleSheetList", list_fields)
+    set_extra(e, o, Extra.sheet, there)
+  fix_list(e, there, out)
+  return there
+
+fn sheet_do(e: Engine, p: Page, d: nonion.Document, what: FieldDo, o: int, f: int) -> int
+  let is_sheet = is_named(e, p, o, "CSSStyleSheet")
+  match what
+    FieldDo.sheetType
+      return text_value(e, "text/css")
+    FieldDo.sheetHref
+      let n = node_in(e, field(e, o, 0))
+      if n <= 0 or not is_html(d, n, "link")
+        return null_value
+      return text_value(e, full_address(p, d, trim(nonion.attribute(d, n, "href"))))
+    FieldDo.ownerNode
+      return field(e, o, 0)
+    FieldDo.sheetTitle, FieldDo.sheetMedia
+      let n = node_in(e, field(e, o, 0))
+      if n <= 0
+        return letters_of_nothing(e)
+      if what == FieldDo.sheetTitle
+        return text_value(e, nonion.attribute(d, n, "title"))
+      return text_value(e, nonion.attribute(d, n, "media"))
+    FieldDo.sheetDisabled
+      return field(e, o, 4)
+    FieldDo.cssRules
+      if is_sheet
+        let rules = sheet_rules(e, p, d, o)
+        return rule_list(e, p, o, 3, rules)
+      if field(e, o, 3) == undefined
+        return undefined
+      return rule_list(e, p, o, 6, field(e, o, 3))
+    FieldDo.insertRule, FieldDo.deleteSheetRule
+      let list = 0
+      let sheet = o
+      if is_sheet
+        list = sheet_rules(e, p, d, o)
+      else
+        list = field(e, o, 3)
+        sheet = field(e, o, 0)
+      if list == undefined
+        throw_type(e, "this rule has no others in it")
+        return undefined
+      let all = items_of(e, list)
+      let i = 0
+      let words = ""
+      if what == FieldDo.insertRule
+        words = text_arg(e, f, 0)
+        if arg(e, f, 1) != undefined
+          i = to_int(e, arg(e, f, 1))
+      else
+        i = to_int(e, arg(e, f, 0))
+      if e.thrown
+        return undefined
+      if i < 0 or i > length(all) or what == FieldDo.deleteSheetRule and i == length(all)
+        throw_dom(e, p, "IndexSizeError", "there are not so many rules")
+        return undefined
+      clear_list(e, list)
+      push_all_to(e, list, slice(all, 0, i))
+      let out = undefined
+      if what == FieldDo.insertRule
+        let found = nonion.rules_in(words)
+        if length(found) != 1 or block_start(found[0]) < 0 and not starts_with(found[0], "@")
+          push_all_to(e, list, slice(all, i, length(all)))
+          throw_dom(e, p, "SyntaxError", "this isn't one rule: " + words)
+          return undefined
+        let rule = new_rule(e, p, d, sheet, found[0])
+        push_to_list(e, list, rule)
+        push_all_to(e, list, slice(all, i, length(all)))
+        out = whole_0 + i
+      else
+        push_all_to(e, list, slice(all, i + 1, length(all)))
+      write_sheet(e, p, d, sheet)
+      return out
+    FieldDo.replaceSync, FieldDo.replaceSheet
+      let words = text_arg(e, f, 0)
+      if e.thrown
+        return undefined
+      let list = new_list_with(e, 4)
+      read_rule_list(e, p, d, o, words, list)
+      set_field(e, o, 1, list)
+      write_sheet(e, p, d, o)
+      if what == FieldDo.replaceSheet
+        return fine_promise(e, o)
+      return undefined
+    FieldDo.ruleText
+      return text_value(e, rule_text(e, d, o))
+    FieldDo.ruleType
+      return field(e, o, 5)
+    FieldDo.parentStyleSheet
+      return field(e, o, 0)
+    FieldDo.selectorText
+      if field_int(e, o, 5) != 1
+        return undefined
+      return field(e, o, 1)
+    FieldDo.ruleStyle
+      return field(e, o, 2)
+    FieldDo.ruleCondition
+      let front = text_from(e, field(e, o, 1))
+      let blank = find(front, " ")
+      if blank < 0
+        return letters_of_nothing(e)
+      return text_value(e, trim(slice(front, blank, length(front))))
+    FieldDo.cssEscape
+      return text_value(e, escaped_name(text_arg(e, f, 0)))
+    FieldDo.cssSupports
+      let words = text_arg(e, f, 0)
+      let value = ""
+      if arg_count(e, f) > 1
+        value = text_arg(e, f, 1)
+        if e.thrown
+          return undefined
+        if starts_with(words, "--")
+          return true_value
+        return truth(nonion.understands(d, p.finder_looks[0], lower_ascii(words), value))
+      if e.thrown
+        return undefined
+      let inner = trim(words)
+      if starts_with(inner, "(") and ends_with(inner, ")") and not contains(slice(inner, 1, length(inner)), "(")
+        inner = slice(inner, 1, length(inner) - 1)
+      let cut = find(inner, ":")
+      if cut < 0
+        return false_value
+      return truth(nonion.understands(d, p.finder_looks[0], lower_ascii(trim(slice(inner, 0, cut))), trim(slice(inner, cut + 1, length(inner)))))
+    else
+      return undefined
+
+# https://drafts.csswg.org/cssom/#serialize-an-identifier
+fn escaped_name(what: text) -> text
+  let out: [int] = []
+  for i in 0..length(what)
+    let c = what[i]
+    if c == 0
+      push(out, 239, 191, 189)
+    else if c < 32 or c == 127 or is_digit_ascii(c) and (i == 0 or i == 1 and what[0] == 45)
+      push(out, 92)
+      let letters_h = number_in_base(number64(c), 16)
+      for h_at in 0..length(letters_h)
+        let h = letters_h[h_at]
+        push(out, h)
+      push(out, 32)
+    else if c >= 128 or c == 95 or is_digit_ascii(c) or is_letter_ascii(c) or c == 45 and length(what) > 1
+      push(out, c)
+    else
+      push(out, 92, c)
+  return from_bytes(out)

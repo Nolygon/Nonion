@@ -136,6 +136,9 @@ fn follow_marks(e: Engine)
       if e.cells[at + 3] != 0
         mark_place(e, e.cells[at + 3])
       from = at + 4
+      if uses(begin_page)
+        if bit_and(shift_right(head, 40), 255) == page_class and is_whole(e.cells[at + 4])
+          push(e.pages[0].found, whole_of(e.cells[at + 4]))
     else if kind == weak_kind
       push(e.weak, at)
       from = at + size
@@ -143,6 +146,14 @@ fn follow_marks(e: Engine)
       let v = e.cells[i]
       if v < 0
         mark_value(e, v)
+
+# The same, and whoever can reach one node of a page can reach all nodes of its tree.
+fn follow_all(e: Engine)
+  follow_marks(e)
+  if uses(begin_page)
+    if length(e.pages) > 0
+      while mark_trees(e)
+        follow_marks(e)
 
 fn clean_up(e: Engine)
   if e.next < e.end
@@ -207,8 +218,14 @@ fn clean_up(e: Engine)
   mark_value(e, e.new_target)
   for i in 0..length(e.caches) // 6
     mark_value(e, e.caches[i * 6])
-  follow_marks(e)
+  if uses(begin_page)
+    if length(e.pages) > 0
+      mark_page(e)
+  follow_all(e)
   follow_weak(e)
+  if uses(begin_page)
+    if length(e.pages) > 0
+      sweep_page(e)
   forget_caches(e)
   forget_atoms(e)
   let gone: [int] = []
@@ -278,7 +295,7 @@ fn follow_weak(e: Engine)
           e.waits[place] = length(e.waiting) - 2
           e.has_waits = true
       k += 2
-    follow_marks(e)
+    follow_all(e)
   e.has_waits = false
   clear(e.waiting)
   e.waits = {}

@@ -1,0 +1,774 @@
+# How a page begins: it is read up to each script, the scripts run in the order that HTML wants, and then comes whatever waits.
+# https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+#
+# The program calls `run_page` again and again, see script.na. Each call does one thing after the other until its time is over.
+
+# What `Page.script_state` says of a `script` element. One that isn't there was made by a script and never ran.
+const script_done = 1
+const script_from_page = 3
+const script_in_order = 4
+
+enum How blocks later any_time in_order
+
+# Whether a script is of a kind that runs: 1 for plain ones, 2 for modules, 3 for a list of names for modules, and 0 for everything else.
+fn script_kind(d: nonion.Document, n: int) -> int
+  let type = ""
+  if nonion.has_attribute(d, n, "type")
+    type = lower_ascii(trim(nonion.attribute(d, n, "type")))
+    if type == "" and nonion.attribute(d, n, "type") != ""
+      return 0
+  else if nonion.attribute(d, n, "language") != ""
+    type = "text/" + lower_ascii(nonion.attribute(d, n, "language"))
+  if type == "" or contains(["text/javascript", "application/javascript", "application/ecmascript", "application/x-ecmascript", "application/x-javascript", "text/ecmascript", "text/jscript", "text/livescript", "text/x-ecmascript", "text/x-javascript", "text/javascript1.0", "text/javascript1.1", "text/javascript1.2", "text/javascript1.3", "text/javascript1.4", "text/javascript1.5"], type)
+    return 1
+  if type == "module"
+    return 2
+  if type == "importmap"
+    return 3
+  return 0
+
+# A script that a script put into the page.
+fn script_arrived(e: Engine, p: Page, d: nonion.Document, n: int)
+  let state = get(p.script_state, n, 0)
+  if state == script_done or state == script_from_page
+    return
+  begin_script(e, p, d, n)
+
+# Finds out when a script runs, and asks for it if it has a file of its own.
+fn begin_script(e: Engine, p: Page, d: nonion.Document, n: int)
+  let state = get(p.script_state, n, 0)
+  let from_page = state == script_from_page
+  let is_vector = d.nodes[n].space == nonion.Space.svg
+  let has_source = nonion.has_attribute(d, n, "src")
+  let source = nonion.attribute(d, n, "src")
+  if is_vector
+    has_source = nonion.has_attribute(d, n, "href") or nonion.has_attribute(d, n, "xlink:href")
+    source = nonion.attribute(d, n, "href")
+  let words = own_words_of(d, n)
+  let kind = script_kind(d, n)
+  if kind == 0 or not has_source and words == "" or not is_connected(p, d, n)
+    if from_page
+      # Whatever comes into it later counts as from a script.
+      remove(p.script_state, n)
+    return
+  p.script_state[n] = script_done
+  if kind == 1 and nonion.has_attribute(d, n, "nomodule")
+    return
+  if kind == 3
+    read_import_map(e, p, d, words)
+    return
+  let one = Waiting(node=n, words=words, address=page_address(d), is_module=kind == 2)
+  let is_async = nonion.has_attribute(d, n, "async") or state == 0
+  if is_async
+    one.how = How.any_time
+  else if not from_page
+    one.how = How.in_order
+  else if kind == 2 or has_source and nonion.has_attribute(d, n, "defer")
+    one.how = How.later
+  if not has_source and kind == 1
+    one.is_there = true
+    if not from_page or not waits_for_sheets(p, d)
+      run_script_now(e, p, d, one)
+      return
+    one.how = How.blocks
+  else if has_source
+    let to = Address()
+    if source == "" or not address_from(trim(source), base_of(p, d), to)
+      fire_later(e, p, object_of(e, p, n), "error")
+      return
+    one.address = address_text(to)
+    one.has_file = true
+    one.words = ""
+    if kind == 1
+      let mode = "no-cors"
+      let credentials = "include"
+      if nonion.has_attribute(d, n, "crossorigin")
+        mode = "cors"
+        if lower_ascii(nonion.attribute(d, n, "crossorigin")) != "use-credentials"
+          credentials = "same-origin"
+      one.number = begin_load(e, p, d, Transfer(what=Transfers.script, target=object_of(e, p, n), value=undefined), "GET", one.address, [], "", mode, credentials, "follow")
+    else
+      want_module(e, p, d, one.address, "")
+      one.is_there = true
+  else
+    one.is_there = true
+  if one.how == How.blocks
+    push(p.blocking, one)
+  else
+    push(p.queue, one)
+
+# Sheets that are still on their way hold up the scripts behind them, because those may ask for sizes.
+fn waits_for_sheets(p: Page, d: nonion.Document) -> bool
+  for name, state in p.sheet_states
+    if state == sheet_wanted
+      return true
+  return false
+
+fn run_script_now(e: Engine, p: Page, d: nonion.Document, one: Waiting)
+  let o = object_of(e, p, one.node)
+  keep(e, o)
+  if one.failed
+    fire(e, p, d, o, "error", 0)
+    return
+  if one.is_module
+    e.thrown = false
+    let promise = undefined
+    if one.has_file
+      let m = find_module(e, one.address, "")
+      let state = get(p.module_states, " " + one.address, 0)
+      if m < 0 and state == module_there
+        m = read_module(e, p.module_words[" " + one.address], one.address)
+      if m < 0
+        if e.thrown
+          e.thrown = false
+          report(e, p, e.error)
+        fire(e, p, d, o, "error", 0)
+        return
+      promise = new_promise(e)
+      start_load(e, m, promise, 0)
+    else
+      promise = run_module(e, one.words, one.address)
+    e.thrown = false
+    push(p.running, Running(node=o, promise=promise, fires=one.has_file))
+    return
+  let old = p.current_script
+  let may = p.may_write
+  p.current_script = one.node
+  p.may_write = one.how == How.blocks
+  run_plain(e, p, one.words, one.address)
+  p.current_script = old
+  p.may_write = may
+  if one.has_file and not e.stopped
+    fire(e, p, d, o, "load", 0)
+
+fn run_plain(e: Engine, p: Page, words: text, address: text)
+  e.thrown = false
+  run_source(e, words, address)
+  if e.thrown and not e.stopped
+    e.thrown = false
+    report(e, p, e.error)
+  after_callback(e, p)
+
+# What the parser just made, from the node `from` on.
+fn see_new_nodes(e: Engine, p: Page, d: nonion.Document, from: int)
+  let own: [int] = []
+  let n = from
+  while n < length(d.nodes)
+    if d.nodes[n].kind == nonion.Kind.element
+      let name = d.names[d.nodes[n].name]
+      if name == "script"
+        if not contains(p.script_state, n)
+          p.script_state[n] = script_from_page
+      else if name == "link" or name == "style" or name == "img" or name == "iframe"
+        element_arrived(e, p, d, n)
+      if d.nodes[n].attributes > 0
+        find_handlers(e, p, d, n)
+      if length(p.definitions) > 0 and definition_for(p, d, n) >= 0
+        push(own, n)
+    n += 1
+  for one in own
+    if not contains(p.custom, one) and is_connected(p, d, one)
+      upgrade(e, p, d, one, definition_for(p, d, one))
+
+# Reads on up to the next script, and does what that wants. Gives back what `nonion.read_on` does.
+fn read_more(e: Engine, p: Page, d: nonion.Document) -> int
+  let from = length(d.nodes)
+  let n = nonion.read_on(d)
+  see_new_nodes(e, p, d, from)
+  if n > 0
+    if length(e.jobs) > 0
+      after_callback(e, p)
+    let state = get(p.script_state, n, 0)
+    if state == script_from_page
+      begin_script(e, p, d, n)
+  return n
+
+# `document.write`.
+fn write_into(e: Engine, p: Page, d: nonion.Document, words: text)
+  if nonion.is_read(d)
+    if p.current_script > 0 or not p.is_ready
+      say(p, "warn", "`document.write` came too late, so nothing was written")
+      return
+    open_or_close(e, p, d, true)
+  else if not p.may_write and not p.is_writing
+    say(p, "warn", "`document.write` does nothing in a script that runs on its own time")
+    return
+  nonion.put_words(d, words)
+  while not e.stopped and length(p.blocking) == 0
+    if read_more(e, p, d) <= 0
+      break
+  nonion.leave_words(d)
+
+fn open_or_close(e: Engine, p: Page, d: nonion.Document, opens: bool)
+  if not opens
+    if p.is_writing
+      p.is_writing = false
+      nonion.end_writing(d)
+    return
+  if not nonion.is_read(d)
+    return
+  while first_child(d, 0) > 0
+    remove_from(e, p, d, first_child(d, 0))
+  nonion.begin_writing(d)
+  clear(p.queue)
+  p.is_writing = true
+  p.is_ready = false
+  p.is_loaded = false
+  p.ready_word = "loading"
+
+# Files of elements.
+
+const sheet_wanted = 1
+const sheet_there = 2
+const sheet_failed = 3
+
+fn is_sheet_link(d: nonion.Document, n: int) -> bool
+  let rel = lower_ascii(nonion.attribute(d, n, "rel"))
+  return has_word(rel, "stylesheet") and not has_word(rel, "alternate") and trim(nonion.attribute(d, n, "href")) != "" and not nonion.has_attribute(d, n, "disabled")
+
+# An element that has a file came into the page, or its file is another one now.
+fn element_arrived(e: Engine, p: Page, d: nonion.Document, n: int)
+  let name = d.names[d.nodes[n].name]
+  if name == "img"
+    want_picture(e, p, d, n)
+  else if name == "style"
+    fire_later(e, p, object_of(e, p, n), "load")
+  else if name == "iframe" or name == "frame"
+    push(p.frames_there, n)
+  else if name == "link"
+    if is_sheet_link(d, n)
+      want_sheet(e, p, d, n, trim(nonion.attribute(d, n, "href")))
+    else
+      let rel = lower_ascii(nonion.attribute(d, n, "rel"))
+      if (has_word(rel, "preload") or has_word(rel, "prefetch") or has_word(rel, "modulepreload")) and nonion.attribute(d, n, "href") != ""
+        if has_word(rel, "modulepreload")
+          let to = Address()
+          if address_from(trim(nonion.attribute(d, n, "href")), base_of(p, d), to)
+            want_module(e, p, d, address_text(to), "")
+        fire_later(e, p, object_of(e, p, n), "load")
+
+fn want_sheet(e: Engine, p: Page, d: nonion.Document, n: int, name: text)
+  let state = get(p.sheet_states, name, 0)
+  if state == 0
+    p.sheet_states[name] = sheet_wanted
+    let want = Want(what=Wants.sheet, address=name)
+    # What is only for paper holds nothing up.
+    push(p.wants, want)
+  else if state == sheet_there
+    fire_later(e, p, object_of(e, p, n), "load")
+    return
+  else if state == sheet_failed
+    fire_later(e, p, object_of(e, p, n), "error")
+    return
+  push(p.sheet_links, n)
+
+fn sheet_came(e: Engine, p: Page, d: nonion.Document, name: text, there: bool)
+  p.sheet_states[name] = sheet_there
+  let type = "load"
+  if not there
+    p.sheet_states[name] = sheet_failed
+    type = "error"
+  let left: [int] = []
+  for n in p.sheet_links
+    if bit_and(d.nodes[n].flags, nonion.flag_free) != 0
+      continue
+    if trim(nonion.attribute(d, n, "href")) == name
+      fire_later(e, p, object_of(e, p, n), type)
+    else
+      push(left, n)
+  p.sheet_links = left
+
+# Pictures, by their whole address. Sizes below 0 mean that nobody knows them yet, or -2 that there is no picture.
+fn picture_of(p: Page, d: nonion.Document, n: int) -> Shot
+  let what = trim(nonion.attribute(d, n, "src"))
+  if what == ""
+    return Shot(done=true)
+  let to = full_address(p, d, what)
+  if contains(p.pictures, to)
+    return copy(p.pictures[to])
+  return Shot(address=to)
+
+fn want_picture(e: Engine, p: Page, d: nonion.Document, n: int)
+  let what = trim(nonion.attribute(d, n, "src"))
+  if what == ""
+    if nonion.has_attribute(d, n, "src")
+      fire_later(e, p, object_of(e, p, n), "error")
+    return
+  let to = full_address(p, d, what)
+  if not contains(p.pictures, to)
+    p.pictures[to] = Shot(address=to)
+    let asks = to
+    if starts_with(to, "blob:") and contains(p.blobs, before_hash(to))
+      let blob = p.blobs[before_hash(to)]
+      asks = "data:" + text_from(e, field(e, blob, 1)) + ";base64," + base64_text(units_of(e, field(e, blob, 0)))
+    push(p.wants, Want(what=Wants.picture, address=to, words=asks))
+  let one = p.pictures[to]
+  if one.done
+    if one.w >= 0.0
+      fire_later(e, p, object_of(e, p, n), "load")
+    else
+      fire_later(e, p, object_of(e, p, n), "error")
+    return
+  if not contains(p.picture_nodes, n)
+    push(p.picture_nodes, n)
+    push(p.picture_objects, object_of(e, p, n))
+
+fn picture_came(e: Engine, p: Page, d: nonion.Document, to: text, w: number, h: number)
+  if not contains(p.pictures, to)
+    return
+  p.pictures[to].done = true
+  p.pictures[to].w = w
+  p.pictures[to].h = h
+  let left: [int] = []
+  let held: [int] = []
+  for i, n in p.picture_nodes
+    let now = full_address(p, d, trim(nonion.attribute(d, n, "src")))
+    if now == to
+      if w >= 0.0
+        fire_later(e, p, p.picture_objects[i], "load")
+      else
+        fire_later(e, p, p.picture_objects[i], "error")
+    else
+      push(left, n)
+      push(held, p.picture_objects[i])
+  p.picture_nodes = left
+  p.picture_objects = held
+
+# `src` or `href` has another value.
+fn source_changed(e: Engine, p: Page, d: nonion.Document, n: int)
+  if d.nodes[n].kind != nonion.Kind.element or d.nodes[n].space == nonion.Space.math
+    return
+  let name = d.names[d.nodes[n].name]
+  if name == "img"
+    want_picture(e, p, d, n)
+  else if name == "script"
+    if is_connected(p, d, n)
+      script_arrived(e, p, d, n)
+  else if name == "link" or name == "iframe"
+    if is_connected(p, d, n)
+      element_arrived(e, p, d, n)
+
+# Modules. Their states are kept by type and whole address.
+
+const module_wanted = 1
+const module_there = 2
+const module_lost = 3
+
+fn want_module(e: Engine, p: Page, d: nonion.Document, to: text, type: text)
+  let key = type + " " + to
+  if contains(p.module_states, key)
+    return
+  p.module_states[key] = module_wanted
+  begin_load(e, p, d, Transfer(what=Transfers.module, target=undefined, value=undefined, words=key), "GET", to, [], "", "cors", "same-origin", "follow")
+
+# https://html.spec.whatwg.org/multipage/webappapis.html#import-maps
+fn read_import_map(e: Engine, p: Page, d: nonion.Document, words: text)
+  let was = e.thrown
+  let v = parse_json(e, text_value(e, words), undefined)
+  if e.thrown or not is_object(v)
+    e.thrown = was
+    say(p, "error", "the list of modules isn't right as JSON")
+    return
+  keep(e, v)
+  let imports = option(e, v, "imports")
+  if is_object(imports)
+    take_names(e, p, d, "", imports)
+  let scopes = option(e, v, "scopes")
+  if is_object(scopes)
+    for key in own_keys(e, scopes)
+      if is_string(key)
+        let one = get_from(e, scopes, key, scopes)
+        if is_object(one)
+          take_names(e, p, d, full_address(p, d, text_from(e, key)), one)
+
+fn take_names(e: Engine, p: Page, d: nonion.Document, scope: text, from: int)
+  for key in own_keys(e, from)
+    if not is_string(key)
+      continue
+    let v = get_from(e, from, key, from)
+    if not is_string(v)
+      continue
+    let name = text_from(e, key)
+    if starts_with(name, "/") or starts_with(name, "./") or starts_with(name, "../")
+      name = full_address(p, d, name)
+    let to = Address()
+    if address_from(text_from(e, v), base_of(p, d), to)
+      push(p.imports, Import(scope=scope, name=name, address=address_text(to)))
+
+# The whole address for the name of a module, or "".
+fn module_address(p: Page, d: nonion.Document, name: text, from: text) -> text
+  let to = Address()
+  let base = from
+  if from == ""
+    base = base_of(p, d)
+  let plain = ""
+  if starts_with(name, "/") or starts_with(name, "./") or starts_with(name, "../")
+    if address_from(name, base, to)
+      plain = address_text(to)
+  else if read_address(name, [], to)
+    plain = address_text(to)
+  let wanted = name
+  if plain != ""
+    wanted = plain
+  let best = -1
+  for i, one in p.imports
+    if one.scope != "" and one.scope != from and not (ends_with(one.scope, "/") and starts_with(from, one.scope))
+      continue
+    if one.name != wanted and not (ends_with(one.name, "/") and starts_with(wanted, one.name))
+      continue
+    if best < 0 or length(one.scope) > length(p.imports[best].scope) or one.scope == p.imports[best].scope and length(one.name) > length(p.imports[best].name)
+      best = i
+  if best >= 0
+    let one = p.imports[best]
+    return one.address + slice(wanted, length(one.name), length(wanted))
+  return plain
+
+# Answers what modules want, as far as it's there.
+fn answer_modules(e: Engine, p: Page, d: nonion.Document) -> bool
+  let any = false
+  let i = 0
+  while i < length(e.asks) and not e.stopped
+    let ask = e.asks[i]
+    let type = ask.type
+    let to = module_address(p, d, ask.name, ask.from)
+    if to == ""
+      let name = ask.name
+      give_nothing(e, i, "nobody knows where the module `" + name + "` is")
+      any = true
+      i = 0
+      continue
+    let key = type + " " + to
+    let state = get(p.module_states, key, 0)
+    if state == 0
+      want_module(e, p, d, to, type)
+      any = true
+    if state == module_there
+      let m = find_module(e, to, type)
+      if m >= 0
+        give_module(e, i, m)
+      else
+        give_source(e, i, p.module_words[key], to)
+      any = true
+      # The list is another one now.
+      i = 0
+      continue
+    if state == module_lost
+      give_nothing(e, i, "the module " + to + " can't be loaded")
+      any = true
+      i = 0
+      continue
+    i += 1
+  return any
+
+# A part of the page came back: a script or a module.
+fn part_arrived(e: Engine, p: Page, d: nonion.Document, t: Transfer, one: Arrival)
+  let fine = not one.failed and one.status >= 200 and one.status < 300
+  if t.what == Transfers.module
+    if fine
+      p.module_words[t.words] = clean_text(one.body)
+      p.module_states[t.words] = module_there
+    else
+      p.module_states[t.words] = module_lost
+      say(p, "error", "a module can't be loaded: " + t.address)
+    return
+  let words = ""
+  if fine
+    words = script_letters(one)
+  else
+    say(p, "error", "a script can't be loaded: " + t.address)
+  for list in 0..2
+    let count = length(p.queue)
+    if list == 1
+      count = length(p.blocking)
+    for i in 0..count
+      if list == 0 and p.queue[i].number == t.number
+        p.queue[i].words = words
+        p.queue[i].is_there = true
+        p.queue[i].failed = not fine
+      if list == 1 and p.blocking[i].number == t.number
+        p.blocking[i].words = words
+        p.blocking[i].is_there = true
+        p.blocking[i].failed = not fine
+
+fn script_letters(one: Arrival) -> text
+  let type = lower_ascii(arrival_header(one, "content-type"))
+  let out = one.body
+  if contains(type, "iso-8859-1") or contains(type, "windows-1252") or contains(type, "latin1")
+    let letters: [text] = []
+    for b_at in 0..length(out)
+      let b = out[b_at]
+      push(letters, letter_text(b))
+    return join(letters, "")
+  out = clean_text(out)
+  if starts_with(out, from_bytes([239, 187, 191]))
+    return slice(out, 3, length(out))
+  return out
+
+# The next step of a page. False when it has to wait for something.
+
+fn next_step(e: Engine, p: Page, d: nonion.Document) -> bool
+  if length(p.arrivals) > 0
+    let one = copy(p.arrivals[0])
+    remove(p.arrivals, 0)
+    arrive(e, p, d, one)
+    after_callback(e, p)
+    return true
+  if length(e.asks) > 0 and answer_modules(e, p, d)
+    after_callback(e, p)
+    return true
+  if length(p.running) > 0 and look_at_modules(e, p, d)
+    return true
+  if begin_step(e, p, d)
+    return true
+  if length(p.tasks) > 0
+    let one = copy(p.tasks[0])
+    remove(p.tasks, 0)
+    keep(e, one.target)
+    keep(e, one.value)
+    do_task(e, p, d, one)
+    after_callback(e, p)
+    return true
+  return do_timer(e, p, d)
+
+# A module that ran, or failed.
+fn look_at_modules(e: Engine, p: Page, d: nonion.Document) -> bool
+  for i, one in p.running
+    let state = own_cell(e, one.promise, 0)
+    if state == whole_0
+      continue
+    let o = one.node
+    let fires = one.fires
+    let promise = one.promise
+    remove(p.running, i)
+    keep(e, o)
+    if state == whole_0 + 2
+      report(e, p, own_cell(e, promise, 1))
+      let at = find(e.rejected, promise)
+      if at >= 0
+        remove(e.rejected, at)
+    if fires
+      fire(e, p, d, o, "load", 0)
+    after_callback(e, p)
+    return true
+  return false
+
+fn module_is_ready(p: Page, one: Waiting) -> bool
+  if not one.has_file
+    return true
+  return get(p.module_states, " " + one.address, 0) != module_wanted
+
+fn begin_step(e: Engine, p: Page, d: nonion.Document) -> bool
+  # Scripts that don't care about the order, and the first of those that only care about each other.
+  let first_in_order = true
+  for i, one in p.queue
+    if one.how == How.later
+      continue
+    let may = one.is_there and (not one.is_module or module_is_ready(p, one))
+    if one.how == How.in_order
+      if not first_in_order
+        may = false
+      first_in_order = false
+    if may
+      let which = copy(one)
+      remove(p.queue, i)
+      run_script_now(e, p, d, which)
+      return true
+  if length(p.blocking) > 0
+    if not p.blocking[0].is_there or waits_for_sheets(p, d)
+      return false
+    let which = copy(p.blocking[0])
+    remove(p.blocking, 0)
+    run_script_now(e, p, d, which)
+    return true
+  if not nonion.is_read(d)
+    let n = read_more(e, p, d)
+    if n < 0
+      p.ready_word = "interactive"
+      p.ready_at = page_time(p)
+      fire(e, p, d, object_of(e, p, 0), "readystatechange", 0)
+      after_callback(e, p)
+    return n != 0
+  if p.is_loaded
+    return false
+  if not p.is_ready
+    for i, one in p.queue
+      if one.how != How.later
+        continue
+      if not one.is_there or one.is_module and not module_is_ready(p, one) or waits_for_sheets(p, d)
+        return false
+      let which = copy(one)
+      remove(p.queue, i)
+      run_script_now(e, p, d, which)
+      return true
+    if length(p.running) > 0 and length(e.asks) > 0
+      return false
+    p.is_ready = true
+    fire(e, p, d, object_of(e, p, 0), "DOMContentLoaded", bit_bubbles)
+    after_callback(e, p)
+    return true
+  if length(p.queue) > 0 or length(p.picture_nodes) > 0 or waits_for_sheets(p, d) or length(p.tasks) > 0
+    return false
+  p.is_loaded = true
+  p.ready_word = "complete"
+  p.loaded_at = page_time(p)
+  fire(e, p, d, object_of(e, p, 0), "readystatechange", 0)
+  after_callback(e, p)
+  let event = new_event(e, p, "Event", "load", bit_trusted)
+  if is_heard(e, p, "load")
+    send_event(e, p, d, event, e.global)
+    after_callback(e, p)
+  if is_heard(e, p, "pageshow")
+    event = new_event(e, p, "PageTransitionEvent", "pageshow", bit_trusted)
+    send_event(e, p, d, event, e.global)
+    after_callback(e, p)
+  push(p.wants, Want(what=Wants.done))
+  return true
+
+fn do_task(e: Engine, p: Page, d: nonion.Document, one: Task)
+  match one.what
+    Tasks.fire
+      fire(e, p, d, one.target, one.words, 0)
+    Tasks.send
+      send_event(e, p, d, one.value, one.target)
+    Tasks.run
+      run_plain(e, p, one.words, page_address(d))
+    Tasks.history
+      arrive_in_history(e, p, d, one.by)
+    Tasks.read
+      finish_reading(e, p, d, one.target, one.value, WindowDo(one.by))
+
+# The timer that is due for the longest time.
+fn do_timer(e: Engine, p: Page, d: nonion.Document) -> bool
+  let now = page_time(p)
+  let best = -1
+  let gone = false
+  for i, one in p.timers
+    if one.number == 0
+      gone = true
+    else if one.at <= now and (best < 0 or one.at < p.timers[best].at)
+      best = i
+  if best < 0
+    if gone
+      drop_timers(p)
+    return false
+  let one = p.timers[best]
+  let what = one.what
+  let args = copy(one.args)
+  let depth = one.depth
+  let kind = one.kind
+  if one.every >= 0.0
+    one.at = now + max(one.every, 1.0)
+    if one.depth > 5
+      one.at = now + max(one.every, 4.0)
+    one.depth = min(one.depth + 1, 100)
+  else
+    one.number = 0
+    remove(p.timers, best)
+  keep(e, what)
+  for v in args
+    keep(e, v)
+  p.timer_depth = depth
+  if kind == 2
+    let idle = new_thing(e, p, "IdleDeadline", 1)
+    call_back(e, p, args[0], [idle])
+  else if is_string(what)
+    run_plain(e, p, text_from(e, what), page_address(d))
+  else if is_function(e, what)
+    call_back(e, p, what, args)
+  else
+    # A load that took too long.
+    ask_timed_out(e, p, d, what, args[0])
+  p.timer_depth = 0
+  after_callback(e, p)
+  return true
+
+fn drop_timers(p: Page)
+  let left: [Timer] = []
+  while length(p.timers) > 0
+    let one = pop(p.timers)
+    if one.number > 0
+      push(left, one)
+  reverse(left)
+  p.timers = left
+
+fn call_back(e: Engine, p: Page, what: int, args: [int])
+  call(e, what, e.global, args)
+  if e.thrown and not e.stopped
+    e.thrown = false
+    report(e, p, e.error)
+
+fn ask_timed_out(e: Engine, p: Page, d: nonion.Document, o: int, number: int)
+  if field(e, o, 4) != number or transfer_at(p, whole_of(number)) < 0
+    return
+  drop_transfer(p, whole_of(number))
+  clear_ask(e, o)
+  ask_failed(e, p, d, o, "timeout")
+
+# Promises that failed and that nobody looked after.
+fn tell_rejected(e: Engine, p: Page, d: nonion.Document)
+  if length(e.rejected) == 0
+    return
+  let all = copy(e.rejected)
+  clear(e.rejected)
+  for promise in all
+    keep(e, promise)
+  for promise in all
+    let reason = own_cell(e, promise, 1)
+    let event = new_event(e, p, "PromiseRejectionEvent", "unhandledrejection", bit_cancelable + bit_trusted)
+    set_event_more(e, event, EventDo.promise, promise)
+    set_event_more(e, event, EventDo.reason, reason)
+    if not is_heard(e, p, "unhandledrejection") or send_event(e, p, d, event, e.global)
+      say(p, "error", "Uncaught (in promise) " + mistake_line(e, reason) + shown_stack(e, reason))
+
+# Between two steps nothing holds on to anything, so what nobody uses any more can go.
+fn settle_page(e: Engine, p: Page, d: nonion.Document)
+  if e.stopped
+    e.stopped = false
+    e.thrown = false
+    say(p, "error", "a script took too long and was stopped")
+  tell_rejected(e, p, d)
+  if e.used > e.used_most
+    e.fresh_at = 0
+    clean_up(e)
+  if length(p.dead) > 0 and nonion.is_read(d)
+    free_dead(p, d)
+
+# What comes before each new picture of the page.
+fn do_frames(e: Engine, p: Page, d: nonion.Document)
+  let now = number_value(page_time(p))
+  let all: [Timer] = []
+  while length(p.frames) > 0
+    push(all, pop(p.frames))
+  for one in all
+    keep(e, one.what)
+  # They have to be there still, so that one can call another off.
+  while length(all) > 0
+    let one = pop(all)
+    if one.number > 0 and not contains(p.dropped, one.number)
+      call_back(e, p, one.what, [now])
+      after_callback(e, p)
+    if e.stopped
+      break
+  clear(p.dropped)
+  send_scrolls(e, p, d)
+  if length(p.watching) > 0 and length(p.plans) > 0
+    look_around(e, p, d)
+    after_callback(e, p)
+
+fn send_scrolls(e: Engine, p: Page, d: nonion.Document)
+  let all = copy(p.scrolled)
+  clear(p.scrolled)
+  if d.top != p.last_top
+    p.last_top = d.top
+    if not contains(all, 0)
+      push(all, 0)
+  for n in all
+    if n == 0
+      fire(e, p, d, object_of(e, p, 0), "scroll", bit_bubbles)
+    else if bit_and(d.nodes[n].flags, nonion.flag_free) == 0
+      fire(e, p, d, object_of(e, p, n), "scroll", 0)
+    after_callback(e, p)
+  if p.selected_anew
+    p.selected_anew = false
+    fire(e, p, d, object_of(e, p, 0), "selectionchange", 0)
+    after_callback(e, p)

@@ -72,12 +72,20 @@ fn read_sheets(l: Looks, d: Document)
       if name == n_style
         let type = small_letters(attribute(d, at, "type"))
         if (type == "" or type == "text/css") and media_text_fits(l, attribute(d, at, "media"))
-          read_sheet(l, d, inner_text(d, at), level_sheet)
+          read_sheet(l, d, sheet_words(d, at), level_sheet)
       else if name == n_link and has_attribute(d, at, "href") and not has_attribute(d, at, "disabled")
         let words = split(small_letters(attribute(d, at, "rel")))
         if contains(words, "stylesheet") and not contains(words, "alternate") and media_text_fits(l, attribute(d, at, "media"))
           read_file_of(l, d, trim(attribute(d, at, "href")), Around(level=level_sheet, layer=no_layer))
     at = next_node(d, at, 0)
+  if contains(d.sheets, 0)
+    read_sheet(l, d, d.sheets[0], level_sheet)
+
+# What is in a `style` element, or what a script made of it.
+fn sheet_words(d: Document, node: int) -> text
+  if contains(d.sheets, node)
+    return d.sheets[node]
+  return inner_text(d, node)
 
 fn media_text_fits(l: Looks, media: text) -> bool
   if trim(media) == ""
@@ -96,10 +104,12 @@ fn sheets_sign(l: Looks, d: Document) -> text
     if d.nodes[at].kind == Kind.element and d.nodes[at].space == Space.html
       let name = d.nodes[at].name
       if name == n_style
-        out += f"\nstyle {small_letters(attribute(d, at, "type"))} {attribute(d, at, "media")}\n{inner_text(d, at)}"
+        out += f"\nstyle {small_letters(attribute(d, at, "type"))} {attribute(d, at, "media")}\n{sheet_words(d, at)}"
       else if name == n_link and has_attribute(d, at, "href")
         out += f"\nlink {has_attribute(d, at, "disabled")} {attribute(d, at, "rel")} {attribute(d, at, "media")} {attribute(d, at, "href")}"
     at = next_node(d, at, 0)
+  if contains(d.sheets, 0)
+    out += "\nadded " + d.sheets[0]
   return out
 
 # Remembers how much there is after reading the sheets. What comes later is by the elements, and `rewind` takes it away again.

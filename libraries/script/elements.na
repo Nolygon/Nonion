@@ -1,0 +1,1025 @@
+# Elements: attributes, what is in them as HTML, styles and sizes.
+
+enum ElementDo
+  namespaceURI prefix localName tagName classList shadowRoot attributes hasAttributes getAttributeNames getAttribute getAttributeNS setAttribute
+  setAttributeNS removeAttribute removeAttributeNS toggleAttribute hasAttribute hasAttributeNS getAttributeNode getAttributeNodeNS
+  setAttributeNode removeAttributeNode attachShadow closest matches insertAdjacentElement insertAdjacentText insertAdjacentHTML assignedSlot
+  innerHTML outerHTML getHTML setHTMLUnsafe
+  getBoundingClientRect getClientRects checkVisibility scrollIntoView scrollTo scrollBy scrollTop scrollLeft scrollWidth scrollHeight
+  clientTop clientLeft clientWidth clientHeight setPointerCapture releasePointerCapture hasPointerCapture
+  elementDir dataset innerText outerText draggable spellcheck contentEditable isContentEditable tabIndex
+  offsetParent offsetTop offsetLeft offsetWidth offsetHeight style click focus blur
+  svgClassName ownerSVGElement viewportElement getBBox getTotalLength
+  assignedNodes assignedElements assignSlot templateContent ownText
+  listLength listItem listNamed listContains radioValue
+  traitCount traitAt traitNamed traitNamedNS putTrait dropTrait dropTraitNS
+  tokenCount tokenAt hasToken addTokens removeTokens toggleToken replaceToken supportsToken tokenText tokenString relList sizes frameSandbox outputFor
+  cssText styleLength styleItem getPropertyValue getPropertyPriority setProperty removeProperty parentRule cssFloat
+  rectX rectY rectWidth rectHeight rectTop rectRight rectBottom rectLeft rectJson rectFrom
+  end_of_elements
+
+fn element_do(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, n: int, f: int) -> int
+  if n < 0
+    return host_do(e, p, d, what, o, f)
+  match what
+    ElementDo.namespaceURI
+      return text_or_null(e, space_uri(p, d, n))
+    ElementDo.prefix
+      return text_or_null(e, get(p.prefixes, n, ""))
+    ElementDo.localName
+      return text_value(e, d.names[d.nodes[n].name])
+    ElementDo.tagName
+      return tag_name(e, p, d, n)
+    ElementDo.classList
+      return tokens_of(e, p, o, Extra.classes, "class")
+    ElementDo.relList
+      return tokens_of(e, p, o, Extra.rels, "rel")
+    ElementDo.sizes
+      return tokens_of(e, p, o, Extra.sizes, "sizes")
+    ElementDo.frameSandbox
+      return tokens_of(e, p, o, Extra.sandbox, "sandbox")
+    ElementDo.outputFor
+      return tokens_of(e, p, o, Extra.outputs, "for")
+    ElementDo.shadowRoot
+      let shadow = get(p.shadows, n, 0)
+      if shadow == 0 or not p.shadow_hosts[shadow]
+        return null_value
+      return object_of(e, p, shadow)
+    ElementDo.attributes
+      return traits_of(e, p, o)
+    ElementDo.hasAttributes
+      return truth(d.nodes[n].attributes > 0)
+    ElementDo.getAttributeNames
+      let out = new_list_with(e, 0)
+      let at = int(d.nodes[n].attributes)
+      while at > 0
+        push_to_list(e, out, text_value(e, nonion.attribute_name(d, at)))
+        at = d.attributes[at].next
+      return out
+    ElementDo.getAttribute
+      let at = trait_named(p, d, n, text_arg(e, f, 0))
+      if e.thrown or at == 0
+        return null_value
+      return text_value(e, nonion.attribute_value(d, at))
+    ElementDo.getAttributeNS
+      let at = trait_in_space(p, d, n, nullable_text(e, f, 0), text_arg(e, f, 1))
+      if e.thrown or at == 0
+        return null_value
+      return text_value(e, nonion.attribute_value(d, at))
+    ElementDo.hasAttribute
+      return truth(trait_named(p, d, n, text_arg(e, f, 0)) > 0)
+    ElementDo.hasAttributeNS
+      return truth(trait_in_space(p, d, n, nullable_text(e, f, 0), text_arg(e, f, 1)) > 0)
+    ElementDo.setAttribute
+      let name = text_arg(e, f, 0)
+      let value = text_arg(e, f, 1)
+      if e.thrown
+        return undefined
+      if not is_attribute_name(name)
+        throw_dom(e, p, "InvalidCharacterError", "`" + name + "` can't be the name of an attribute")
+        return undefined
+      set_named(e, p, d, n, name, value)
+      return undefined
+    ElementDo.setAttributeNS
+      let uri = nullable_text(e, f, 0)
+      let name = text_arg(e, f, 1)
+      let value = text_arg(e, f, 2)
+      let parts = Parted()
+      if e.thrown or not part_name(e, p, uri, name, parts, false)
+        return undefined
+      let space = space_named(uri)
+      if space == nonion.Space.plain
+        change_attribute(e, p, d, n, name, space, value)
+      else
+        change_attribute(e, p, d, n, parts.local, space, value)
+      return undefined
+    ElementDo.removeAttribute
+      let at = trait_named(p, d, n, text_arg(e, f, 0))
+      if not e.thrown and at > 0
+        lose_attribute(e, p, d, n, d.names[d.attributes[at].name], d.attributes[at].space)
+      return undefined
+    ElementDo.removeAttributeNS
+      let at = trait_in_space(p, d, n, nullable_text(e, f, 0), text_arg(e, f, 1))
+      if not e.thrown and at > 0
+        lose_attribute(e, p, d, n, d.names[d.attributes[at].name], d.attributes[at].space)
+      return undefined
+    ElementDo.toggleAttribute
+      let name = text_arg(e, f, 0)
+      if e.thrown
+        return undefined
+      if not is_attribute_name(name)
+        throw_dom(e, p, "InvalidCharacterError", "`" + name + "` can't be the name of an attribute")
+        return undefined
+      let at = trait_named(p, d, n, name)
+      let wanted = at == 0
+      if arg(e, f, 1) != undefined
+        wanted = to_bool(e, arg(e, f, 1))
+      if wanted and at == 0
+        set_named(e, p, d, n, name, "")
+      else if not wanted and at > 0
+        lose_attribute(e, p, d, n, d.names[d.attributes[at].name], d.attributes[at].space)
+      return truth(wanted)
+    ElementDo.getAttributeNode
+      return attr_at(e, p, d, traits_of(e, p, o), trait_named(p, d, n, text_arg(e, f, 0)))
+    ElementDo.getAttributeNodeNS
+      return attr_at(e, p, d, traits_of(e, p, o), trait_in_space(p, d, n, nullable_text(e, f, 0), text_arg(e, f, 1)))
+    ElementDo.setAttributeNode
+      return put_attr(e, p, d, o, n, arg(e, f, 0))
+    ElementDo.removeAttributeNode
+      let a = arg(e, f, 0)
+      if not is_named(e, p, a, "Attr")
+        throw_type(e, "this needs an attribute")
+        return undefined
+      if field(e, a, 0) != o
+        throw_dom(e, p, "NotFoundError", "the element doesn't have this attribute")
+        return undefined
+      let space = space_named(words_or_nothing(e, field(e, a, 2)))
+      lose_attribute(e, p, d, n, attr_store_name(e, a), space)
+      return a
+    ElementDo.attachShadow
+      return attach_shadow(e, p, d, n, arg(e, f, 0))
+    ElementDo.closest
+      let set = selectors_arg(e, p, d, f)
+      if set < 0
+        return undefined
+      let at = n
+      while at > 0
+        if is_element(d, at) and nonion.fits_selectors(d, p.finder_looks[0], set, at)
+          return object_of(e, p, at)
+        at = d.nodes[at].parent
+      return null_value
+    ElementDo.matches
+      let set = selectors_arg(e, p, d, f)
+      if set < 0
+        return undefined
+      return truth(nonion.fits_selectors(d, p.finder_looks[0], set, n))
+    ElementDo.insertAdjacentElement, ElementDo.insertAdjacentText, ElementDo.insertAdjacentHTML
+      return insert_beside(e, p, d, what, n, f)
+    ElementDo.assignedSlot
+      return null_value
+    ElementDo.assignedNodes, ElementDo.assignedElements
+      return assigned(e, p, d, n, what == ElementDo.assignedElements, option_on(e, arg(e, f, 0), "flatten"))
+    ElementDo.templateContent
+      let inner = int(d.nodes[n].from)
+      if inner <= 0
+        return null_value
+      p.hosts[inner] = n
+      return object_of(e, p, inner)
+    ElementDo.innerHTML, ElementDo.getHTML
+      if not is_html_document(p, document_for(p, d, n))
+        return text_value(e, xml_inside(p, d, n, ""))
+      return text_value(e, nonion.html_of(d, n, true))
+    ElementDo.outerHTML
+      if not is_html_document(p, document_for(p, d, n))
+        return text_value(e, xml_of(p, d, n, ""))
+      return text_value(e, nonion.whole_html_of(d, n, true))
+    ElementDo.setHTMLUnsafe
+      element_set(e, p, d, ElementDo.innerHTML, o, n, arg(e, f, 0))
+      return undefined
+    ElementDo.getBoundingClientRect
+      let x = extent_of(p, d, n)
+      return new_rect(e, p, x.left - window_left(d), x.top - d.top, x.w, x.h)
+    ElementDo.getBBox
+      let x = extent_of(p, d, n)
+      return new_rect(e, p, 0.0, 0.0, x.w, x.h)
+    ElementDo.getTotalLength
+      return whole_0
+    ElementDo.getClientRects
+      let x = extent_of(p, d, n)
+      let out = new_host(e, p, "DOMRectList", list_fields)
+      let rects: [int] = []
+      if x.shown
+        push(rects, new_rect(e, p, x.left - window_left(d), x.top - d.top, x.w, x.h))
+      fix_list(e, out, rects)
+      return out
+    ElementDo.checkVisibility
+      if not extent_of(p, d, n).shown
+        return false_value
+      let how = arg(e, f, 0)
+      if (option_on(e, how, "checkVisibilityCSS") or option_on(e, how, "visibilityProperty")) and style_now(p, d, n, "visibility") != "visible"
+        return false_value
+      if (option_on(e, how, "checkOpacity") or option_on(e, how, "opacityProperty")) and style_now(p, d, n, "opacity") == "0"
+        return false_value
+      return true_value
+    ElementDo.clientTop
+      return rounded(extent_of(p, d, n).line_top)
+    ElementDo.clientLeft
+      return rounded(extent_of(p, d, n).line_left)
+    ElementDo.clientWidth
+      if is_view_root(d, n)
+        return rounded(p.looks[0].width)
+      return rounded(extent_of(p, d, n).inner_w)
+    ElementDo.clientHeight
+      if is_view_root(d, n)
+        return rounded(p.looks[0].height)
+      return rounded(extent_of(p, d, n).inner_h)
+    ElementDo.scrollWidth
+      let x = extent_of(p, d, n)
+      if is_view_root(d, n)
+        return rounded(max(p.looks[0].width, x.all_w))
+      return rounded(max(x.inner_w, x.all_w))
+    ElementDo.scrollHeight
+      let x = extent_of(p, d, n)
+      if is_view_root(d, n)
+        return rounded(max(p.looks[0].height, page_height(p, d)))
+      return rounded(max(x.inner_h, x.all_h))
+    ElementDo.scrollTop
+      if is_view_root(d, n)
+        return number_value(number64(d.top))
+      return number_value(number64(get(d.down, n, 0.0)))
+    ElementDo.scrollLeft
+      if is_view_root(d, n)
+        return whole_0
+      return number_value(number64(get(d.aside, n, 0.0)))
+    ElementDo.scrollTo, ElementDo.scrollBy
+      scroll_element(e, p, d, n, f, what == ElementDo.scrollBy)
+      return undefined
+    ElementDo.scrollIntoView
+      let x = extent_of(p, d, n)
+      let top = x.top
+      let how = arg(e, f, 0)
+      if how == false_value or is_object(how) and text_option(e, how, "block") == "end"
+        top = x.top + x.h - p.looks[0].height
+      else if is_object(how) and text_option(e, how, "block") == "center"
+        top = x.top + x.h / 2.0 - p.looks[0].height / 2.0
+      else if is_object(how) and text_option(e, how, "block") == "nearest"
+        if x.top >= d.top and x.top + x.h <= d.top + p.looks[0].height
+          return undefined
+      scroll_page(e, p, d, top)
+      return undefined
+    ElementDo.setPointerCapture
+      p.captured = n
+      return undefined
+    ElementDo.releasePointerCapture
+      p.captured = 0
+      return undefined
+    ElementDo.hasPointerCapture
+      return truth(p.captured == n)
+    ElementDo.elementDir
+      let v = lower_ascii(nonion.attribute(d, n, "dir"))
+      if v != "ltr" and v != "rtl" and v != "auto"
+        v = ""
+      return text_value(e, v)
+    ElementDo.dataset
+      let there = extra(e, o, Extra.dataset)
+      if there != undefined
+        return there
+      let out = new_host(e, p, "DOMStringMap", 2)
+      set_field(e, out, 0, whole_0 + int(Host.dataset))
+      set_field(e, out, 1, o)
+      set_extra(e, o, Extra.dataset, out)
+      return out
+    ElementDo.innerText, ElementDo.outerText
+      return text_value(e, shown_text(p, d, n))
+    ElementDo.ownText
+      let out = ""
+      let at = first_child(d, n)
+      while at > 0
+        if d.nodes[at].kind == nonion.Kind.words
+          out += nonion.text_of(d, at)
+        at = d.nodes[at].next
+      return text_value(e, out)
+    ElementDo.draggable
+      let v = lower_ascii(nonion.attribute(d, n, "draggable"))
+      return truth(v == "true" or v != "false" and (is_html(d, n, "img") or is_html(d, n, "a") and nonion.has_attribute(d, n, "href")))
+    ElementDo.spellcheck
+      return truth(lower_ascii(nonion.attribute(d, n, "spellcheck")) != "false")
+    ElementDo.contentEditable
+      let v = lower_ascii(nonion.attribute(d, n, "contenteditable"))
+      if not nonion.has_attribute(d, n, "contenteditable") or v != "" and v != "true" and v != "false" and v != "plaintext-only"
+        v = "inherit"
+      else if v == ""
+        v = "true"
+      return text_value(e, v)
+    ElementDo.isContentEditable
+      let at = n
+      while at > 0
+        if nonion.has_attribute(d, at, "contenteditable")
+          return truth(lower_ascii(nonion.attribute(d, at, "contenteditable")) != "false")
+        at = d.nodes[at].parent
+      return false_value
+    ElementDo.tabIndex
+      let default = -1
+      if contains(["input", "select", "textarea", "button", "iframe", "summary", "object"], d.names[d.nodes[n].name]) or (is_html(d, n, "a") or is_html(d, n, "area")) and nonion.has_attribute(d, n, "href")
+        default = 0
+      return whole_0 + whole_in(nonion.attribute(d, n, "tabindex"), default)
+    ElementDo.offsetParent
+      return object_or_null(e, p, offset_parent(p, d, n))
+    ElementDo.offsetTop, ElementDo.offsetLeft
+      let x = extent_of(p, d, n)
+      let parent = offset_parent(p, d, n)
+      let from = 0.0
+      if parent > 0 and not is_html(d, parent, "body")
+        let y = extent_of(p, d, parent)
+        if what == ElementDo.offsetTop
+          from = y.top + y.line_top
+        else
+          from = y.left + y.line_left
+      if what == ElementDo.offsetTop
+        return rounded(x.top - from)
+      return rounded(x.left - from)
+    ElementDo.offsetWidth
+      return rounded(extent_of(p, d, n).w)
+    ElementDo.offsetHeight
+      return rounded(extent_of(p, d, n).h)
+    ElementDo.style
+      let there = extra(e, o, Extra.style)
+      if there != undefined
+        return there
+      let out = new_host(e, p, "CSSStyleDeclaration", 3)
+      set_field(e, out, 0, whole_0 + int(Host.style))
+      set_field(e, out, 1, o)
+      set_extra(e, o, Extra.style, out)
+      return out
+    ElementDo.click
+      click_element(e, p, d, n)
+      return undefined
+    ElementDo.focus
+      focus_element(e, p, d, n)
+      return undefined
+    ElementDo.blur
+      if d.focused == n
+        focus_element(e, p, d, 0)
+      return undefined
+    ElementDo.svgClassName
+      let out = plain_object(e)
+      put_named(e, out, "baseVal", text_value(e, nonion.attribute(d, n, "class")), all_flags)
+      put_named(e, out, "animVal", text_value(e, nonion.attribute(d, n, "class")), all_flags)
+      return out
+    ElementDo.ownerSVGElement, ElementDo.viewportElement
+      let at = int(d.nodes[n].parent)
+      while at > 0
+        if d.nodes[at].space == nonion.Space.svg and d.names[d.nodes[at].name] == "svg"
+          return object_of(e, p, at)
+        at = d.nodes[at].parent
+      return null_value
+    else
+      return undefined
+
+fn element_set(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, n: int, v: int)
+  if n < 0
+    host_put(e, p, d, what, o, v)
+    return
+  match what
+    ElementDo.innerHTML
+      let words = letters_of_nothing(e)
+      if v != null_value
+        words = to_text(e, v)
+      if e.thrown
+        return
+      let around = n
+      let to = n
+      if is_html(d, n, "template") and d.nodes[n].from > 0
+        to = d.nodes[n].from
+      if d.nodes[n].kind == nonion.Kind.fragment
+        around = get(p.hosts, n, n)
+      let part = parse_for(e, p, d, around, text_from(e, words))
+      if part >= 0
+        replace_all(e, p, d, part, to)
+    ElementDo.outerHTML
+      let words = letters_of_nothing(e)
+      if v != null_value
+        words = to_text(e, v)
+      let parent = int(d.nodes[n].parent)
+      if e.thrown or parent < 0
+        return
+      if d.nodes[parent].kind == nonion.Kind.document
+        throw_dom(e, p, "NoModificationAllowedError", "the root of a document can't be replaced this way")
+        return
+      let part = parse_for(e, p, d, parent, text_from(e, words))
+      if part >= 0
+        replace_node(e, p, d, n, part, parent, d.nodes[n].next)
+    ElementDo.innerText, ElementDo.outerText
+      let words = letters_of_nothing(e)
+      if v != null_value
+        words = to_text(e, v)
+      if e.thrown
+        return
+      let part = lines_as_nodes(p, d, text_from(e, words), document_for(p, d, n))
+      if what == ElementDo.innerText
+        replace_all(e, p, d, part, n)
+      else if d.nodes[n].parent > 0
+        replace_node(e, p, d, n, part, d.nodes[n].parent, d.nodes[n].next)
+    ElementDo.ownText
+      node_set(e, p, d, NodeDo.textContent, o, n, to_text(e, v))
+    ElementDo.elementDir
+      set_from(e, p, d, n, "dir", v)
+    ElementDo.draggable, ElementDo.spellcheck
+      let word = "false"
+      if to_bool(e, v)
+        word = "true"
+      if what == ElementDo.draggable
+        change_attribute(e, p, d, n, "draggable", nonion.Space.plain, word)
+      else
+        change_attribute(e, p, d, n, "spellcheck", nonion.Space.plain, word)
+    ElementDo.contentEditable
+      let word = lower_ascii(text_from(e, to_text(e, v)))
+      if word == "inherit"
+        lose_attribute(e, p, d, n, "contenteditable", nonion.Space.plain)
+      else if word == "true" or word == "false" or word == "plaintext-only"
+        change_attribute(e, p, d, n, "contenteditable", nonion.Space.plain, word)
+      else
+        throw_dom(e, p, "SyntaxError", "`contentEditable` can't be this")
+    ElementDo.tabIndex
+      let count = to_int32(e, v)
+      if not e.thrown
+        change_attribute(e, p, d, n, "tabindex", nonion.Space.plain, text(count))
+    ElementDo.scrollTop
+      let to = number(to_number(e, v))
+      if is_view_root(d, n)
+        scroll_page(e, p, d, to)
+      else
+        scroll_box(e, p, d, n, get(d.aside, n, 0.0), to)
+    ElementDo.scrollLeft
+      let to = number(to_number(e, v))
+      if not is_view_root(d, n)
+        scroll_box(e, p, d, n, to, get(d.down, n, 0.0))
+    ElementDo.style
+      let words = to_text(e, v)
+      if not e.thrown
+        change_attribute(e, p, d, n, "style", nonion.Space.plain, text_from(e, words))
+    else
+      return
+
+fn set_from(e: Engine, p: Page, d: nonion.Document, n: int, name: text, v: int)
+  let words = to_text(e, v)
+  if not e.thrown
+    change_attribute(e, p, d, n, name, nonion.Space.plain, text_from(e, words))
+
+fn text_option(e: Engine, o: int, name: text) -> text
+  let v = option(e, o, name)
+  if v == undefined or e.thrown
+    return ""
+  return text_from(e, to_text(e, v))
+
+fn rounded(size: number) -> int
+  return whole_0 + int(floor(size + 0.5))
+
+fn is_view_root(d: nonion.Document, n: int) -> bool
+  if d.quirks == nonion.Quirks.full
+    return is_html(d, n, "body")
+  return is_html(d, n, "html") and d.nodes[n].parent == 0
+
+fn window_left(d: nonion.Document) -> number
+  return 0.0
+
+fn style_now(p: Page, d: nonion.Document, n: int, name: text) -> text
+  if not nonion.is_there(d, n)
+    return ""
+  return nonion.current_value(d, p.looks[0], n, name)
+
+fn extent_of(p: Page, d: nonion.Document, n: int) -> nonion.Extent
+  if not nonion.is_there(d, n)
+    return nonion.Extent()
+  return nonion.current_extent(d, p.looks[0], p.plans[0], n)
+
+fn page_height(p: Page, d: nonion.Document) -> number
+  let root = root_element(d, 0)
+  if root == 0
+    return 0.0
+  let x = extent_of(p, d, root)
+  return max(x.top + x.h, x.top + x.all_h)
+
+fn offset_parent(p: Page, d: nonion.Document, n: int) -> int
+  if is_view_root(d, n) or is_html(d, n, "body") or not extent_of(p, d, n).shown or style_now(p, d, n, "position") == "fixed"
+    return 0
+  let own = style_now(p, d, n, "position")
+  let at = int(d.nodes[n].parent)
+  while at > 0
+    if is_html(d, at, "body") or style_now(p, d, at, "position") != "static"
+      return at
+    if own == "static" and (is_html(d, at, "td") or is_html(d, at, "th") or is_html(d, at, "table"))
+      return at
+    at = d.nodes[at].parent
+  return 0
+
+# Attributes.
+
+# The attribute with a name as it's written, as a place in `Document.attributes`, or 0.
+fn trait_named(p: Page, d: nonion.Document, n: int, name: text) -> int
+  let wanted = name
+  if d.nodes[n].space == nonion.Space.html and is_html_document(p, document_for(p, d, n))
+    wanted = lower_ascii(name)
+  let at = nonion.attribute_at(d, n, wanted, nonion.Space.plain)
+  if at > 0 or not contains(wanted, ":") and wanted != "xmlns"
+    return at
+  at = d.nodes[n].attributes
+  while at > 0
+    if nonion.attribute_name(d, at) == wanted
+      return at
+    at = d.attributes[at].next
+  return 0
+
+fn trait_in_space(p: Page, d: nonion.Document, n: int, uri: text, name: text) -> int
+  let space = space_named(uri)
+  let at = nonion.attribute_at(d, n, name, space)
+  if at > 0 or space != nonion.Space.plain or uri == ""
+    return at
+  # One with a namespace that HTML doesn't know keeps its prefix in the name.
+  at = d.nodes[n].attributes
+  while at > 0
+    if d.attributes[at].space == space and ends_with(nonion.attribute_name(d, at), ":" + name)
+      return at
+    at = d.attributes[at].next
+  return 0
+
+fn set_named(e: Engine, p: Page, d: nonion.Document, n: int, name: text, value: text)
+  let at = trait_named(p, d, n, name)
+  if at > 0
+    change_attribute(e, p, d, n, d.names[d.attributes[at].name], d.attributes[at].space, value)
+    return
+  let wanted = name
+  if d.nodes[n].space == nonion.Space.html and is_html_document(p, document_for(p, d, n))
+    wanted = lower_ascii(name)
+  change_attribute(e, p, d, n, wanted, nonion.Space.plain, value)
+
+# Every change of an attribute by a script goes through these two.
+fn change_attribute(e: Engine, p: Page, d: nonion.Document, n: int, name: text, space: nonion.Space, value: text)
+  let at = nonion.attribute_at(d, n, name, space)
+  let old = undefined
+  let tells = p.watchers > 0 or length(p.definitions) > 0
+  if tells
+    old = null_value
+    if at > 0
+      old = text_value(e, nonion.attribute_value(d, at))
+    note_change(e, p, d, "attributes", n, name, uri_of(space, ""), old)
+  nonion.put_attribute(d, n, name, space, value)
+  attribute_changed(e, p, d, n, name, value, true)
+  if tells
+    tell_custom(e, p, d, n, name, old, text_value(e, value), space)
+
+fn lose_attribute(e: Engine, p: Page, d: nonion.Document, n: int, name: text, space: nonion.Space)
+  let at = nonion.attribute_at(d, n, name, space)
+  if at == 0
+    return
+  let old = text_value(e, nonion.attribute_value(d, at))
+  if n < length(p.objects) and p.objects[n] != 0
+    let traits = extra(e, p.objects[n], Extra.traits)
+    if traits != undefined
+      loosen_attr(e, traits, name, space, old)
+  note_change(e, p, d, "attributes", n, name, uri_of(space, ""), old)
+  nonion.drop_attribute(d, n, name, space)
+  attribute_changed(e, p, d, n, name, "", false)
+  tell_custom(e, p, d, n, name, old, null_value, space)
+
+# What a new value of some attributes means at once.
+fn attribute_changed(e: Engine, p: Page, d: nonion.Document, n: int, name: text, value: text, there: bool)
+  if length(name) > 2 and name[0] == 111 and name[1] == 110
+    if there
+      handler_from_attribute(e, p, d, n, slice(name, 2, length(name)), value)
+    else
+      drop_handler(e, p, n, slice(name, 2, length(name)))
+  else if name == "src" or name == "href" or name == "srcset" or name == "data"
+    source_changed(e, p, d, n)
+  else if name == "value" and there and is_html(d, n, "option")
+    d.judged = false
+
+# Attributes as objects: 0 the element that has it, 1 the name, 2 the namespace, 3 the prefix, and 4 the value while no element has it.
+
+fn new_attr(e: Engine, p: Page, owner: int, name: text, uri: text, prefix: text, value: text) -> int
+  let out = new_thing(e, p, "Attr", 5)
+  set_field(e, out, 0, owner)
+  set_field(e, out, 1, text_value(e, name))
+  set_field(e, out, 2, text_or_null(e, uri))
+  set_field(e, out, 3, text_or_null(e, prefix))
+  set_field(e, out, 4, text_value(e, value))
+  return out
+
+fn attr_full_name(e: Engine, a: int) -> int
+  if is_string(field(e, a, 3))
+    return text_value(e, text_from(e, field(e, a, 3)) + ":" + text_from(e, field(e, a, 1)))
+  return field(e, a, 1)
+
+# The name that `Document.attributes` has for it.
+fn attr_store_name(e: Engine, a: int) -> text
+  if space_named(words_or_nothing(e, field(e, a, 2))) == nonion.Space.plain
+    return text_from(e, attr_full_name(e, a))
+  return text_from(e, field(e, a, 1))
+
+fn attr_value(e: Engine, p: Page, d: nonion.Document, a: int) -> int
+  let owner = field(e, a, 0)
+  if not is_object(owner)
+    return field(e, a, 4)
+  let at = nonion.attribute_at(d, node_in(e, owner), attr_store_name(e, a), space_named(words_or_nothing(e, field(e, a, 2))))
+  if at == 0
+    return letters_of_nothing(e)
+  return text_value(e, nonion.attribute_value(d, at))
+
+fn set_attr_value(e: Engine, p: Page, d: nonion.Document, a: int, v: int)
+  let owner = field(e, a, 0)
+  if not is_object(owner)
+    set_field(e, a, 4, v)
+    return
+  change_attribute(e, p, d, node_in(e, owner), attr_store_name(e, a), space_named(words_or_nothing(e, field(e, a, 2))), text_from(e, v))
+
+# `attributes`: 1 the element, 2 a list with the objects that scripts asked for.
+fn traits_of(e: Engine, p: Page, o: int) -> int
+  let there = extra(e, o, Extra.traits)
+  if there != undefined
+    return there
+  let out = new_host(e, p, "NamedNodeMap", 3)
+  set_field(e, out, 0, whole_0 + int(Host.traits))
+  set_field(e, out, 1, o)
+  set_field(e, out, 2, new_list_with(e, 2))
+  set_extra(e, o, Extra.traits, out)
+  return out
+
+# The object for the attribute at a place in `Document.attributes`.
+fn attr_at(e: Engine, p: Page, d: nonion.Document, traits: int, at: int) -> int
+  if at == 0 or e.thrown
+    return null_value
+  let list = field(e, traits, 2)
+  let name = nonion.attribute_name(d, at)
+  let space = d.attributes[at].space
+  for a in items_of(e, list)
+    if text_from(e, attr_full_name(e, a)) == name and space_named(words_or_nothing(e, field(e, a, 2))) == space
+      return a
+  let local = d.names[d.attributes[at].name]
+  let prefix = ""
+  if space != nonion.Space.plain and length(name) > length(local)
+    prefix = slice(name, 0, length(name) - length(local) - 1)
+  let a = new_attr(e, p, field(e, traits, 1), local, uri_of(space, ""), prefix, "")
+  push_to_list(e, list, a)
+  return a
+
+# An attribute leaves its element, but its object keeps the value.
+fn loosen_attr(e: Engine, traits: int, name: text, space: nonion.Space, value: int)
+  let list = field(e, traits, 2)
+  let left = new_list_with(e, 2)
+  for a in items_of(e, list)
+    if attr_store_name(e, a) == name and space_named(words_or_nothing(e, field(e, a, 2))) == space
+      set_field(e, a, 0, null_value)
+      set_field(e, a, 4, value)
+    else
+      push_to_list(e, left, a)
+  set_field(e, traits, 2, left)
+
+fn put_attr(e: Engine, p: Page, d: nonion.Document, o: int, n: int, a: int) -> int
+  if not is_named(e, p, a, "Attr")
+    throw_type(e, "this needs an attribute")
+    return undefined
+  if field(e, a, 0) == o
+    return a
+  if is_object(field(e, a, 0))
+    throw_dom(e, p, "InUseAttributeError", "another element has this attribute")
+    return undefined
+  let traits = traits_of(e, p, o)
+  let name = attr_store_name(e, a)
+  let space = space_named(words_or_nothing(e, field(e, a, 2)))
+  let at = nonion.attribute_at(d, n, name, space)
+  let old = attr_at(e, p, d, traits, at)
+  if at > 0
+    loosen_attr(e, traits, name, space, text_value(e, nonion.attribute_value(d, at)))
+  let value = text_from(e, field(e, a, 4))
+  set_field(e, a, 0, o)
+  push_to_list(e, field(e, traits, 2), a)
+  change_attribute(e, p, d, n, name, space, value)
+  return old
+
+# HTML.
+
+# What `source` has, read as if it were in `around`, or -1 after a mistake.
+fn parse_for(e: Engine, p: Page, d: nonion.Document, around: int, source: text) -> int
+  if not is_html_document(p, document_for(p, d, around))
+    let out = new_node(p, d, nonion.Kind.fragment, "", "", document_for(p, d, around))
+    if not read_xml_part(e, p, d, out, source, around)
+      throw_dom(e, p, "SyntaxError", "this isn't right as XML")
+      return -1
+    return out
+  let part = nonion.read_part(d, around, source, true)
+  note_loose(p, d, part)
+  if contains(source, "<script") or contains(source, "<SCRIPT")
+    quiet_scripts(p, d, part)
+  return part
+
+fn insert_beside(e: Engine, p: Page, d: nonion.Document, what: ElementDo, n: int, f: int) -> int
+  let where = lower_ascii(text_arg(e, f, 0))
+  if e.thrown
+    return undefined
+  if where != "beforebegin" and where != "afterbegin" and where != "beforeend" and where != "afterend"
+    throw_dom(e, p, "SyntaxError", "`" + where + "` isn't a place at an element")
+    return undefined
+  let outside = where == "beforebegin" or where == "afterend"
+  let parent = n
+  let before = 0
+  if outside
+    parent = d.nodes[n].parent
+    before = n
+    if where == "afterend"
+      before = d.nodes[n].next
+  else if where == "afterbegin"
+    before = first_child(d, n)
+  let m = -1
+  if what == ElementDo.insertAdjacentHTML
+    let source = text_arg(e, f, 1)
+    if e.thrown
+      return undefined
+    if outside and (parent < 0 or d.nodes[parent].kind == nonion.Kind.document)
+      throw_dom(e, p, "NoModificationAllowedError", "there's no element around this one")
+      return undefined
+    m = parse_for(e, p, d, parent, source)
+    if m < 0
+      return undefined
+  else
+    if what == ElementDo.insertAdjacentElement
+      m = node_arg(e, p, f, 1)
+      if not e.thrown and not is_element(d, m)
+        throw_type(e, "this needs an element")
+      if e.thrown
+        return undefined
+    else
+      let words = text_arg(e, f, 1)
+      if e.thrown
+        return undefined
+      m = new_node(p, d, nonion.Kind.words, "", words, document_for(p, d, n))
+    if parent < 0
+      return null_value
+  if not can_insert(e, p, d, m, parent, before, 0)
+    return undefined
+  if before == m
+    before = d.nodes[m].next
+  insert_nodes(e, p, d, m, parent, before)
+  if what == ElementDo.insertAdjacentElement
+    return arg(e, f, 1)
+  return undefined
+
+# A fragment with `words`, where a `br` stands for each new line.
+fn lines_as_nodes(p: Page, d: nonion.Document, words: text, document: int) -> int
+  let out = new_node(p, d, nonion.Kind.fragment, "", "", document)
+  let i = 0
+  let from = 0
+  while i <= length(words)
+    if i == length(words) or words[i] == 10 or words[i] == 13
+      if i > from
+        nonion.put_node(d, new_node(p, d, nonion.Kind.words, "", slice(words, from, i), document), out, 0)
+      if i < length(words)
+        nonion.put_node(d, new_element(p, d, "br", nonion.Space.html, document), out, 0)
+        if words[i] == 13 and i + 1 < length(words) and words[i + 1] == 10
+          i += 1
+      from = i + 1
+    i += 1
+  return out
+
+# `innerText`: the words as a person sees them.
+record Shown out="" gap=0 blank=true
+
+fn shown_text(p: Page, d: nonion.Document, n: int) -> text
+  if not nonion.is_there(d, n) or not extent_of(p, d, n).shown and style_now(p, d, n, "display") == "none"
+    return nonion.text_inside(d, n)
+  let s = Shown()
+  add_shown(p, d, n, s, true)
+  return s.out
+
+fn add_shown(p: Page, d: nonion.Document, n: int, s: Shown, first: bool)
+  if d.nodes[n].kind == nonion.Kind.words
+    let parent = int(d.nodes[n].parent)
+    if style_now(p, d, parent, "visibility") != "visible"
+      return
+    let words = nonion.text_of(d, n)
+    let keeps = starts_with(style_now(p, d, parent, "white-space"), "pre") or style_now(p, d, parent, "white-space") == "break-spaces"
+    let how = style_now(p, d, parent, "text-transform")
+    let out: [int] = []
+    for b_at in 0..length(words)
+      let b = words[b_at]
+      let is_blank = b == 32 or b == 9 or b == 10 or b == 13
+      if is_blank and not keeps
+        if not s.blank
+          push(out, 32)
+          s.blank = true
+        continue
+      if s.gap > 0
+        drop_blank(s, out)
+        if s.out != ""
+          for i in 0..s.gap
+            push(out, 10)
+        s.gap = 0
+      s.blank = false
+      push(out, b)
+    let more = from_bytes(out)
+    if how == "uppercase"
+      more = upper(more)
+    else if how == "lowercase"
+      more = lower(more)
+    s.out += more
+    return
+  if d.nodes[n].kind != nonion.Kind.element
+    return
+  let display = style_now(p, d, n, "display")
+  if display == "none"
+    return
+  let name = d.names[d.nodes[n].name]
+  if name == "br"
+    s.out += "\n"
+    s.blank = true
+    return
+  if contains(["select", "textarea", "input", "video", "audio", "canvas", "iframe", "object"], name) and name != "select"
+    return
+  let gap = 0
+  if name == "p"
+    gap = 2
+  else if display != "inline" and not starts_with(display, "inline-") and display != "table-cell" and display != "contents"
+    gap = 1
+  if not first and gap > 0
+    s.gap = max(s.gap, gap)
+    finish_line(s)
+  let at = first_child(d, n)
+  while at > 0
+    add_shown(p, d, at, s, false)
+    at = d.nodes[at].next
+  if display == "table-cell" and d.nodes[n].next > 0
+    s.out += "\t"
+    s.blank = true
+  if not first and gap > 0
+    s.gap = max(s.gap, gap)
+  if gap > 0 or first
+    finish_line(s)
+
+fn finish_line(s: Shown)
+  s.blank = true
+  while ends_with(s.out, " ")
+    s.out = slice(s.out, 0, length(s.out) - 1)
+
+fn drop_blank(s: Shown, out: [int])
+  while length(out) > 0 and out[length(out) - 1] == 32
+    pop(out)
+  if length(out) == 0
+    finish_line(s)
+
+# Finding by selectors.
+
+fn selectors_arg(e: Engine, p: Page, d: nonion.Document, f: int) -> int
+  let words = text_arg(e, f, 0)
+  if e.thrown
+    return -1
+  return read_selectors(e, p, d, words)
+
+fn read_selectors(e: Engine, p: Page, d: nonion.Document, words: text) -> int
+  let set = nonion.read_selectors_of(d, p.finder_looks[0], p.finder[0], words)
+  if set < 0
+    throw_dom(e, p, "SyntaxError", "`" + words + "` isn't a selector")
+  return set
+
+fn query(e: Engine, p: Page, d: nonion.Document, n: int, words: text, all: bool) -> int
+  if e.thrown
+    return undefined
+  let found: [int] = []
+  let simple = simple_id(words)
+  if simple != "" and n == 0 and not all
+    return object_or_null(e, p, nonion.by_id(d, simple))
+  let set = read_selectors(e, p, d, words)
+  if set < 0
+    return undefined
+  let l = p.finder_looks[0]
+  l.scope = n
+  let at = nonion.following(d, n, n)
+  while at > 0
+    if d.nodes[at].kind == nonion.Kind.element and nonion.fits_selectors(d, l, set, at)
+      if not all
+        return object_of(e, p, at)
+      push(found, object_of(e, p, at))
+    at = nonion.following(d, at, n)
+  if not all
+    return null_value
+  let out = new_host(e, p, "NodeList", list_fields)
+  fix_list(e, out, found)
+  return out
+
+# `main` for `#main`, and nothing for all other selectors.
+fn simple_id(words: text) -> text
+  if length(words) < 2 or words[0] != 35 or words[1] >= 48 and words[1] <= 57
+    return ""
+  for i in 1..length(words)
+    let b = words[i]
+    if not (b >= 48 and b <= 57 or b >= 65 and b <= 90 or b >= 97 and b <= 122 or b == 95 or b == 45)
+      return ""
+  return slice(words, 1, length(words))
+
+# Shadows.
+
+fn attach_shadow(e: Engine, p: Page, d: nonion.Document, n: int, how: int) -> int
+  let mode = text_option(e, how, "mode")
+  if e.thrown
+    return undefined
+  if mode != "open" and mode != "closed"
+    throw_type(e, "`mode` has to be `open` or `closed`")
+    return undefined
+  let name = d.names[d.nodes[n].name]
+  if d.nodes[n].space != nonion.Space.html or not is_custom_name(name) and not contains(["article", "aside", "blockquote", "body", "div", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "main", "nav", "p", "section", "span"], name) or contains(p.shadows, n)
+    throw_dom(e, p, "NotSupportedError", "this element can't get a shadow root")
+    return undefined
+  let shadow = nonion.make_node(d, nonion.Kind.fragment, "", "")
+  p.shadows[n] = shadow
+  p.hosts[shadow] = n
+  p.shadow_hosts[shadow] = mode == "open"
+  return object_of(e, p, shadow)
+
+# What a `slot` in a shadow shows: the children of the host that ask for it by name.
+fn assigned(e: Engine, p: Page, d: nonion.Document, n: int, only_elements: bool, flatten: bool) -> int
+  let out = new_list_with(e, 2)
+  let root = root_of(p, d, n, false)
+  let host = get(p.hosts, root, 0)
+  if host > 0 and contains(p.shadow_hosts, root)
+    let name = nonion.attribute(d, n, "name")
+    let at = first_child(d, host)
+    while at > 0
+      let is_one = is_element(d, at)
+      if (is_one or d.nodes[at].kind == nonion.Kind.words and not only_elements) and (is_one and nonion.attribute(d, at, "slot") == name or not is_one and name == "")
+        push_to_list(e, out, object_of(e, p, at))
+      at = d.nodes[at].next
+  if flatten and length_of(e, out) == 0
+    let at = first_child(d, n)
+    while at > 0
+      if is_element(d, at) or d.nodes[at].kind == nonion.Kind.words and not only_elements
+        push_to_list(e, out, object_of(e, p, at))
+      at = d.nodes[at].next
+  return out
+
+# Places and sizes as objects: 0 to 3 are left, top, width and height.
+
+fn new_rect(e: Engine, p: Page, x: number, y: number, w: number, h: number) -> int
+  let out = new_thing(e, p, "DOMRect", 4)
+  set_field(e, out, 0, number_value(number64(x)))
+  set_field(e, out, 1, number_value(number64(y)))
+  set_field(e, out, 2, number_value(number64(w)))
+  set_field(e, out, 3, number_value(number64(h)))
+  return out
+
+# Scrolling.
+
+fn scroll_element(e: Engine, p: Page, d: nonion.Document, n: int, f: int, by: bool)
+  let to = ScrollSpot()
+  spot_from(e, f, to)
+  if e.thrown
+    return
+  if is_view_root(d, n)
+    if to.has_y
+      if by
+        to.y += d.top
+      scroll_page(e, p, d, to.y)
+    return
+  let x = get(d.aside, n, 0.0)
+  let y = get(d.down, n, 0.0)
+  if to.has_x
+    if by
+      x += to.x
+    else
+      x = to.x
+  if to.has_y
+    if by
+      y += to.y
+    else
+      y = to.y
+  scroll_box(e, p, d, n, x, y)
+
+record ScrollSpot x=0.0 y=0.0 has_x=false has_y=false
+
+# Where `scrollTo(x, y)` or `scrollTo({left, top})` go.
+fn spot_from(e: Engine, f: int, out: ScrollSpot)
+  if is_object(arg(e, f, 0))
+    let x = option(e, arg(e, f, 0), "left")
+    let y = option(e, arg(e, f, 0), "top")
+    if x != undefined
+      out.has_x = true
+      out.x = safe_number(e, x)
+    if y != undefined
+      out.has_y = true
+      out.y = safe_number(e, y)
+    return
+  if arg_count(e, f) >= 2
+    out.has_x = true
+    out.has_y = true
+    out.x = safe_number(e, arg(e, f, 0))
+    out.y = safe_number(e, arg(e, f, 1))
+
+fn safe_number(e: Engine, v: int) -> number
+  let n = to_number(e, v)
+  if n != n or is_infinite(n)
+    return 0.0
+  return number(n)
+
+fn scroll_box(e: Engine, p: Page, d: nonion.Document, n: int, x: number, y: number)
+  let size = extent_of(p, d, n)
+  let how = style_now(p, d, n, "overflow-y")
+  if not size.shown or how == "visible" or how == "clip"
+    return
+  let left = clamp(x, 0.0, max(size.all_w - size.inner_w, 0.0))
+  let top = clamp(y, 0.0, max(size.all_h - size.inner_h, 0.0))
+  if left == get(d.aside, n, 0.0) and top == get(d.down, n, 0.0)
+    return
+  d.aside[n] = left
+  d.down[n] = top
+  d.stale = max(d.stale, 2)
+  note_scroll(p, n)
+
+fn scroll_page(e: Engine, p: Page, d: nonion.Document, y: number)
+  let top = clamp(y, 0.0, max(page_height(p, d) - p.looks[0].height, 0.0))
+  if top == d.top
+    return
+  d.top = top
+  push(d.wishes, nonion.Wish(errand=nonion.Errand.scroll, top=top))
+  note_scroll(p, 0)
+
+# Those who listen hear of it with the next frame.
+fn note_scroll(p: Page, n: int)
+  if not contains(p.scrolled, n)
+    push(p.scrolled, n)

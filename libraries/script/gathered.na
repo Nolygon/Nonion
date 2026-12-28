@@ -1,0 +1,695 @@
+# Objects with an answer to every name or number: lists of nodes, `classList`, `dataset`, `attributes`, `style` and stores. Each remembers
+# in its first field what it is.
+
+enum Host list traits tokens dataset style computed store rule_style named_window
+
+# Lists: 1 what they gather, 2 the object of the node that they look in, 3 and 4 what they look for, 5 and 6 the versions of the page when they
+# looked the last time, 7 a block with what they found, 8 how many that is, 9 whether they also know names.
+const list_fields = 10
+
+enum Gather fixed kids parts tag tag_in_space class name images embeds links forms scripts anchors options picked rows section_rows cells bodies fields field_set labels areas offered
+
+fn new_list(e: Engine, p: Page, o: int, what: Gather, first: text, second: text, interface: text) -> int
+  let out = new_host(e, p, interface, list_fields)
+  set_field(e, out, 0, whole_0 + int(Host.list))
+  set_field(e, out, 1, whole_0 + int(what))
+  set_field(e, out, 2, o)
+  set_field(e, out, 3, text_value(e, first))
+  set_field(e, out, 4, text_value(e, second))
+  set_field(e, out, 5, whole_0 - 1)
+  set_field(e, out, 6, whole_0 - 1)
+  set_field(e, out, 8, whole_0)
+  if interface != "NodeList" and interface != "RadioNodeList"
+    set_field(e, out, 9, true_value)
+  return out
+
+# A list that belongs to its node and stays the same.
+fn own_list(e: Engine, p: Page, d: nonion.Document, o: int, n: int, where: Extra, what: Gather, interface: text) -> int
+  let there = extra(e, o, where)
+  if there != undefined
+    return there
+  let out = new_list(e, p, o, what, "", "", interface)
+  set_extra(e, o, where, out)
+  return out
+
+# What `getElementsBy...` gives back. The same question gets the same list, until the next clean-up.
+fn found_list(e: Engine, p: Page, d: nonion.Document, o: int, what: Gather, first: text, second: text) -> int
+  if e.thrown
+    return undefined
+  let key = f"{o} {int(what)} {first} {second}"
+  let there = get(p.lists, key, 0)
+  if there != 0
+    return there
+  let interface = "HTMLCollection"
+  if what == Gather.name
+    interface = "NodeList"
+  let out = new_list(e, p, o, what, first, second, interface)
+  p.lists[key] = out
+  return out
+
+# Fills a list that never changes. Its items are objects.
+fn fix_list(e: Engine, list: int, items: [int])
+  let block = new_values(e, length(items) + 1, undefined)
+  for i, v in items
+    e.cells[block + 1 + i] = v
+  set_field(e, list, 0, whole_0 + int(Host.list))
+  set_field(e, list, 1, whole_0 + int(Gather.fixed))
+  set_field(e, list, 7, block + block_0)
+  set_field(e, list, 8, whole_0 + length(items))
+
+# A fixed list of nodes.
+fn fixed_nodes(e: Engine, p: Page, nodes: [int], interface: text) -> int
+  let items: [int] = []
+  for n in nodes
+    push(items, object_of(e, p, n))
+  let out = new_host(e, p, interface, list_fields)
+  fix_list(e, out, items)
+  if interface != "NodeList"
+    set_field(e, out, 9, true_value)
+  return out
+
+fn list_size(e: Engine, p: Page, d: nonion.Document, list: int) -> int
+  refresh(e, p, d, list)
+  return whole_of(field(e, list, 8))
+
+# The item at a place as an object, or `absent`.
+fn list_at(e: Engine, p: Page, d: nonion.Document, list: int, i: int) -> int
+  refresh(e, p, d, list)
+  if i < 0 or i >= whole_of(field(e, list, 8))
+    return absent
+  let v = e.cells[field(e, list, 7) - block_0 + 1 + i]
+  if is_whole(v)
+    return object_of(e, p, whole_of(v))
+  return v
+
+# Looks again when the page changed.
+fn refresh(e: Engine, p: Page, d: nonion.Document, list: int)
+  let what = Gather(field_int(e, list, 1))
+  if what == Gather.fixed
+    return
+  let n = node_in(e, field(e, list, 2))
+  let version = d.version
+  if what == Gather.kids or what == Gather.parts
+    version = d.nodes[n].version
+  let traits = d.traits
+  if what == Gather.kids or what == Gather.parts or what == Gather.tag or what == Gather.tag_in_space
+    traits = 0
+  if field(e, list, 5) == whole_0 + version and field(e, list, 6) == whole_0 + traits
+    return
+  set_field(e, list, 5, whole_0 + version)
+  set_field(e, list, 6, whole_0 + traits)
+  let out: [int] = []
+  gather(e, p, d, what, n, text_from(e, field(e, list, 3)), text_from(e, field(e, list, 4)), out)
+  let block = new_values(e, length(out) + 1, undefined)
+  for i, m in out
+    e.cells[block + 1 + i] = whole_0 + m
+  set_field(e, list, 7, block + block_0)
+  set_field(e, list, 8, whole_0 + length(out))
+
+fn gather(e: Engine, p: Page, d: nonion.Document, what: Gather, n: int, first: text, second: text, out: [int])
+  if what == Gather.kids or what == Gather.parts
+    let at = first_child(d, n)
+    while at > 0
+      if what == Gather.kids or is_element(d, at)
+        push(out, at)
+      at = d.nodes[at].next
+    return
+  if gather_fields(p, d, what, n, out)
+    return
+  let words: [text] = []
+  let small = lower_ascii(first)
+  let loose = false
+  if what == Gather.class
+    words = split(blanks_as_one(first))
+    if length(words) == 0
+      return
+    loose = n == 0 and d.quirks == nonion.Quirks.full
+  let id = get(d.ids, first, -1)
+  let small_id = get(d.ids, small, -1)
+  let html_page = is_html_document(p, document_for(p, d, n))
+  let at = nonion.following(d, n, n)
+  while at > 0
+    if d.nodes[at].kind == nonion.Kind.element
+      let fits = false
+      let space = d.nodes[at].space
+      match what
+        Gather.tag
+          if first == "*"
+            fits = true
+          else if contains(p.prefixes, at) or contains(first, ":")
+            fits = full_name(p, d, at) == first
+          else if html_page and space == nonion.Space.html
+            fits = d.nodes[at].name == small_id
+          else
+            fits = d.nodes[at].name == id
+        Gather.tag_in_space
+          fits = (first == "*" or d.nodes[at].name == id) and (second == "*" or space_uri(p, d, at) == second)
+        Gather.class
+          let trait = nonion.attribute_at(d, at, "class", nonion.Space.plain)
+          fits = trait > 0 and has_all(nonion.attribute_value(d, trait), words, loose)
+        Gather.name
+          fits = space == nonion.Space.html and nonion.has_attribute(d, at, "name") and nonion.attribute(d, at, "name") == first
+        Gather.images
+          fits = is_html(d, at, "img")
+        Gather.embeds
+          fits = is_html(d, at, "embed")
+        Gather.forms
+          fits = is_html(d, at, "form")
+        Gather.scripts
+          fits = is_html(d, at, "script")
+        Gather.areas
+          fits = is_html(d, at, "area")
+        Gather.links
+          fits = (is_html(d, at, "a") or is_html(d, at, "area")) and nonion.has_attribute(d, at, "href")
+        Gather.anchors
+          fits = is_html(d, at, "a") and nonion.has_attribute(d, at, "name")
+        else
+          fits = false
+      if fits
+        push(out, at)
+    at = nonion.following(d, at, n)
+
+fn blanks_as_one(what: text) -> text
+  let out: [int] = []
+  for b_at in 0..length(what)
+    let b = what[b_at]
+    if b == 9 or b == 10 or b == 12 or b == 13
+      push(out, 32)
+    else
+      push(out, b)
+  return from_bytes(out)
+
+fn has_all(value: text, words: [text], loose: bool) -> bool
+  let what = value
+  if loose
+    what = lower_ascii(value)
+  for word in words
+    let wanted = word
+    if loose
+      wanted = lower_ascii(word)
+    if not has_word(what, wanted)
+      return false
+  return true
+
+# Whether one of the words between blanks is this one.
+fn has_word(what: text, word: text) -> bool
+  let size = length(word)
+  let i = 0
+  while i < length(what)
+    while i < length(what) and is_blank(what[i])
+      i += 1
+    let from = i
+    while i < length(what) and not is_blank(what[i])
+      i += 1
+    if i - from == size and size > 0
+      let same = true
+      for k in 0..size
+        if what[from + k] != word[k]
+          same = false
+          break
+      if same
+        return true
+  return false
+
+fn is_blank(b: int) -> bool
+  return b == 32 or b >= 9 and b <= 13 and b != 11
+
+# The item with an id or a name, or `absent`.
+fn list_named(e: Engine, p: Page, d: nonion.Document, list: int, name: text) -> int
+  if name == ""
+    return absent
+  let count = list_size(e, p, d, list)
+  for i in 0..count
+    let n = whole_node(e, list, i)
+    if n > 0 and (nonion.attribute(d, n, "id") == name or d.nodes[n].space == nonion.Space.html and nonion.attribute(d, n, "name") == name)
+      return object_of(e, p, n)
+  return absent
+
+fn whole_node(e: Engine, list: int, i: int) -> int
+  let v = e.cells[field(e, list, 7) - block_0 + 1 + i]
+  if is_whole(v)
+    return whole_of(v)
+  return node_in(e, v)
+
+# Lists of words, such as `classList`: 1 the element, 2 the attribute.
+
+fn tokens_of(e: Engine, p: Page, o: int, where: Extra, name: text) -> int
+  let there = extra(e, o, where)
+  if there != undefined
+    return there
+  let out = new_host(e, p, "DOMTokenList", 3)
+  set_field(e, out, 0, whole_0 + int(Host.tokens))
+  set_field(e, out, 1, o)
+  set_field(e, out, 2, text_value(e, name))
+  set_extra(e, o, where, out)
+  return out
+
+fn token_words(e: Engine, d: nonion.Document, o: int) -> [text]
+  let out: [text] = []
+  let value = nonion.attribute(d, node_in(e, field(e, o, 1)), text_from(e, field(e, o, 2)))
+  if value == ""
+    return out
+  for word in split(blanks_as_one(value))
+    if not contains(out, word)
+      push(out, word)
+  return out
+
+fn write_tokens(e: Engine, p: Page, d: nonion.Document, o: int, words: [text])
+  let n = node_in(e, field(e, o, 1))
+  let name = text_from(e, field(e, o, 2))
+  if length(words) == 0 and not nonion.has_attribute(d, n, name)
+    return
+  change_attribute(e, p, d, n, name, nonion.Space.plain, join(words, " "))
+
+fn token_arg(e: Engine, p: Page, f: int, i: int) -> text
+  let word = text_arg(e, f, i)
+  if e.thrown
+    return ""
+  if word == ""
+    throw_dom(e, p, "SyntaxError", "a word can't be empty")
+  for b_at in 0..length(word)
+    let b = word[b_at]
+    if is_blank(b)
+      throw_dom(e, p, "InvalidCharacterError", "`" + word + "` has a blank in it")
+      return word
+  return word
+
+fn host_do(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, f: int) -> int
+  match what
+    ElementDo.listLength
+      return whole_0 + list_size(e, p, d, o)
+    ElementDo.listItem
+      let v = list_at(e, p, d, o, bit_and(to_int32(e, arg(e, f, 0)), 4294967295))
+      if v == absent
+        return null_value
+      return v
+    ElementDo.listNamed
+      let v = list_named(e, p, d, o, text_arg(e, f, 0))
+      if v == absent
+        return null_value
+      return v
+    ElementDo.listContains
+      let wanted = to_text(e, arg(e, f, 0))
+      for i in 0..list_size(e, p, d, o)
+        if same_strictly(e, list_at(e, p, d, o, i), wanted)
+          return true_value
+      return false_value
+    ElementDo.radioValue
+      for i in 0..list_size(e, p, d, o)
+        let n = whole_node(e, o, i)
+        if is_html(d, n, "input") and nonion.field_type(d, n) == "radio" and nonion.is_checked(d, n)
+          if nonion.has_attribute(d, n, "value")
+            return text_value(e, nonion.attribute(d, n, "value"))
+          return text_value(e, "on")
+      return letters_of_nothing(e)
+    ElementDo.traitCount
+      let count = 0
+      let at = int(d.nodes[node_in(e, field(e, o, 1))].attributes)
+      while at > 0
+        count += 1
+        at = d.attributes[at].next
+      return whole_0 + count
+    ElementDo.traitAt
+      return attr_at(e, p, d, o, trait_place(d, node_in(e, field(e, o, 1)), to_int(e, arg(e, f, 0))))
+    ElementDo.traitNamed
+      return attr_at(e, p, d, o, trait_named(p, d, node_in(e, field(e, o, 1)), text_arg(e, f, 0)))
+    ElementDo.traitNamedNS
+      return attr_at(e, p, d, o, trait_in_space(p, d, node_in(e, field(e, o, 1)), nullable_text(e, f, 0), text_arg(e, f, 1)))
+    ElementDo.putTrait
+      return put_attr(e, p, d, field(e, o, 1), node_in(e, field(e, o, 1)), arg(e, f, 0))
+    ElementDo.dropTrait, ElementDo.dropTraitNS
+      let n = node_in(e, field(e, o, 1))
+      let at = 0
+      if what == ElementDo.dropTrait
+        at = trait_named(p, d, n, text_arg(e, f, 0))
+      else
+        at = trait_in_space(p, d, n, nullable_text(e, f, 0), text_arg(e, f, 1))
+      if e.thrown
+        return undefined
+      if at == 0
+        throw_dom(e, p, "NotFoundError", "the element doesn't have this attribute")
+        return undefined
+      let out = attr_at(e, p, d, o, at)
+      lose_attribute(e, p, d, n, d.names[d.attributes[at].name], d.attributes[at].space)
+      return out
+    ElementDo.tokenCount
+      return whole_0 + length(token_words(e, d, o))
+    ElementDo.tokenAt
+      let words = token_words(e, d, o)
+      let i = to_int(e, arg(e, f, 0))
+      if i < 0 or i >= length(words)
+        return null_value
+      return text_value(e, words[i])
+    ElementDo.hasToken
+      return truth(contains(token_words(e, d, o), text_arg(e, f, 0)))
+    ElementDo.addTokens
+      let more: [text] = []
+      for i in 0..arg_count(e, f)
+        push(more, token_arg(e, p, f, i))
+      if e.thrown
+        return undefined
+      let words = token_words(e, d, o)
+      for word in more
+        if not contains(words, word)
+          push(words, word)
+      write_tokens(e, p, d, o, words)
+      return undefined
+    ElementDo.removeTokens
+      let less: [text] = []
+      for i in 0..arg_count(e, f)
+        push(less, token_arg(e, p, f, i))
+      if e.thrown
+        return undefined
+      let words: [text] = []
+      for word in token_words(e, d, o)
+        if not contains(less, word)
+          push(words, word)
+      write_tokens(e, p, d, o, words)
+      return undefined
+    ElementDo.toggleToken
+      let word = token_arg(e, p, f, 0)
+      if e.thrown
+        return undefined
+      let words = token_words(e, d, o)
+      let at = find(words, word)
+      let force = arg(e, f, 1)
+      if at >= 0
+        if force == undefined or not to_bool(e, force)
+          remove(words, at)
+          write_tokens(e, p, d, o, words)
+          return false_value
+        return true_value
+      if force == undefined or to_bool(e, force)
+        push(words, word)
+        write_tokens(e, p, d, o, words)
+        return true_value
+      return false_value
+    ElementDo.replaceToken
+      let old = text_arg(e, f, 0)
+      let new = text_arg(e, f, 1)
+      if e.thrown
+        return undefined
+      if old == "" or new == ""
+        throw_dom(e, p, "SyntaxError", "a word can't be empty")
+        return undefined
+      token_arg(e, p, f, 0)
+      token_arg(e, p, f, 1)
+      if e.thrown
+        return undefined
+      let words = token_words(e, d, o)
+      if not contains(words, old)
+        return false_value
+      let out: [text] = []
+      for word in words
+        let one = word
+        if word == old
+          one = new
+        if not contains(out, one)
+          push(out, one)
+      write_tokens(e, p, d, o, out)
+      return true_value
+    ElementDo.supportsToken
+      let name = text_from(e, field(e, o, 2))
+      if name == "class" or name == "sizes" or name == "for"
+        throw_type(e, "this list doesn't know which words it supports")
+        return undefined
+      let word = lower_ascii(text_arg(e, f, 0))
+      return truth(contains(["stylesheet", "alternate", "icon", "preload", "modulepreload", "prefetch", "noopener", "noreferrer", "opener", "allow-scripts", "allow-same-origin", "allow-forms", "allow-popups"], word))
+    ElementDo.tokenText, ElementDo.tokenString
+      return text_value(e, nonion.attribute(d, node_in(e, field(e, o, 1)), text_from(e, field(e, o, 2))))
+    ElementDo.cssText, ElementDo.styleLength, ElementDo.styleItem, ElementDo.getPropertyValue, ElementDo.getPropertyPriority, ElementDo.setProperty, ElementDo.removeProperty, ElementDo.parentRule, ElementDo.cssFloat
+      return style_do(e, p, d, what, o, f)
+    ElementDo.rectX
+      return field(e, o, 0)
+    ElementDo.rectY
+      return field(e, o, 1)
+    ElementDo.rectWidth
+      return field(e, o, 2)
+    ElementDo.rectHeight
+      return field(e, o, 3)
+    ElementDo.rectTop
+      return rect_edge(e, o, 1, false)
+    ElementDo.rectBottom
+      return rect_edge(e, o, 1, true)
+    ElementDo.rectLeft
+      return rect_edge(e, o, 0, false)
+    ElementDo.rectRight
+      return rect_edge(e, o, 0, true)
+    ElementDo.rectJson
+      let out = plain_object(e)
+      for i, name in ["x", "y", "width", "height"]
+        put_named(e, out, name, field(e, o, i), all_flags)
+      put_named(e, out, "top", rect_edge(e, o, 1, false), all_flags)
+      put_named(e, out, "right", rect_edge(e, o, 0, true), all_flags)
+      put_named(e, out, "bottom", rect_edge(e, o, 1, true), all_flags)
+      put_named(e, out, "left", rect_edge(e, o, 0, false), all_flags)
+      return out
+    ElementDo.rectFrom
+      let from = arg(e, f, 0)
+      return new_rect(e, p, number_option(e, from, "x"), number_option(e, from, "y"), number_option(e, from, "width"), number_option(e, from, "height"))
+    else
+      return undefined
+
+fn number_option(e: Engine, o: int, name: text) -> number
+  let v = option(e, o, name)
+  if v == undefined
+    return 0.0
+  return safe_number(e, v)
+
+fn rect_edge(e: Engine, o: int, axis: int, far: bool) -> int
+  let from = as_number64(field(e, o, axis))
+  let to = from + as_number64(field(e, o, axis + 2))
+  if far
+    return number_value(max(from, to))
+  return number_value(min(from, to))
+
+fn trait_place(d: nonion.Document, n: int, i: int) -> int
+  let at = int(d.nodes[n].attributes)
+  let left = i
+  while at > 0 and left > 0
+    at = d.attributes[at].next
+    left -= 1
+  if i < 0
+    return 0
+  return at
+
+fn host_put(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, v: int)
+  match what
+    ElementDo.tokenText
+      set_from(e, p, d, node_in(e, field(e, o, 1)), text_from(e, field(e, o, 2)), v)
+    ElementDo.rectX, ElementDo.rectY, ElementDo.rectWidth, ElementDo.rectHeight
+      let n = to_number_value(e, v)
+      if not e.thrown
+        set_field(e, o, int(what) - int(ElementDo.rectX), n)
+    ElementDo.radioValue
+      let words = text_from(e, to_text(e, v))
+      for i in 0..list_size(e, p, d, o)
+        let n = whole_node(e, o, i)
+        if is_html(d, n, "input") and nonion.field_type(d, n) == "radio" and nonion.attribute(d, n, "value") == words
+          nonion.set_tick(d, n, true)
+          return
+    ElementDo.cssText, ElementDo.cssFloat
+      style_put(e, p, d, what, o, v)
+    else
+      return
+
+# How reading and writing any property of such an object goes. `objects.na` asks these.
+
+fn host_kind(e: Engine, o: int) -> int
+  if not is_whole(own_cell(e, o, 1)) or own_cell(e, o, 0) == undefined
+    return -1
+  return field_int(e, o, 0)
+
+fn host_find(e: Engine, o: int, key: int, f: Found) -> bool
+  let kind = host_kind(e, o)
+  if kind < 0 or is_symbol(key)
+    return false
+  let p = e.pages[0]
+  let d = p.documents[0]
+  match Host(kind)
+    Host.list
+      if is_whole(key)
+        let v = list_at(e, p, d, o, whole_of(key))
+        if v == absent
+          return false
+        return found_value(f, v, can_see + can_change)
+      if field(e, o, 9) != true_value or comes_from_proto(e, o, key)
+        return false
+      let v = list_named(e, p, d, o, text_from(e, key))
+      if v == absent
+        return false
+      return found_value(f, v, can_change)
+    Host.traits
+      let at = 0
+      if is_whole(key)
+        at = trait_place(d, node_in(e, field(e, o, 1)), whole_of(key))
+      else if not comes_from_proto(e, o, key)
+        at = trait_named(p, d, node_in(e, field(e, o, 1)), text_from(e, key))
+      if at == 0
+        return false
+      return found_value(f, attr_at(e, p, d, o, at), can_see + can_change)
+    Host.tokens
+      if not is_whole(key)
+        return false
+      let words = token_words(e, d, o)
+      if whole_of(key) >= length(words)
+        return false
+      return found_value(f, text_value(e, words[whole_of(key)]), can_see + can_change)
+    Host.dataset
+      let at = nonion.attribute_at(d, node_in(e, field(e, o, 1)), data_name(text_from(e, key_value(e, key))), nonion.Space.plain)
+      if at == 0
+        return false
+      return found_value(f, text_value(e, nonion.attribute_value(d, at)), all_flags)
+    Host.style, Host.computed, Host.rule_style
+      return style_find(e, p, d, o, key, f)
+    Host.store
+      if comes_from_proto(e, o, key)
+        return false
+      let v = store_get(e, p, o, text_from(e, key_value(e, key)))
+      if v == null_value
+        return false
+      return found_value(f, v, all_flags)
+    Host.named_window
+      if is_whole(key) or comes_from_proto(e, o, key)
+        return false
+      let v = window_named(e, p, d, text_from(e, key))
+      if v == undefined
+        return false
+      return found_value(f, v, can_write + can_change)
+
+fn comes_from_proto(e: Engine, o: int, key: int) -> bool
+  let proto = plain_proto(e, o - object_0)
+  while is_object(proto)
+    if find_name(e, e.cells[proto - object_0 + 1], key) >= 0
+      return true
+    proto = plain_proto(e, proto - object_0)
+  return false
+
+# 1 when it was set, 0 when it can't be, and -1 when the usual way goes on.
+fn host_set(e: Engine, o: int, key: int, v: int) -> int
+  let kind = host_kind(e, o)
+  if kind < 0 or is_symbol(key)
+    return -1
+  let p = e.pages[0]
+  let d = p.documents[0]
+  match Host(kind)
+    Host.dataset
+      let name = text_from(e, key_value(e, key))
+      for i in 0..length(name) - 1
+        if name[i] == 45 and name[i + 1] >= 97 and name[i + 1] <= 122
+          throw_dom(e, p, "SyntaxError", "`" + name + "` can't be a name here")
+          return 0
+      set_from(e, p, d, node_in(e, field(e, o, 1)), data_name(name), v)
+      return 1
+    Host.style, Host.rule_style, Host.computed
+      return style_assign(e, p, d, o, key, v)
+    Host.store
+      if comes_from_proto(e, o, key)
+        return -1
+      let words = to_text(e, v)
+      if not e.thrown
+        store_put(e, p, o, text_from(e, key_value(e, key)), text_from(e, words))
+      return 1
+    Host.list
+      if is_whole(key)
+        if Gather(field_int(e, o, 1)) == Gather.options
+          return put_option(e, p, d, o, whole_of(key), v)
+        return 0
+      return -1
+    Host.tokens, Host.traits
+      if is_whole(key)
+        return 0
+      return -1
+    else
+      return -1
+
+fn host_delete(e: Engine, o: int, key: int) -> int
+  let kind = host_kind(e, o)
+  if kind < 0 or is_symbol(key)
+    return -1
+  let p = e.pages[0]
+  let d = p.documents[0]
+  match Host(kind)
+    Host.dataset
+      lose_attribute(e, p, d, node_in(e, field(e, o, 1)), data_name(text_from(e, key_value(e, key))), nonion.Space.plain)
+      return 1
+    Host.store
+      store_drop(e, p, o, text_from(e, key_value(e, key)))
+      return 1
+    Host.list, Host.tokens, Host.traits
+      let f = Found()
+      if host_find(e, o, key, f)
+        return 0
+      return -1
+    else
+      return -1
+
+fn host_keys(e: Engine, o: int, out: [int])
+  let kind = host_kind(e, o)
+  if kind < 0
+    return
+  let p = e.pages[0]
+  let d = p.documents[0]
+  match Host(kind)
+    Host.list
+      let count = list_size(e, p, d, o)
+      for i in 0..count
+        push(out, whole_0 + i)
+      if field(e, o, 9) == true_value
+        for i in 0..count
+          let n = whole_node(e, o, i)
+          if n > 0
+            for name in ["id", "name"]
+              let word = nonion.attribute(d, n, name)
+              if word != "" and not contains(out, named(e, word))
+                push(out, named(e, word))
+    Host.traits
+      let at = int(d.nodes[node_in(e, field(e, o, 1))].attributes)
+      let names: [int] = []
+      while at > 0
+        push(out, whole_0 + length(names))
+        push(names, named(e, nonion.attribute_name(d, at)))
+        at = d.attributes[at].next
+      push_all(out, names)
+    Host.tokens
+      for i in 0..length(token_words(e, d, o))
+        push(out, whole_0 + i)
+    Host.dataset
+      let at = int(d.nodes[node_in(e, field(e, o, 1))].attributes)
+      while at > 0
+        let name = nonion.attribute_name(d, at)
+        if starts_with(name, "data-")
+          push(out, named(e, script_name(slice(name, 5, length(name)))))
+        at = d.attributes[at].next
+    Host.store
+      for name in store_names(e, p, o)
+        push(out, named(e, name))
+    Host.style, Host.rule_style
+      let words = style_words(e, d, o)
+      for i in 0..length(words) // 3
+        push(out, whole_0 + i)
+    else
+      return
+
+# `data-user-name` for `userName`, and back.
+fn data_name(name: text) -> text
+  let out: [int] = []
+  for b_at in 0..length(name)
+    let b = name[b_at]
+    if b >= 65 and b <= 90
+      push(out, 45, b + 32)
+    else
+      push(out, b)
+  return "data-" + from_bytes(out)
+
+fn script_name(name: text) -> text
+  let out: [int] = []
+  let i = 0
+  while i < length(name)
+    if name[i] == 45 and i + 1 < length(name) and name[i + 1] >= 97 and name[i + 1] <= 122
+      push(out, name[i + 1] - 32)
+      i += 1
+    else
+      push(out, name[i])
+    i += 1
+  return from_bytes(out)

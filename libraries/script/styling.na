@@ -1,0 +1,533 @@
+# `style` and what `getComputedStyle` gives back: https://drafts.csswg.org/cssom/
+#
+# 1 is the element or the rule, and 2 for a computed one the part of the element, such as `::before`. What stands in a `style` attribute is read
+# anew each time, as three texts for each declaration: its name, its value, and `important` or nothing.
+
+fn style_words(e: Engine, d: nonion.Document, o: int) -> [text]
+  let source = ""
+  if Host(field_int(e, o, 0)) == Host.rule_style
+    source = text_from(e, field(e, o, 2))
+  else
+    source = nonion.attribute(d, node_in(e, field(e, o, 1)), "style")
+  return declarations(source)
+
+fn declarations(source: text) -> [text]
+  let out: [text] = []
+  let i = 0
+  let size = length(source)
+  while i < size
+    # One declaration goes to the next `;` that isn't in brackets or quotes.
+    let from = i
+    let colon = -1
+    let depth = 0
+    let quote = 0
+    while i < size
+      let b = source[i]
+      if b == 92
+        i += 2
+        continue
+      if quote != 0
+        if b == quote
+          quote = 0
+      else if b == 34 or b == 39
+        quote = b
+      else if b == 40 or b == 91 or b == 123
+        depth += 1
+      else if b == 41 or b == 93 or b == 125
+        depth -= 1
+      else if b == 59 and depth <= 0
+        break
+      else if b == 58 and colon < 0
+        colon = i
+      else if b == 47 and i + 1 < size and source[i + 1] == 42
+        let end = find_behind(source, "*/", i + 2)
+        if end < 0
+          i = size
+          break
+        i = end + 2
+        continue
+      i += 1
+    let end = min(i, size)
+    if colon > from
+      let name = trim(without_comments(slice(source, from, colon)))
+      if not starts_with(name, "--")
+        name = lower_ascii(name)
+      let value = trim(without_comments(slice(source, colon + 1, end)))
+      let important = ""
+      let small = lower_ascii(value)
+      if ends_with(small, "important")
+        let cut = trim(slice(value, 0, length(value) - 9))
+        if ends_with(cut, "!")
+          important = "important"
+          value = trim(slice(cut, 0, length(cut) - 1))
+      if name != "" and (value != "" or starts_with(name, "--"))
+        push(out, name, value, important)
+    i += 1
+  return out
+
+fn find_behind(what: text, wanted: text, from: int) -> int
+  let i = from
+  while i + length(wanted) <= length(what)
+    let same = true
+    for k in 0..length(wanted)
+      if what[i + k] != wanted[k]
+        same = false
+        break
+    if same
+      return i
+    i += 1
+  return -1
+
+fn without_comments(what: text) -> text
+  let from = find_behind(what, "/*", 0)
+  if from < 0
+    return what
+  let end = find_behind(what, "*/", from + 2)
+  if end < 0
+    return slice(what, 0, from)
+  return slice(what, 0, from) + without_comments(slice(what, end + 2, length(what)))
+
+fn style_source(words: [text]) -> text
+  let out = ""
+  for i in 0..length(words) // 3
+    if i > 0
+      out += " "
+    out += words[i * 3] + ": " + words[i * 3 + 1]
+    if words[i * 3 + 2] != ""
+      out += " !important"
+    out += ";"
+  return out
+
+fn write_style(e: Engine, p: Page, d: nonion.Document, o: int, words: [text])
+  if Host(field_int(e, o, 0)) == Host.rule_style
+    set_field(e, o, 2, text_value(e, style_source(words)))
+    rule_changed(e, p, d, o)
+    return
+  let n = node_in(e, field(e, o, 1))
+  if length(words) == 0 and not nonion.has_attribute(d, n, "style")
+    return
+  change_attribute(e, p, d, n, "style", nonion.Space.plain, style_source(words))
+
+# The property that a script means with `backgroundColor`, `background-color` or `cssFloat`, or nothing.
+fn property_named(e: Engine, p: Page, d: nonion.Document, name: text) -> text
+  let there = get(p.style_names, name, "?")
+  if there != "?"
+    return there
+  let out = name
+  if name == "cssFloat"
+    out = "float"
+  else if not contains(name, "-")
+    let bytes: [int] = []
+    for b_at in 0..length(name)
+      let b = name[b_at]
+      if b >= 65 and b <= 90
+        push(bytes, 45, b + 32)
+      else
+        push(bytes, b)
+    out = from_bytes(bytes)
+    if starts_with(out, "webkit-")
+      out = "-" + out
+  if not nonion.knows_property(d, p.finder_looks[0], out)
+    out = ""
+  p.style_names[name] = out
+  return out
+
+# The four sides, in the order in which short forms name them.
+fn sides_of(name: text) -> [text]
+  if name == "margin" or name == "padding" or name == "scroll-margin" or name == "scroll-padding"
+    return [name + "-top", name + "-right", name + "-bottom", name + "-left"]
+  if name == "inset"
+    return ["top", "right", "bottom", "left"]
+  if name == "border-width" or name == "border-style" or name == "border-color"
+    let end = slice(name, 7, length(name))
+    return ["border-top-" + end, "border-right-" + end, "border-bottom-" + end, "border-left-" + end]
+  if name == "border-radius"
+    return ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"]
+  return []
+
+fn pairs_of(name: text) -> [text]
+  if name == "overflow"
+    return ["overflow-x", "overflow-y"]
+  if name == "gap"
+    return ["row-gap", "column-gap"]
+  if name == "margin-inline" or name == "margin-block" or name == "padding-inline" or name == "padding-block" or name == "inset-inline" or name == "inset-block"
+    return [name + "-start", name + "-end"]
+  if name == "place-content"
+    return ["align-content", "justify-content"]
+  if name == "place-items"
+    return ["align-items", "justify-items"]
+  if name == "place-self"
+    return ["align-self", "justify-self"]
+  return []
+
+# The parts of a value between blanks, but not inside of brackets.
+fn value_parts(value: text) -> [text]
+  let out: [text] = []
+  let depth = 0
+  let from = -1
+  for i in 0..length(value)
+    let b = value[i]
+    if b == 40
+      depth += 1
+    else if b == 41
+      depth -= 1
+    if is_blank(b) and depth == 0
+      if from >= 0
+        push(out, slice(value, from, i))
+      from = -1
+    else if from < 0
+      from = i
+  if from >= 0
+    push(out, slice(value, from, length(value)))
+  return out
+
+# Cuts a declaration into those of its parts, where that is simple, such as `margin: 1px 2px`.
+fn add_long(words: [text], name: text, value: text, important: text)
+  let sides = sides_of(name)
+  let pairs = pairs_of(name)
+  let parts = value_parts(value)
+  if length(sides) == 4 and length(parts) >= 1 and length(parts) <= 4 and not contains(value, "/") and not contains(value, "var(")
+    let picks = [0, 0, 0, 0]
+    if length(parts) == 2
+      picks = [0, 1, 0, 1]
+    else if length(parts) == 3
+      picks = [0, 1, 2, 1]
+    else if length(parts) == 4
+      picks = [0, 1, 2, 3]
+    for i in 0..4
+      put_declaration(words, sides[i], parts[picks[i]], important)
+    return
+  if length(pairs) == 2 and (length(parts) == 1 or length(parts) == 2) and not contains(value, "var(")
+    put_declaration(words, pairs[0], parts[0], important)
+    put_declaration(words, pairs[1], parts[length(parts) - 1], important)
+    return
+  put_declaration(words, name, value, important)
+
+fn put_declaration(words: [text], name: text, value: text, important: text)
+  for i in 0..length(words) // 3
+    if words[i * 3] == name
+      words[i * 3 + 1] = value
+      words[i * 3 + 2] = important
+      return
+  push(words, name, value, important)
+
+# All declarations with short forms cut into their parts.
+fn long_words(words: [text]) -> [text]
+  let out: [text] = []
+  for i in 0..length(words) // 3
+    add_long(out, words[i * 3], words[i * 3 + 1], words[i * 3 + 2])
+  return out
+
+# The same the other way round, as a page shows it.
+fn short_words(words: [text]) -> [text]
+  let out = copy(words)
+  for name in ["margin", "padding", "inset", "border-width", "border-style", "border-color", "border-radius", "overflow", "gap"]
+    let parts = sides_of(name)
+    if length(parts) == 0
+      parts = pairs_of(name)
+    let value = joined_value(out, parts)
+    if value != ""
+      let place = -1
+      let important = ""
+      let left: [text] = []
+      for i in 0..length(out) // 3
+        if contains(parts, out[i * 3])
+          if place < 0
+            place = length(left)
+            important = out[i * 3 + 2]
+            push(left, name, value, important)
+        else
+          push(left, out[i * 3], out[i * 3 + 1], out[i * 3 + 2])
+      out = left
+  return out
+
+# `1px 2px` for four sides, or nothing when one is missing.
+fn joined_value(words: [text], parts: [text]) -> text
+  let values: [text] = []
+  let important = ""
+  for i, part in parts
+    let at = declared_at(words, part)
+    if at < 0
+      return ""
+    if i > 0 and words[at + 2] != important
+      return ""
+    important = words[at + 2]
+    push(values, words[at + 1])
+  if length(values) == 2
+    if values[0] == values[1]
+      return values[0]
+    return join(values, " ")
+  if length(values) != 4
+    return ""
+  if values[1] == values[3]
+    if values[0] == values[2]
+      if values[0] == values[1]
+        return values[0]
+      return values[0] + " " + values[1]
+    return values[0] + " " + values[1] + " " + values[2]
+  return join(values, " ")
+
+fn declared_at(words: [text], name: text) -> int
+  let i = length(words) - 3
+  while i >= 0
+    if words[i] == name
+      return i
+    i -= 3
+  return -1
+
+# What a style says about a property, also inside of a short form.
+fn style_value(words: [text], name: text) -> text
+  let long = long_words(words)
+  let at = declared_at(long, name)
+  if at >= 0
+    return long[at + 1]
+  let parts = sides_of(name)
+  if length(parts) == 0
+    parts = pairs_of(name)
+  if length(parts) > 0
+    return joined_value(long, parts)
+  # `background-color` in `background`, and the lines of `border`.
+  if name == "background-color" or name == "background-image"
+    let whole = declared_at(long, "background")
+    if whole >= 0
+      for part in value_parts(long[whole + 1])
+        let is_picture = starts_with(part, "url(") or contains(part, "gradient(")
+        if is_picture == (name == "background-image")
+          return part
+      if name == "background-image"
+        return "none"
+      return "initial"
+  if starts_with(name, "border-")
+    for side in ["-top", "-right", "-bottom", "-left", ""]
+      let from = "border" + side
+      if starts_with(name, from + "-") or side == ""
+        let whole = declared_at(long, from)
+        if whole < 0
+          continue
+        let end = "style"
+        if ends_with(name, "width")
+          end = "width"
+        else if ends_with(name, "color")
+          end = "color"
+        else if not ends_with(name, "style")
+          if side == "" and length(split(name, "-")) == 2
+            return long[whole + 1]
+          continue
+        for part in value_parts(long[whole + 1])
+          if kind_in_border(part) == end
+            return part
+  return ""
+
+fn kind_in_border(part: text) -> text
+  if contains(["none", "hidden", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset", "outset"], part)
+    return "style"
+  if part[0] >= 48 and part[0] <= 57 or part[0] == 46 or contains(["thin", "medium", "thick"], part) or starts_with(part, "calc(")
+    return "width"
+  return "color"
+
+# Sets a property when the value makes sense for it, and takes it away when the value is empty.
+fn set_property(e: Engine, p: Page, d: nonion.Document, o: int, name: text, given: text, important: text)
+  let value = trim(given)
+  if Host(field_int(e, o, 0)) == Host.computed
+    throw_dom(e, p, "NoModificationAllowedError", "computed styles can't be changed")
+    return
+  let words = long_words(style_words(e, d, o))
+  if value == ""
+    drop_property(words, name)
+    write_style(e, p, d, o, short_words(words))
+    return
+  if contains(lower_ascii(value), "!important") or not nonion.understands(d, p.finder_looks[0], name, value)
+    return
+  if not starts_with(name, "--")
+    value = settled_value(value)
+  if length(words) == 0 and length(sides_of(name)) + length(pairs_of(name)) == 0
+    write_style(e, p, d, o, [name, value, important])
+    return
+  add_long(words, name, value, important)
+  write_style(e, p, d, o, short_words(words))
+
+# A value as pages show it: words in small letters, and 0 before a dot.
+fn settled_value(value: text) -> text
+  if contains(value, "url(") or contains(value, "\"") or contains(value, "'") or contains(value, "var(")
+    return value
+  let out: [int] = []
+  for i in 0..length(value)
+    let b = value[i]
+    if b == 46 and i + 1 < length(value) and value[i + 1] >= 48 and value[i + 1] <= 57 and (i == 0 or not (value[i - 1] >= 48 and value[i - 1] <= 57))
+      push(out, 48)
+    push(out, b)
+  let what = from_bytes(out)
+  if value[0] == 35
+    return nonion.color_text_of(what)
+  return what
+
+fn drop_property(words: [text], name: text) -> bool
+  let names = [name]
+  push_all(names, sides_of(name))
+  push_all(names, pairs_of(name))
+  if name == "border"
+    for side in ["top", "right", "bottom", "left"]
+      push(names, "border-" + side, "border-" + side + "-width", "border-" + side + "-style", "border-" + side + "-color")
+  let any = false
+  let i = 0
+  while i < length(words)
+    if contains(names, words[i])
+      remove(words, i)
+      remove(words, i)
+      remove(words, i)
+      any = true
+    else
+      i += 3
+  return any
+
+fn read_style(e: Engine, p: Page, d: nonion.Document, o: int, name: text) -> text
+  if Host(field_int(e, o, 0)) == Host.computed
+    return computed(e, p, d, node_in(e, field(e, o, 1)), name)
+  return style_value(style_words(e, d, o), name)
+
+fn style_do(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, f: int) -> int
+  match what
+    ElementDo.cssText
+      if Host(field_int(e, o, 0)) == Host.computed
+        return letters_of_nothing(e)
+      return text_value(e, style_source(style_words(e, d, o)))
+    ElementDo.styleLength
+      if Host(field_int(e, o, 0)) == Host.computed
+        return whole_0
+      return whole_0 + length(long_words(style_words(e, d, o))) // 3
+    ElementDo.styleItem
+      let words = long_words(style_words(e, d, o))
+      let i = to_int(e, arg(e, f, 0))
+      if i < 0 or i * 3 >= length(words)
+        return letters_of_nothing(e)
+      return text_value(e, words[i * 3])
+    ElementDo.getPropertyValue
+      return text_value(e, read_style(e, p, d, o, style_name(text_arg(e, f, 0))))
+    ElementDo.getPropertyPriority
+      let words = long_words(style_words(e, d, o))
+      let at = declared_at(words, style_name(text_arg(e, f, 0)))
+      if at < 0
+        return letters_of_nothing(e)
+      return text_value(e, words[at + 2])
+    ElementDo.setProperty
+      let name = style_name(text_arg(e, f, 0))
+      let value = ""
+      if arg(e, f, 1) != null_value
+        value = text_arg(e, f, 1)
+      let important = lower_ascii(nullable_text(e, f, 2))
+      if e.thrown or important != "" and important != "important"
+        return undefined
+      if starts_with(name, "--") or property_named(e, p, d, name) != ""
+        set_property(e, p, d, o, name, value, important)
+      return undefined
+    ElementDo.removeProperty
+      let name = style_name(text_arg(e, f, 0))
+      if e.thrown
+        return undefined
+      let old = read_style(e, p, d, o, name)
+      let words = long_words(style_words(e, d, o))
+      if drop_property(words, name)
+        write_style(e, p, d, o, short_words(words))
+      return text_value(e, old)
+    ElementDo.parentRule
+      if Host(field_int(e, o, 0)) == Host.rule_style
+        return field(e, o, 1)
+      return null_value
+    ElementDo.cssFloat
+      return text_value(e, read_style(e, p, d, o, "float"))
+    else
+      return undefined
+
+fn style_name(name: text) -> text
+  if starts_with(name, "--")
+    return name
+  return lower_ascii(name)
+
+fn style_put(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, v: int)
+  let words = to_text(e, v)
+  if e.thrown
+    return
+  if what == ElementDo.cssFloat
+    set_property(e, p, d, o, "float", text_from(e, words), "")
+    return
+  if Host(field_int(e, o, 0)) == Host.computed
+    throw_dom(e, p, "NoModificationAllowedError", "computed styles can't be changed")
+    return
+  let out: [text] = []
+  let all = declarations(text_from(e, words))
+  for i in 0..length(all) // 3
+    if starts_with(all[i * 3], "--") or nonion.understands(d, p.finder_looks[0], all[i * 3], all[i * 3 + 1])
+      add_long(out, all[i * 3], settled_value(all[i * 3 + 1]), all[i * 3 + 2])
+  write_style(e, p, d, o, short_words(out))
+
+fn style_find(e: Engine, p: Page, d: nonion.Document, o: int, key: int, f: Found) -> bool
+  if is_whole(key)
+    if Host(field_int(e, o, 0)) == Host.computed
+      return false
+    let words = long_words(style_words(e, d, o))
+    if whole_of(key) * 3 >= length(words)
+      return false
+    return found_value(f, text_value(e, words[whole_of(key) * 3]), can_see + can_change)
+  if comes_from_proto(e, o, key)
+    return false
+  let name = property_named(e, p, d, text_from(e, key))
+  if name == ""
+    return false
+  return found_value(f, text_value(e, read_style(e, p, d, o, name)), all_flags)
+
+fn style_assign(e: Engine, p: Page, d: nonion.Document, o: int, key: int, v: int) -> int
+  if is_whole(key)
+    return 0
+  if comes_from_proto(e, o, key)
+    return -1
+  let name = property_named(e, p, d, text_from(e, key))
+  if name == ""
+    return -1
+  let words = ""
+  if v != null_value
+    words = text_from(e, to_text(e, v))
+  if not e.thrown
+    set_property(e, p, d, o, name, words, "")
+  return 1
+
+# Computed styles. Sizes are those of the boxes, once there is one.
+fn computed(e: Engine, p: Page, d: nonion.Document, n: int, name: text) -> text
+  if n < 0 or not nonion.is_there(d, n)
+    return ""
+  if starts_with(name, "--")
+    return nonion.current_custom(d, p.looks[0], n, name)
+  if name == "width" or name == "height"
+    let x = extent_of(p, d, n)
+    if x.shown and style_now(p, d, n, "display") != "inline"
+      let size = x.w
+      let sides = ["left", "right"]
+      if name == "height"
+        size = x.h
+        sides = ["top", "bottom"]
+      if style_now(p, d, n, "box-sizing") != "border-box"
+        for side in sides
+          size -= pixels(style_now(p, d, n, "padding-" + side)) + pixels(style_now(p, d, n, "border-" + side + "-width"))
+      return shown_size(size)
+  let parts = sides_of(name)
+  if length(parts) == 0
+    parts = pairs_of(name)
+  if length(parts) > 0
+    let words: [text] = []
+    for part in parts
+      push(words, part, computed(e, p, d, n, part), "")
+    return joined_value(words, parts)
+  if name == "border" or name == "border-top" or name == "border-right" or name == "border-bottom" or name == "border-left"
+    let from = name
+    if name == "border"
+      from = "border-top"
+    return computed(e, p, d, n, from + "-width") + " " + computed(e, p, d, n, from + "-style") + " " + computed(e, p, d, n, from + "-color")
+  return nonion.current_value(d, p.looks[0], n, name)
+
+fn pixels(what: text) -> number
+  if not ends_with(what, "px")
+    return 0.0
+  return number(slice(what, 0, length(what) - 2)) else 0.0
+
+fn shown_size(size: number) -> text
+  let whole = round(size * 1000.0)
+  return shown_number(number64(whole) / 1000.0) + "px"

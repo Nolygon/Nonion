@@ -45,7 +45,25 @@ use proxies
 use disposers
 use modules
 use tester
-use stubs
+use page
+use nodes
+use nonion
+use elements
+use gathered
+use styling
+use events
+use watching
+use ranges
+use fields
+use addresses
+use window
+use documents
+use loads
+use messages
+use cssom
+use xmls
+use making
+use starting
 
 # One function of a script, after `steps.na` turned it into steps. `from` is where those begin in `Engine.steps`.
 record Code
@@ -199,6 +217,8 @@ record Engine
   # The function behind `instanceof`, which most programs never replace.
   native_is_kind = -1
   is_testing = false
+  # The page that the scripts belong to, if there is one.
+  pages: [Page]
 
 # A module. `modules.na` says what the lists mean.
 record Module
@@ -247,6 +267,256 @@ record Ask
   phase = 0
 
 record Load module=-1 promise=-1 phase=0
+
+# What a script asked for with `setTimeout` or `requestAnimationFrame`. `every` is below 0 for those that come once, `depth` says how many
+# of them began each other, and `kind` 2 is for `requestIdleCallback`.
+record Timer
+  number=0
+  at:number64=0.0
+  every:number64=-1.0
+  what=-1
+  args:[int]
+  depth=0
+  kind=0
+
+# Something that has to happen soon: an event, a line of a link, a step in the history, or a file that was read.
+enum Tasks fire send run history read
+
+record Task what=Tasks.fire target=-1 value=-1 words="" by=0
+
+# What a page wants of the program. The program takes these out of `Page.wants`.
+#   load      to load `address` with `method`, `headers` (names and values in turn) and `body`, and to call `got_load` or `lost_load` with
+#             `number`. `words` says what it's for: `fetch`, `ask`, `script`, `module` or `nothing`. `sends_cookies` and `redirects`, which is
+#             `follow`, `error` or `manual`, say how.
+#   stop      to forget a load
+#   sheet     the style sheet that the page calls `address`, for `got_sheet`
+#   picture   the picture at `words`, for `got_picture` with `address`
+#   open      to open another page, in the place of this one in the history if `replaces`
+#   address   to show another address for this page
+#   history   to go `by` steps in the history, because this page doesn't have so many of its own
+#   reload, close, print, alert (with `words`)
+#   cookie    to keep the cookie in `words`, written as in the header
+#   store     to keep `words` under the name `address`, or to drop it without `has_words`. `by` is 1 for `localStorage`, 0 for the other
+#   done      nothing: the page is all there
+enum Wants load stop sheet picture open address history reload close print alert cookie store done
+
+record Want
+  what=Wants.load
+  number=0
+  address=""
+  method="GET"
+  headers:[text]
+  body=""
+  words=""
+  by=0
+  replaces=false
+  has_words=false
+  sends_cookies=false
+  redirects="follow"
+
+# A page in the history that has the same document, and what the console says.
+record Entered address="" state=-1
+record Said kind="log" words=""
+
+record Marked name="" kind="" at:number64=0.0 object=-1
+
+enum Transfers fetch ask script module nothing
+
+# A load that is on its way.
+record Transfer
+  what=Transfers.nothing
+  number=0
+  target=-1
+  value=-1
+  words=""
+  address=""
+  mode=""
+  is_other=false
+  with_cookies=false
+  asks_first=false
+  later:[Want]
+
+# What came back from one.
+record Arrival number=0 failed=false status=0 words="" address="" headers:[text] body=""
+
+# An own element, and which of its functions the page calls: when it comes into the page, leaves it, moves, or changes.
+record Definition name="" local="" maker=-1 calls:[int] observed:[text]
+
+# A script that waits for its turn.
+record Waiting
+  node=0
+  words=""
+  address=""
+  number=0
+  how=How.blocks
+  is_module=false
+  has_file=false
+  is_there=false
+  failed=false
+
+record Running node=-1 promise=-1 fires=false
+
+# A picture: -1 as long as nobody knows its size, and -2 when there is none.
+record Shot address="" w=-1.0 h=-1.0 done=false
+
+record Import scope="" name="" address=""
+
+# What a page has for scripts. `page.na` says how it works.
+record Interface
+  name=""
+  parent=-1
+  # An interface and all that extend it, directly or not, have their numbers from here to `last`.
+  last=0
+  proto=-1
+  maker=-1
+
+record Page
+  documents: [nonion.Document]
+  # The program's last styles and places.
+  looks: [nonion.Looks]
+  plans: [nonion.Plan]
+  finder: [nonion.Finder]
+  finder_looks: [nonion.Looks]
+  interfaces: [Interface]
+  numbers: {text: int}
+  # Which interface each element has, by its name, with `svg:` in front of those.
+  tags: {text: int}
+  tag_known: {int: int}
+  # The members: what they are, what they do or their name or default, their interface, how many values they need, and their name.
+  how: [int]
+  does: [int]
+  whose: [int]
+  counts: [int]
+  shown: [text]
+  words: [text]
+  # The object of each node, or 0, and the nodes that were ever out of the page.
+  objects: [int]
+  loose: [int]
+  found: [int]
+  dead: [int]
+  # What stays while it waits for something, such as timers.
+  held: [int]
+  names: {int: int}
+  # The trees that something can still reach, during a clean-up.
+  alive: {int: bool}
+  # For nodes in no document or in another one than the page: the document they belong to. For fragments: the element that they are the
+  # content or the shadow of. `shadows` has the shadow of an element, and `shadow_hosts` whether that is an open one.
+  owners: {int: int}
+  hosts: {int: int}
+  shadows: {int: int}
+  shadow_hosts: {int: bool}
+  # What the names of elements begin with, namespaces that HTML doesn't know, and what kind of documents there are, all by node.
+  prefixes: {int: text}
+  spaces: {int: text}
+  document_types: {int: text}
+  doctype_parts: {int: text}
+
+  # Lists that look again after each change, by what they gather.
+  lists: {text: int}
+  ranges: [int]
+  iterators: [int]
+  filtering = -1
+  selection = -1
+  selected_anew = false
+  style_names: {text: text}
+
+  # Events: which ones anybody listens to, the names of `onclick` and its relatives, and the event that is sent just now.
+  heard: {int: bool}
+  handler_names: [text]
+  event = -1
+  reporting = false
+  # Observers of changes, those that have something to tell, and observers of sizes and sight.
+  watchers = 0
+  pending: [int]
+  will_tell = false
+  watching: [int]
+  # Own elements: what they are, which one each node is or -1 when making it failed, and those that are made just now.
+  definitions: [Definition]
+  awaited: {text: int}
+  custom: {int: int}
+  building: [int]
+
+  # Fields: what scripts said about them.
+  unsure: {int: bool}
+  own_words: {int: text}
+  dialog_words: {int: text}
+  clicking: [int]
+  sending: [int]
+  typed_in = 0
+  captured = 0
+  scrolled: [int]
+  last_top = 0.0
+
+  # Addresses.
+  base = ""
+  base_for = -1
+  base_address = ""
+  blobs: {text: int}
+
+  # The window.
+  window_name = ""
+  is_closed = false
+  status = ""
+  console = -1
+  timers: [Timer]
+  frames: [Timer]
+  dropped: [int]
+  last_timer = 0
+  timer_depth = 0
+  tasks: [Task]
+  media: [int]
+  wants: [Want]
+  said: [Said]
+  entries: [Entered]
+  entry_at = 0
+  history_before = 0
+  scroll_words = "auto"
+  named_for = -1
+  named_traits = -1
+  element_names: {text: bool}
+  local_store: {text: text}
+  session_store: {text: text}
+  cookies: {text: text}
+  screen_w = 0.0
+  screen_h = 0.0
+  agent = "Mozilla/5.0 Nonion"
+  languages: [text]
+  referrer = ""
+  is_hidden = false
+  has_window_keys = true
+  began: number64 = 0.0
+  ready_at: number64 = 0.0
+  loaded_at: number64 = 0.0
+  marks: [Marked]
+  clocks: {text: number64}
+
+  # Loads.
+  last_load = 0
+  transfers: [Transfer]
+  arrivals: [Arrival]
+  adopted: [int]
+  sheet_states: {text: int}
+  sheet_links: [int]
+  pictures: {text: Shot}
+  picture_nodes: [int]
+  picture_objects: [int]
+  frames_there: [int]
+
+  # Scripts: what happened to each, those that hold up the page, all others that wait, and modules that run.
+  script_state: {int: int}
+  current_script = 0
+  may_write = false
+  is_writing = false
+  blocking: [Waiting]
+  queue: [Waiting]
+  running: [Running]
+  module_states: {text: int}
+  module_words: {text: text}
+  imports: [Import]
+  # How far the page is: `is_ready` once all of it was read, and `is_loaded` when everything in it is there.
+  ready_word = "loading"
+  is_ready = false
+  is_loaded = false
 
 fn new_engine() -> Engine
   return make_engine()
@@ -356,3 +626,65 @@ fn look_at_end(e: Engine, promise: int)
   if own_cell(e, promise, 0) == whole_0 + 2
     e.error = own_cell(e, promise, 1)
     e.thrown = true
+
+# Pages with scripts. The program reads the page with `nonion.begin_reading`, sets its address and calls `begin_page`. From then on it
+# calls `run_page` whenever something came back or a timer is due, and answers what is in `engine.pages[0].wants`. The page and its styles and
+# places are in `engine.pages[0]`, as `documents[0]`, `looks[0]` and `plans[0]`.
+
+fn begin_page(e: Engine, take page: nonion.Document, take looks: nonion.Looks)
+  set_up_page(e, page, looks)
+
+# Does what there is to do, for at most so many milliseconds. True when there is more to do right away.
+fn run_page(e: Engine, most: number64) -> bool
+  let p = e.pages[0]
+  let d = p.documents[0]
+  let began = time_now()
+  while true
+    e.fresh_at = 0
+    if not next_step(e, p, d)
+      settle_page(e, p, d)
+      return false
+    settle_page(e, p, d)
+    if time_now() - began >= most
+      return true
+
+# Milliseconds until the next timer, or -1 when there is none.
+fn next_time(e: Engine) -> number64
+  let p = e.pages[0]
+  let best: number64 = -1.0
+  for one in p.timers
+    if one.number > 0 and (best < 0.0 or one.at < best)
+      best = one.at
+  if best < 0.0
+    return best
+  return max(best - page_time(p), 0.0)
+
+# Whether scripts wait for the next picture of the page.
+fn wants_frame(e: Engine) -> bool
+  let p = e.pages[0]
+  return length(p.frames) > 0 or length(p.watching) > 0 or length(p.scrolled) > 0
+
+# Calls what waits for the next picture. The program does it right before it draws, and brings the styles up to date afterwards.
+fn begin_frame(e: Engine)
+  let p = e.pages[0]
+  do_frames(e, p, p.documents[0])
+  settle_page(e, p, p.documents[0])
+
+fn got_load(e: Engine, number: int, status: int, words: text, address: text, headers: [text], body: text)
+  push(e.pages[0].arrivals, Arrival(number=number, status=status, words=words, address=address, headers=copy(headers), body=body))
+
+fn lost_load(e: Engine, number: int)
+  push(e.pages[0].arrivals, Arrival(number=number, failed=true))
+
+# A style sheet came, by the name that the page has for it, or it can't be had.
+fn got_sheet(e: Engine, name: text, words: text, there: bool)
+  let p = e.pages[0]
+  let d = p.documents[0]
+  p.looks[0].files[name] = words
+  styles_changed(d)
+  sheet_came(e, p, d, name, there)
+
+# The size of a picture, or less than 0 when it can't be had.
+fn got_picture(e: Engine, address: text, w: number, h: number)
+  let p = e.pages[0]
+  picture_came(e, p, p.documents[0], address, w, h)

@@ -1,0 +1,352 @@
+# What only documents have: their title, their lists, cookies, and which element has the keys.
+
+fn document_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: int, f: int) -> int
+  let is_page = n == 0
+  match what
+    WindowDo.documentUrl
+      if is_page
+        return text_value(e, page_address(d))
+      return text_value(e, "about:blank")
+    WindowDo.characterSet
+      return text_value(e, "UTF-8")
+    WindowDo.createEvent
+      return old_event(e, p, text_arg(e, f, 0))
+    WindowDo.domain
+      return text_value(e, page_parts(d).host)
+    WindowDo.referrer
+      return text_value(e, p.referrer)
+    WindowDo.cookie
+      if not is_page
+        return letters_of_nothing(e)
+      return text_value(e, cookies_now(p))
+    WindowDo.lastModified
+      return text_value(e, "01/01/2026 00:00:00")
+    WindowDo.readyState
+      if not is_page
+        return text_value(e, "complete")
+      return text_value(e, p.ready_word)
+    WindowDo.documentTitle
+      let at = title_element(d, n)
+      if at == 0
+        return letters_of_nothing(e)
+      return text_value(e, join(split(blanks_as_one(own_words_of(d, at))), " "))
+    WindowDo.documentDir
+      let root = root_element(d, n)
+      if root == 0
+        return letters_of_nothing(e)
+      return element_do(e, p, d, ElementDo.elementDir, o, root, f)
+    WindowDo.body
+      return object_or_null(e, p, body_of(d, n))
+    WindowDo.head
+      return object_or_null(e, p, head_of(d, n))
+    WindowDo.images
+      return own_list(e, p, d, o, n, Extra.sizes, Gather.images, "HTMLCollection")
+    WindowDo.embeds
+      return found_list(e, p, d, o, Gather.embeds, "", "")
+    WindowDo.documentLinks
+      return own_list(e, p, d, o, n, Extra.rels, Gather.links, "HTMLCollection")
+    WindowDo.forms
+      return own_list(e, p, d, o, n, Extra.fields, Gather.forms, "HTMLCollection")
+    WindowDo.scripts
+      return own_list(e, p, d, o, n, Extra.labels, Gather.scripts, "HTMLCollection")
+    WindowDo.anchors
+      return own_list(e, p, d, o, n, Extra.areas, Gather.anchors, "HTMLCollection")
+    WindowDo.currentScript
+      if not is_page
+        return null_value
+      return object_or_null(e, p, p.current_script)
+    WindowDo.defaultView
+      if not is_page
+        return null_value
+      return e.global
+    WindowDo.activeElement
+      return active_element(e, p, d, n)
+    WindowDo.documentHidden
+      return truth(is_page and p.is_hidden)
+    WindowDo.visibilityState
+      if is_page and p.is_hidden
+        return text_value(e, "hidden")
+      return text_value(e, "visible")
+    WindowDo.fonts
+      return the_one(e, p, WindowDo.fonts)
+    WindowDo.scrollingElement
+      if d.quirks == nonion.Quirks.full
+        return object_or_null(e, p, body_of(d, n))
+      return object_or_null(e, p, root_element(d, n))
+    WindowDo.styleSheets
+      return sheet_list(e, p, d, o, n)
+    WindowDo.adoptedStyleSheets
+      let there = extra(e, o, Extra.streams)
+      if there == undefined
+        there = new_list_with(e, 0)
+        set_extra(e, o, Extra.streams, there)
+      return there
+    WindowDo.documentOpen, WindowDo.documentClose
+      if is_page
+        open_or_close(e, p, d, what == WindowDo.documentOpen)
+      return o
+    WindowDo.write, WindowDo.writeln
+      let words = ""
+      for i in 0..arg_count(e, f)
+        words += text_arg(e, f, i)
+      if what == WindowDo.writeln
+        words += "\n"
+      if not e.thrown and is_page
+        write_into(e, p, d, words)
+      return undefined
+    WindowDo.hasFocus
+      return truth(is_page and p.has_window_keys)
+    WindowDo.execCommand
+      let name = lower_ascii(text_arg(e, f, 0))
+      if name == "copy" or name == "cut"
+        return truth(copy_selected(e, p, d))
+      return false_value
+    WindowDo.queryCommandSupported, WindowDo.queryCommandEnabled
+      return truth(lower_ascii(text_arg(e, f, 0)) == "copy")
+    WindowDo.elementFromPoint, WindowDo.elementsFromPoint
+      let x = number_arg(e, f, 0)
+      let y = number_arg(e, f, 1)
+      if e.thrown
+        return undefined
+      let out: [int] = []
+      if x >= 0.0 and y >= 0.0 and x < p.looks[0].width and y < p.looks[0].height
+        let at = nonion.element_at(p.looks[0], p.plans[0], x, y + d.top)
+        if at == 0
+          at = root_element(d, 0)
+        while at > 0
+          push(out, object_of(e, p, at))
+          at = int(d.nodes[at].parent)
+      if what == WindowDo.elementsFromPoint
+        return new_list_object(e, out)
+      if length(out) == 0
+        return null_value
+      return out[0]
+    WindowDo.fontsReady
+      let there = extra(e, o, Extra.streams)
+      if there == undefined
+        there = new_promise(e)
+        resolve_promise(e, there, o)
+        set_extra(e, o, Extra.streams, there)
+      return there
+    WindowDo.fontsWord
+      return text_value(e, "loaded")
+    WindowDo.fontsCheck
+      return true_value
+    WindowDo.fontsLoad
+      let out = new_promise(e)
+      resolve_promise(e, out, new_list_object(e, []))
+      return out
+    else
+      return undefined
+
+fn document_set(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: int, v: int)
+  match what
+    WindowDo.documentTitle
+      let words = text_from(e, to_text(e, v))
+      if e.thrown
+        return
+      let at = title_element(d, n)
+      if at == 0
+        let head = head_of(d, n)
+        if head == 0
+          return
+        at = new_element(p, d, "title", nonion.Space.html, n)
+        insert_nodes(e, p, d, at, head, 0)
+      node_set(e, p, d, NodeDo.textContent, object_of(e, p, at), at, text_value(e, words))
+    WindowDo.cookie
+      let words = text_from(e, to_text(e, v))
+      if not e.thrown and n == 0
+        set_cookie(p, words)
+    WindowDo.documentDir
+      let root = root_element(d, n)
+      if root > 0
+        set_from(e, p, d, root, "dir", v)
+    WindowDo.body
+      let one = node_in(e, v)
+      if one <= 0 or not is_html(d, one, "body") and not is_html(d, one, "frameset")
+        throw_dom(e, p, "HierarchyRequestError", "this can't be the body of a page")
+        return
+      let old = body_of(d, n)
+      let root = root_element(d, n)
+      if old == one or root == 0
+        return
+      if old > 0
+        replace_node(e, p, d, old, one, d.nodes[old].parent, d.nodes[old].next)
+      else
+        insert_nodes(e, p, d, one, root, 0)
+    WindowDo.adoptedStyleSheets
+      let list = new_list_with(e, 2)
+      if not is_nullish(v)
+        spread_into(e, list, v)
+      if e.thrown
+        return
+      for one in items_of(e, list)
+        if not is_named(e, p, one, "CSSStyleSheet")
+          throw_type(e, "this needs style sheets")
+          return
+      set_extra(e, o, Extra.streams, list)
+      if n == 0
+        p.adopted = items_of(e, list)
+        write_adopted(e, p, d)
+    WindowDo.domain
+      return
+    else
+      return
+
+fn own_words_of(d: nonion.Document, n: int) -> text
+  let out = ""
+  let at = first_child(d, n)
+  while at > 0
+    if d.nodes[at].kind == nonion.Kind.words
+      out += nonion.text_of(d, at)
+    at = d.nodes[at].next
+  return out
+
+fn title_element(d: nonion.Document, n: int) -> int
+  let at = nonion.following(d, n, n)
+  while at > 0
+    if is_html(d, at, "title")
+      return at
+    if is_html(d, at, "body") and head_of(d, n) > 0 and not has_title_behind(d, at, n)
+      return 0
+    at = nonion.following(d, at, n)
+  return 0
+
+# A page that is large and has no title would be gone through again and again.
+fn has_title_behind(d: nonion.Document, from: int, n: int) -> bool
+  if get(d.ids, "title", -1) < 0
+    return false
+  let at = nonion.following(d, from, n)
+  while at > 0
+    if is_html(d, at, "title")
+      return true
+    at = nonion.following(d, at, n)
+  return false
+
+fn child_named(d: nonion.Document, n: int, first: text, second: text) -> int
+  let root = root_element(d, n)
+  if root == 0 or not is_html(d, root, "html")
+    return 0
+  let at = first_child(d, root)
+  while at > 0
+    if is_html(d, at, first) or second != "" and is_html(d, at, second)
+      return at
+    at = d.nodes[at].next
+  return 0
+
+fn body_of(d: nonion.Document, n: int) -> int
+  return child_named(d, n, "body", "frameset")
+
+fn head_of(d: nonion.Document, n: int) -> int
+  return child_named(d, n, "head", "")
+
+fn active_element(e: Engine, p: Page, d: nonion.Document, n: int) -> int
+  let at = d.focused
+  if n == 0
+    while at > 0
+      let top = root_of(p, d, at, false)
+      if top == 0
+        return object_of(e, p, at)
+      at = get(p.hosts, top, 0)
+    return object_or_null(e, p, body_of(d, 0))
+  while at > 0
+    let top = root_of(p, d, at, false)
+    if top == n
+      return object_of(e, p, at)
+    at = get(p.hosts, top, 0)
+  return null_value
+
+# Cookies that scripts may see. The program has all of them, and gives the page these.
+fn cookies_now(p: Page) -> text
+  let out: [text] = []
+  for name, value in p.cookies
+    if name == "" or starts_with(name, "\n")
+      push(out, value)
+    else
+      push(out, name + "=" + value)
+  return join(out, "; ")
+
+fn set_cookie(p: Page, words: text)
+  if contains(words, "\n") or contains(words, "\r")
+    return
+  let parts = split(words, ";")
+  let first = trim(parts[0])
+  if first == ""
+    return
+  let cut = find(first, "=")
+  let name = ""
+  let value = first
+  if cut >= 0
+    name = trim(slice(first, 0, cut))
+    value = trim(slice(first, cut + 1, length(first)))
+  let gone = false
+  for i in 1..length(parts)
+    let one = trim(parts[i])
+    let at = find(one, "=")
+    if at < 0
+      at = length(one)
+    let what = lower_ascii(trim(slice(one, 0, at)))
+    let how = trim(slice(one, min(at + 1, length(one)), length(one)))
+    if what == "max-age"
+      let seconds = int(how) else 1
+      gone = seconds <= 0
+    else if what == "expires" and not gone
+      let when = cookie_date(how)
+      gone = when == when and when <= time_now()
+    else if what == "httponly"
+      return
+  if gone
+    if contains(p.cookies, name)
+      remove(p.cookies, name)
+  else
+    p.cookies[name] = value
+  push(p.wants, Want(what=Wants.cookie, words=words))
+
+# `Thu, 01 Jan 1970 00:00:00 GMT` and what servers make of it.
+fn cookie_date(what: text) -> number64
+  let year = -1
+  let month = -1
+  let day = -1
+  let clock = 0
+  for raw in split(replace(replace(what, ",", " "), "-", " "))
+    let small = lower_ascii(raw)
+    if contains(raw, ":")
+      let parts = split(raw, ":")
+      for i, part in parts
+        if i < 3
+          let n = int(part) else 0
+          clock = clock * 60 + n
+      if length(parts) == 2
+        clock = clock * 60
+      continue
+    if length(small) >= 3
+      let at = find("jan feb mar apr may jun jul aug sep oct nov dec", slice(small, 0, 3))
+      if at >= 0 and at % 4 == 0
+        month = at // 4
+        continue
+    let n = int(raw) else -1
+    if n < 0
+      continue
+    if day < 0 and n <= 31
+      day = n
+    else if year < 0
+      year = n
+      if n < 70
+        year = 2000 + n
+      else if n < 100
+        year = 1900 + n
+  if year < 0 or month < 0 or day < 0
+    return nan()
+  return number64(days_before(year, month) + day - 1) * 86400000.0 + number64(clock) * 1000.0
+
+fn copy_selected(e: Engine, p: Page, d: nonion.Document) -> bool
+  let words = ""
+  if d.focused > 0 and takes_selection(d, d.focused) and d.cursor != d.mark
+    let v = value_of_field(p, d, d.focused)
+    words = slice(v, min(min(d.cursor, d.mark), length(v)), min(max(d.cursor, d.mark), length(v)))
+  else if is_object(p.selection) and field(e, p.selection, 0) != undefined
+    words = text_from(e, to_text(e, p.selection))
+  if words == ""
+    return false
+  d.copied = words
+  return true
