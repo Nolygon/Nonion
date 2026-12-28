@@ -55,6 +55,7 @@ use frozen
 use fades
 use motion
 use keep
+use marks
 
 enum Kind document element words comment instruction doctype fragment
 enum Space html svg math xlink xml xmlns plain
@@ -174,6 +175,16 @@ record Document
   # The place in the text of `focused` where typed letters go, in bytes, and the other end of what is selected.
   cursor=0
   mark=0
+  # What the person marked with the mouse: the end that stays and the one that moves, and whether the mouse is still at it. Then the words that
+  # the person looks for, where they are, and which of them is the current one, from 1 on.
+  marked_node=0
+  marked_at=0
+  marks_node=0
+  marks_at=0
+  marking=false
+  looks_for=""
+  hits:[Hit]
+  hit=0
   # How far the program scrolled the page.
   top=0.0
   # The element that the Tab key goes on from.
@@ -689,6 +700,8 @@ record Target
   text:int32
   box:int32
   words=false
+  # The place in `pieces` of the plan, counted from 1, or 0.
+  piece:int32
   # What keeps it in sight, as a place in `pins`, or 0.
   pin:int32
   left=0.0
@@ -712,6 +725,13 @@ record Plan
   pictures:[Picture]
   boxes:[Box]
   pieces:[Placed]
+  # Where the words of each of them begin and end in the text of their node, once somebody needs that. Then what is marked, by the box of
+  # the words, and what was found, by the node.
+  text_at:[int32]
+  text_to:[int32]
+  lights=false
+  lit:{int: [int32]}
+  found:{int: [int32]}
   spans:[Span]
   # The three dots at the ends of lines that are too long, by the box that has the lines.
   dots:{int: [Placed]}
@@ -997,6 +1017,7 @@ fn lay_out(page: Document, looks: Looks, plan: Plan)
   if page.scripted
     forget_now(page)
     remember_sizes(page, plan)
+  plan.text_at = []
   lay_page(page, looks, plan)
   settle_scrolling(page, looks, plan)
   follow_pins(page, looks, plan)
@@ -1111,6 +1132,23 @@ fn type_text(page: Document, looks: Looks, what: text)
 fn press_key(page: Document, looks: Looks, plan: Plan, key: text, ctrl: bool, shift: bool, alt: bool) -> bool
   follow_pins(page, looks, plan)
   return key_goes_down(page, looks, plan, key, ctrl, shift, alt)
+
+# Finds words on the page, without a difference between large and small letters or those with accents. "" ends that. `page.hits` has them,
+# and `page.hit` says which is the current one, from 1 on. Calling it again with the same words after the page has changed keeps that.
+# `next_hit` goes on to the next one or back, and wishes to scroll there. The plan has to have its places.
+fn find_words(page: Document, looks: Looks, plan: Plan, words: text)
+  seek_words(page, looks, plan, words)
+
+fn next_hit(page: Document, looks: Looks, plan: Plan, by: int)
+  step_hits(page, by)
+  go_to_hit(page, looks, plan)
+
+# What the person marked on the page, as text. `mark_all` marks everything.
+fn marked_text(page: Document, looks: Looks, plan: Plan) -> text
+  return marked_words(page, looks, plan)
+
+fn mark_all(page: Document, plan: Plan)
+  mark_everything(page, plan)
 
 # Shows an element above everything else, as open popovers and dialogs are, or lets it go back to its place. With `modal`, the mouse
 # meets nothing behind it. A page's own styles still decide whether and where it shows: a popover is hidden until it is raised, and a

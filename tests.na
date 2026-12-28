@@ -1283,6 +1283,49 @@ fn test_text_in_drawings()
   expect(contains(what, "way=\"M0 0H9\""))
   expect(contains(nonion.drawing_with_letters("<?xml version='1.0'?><svg width='9'><text>x</text></svg>"), ">x</letters>"))
 
+fn test_words_found_and_marked()
+  let page = nonion.parse("<!doctype html><p>Đặng   Huệ and <b>hu</b>e</p><p style='text-transform:uppercase'>the hue</p><button>hue</button><table><tr><td>a hue<td>b</table><p hidden>hue</p><script>hue</script>", false)
+  let looks = nonion.new_looks(800.0, 600.0)
+  nonion.dress(page, looks)
+  let plan = planned(page, looks)
+  nonion.paint(page, looks, plan)
+  nonion.find_words(page, looks, plan, "HUE")
+  expect(length(page.hits) == 5 and page.hit == 1 and length(page.hits[1].parts) == 6)
+  nonion.next_hit(page, looks, plan, -1)
+  expect(page.hit == 5)
+  nonion.next_hit(page, looks, plan, 1)
+  expect(page.hit == 1)
+  nonion.find_words(page, looks, plan, "dang  hue AND")
+  expect(length(page.hits) == 1)
+  nonion.find_words(page, looks, plan, "hue the")
+  expect(length(page.hits) == 0 and page.hit == 0)
+  nonion.find_words(page, looks, plan, "")
+  nonion.mark_all(page, plan)
+  expect(nonion.marked_text(page, looks, plan) == "Đặng Huệ and hue\nthe hue\nhue\na hue\tb")
+  # Two clicks mark a word and three a paragraph. A press elsewhere ends that.
+  let spot: [number] = []
+  for one in plan.targets
+    if one.words and plan.words[plan.pieces[one.piece - 1].word].what == "THE"
+      spot = [one.left + 3.0, one.top + 3.0]
+  for clicks in 1..4
+    nonion.press_mouse(page, looks, plan, spot[0], spot[1], clicks, false, false)
+    nonion.release_mouse(page, looks, plan, spot[0], spot[1], false)
+    expect(nonion.marked_text(page, looks, plan) == ["", "the", "the hue"][clicks - 1])
+  expect(nonion.press_key(page, looks, plan, "C", true, false, false) and page.copied == "the hue")
+  # Moving the mouse up to the paragraph before marks backwards.
+  nonion.press_mouse(page, looks, plan, spot[0] + 1000.0, spot[1], 1, false, false)
+  nonion.move_mouse(page, looks, plan, 0.0, 0.0)
+  nonion.release_mouse(page, looks, plan, 0.0, 0.0, false)
+  expect(nonion.marked_text(page, looks, plan) == "Đặng Huệ and hue\nthe hue")
+  # What a script changes meanwhile does no harm.
+  nonion.find_words(page, looks, plan, "hue")
+  for node in 0..length(page.nodes)
+    if page.nodes[node].kind == nonion.Kind.words
+      page.nodes[node].size = 1
+  plan.text_at = []
+  nonion.paint(page, looks, plan)
+  nonion.marked_text(page, looks, plan)
+
 fn main()
   let folders = args()
   if length(folders) != 3

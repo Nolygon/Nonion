@@ -1,0 +1,574 @@
+# The words of a page as people read them: finding some, marking them with the mouse, and copying them.
+#
+# A place in the text is a node with words and how many bytes come before it in there. What the page shows of that can be shorter, because
+# spaces run together and some letters are hidden, so `text_at` and `text_to` of the plan say which bytes each word on the page stands for.
+use nonion
+use act
+use boxes
+use paint
+use places
+use reader
+use shadows
+use state
+use styles
+use tree
+use values
+
+record TextSpot node:int32 at:int32
+
+# Some words that were found: by turns the node, where they begin in it and where they end. Most are in one node.
+record Hit parts:[int32]
+
+# All words that show, one after another. `from` has where each stretch begins in `what`, and `nodes` and `places` which text that is.
+record PageWords
+  parts:[text]
+  size=0
+  last=10
+  from:[int32]
+  nodes:[int32]
+  places:[int32]
+
+# More than this isn't counted.
+const most_hits = 100000
+
+const found_color = 4294967040
+const current_hit_color = 4294940210
+const marked_color = 1714655487
+const black_ink = 4278190080
+
+# Which bytes of its text each word on the page stands for.
+fn settle_texts(d: Document, g: Plan)
+  if length(g.text_at) == length(g.pieces)
+    return
+  g.text_at = []
+  g.text_to = []
+  for i in 0..length(g.pieces)
+    push(g.text_at, -1)
+    push(g.text_to, -1)
+  let cursors: {int: int} = {}
+  let box = 0
+  let source = ""
+  for i, piece in g.pieces
+    if g.boxes[piece.box].shape != Shape.words or g.boxes[piece.box].from <= 0
+      continue
+    if piece.box != box
+      box = int(piece.box)
+      source = words_of(d, int(g.boxes[box].from))
+    let what = g.words[piece.word].what
+    let at = get(cursors, box, 0)
+    let size = length(source)
+    if what != "" and what[0] != space_letter
+      while at < size and is_space(source[at])
+        at += 1
+    let from = at
+    let k = 0
+    while k < length(what) and at < size
+      while at < size and hidden_length(source, at) > 0
+        at += hidden_length(source, at)
+      let step = letter_length(what, k)
+      if at >= size or k + step >= length(what) and what[k] == dash and source[at] != dash and k > 0
+        # The line ends here in the middle of the word.
+        break
+      at += letter_length(source, at)
+      k += step
+    g.text_at[i] = min(from, size)
+    g.text_to[i] = min(at, size)
+    cursors[box] = at
+
+# How many bytes a letter has that nobody sees, or 0 for any other.
+fn hidden_length(what: text, at: int) -> int
+  let c = what[at]
+  if c == 194 and at + 1 < length(what) and what[at + 1] == 173
+    return 2
+  if c == 226 and at + 2 < length(what) and what[at + 1] == 128 and what[at + 2] >= 139 and what[at + 2] <= 143
+    return 3
+  if c == 239 and at + 2 < length(what) and what[at + 1] == 187 and what[at + 2] == 191
+    return 3
+  return 0
+
+# How far to the right of its beginning a word on the page has the place `at` of its text.
+fn wide_to(d: Document, l: Looks, g: Plan, i: int, at: int) -> number
+  let piece = copy(g.pieces[i])
+  if at <= g.text_at[i]
+    return 0.0
+  if at >= g.text_to[i]
+    return piece.w
+  let source = words_of(d, int(g.boxes[piece.box].from))
+  let what = g.words[piece.word].what
+  let from = int(g.text_at[i])
+  let k = 0
+  while from < at and k < length(what)
+    if hidden_length(source, from) > 0
+      from += hidden_length(source, from)
+      continue
+    from += letter_length(source, from)
+    k += letter_length(what, k)
+  return piece.w * part_to(l, g, piece, k)
+
+# How much of the width of a word its first bytes take, from 0 to 1.
+fn part_to(l: Looks, g: Plan, piece: Placed, size: int) -> number
+  let what = g.words[piece.word].what
+  if size <= 0 or what == ""
+    return 0.0
+  let ink = copy(ink_of(l, g, g.boxes[piece.box].style))
+  let all = word_wide(g, ink, int(piece.word))
+  let part = start_wide(g, ink, int(piece.word), size)
+  if part <= 0.0 or all <= 0.0
+    # Nobody measured its letters.
+    return clamp(number(size) / number(length(what)), 0.0, 1.0)
+  return clamp(part / all, 0.0, 1.0)
+
+# Drawing.
+
+fn note_marks(d: Document, g: Plan)
+  g.lit = {}
+  g.found = {}
+  if d.marked_node > 0 or length(d.hits) > 0
+    settle_texts(d, g)
+  let ends = marked_ends(d, g)
+  if length(ends) == 4
+    for box in ends[0]..ends[2] + 1
+      if g.boxes[box].shape == Shape.words and g.boxes[box].from > 0
+        let from = 0
+        let to = 1000000000
+        if box == ends[0]
+          from = ends[1]
+        if box == ends[2]
+          to = ends[3]
+        let both: [int32] = [from, to]
+        g.lit[box] = both
+  for i, hit in d.hits
+    for k in 0..length(hit.parts) // 3
+      let node = int(hit.parts[k * 3])
+      if not contains(g.found, node)
+        g.found[node] = []
+      push(g.found[node], i)
+
+# What is marked, in the order of the page: the box with the first words, the place there, and the same for the end. Empty when nothing is.
+fn marked_ends(d: Document, g: Plan) -> [int]
+  if d.marked_node <= 0 or d.marks_node <= 0
+    return []
+  let one = box_with(g, int(d.marked_node))
+  let other = box_with(g, int(d.marks_node))
+  if one == 0 or other == 0
+    return []
+  let from = int(d.marked_at)
+  let to = int(d.marks_at)
+  if one == other and from == to
+    return []
+  if one > other or one == other and from > to
+    return [other, to, one, from]
+  return [one, from, other, to]
+
+# The box that shows the words of a node, or 0.
+fn box_with(g: Plan, node: int) -> int
+  for i, box in g.boxes
+    if box.shape == Shape.words and box.from == node
+      return i
+  return 0
+
+# What lies behind the letters of a word that is marked or was found.
+fn paint_lit(d: Document, l: Looks, g: Plan, i: int, next: number, ink: Ink)
+  let piece = copy(g.pieces[i])
+  let top = floor(piece.base - ink.up)
+  let high = ceiling(piece.base + ink.down) - top
+  for part in found_parts(d, l, g, i)
+    show(g, Drawing(kind=Draw.box, left=part.left, top=top, w=part.right - part.left, h=high, color=part.color))
+  if contains(g.lit, piece.box)
+    let from = int(g.lit[piece.box][0])
+    let to = int(g.lit[piece.box][1])
+    if from > g.text_to[i] or to <= g.text_at[i] or g.text_at[i] < 0
+      return
+    let left = piece.left + wide_to(d, l, g, i, from)
+    let right = piece.left + wide_to(d, l, g, i, to)
+    if to > g.text_to[i]
+      right = max(right, next)
+    if right > left
+      show(g, Drawing(kind=Draw.box, left=left, top=top, w=right - left, h=high, color=marked_color))
+
+record LitPart left=0.0 right=0.0 color=0
+
+fn found_parts(d: Document, l: Looks, g: Plan, i: int) -> [LitPart]
+  let out: [LitPart] = []
+  let node = int(g.boxes[g.pieces[i].box].from)
+  if not contains(g.found, node) or g.text_at[i] < 0
+    return out
+  for which in g.found[node]
+    if which >= length(d.hits)
+      continue
+    let hit = copy(d.hits[which])
+    for k in 0..length(hit.parts) // 3
+      if hit.parts[k * 3] != node or hit.parts[k * 3 + 1] >= g.text_to[i] or hit.parts[k * 3 + 2] <= g.text_at[i]
+        continue
+      let one = LitPart(color=found_color)
+      if which + 1 == d.hit
+        one.color = current_hit_color
+      one.left = g.pieces[i].left + wide_to(d, l, g, i, int(hit.parts[k * 3 + 1]))
+      one.right = g.pieces[i].left + wide_to(d, l, g, i, int(hit.parts[k * 3 + 2]))
+      push(out, one)
+  return out
+
+# Letters on such a color are black, whatever the page says, or white ones couldn't be read.
+fn paint_found_letters(d: Document, l: Looks, g: Plan, i: int, ink: Ink, word: Drawing)
+  if word.color // 65536 % 256 + word.color // 256 % 256 + word.color % 256 < 200
+    return
+  for part in found_parts(d, l, g, i)
+    let top = floor(word.top - ink.up)
+    show(g, Drawing(kind=Draw.cut, left=part.left, top=top, w=part.right - part.left, h=ceiling(word.top + ink.down) - top))
+    let black = copy(word)
+    black.color = black_ink
+    show(g, black)
+    show(g, Drawing(kind=Draw.uncut))
+
+# PageWords.
+
+fn add_reading(r: PageWords, what: text, node: int, place: int)
+  if what == ""
+    return
+  let last = length(r.from) - 1
+  if last < 0 or r.nodes[last] != node or r.size - r.from[last] != place - r.places[last]
+    push(r.from, r.size)
+    push(r.nodes, node)
+    push(r.places, place)
+  push(r.parts, what)
+  r.size += length(what)
+  r.last = what[length(what) - 1]
+
+# The box that has the lines in which this one stands.
+fn lines_around(g: Plan, box: int) -> int
+  let at = box
+  while at > 0 and not g.boxes[at].lines
+    at = int(g.boxes[at].parent)
+  return at
+
+fn cell_around(g: Plan, box: int) -> int
+  let at = box
+  while at > 0 and g.boxes[at].shape != Shape.cell
+    at = int(g.boxes[at].parent)
+  return at
+
+# Reads from one place to the other, which are like those of `marked_ends`, or everything without them.
+fn read_page(d: Document, l: Looks, g: Plan, ends: [int]) -> PageWords
+  let r = PageWords()
+  let first = 1
+  let end = length(g.boxes)
+  if length(ends) == 4
+    first = ends[0]
+    end = ends[2] + 1
+  let home = 0
+  for box in first..end
+    let shape = g.boxes[box].shape
+    let node = int(g.boxes[box].node)
+    if shape == Shape.inline and node > 0 and d.nodes[node].name == n_br and r.size > 0
+      add_reading(r, "\n", 0, r.size)
+      continue
+    if shape != Shape.words or g.boxes[box].from <= 0 or not is_seen(l, g, box)
+      continue
+    node = int(g.boxes[box].from)
+    let what = words_of(d, node)
+    let from = 0
+    let to = length(what)
+    if length(ends) == 4 and box == ends[0]
+      from = min(ends[1], to)
+    if length(ends) == 4 and box == ends[2]
+      to = min(ends[3], to)
+    let space = word_in(style_in(l, g, box), p_white_space)
+    let keeps = space != w_normal and space != w_nowrap
+    let lines = lines_around(g, box)
+    if lines != home and r.size > 0 and has_only_spaces(what) and not keeps
+      continue
+    if lines != home
+      if r.size > 0
+        let one = cell_around(g, home)
+        let other = cell_around(g, lines)
+        if one != other and one > 0 and other > 0 and g.boxes[one].parent == g.boxes[other].parent
+          add_reading(r, "\t", 0, r.size)
+        else if r.last != line_feed
+          add_reading(r, "\n", 0, r.size)
+      home = lines
+    if keeps
+      add_reading(r, slice(what, from, to), node, from)
+      continue
+    let at = from
+    while at < to
+      if is_space(what[at])
+        if not is_space(r.last)
+          add_reading(r, " ", node, at)
+        while at < to and is_space(what[at])
+          at += 1
+        continue
+      let begin = at
+      while at < to and not is_space(what[at])
+        at += 1
+      if at < to and what[at] == space_letter
+        at += 1
+      add_reading(r, slice(what, begin, at), node, begin)
+  return r
+
+fn has_only_spaces(what: text) -> bool
+  for i in 0..length(what)
+    if not is_space(what[i])
+      return false
+  return true
+
+fn marked_words(d: Document, l: Looks, g: Plan) -> text
+  let ends = marked_ends(d, g)
+  if length(ends) != 4
+    return ""
+  let r = read_page(d, l, g, ends)
+  return join(r.parts, "")
+
+# Finding.
+
+# Small letters without accents. `places` gets the place in `what` that each byte of it comes from, and one more for the end. It stays empty
+# when that is always the same place.
+fn search_letters(what: text, places: [int32]) -> text
+  let far = false
+  for i in 0..length(what)
+    if what[i] >= 128
+      far = true
+      break
+  if not far
+    return lower(what)
+  let out: [text] = []
+  let at = 0
+  while at < length(what)
+    let end = at
+    while end < length(what) and what[end] < 128
+      push(places, end)
+      end += 1
+    if end > at
+      push(out, lower(slice(what, at, end)))
+      at = end
+      continue
+    end = min(at + letter_length(what, at), length(what))
+    if hidden_length(what, at) == 0 and not (what[at] == 204 or what[at] == 205 and end > at + 1 and what[at + 1] < 176)
+      let letter = " "
+      # A space that no line may end at counts as any other.
+      if what[at] != 194 or end < at + 2 or what[at + 1] != 160
+        letter = lower(without_accents(slice(what, at, end)))
+      for k in 0..length(letter)
+        push(places, at)
+      push(out, letter)
+    at = end
+  push(places, length(what))
+  return join(out, "")
+
+fn seek_words(d: Document, l: Looks, g: Plan, words: text)
+  let before = d.hit
+  let same = words == d.looks_for
+  d.hits = []
+  d.hit = 0
+  d.looks_for = words
+  d.stale = max(d.stale, 1)
+  let nowhere: [int32] = []
+  let wanted = search_letters(join(split(words), " "), nowhere)
+  if wanted == ""
+    return
+  let r = read_page(d, l, g, [])
+  let places: [int32] = []
+  let all = split(search_letters(join(r.parts, ""), places), wanted)
+  let at = 0
+  let run = 0
+  for i in 0..min(length(all) - 1, most_hits)
+    at += length(all[i])
+    let from = at
+    let to = at + length(wanted)
+    at = to
+    if length(places) > 0
+      from = int(places[from])
+      # Up to the end of the last letter, with all its accents.
+      to = int(places[to])
+    let hit = Hit()
+    while run + 1 < length(r.from) and r.from[run + 1] <= from
+      run += 1
+    let k = run
+    while k < length(r.from) and r.from[k] < to
+      let end = r.size
+      if k + 1 < length(r.from)
+        end = int(r.from[k + 1])
+      let begin = max(from, int(r.from[k]))
+      if r.nodes[k] > 0
+        push(hit.parts, r.nodes[k], int(r.places[k]) + begin - int(r.from[k]), int(r.places[k]) + min(to, end) - int(r.from[k]))
+      k += 1
+    if length(hit.parts) > 0
+      push(d.hits, hit)
+  if length(d.hits) == 0
+    return
+  if same and before > 0
+    # The page has changed, and the person is still at the same one.
+    d.hit = min(before, length(d.hits))
+    return
+  d.hit = 1
+  let start = first_in_sight(d, g)
+  let boxes = boxes_of_words(g)
+  for i, hit in d.hits
+    if get(boxes, int(hit.parts[0]), 0) >= start
+      d.hit = i + 1
+      break
+
+fn boxes_of_words(g: Plan) -> {int: int}
+  let out: {int: int} = {}
+  for i, box in g.boxes
+    if box.shape == Shape.words and box.from > 0
+      out[int(box.from)] = i
+  return out
+
+fn first_in_sight(d: Document, g: Plan) -> int
+  let out = 0
+  for one in g.targets
+    if one.words and one.top >= d.top and (out == 0 or one.box < out)
+      out = int(one.box)
+  return out
+
+fn step_hits(d: Document, by: int)
+  let count = length(d.hits)
+  if count == 0
+    return
+  d.hit = (d.hit - 1 + by % count + count) % count + 1
+  d.stale = max(d.stale, 1)
+
+# Asks the program to scroll to the current one when it isn't in sight.
+fn go_to_hit(d: Document, l: Looks, g: Plan)
+  if d.hit <= 0 or d.hit > length(d.hits)
+    return
+  settle_texts(d, g)
+  let node = int(d.hits[d.hit - 1].parts[0])
+  let at = d.hits[d.hit - 1].parts[1]
+  for one in g.targets
+    if one.words and one.text == node and one.piece > 0 and at >= g.text_at[one.piece - 1] and at < g.text_to[one.piece - 1]
+      if one.top < d.top + 20.0 or one.bottom > d.top + l.height - 20.0
+        push(d.wishes, Wish(errand=Errand.scroll, node=int(d.nodes[node].parent), top=max(one.top - l.height / 2.0, 0.0)))
+      return
+  if d.nodes[node].parent > 0
+    bring_into_sight(d, l, g, int(d.nodes[node].parent))
+
+# Marking.
+
+fn unmark(d: Document)
+  if d.marked_node > 0
+    d.marked_node = 0
+    d.marked_at = 0
+    d.marks_node = 0
+    d.marks_at = 0
+    d.stale = max(d.stale, 1)
+
+# The place in the text that is nearest to one on the page. What is in the same element comes before all else.
+fn spot_at(d: Document, l: Looks, g: Plan, x: number, y: number) -> TextSpot
+  settle_texts(d, g)
+  let below = element_under(l, g, x, y)
+  let best = -1
+  let least = 0.0
+  for inside in [true, false]
+    for i, one in g.targets
+      if not one.words or one.piece <= 0 or g.text_at[one.piece - 1] < 0
+        continue
+      let far = max(max(one.left - x, x - one.right), 0.0) + 10000.0 * max(max(one.top - y, y - one.bottom), 0.0)
+      if (best < 0 or far < least) and (not inside or is_node_in(d, int(one.node), below))
+        best = i
+        least = far
+    if best >= 0
+      break
+  if best < 0
+    return TextSpot()
+  let one = copy(g.targets[best])
+  let i = int(one.piece) - 1
+  let piece = copy(g.pieces[i])
+  let what = g.words[piece.word].what
+  let out = TextSpot(node=g.boxes[piece.box].from, at=g.text_at[i])
+  let source = words_of(d, int(out.node))
+  let reach = x - one.left
+  let at = int(g.text_at[i])
+  let k = 0
+  let before = 0.0
+  while k < length(what) and at < g.text_to[i]
+    if hidden_length(source, at) > 0
+      at += hidden_length(source, at)
+      continue
+    k += letter_length(what, k)
+    at += letter_length(source, at)
+    let behind = piece.w * part_to(l, g, piece, k)
+    if reach < (before + behind) / 2.0
+      break
+    out.at = at
+    before = behind
+  return out
+
+# Whether the mouse can begin to mark words here, and not only press what is there.
+fn can_mark(d: Document, node: int) -> bool
+  let at = node
+  while at > 0
+    if d.nodes[at].kind == Kind.element
+      let name = d.nodes[at].name
+      if name == n_button or name == n_input or name == n_select or name == n_textarea or name == n_a and has_attribute(d, at, "href")
+        return false
+    at = above_seen(d, at)
+  return true
+
+fn begin_marking(d: Document, l: Looks, g: Plan, node: int, x: number, y: number, clicks: int, extends: bool)
+  if extends and d.marked_node > 0
+    let spot = spot_at(d, l, g, x, y)
+    d.marks_node = spot.node
+    d.marks_at = spot.at
+    d.marking = true
+    d.stale = max(d.stale, 1)
+    return
+  unmark(d)
+  if not can_mark(d, node)
+    return
+  let spot = spot_at(d, l, g, x, y)
+  if spot.node <= 0
+    return
+  d.marking = clicks < 2
+  d.marked_node = spot.node
+  d.marked_at = spot.at
+  d.marks_node = spot.node
+  d.marks_at = spot.at
+  if clicks < 2 or not d.on_words
+    return
+  d.stale = max(d.stale, 1)
+  let what = words_of(d, int(spot.node))
+  if clicks == 2
+    let from = int(spot.at)
+    if from >= length(what)
+      from = letter_before(what, from)
+    let to = from
+    let kind = letter_kind(what, from)
+    while to < length(what) and letter_kind(what, to) == kind
+      to += letter_length(what, to)
+    while from > 0 and letter_kind(what, letter_before(what, from)) == kind
+      from = letter_before(what, from)
+    d.marked_at = from
+    d.marks_at = to
+    return
+  # All in the same lines.
+  let lines = lines_around(g, box_with(g, int(spot.node)))
+  let first = 0
+  for i, box in g.boxes
+    if box.shape == Shape.words and box.from > 0 and lines_around(g, i) == lines
+      if first == 0
+        first = i
+        d.marked_node = box.from
+        d.marked_at = 0
+      d.marks_node = box.from
+      d.marks_at = length(words_of(d, int(box.from)))
+
+fn go_on_marking(d: Document, l: Looks, g: Plan, x: number, y: number)
+  if d.marked_node == d.marks_node and d.marked_at == d.marks_at and abs(x - d.press_x) + abs(y - d.press_y) <= 3.0
+    return
+  let spot = spot_at(d, l, g, x, y)
+  if spot.node > 0 and (spot.node != d.marks_node or spot.at != d.marks_at)
+    d.marks_node = spot.node
+    d.marks_at = spot.at
+    d.stale = max(d.stale, 1)
+
+fn mark_everything(d: Document, g: Plan)
+  unmark(d)
+  for i, box in g.boxes
+    if box.shape == Shape.words and box.from > 0
+      if d.marked_node == 0
+        d.marked_node = box.from
+        d.marked_at = 0
+      d.marks_node = box.from
+      d.marks_at = length(words_of(d, int(box.from)))
+  d.stale = max(d.stale, 1)
