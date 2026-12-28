@@ -189,6 +189,40 @@ fn paint_lit(d: Document, l: Looks, g: Plan, i: int, next: number, ink: Ink)
     if right > left
       show(g, Drawing(kind=Draw.box, left=left, top=top, w=right - left, h=high, color=marked_color))
 
+# Where the bytes of a text from `from` to `to` are on the page, one place for each line or piece of one. When both are the same, the place
+# has no width.
+fn text_extents(d: Document, l: Looks, g: Plan, node: int, from: int, to: int) -> [Extent]
+  let out: [Extent] = []
+  settle_texts(d, g)
+  let last = -1
+  for i, piece in g.pieces
+    if g.boxes[piece.box].shape != Shape.words or g.boxes[piece.box].from != node or g.text_at[i] < 0
+      continue
+    let fits = from < g.text_to[i] and to > g.text_at[i]
+    if from == to
+      fits = from >= g.text_at[i] and from <= g.text_to[i]
+    if not fits
+      # A space at the end of a line, or one of several.
+      if from == to and g.text_to[i] < from
+        last = i
+      continue
+    push(out, text_extent(d, l, g, i, from, to))
+    if from == to
+      return out
+  if length(out) == 0 and from == to and last >= 0
+    push(out, text_extent(d, l, g, last, from, to))
+  return out
+
+fn text_extent(d: Document, l: Looks, g: Plan, i: int, from: int, to: int) -> Extent
+  let piece = copy(g.pieces[i])
+  let ink = copy(ink_of(l, g, g.boxes[piece.box].style))
+  let out = Extent(shown=true)
+  out.left = piece.left + wide_to(d, l, g, i, from)
+  out.w = piece.left + wide_to(d, l, g, i, to) - out.left
+  out.top = piece.base - ink.up
+  out.h = ink.up + ink.down
+  return out
+
 record LitPart left=0.0 right=0.0 color=0
 
 fn found_parts(d: Document, l: Looks, g: Plan, i: int) -> [LitPart]
@@ -503,7 +537,7 @@ fn can_mark(d: Document, node: int) -> bool
   while at > 0
     if d.nodes[at].kind == Kind.element
       let name = d.nodes[at].name
-      if name == n_button or name == n_input or name == n_select or name == n_textarea or name == n_a and has_attribute(d, at, "href")
+      if name == n_button or name == n_input or name == n_select or name == n_textarea or name == n_a and has_attribute(d, at, "href") or d.names[name] == "canvas"
         return false
     at = above_seen(d, at)
   return true

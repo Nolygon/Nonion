@@ -1,0 +1,44 @@
+<!doctype html>
+<script src=/resources/testdriver-vendor.js></script>
+<style>body{margin:0;font:16px/20px monospace}p{margin:0;height:20px}</style>
+<p id=a>first línea here</p>
+<p id=b>second <b>bold</b> line</p>
+<p id=c>third line</p>
+<input id=field value="in a field">
+<script>
+const say = (...all) => console.log(...all), byId = id => document.getElementById(id);
+const wait = () => new Promise(done => setTimeout(done, 40));
+const at = (n, i) => n ? (n.id || n.nodeName) + (n.nodeType == 3 ? '"' + n.data + '"' : '') + ' ' + i : 'none';
+const shown = () => { const s = getSelection(); return `${s.type} ${s.direction} ${at(s.anchorNode, s.anchorOffset)} | ${at(s.focusNode, s.focusOffset)} | ${JSON.stringify(String(s))}`; };
+let count = 0;
+document.onselectionchange = e => { count++; };
+document.addEventListener('selectstart', e => say('selectstart', at(e.target, 0)));
+const place = (node, i) => { const r = document.createRange(); r.setStart(node, i); r.setEnd(node, i); const b = r.getBoundingClientRect(); return [b.left, b.top + 10]; };
+const drag = async (...from) => {
+  const actions = []; let first = true;
+  for (const [x, y] of from) { actions.push({ type: 'pointerMove', x, y }); if (first) actions.push({ type: 'pointerDown', button: 0 }); first = false; }
+  actions.push({ type: 'pointerUp', button: 0 });
+  await hand.action_sequence([{ actions }]); await wait();
+};
+(async () => {
+  await wait(); say(shown());
+  const a = byId('a').firstChild, b = byId('b').firstChild, bold = byId('b').children[0].firstChild, c = byId('c').firstChild;
+  await drag(place(a, 7), place(bold, 2)); say(shown(), count > 0);
+  await drag(place(c, 5), place(a, 3)); say(shown());
+  await drag(place(c, 5)); say(shown());
+  count = 0;
+  getSelection().selectAllChildren(byId('b')); say(shown(), count); await wait(); say(count);
+  document.addEventListener('copy', e => say('copy', e.target.id || e.target.nodeName));
+  await hand.send_keys(document.body, '\uE009c');
+  byId('field').value = ''; byId('field').focus(); await hand.send_keys(byId('field'), '\uE009v'); say(JSON.stringify(byId('field').value));
+  byId('field').blur(); getSelection().setBaseAndExtent(c, 5, a, 6); await hand.send_keys(document.body, '\uE009c');
+  byId('field').value = ''; await hand.send_keys(byId('field'), '\uE009v'); say(JSON.stringify(byId('field').value));
+  getSelection().selectAllChildren(byId('b')); byId('b').remove(); say(shown());
+  document.addEventListener('selectstart', e => e.preventDefault(), { once: true });
+  await drag(place(a, 0), place(a, 5)); say(shown());
+  byId('field').addEventListener('selectionchange', e => say(e.type, e.bubbles, field.selectionStart, field.selectionEnd));
+  field.setSelectionRange(1, 3); field.setSelectionRange(1, 4); await wait();
+  await hand.send_keys(field, '\uE012'); await wait();
+  say('end');
+})();
+</script>

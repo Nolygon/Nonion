@@ -1,0 +1,167 @@
+# The words that a person marks with the mouse and what `getSelection` says are the same: https://w3c.github.io/selection-api/
+#
+# Nonion has the marks as two places in texts, `marked_node` and `marks_node` of the document. Scripts have a range between any two nodes. Each
+# follows the other: the page when a person did something, and the marks when a script did. `Page.shown_marks` and `Page.shown_range` say what
+# both were the last time.
+
+fn units_at(e: Engine, what: text, at: int) -> int
+  return letter_count(e, text_value(e, slice(what, 0, clamp(at, 0, length(what)))))
+
+fn bytes_at(e: Engine, what: text, units: int) -> int
+  return length(text_from(e, slice_letters(e, text_value(e, what), 0, units)))
+
+fn tell_selection(p: Page, o: int)
+  # Once for all changes until then.
+  for one in p.tasks
+    if one.what == Tasks.selected and one.target == o
+      return
+  push(p.tasks, Task(what=Tasks.selected, target=o))
+
+fn marks_now(d: nonion.Document) -> [int]
+  return [int(d.marked_node), int(d.marked_at), int(d.marks_node), int(d.marks_at)]
+
+fn range_now(e: Engine, p: Page, d: nonion.Document) -> [int]
+  if p.selection == undefined or field(e, p.selection, 0) == null_value
+    return []
+  let r = field(e, p.selection, 0)
+  return [edge_node(e, r, 0), edge_place(e, r, 0), edge_node(e, r, 1), edge_place(e, r, 1), as_int(field(e, p.selection, 1) == true_value), d.edits]
+
+# The place in a text that is nearest to a place between nodes, going on in the page or back. The node is 0 when there is none up to `limit`.
+fn text_place(e: Engine, d: nonion.Document, n: int, at: int, back: bool) -> [int]
+  if d.nodes[n].kind == nonion.Kind.words
+    return [n, bytes_at(e, nonion.text_of(d, n), at)]
+  let top = 0
+  let next = 0
+  if at < child_count(d, n)
+    next = child_at(d, n, at)
+  else
+    next = nonion.following_behind(d, n, top)
+  if not back
+    while next > 0 and d.nodes[next].kind != nonion.Kind.words
+      next = nonion.following(d, next, top)
+    return [next, 0]
+  let last = 0
+  let i = nonion.following(d, 0, top)
+  while i > 0 and i != next
+    if d.nodes[i].kind == nonion.Kind.words
+      last = i
+    i = nonion.following(d, i, top)
+  if last == 0
+    return [0, 0]
+  return [last, length(nonion.text_of(d, last))]
+
+# Shows what scripts selected.
+fn show_selection(e: Engine, p: Page, d: nonion.Document)
+  let now = range_now(e, p, d)
+  p.shown_range = now
+  let marks = [0, 0, 0, 0]
+  if length(now) > 0 and now[0] > 0 and now[2] > 0 and nonion.is_there(d, now[0]) and nonion.is_there(d, now[2])
+    let start = text_place(e, d, now[0], now[1], false)
+    let end = copy(start)
+    if now[0] != now[2] or now[1] != now[3]
+      end = text_place(e, d, now[2], now[3], true)
+    if start[0] > 0 and end[0] > 0
+      let order = compare_places(p, d, start[0], start[1], end[0], end[1])
+      if order > 0
+        end = copy(start)
+      marks = [start[0], start[1], end[0], end[1]]
+      if now[4] == 1
+        marks = [end[0], end[1], start[0], start[1]]
+  let old = marks_now(d)
+  if marks[0] != old[0] or marks[1] != old[1] or marks[2] != old[2] or marks[3] != old[3]
+    d.marked_node = marks[0]
+    d.marked_at = marks[1]
+    d.marks_node = marks[2]
+    d.marks_at = marks[3]
+    d.stale = max(d.stale, 1)
+  p.shown_marks = marks
+
+# After somebody did something with the mouse or the keys.
+fn follow_marks_of(e: Engine, p: Page, d: nonion.Document)
+  let now = marks_now(d)
+  if length(p.shown_marks) == 0
+    p.shown_marks = [0, 0, 0, 0]
+  let old = copy(p.shown_marks)
+  if now[0] != old[0] or now[1] != old[1] or now[2] != old[2] or now[3] != old[3]
+    p.shown_marks = now
+    let o = the_selection(e, p)
+    if now[0] <= 0 or now[2] <= 0 or not nonion.is_there(d, now[0]) or not nonion.is_there(d, now[2])
+      if field(e, o, 0) != null_value
+        set_field(e, o, 0, null_value)
+        tell_selection(p, undefined)
+    else
+      let i = units_at(e, nonion.text_of(d, now[0]), now[1])
+      let k = units_at(e, nonion.text_of(d, now[2]), now[3])
+      let backwards = compare_places(p, d, now[0], i, now[2], k) > 0
+      if backwards
+        set_field(e, o, 0, new_range(e, p, now[2], k, now[0], i))
+      else
+        set_field(e, o, 0, new_range(e, p, now[0], i, now[2], k))
+      set_field(e, o, 1, truth(backwards))
+      tell_selection(p, undefined)
+    p.shown_range = range_now(e, p, d)
+  follow_field(e, p, d)
+
+# `selectionchange` of a field.
+fn follow_field(e: Engine, p: Page, d: nonion.Document)
+  let n = d.focused
+  if n <= 0 or not nonion.is_there(d, n) or not takes_selection(d, n)
+    p.shown_field = []
+    return
+  let now = [n, nonion.selection_in(d, n, false), nonion.selection_in(d, n, true)]
+  if length(p.shown_field) == 3 and p.shown_field[0] == n and (p.shown_field[1] != now[1] or p.shown_field[2] != now[2])
+    tell_selection(p, object_of(e, p, n))
+  p.shown_field = now
+
+# After scripts ran: a field may have the keys now, and a range that is selected may have changed by itself, or because the page did.
+fn follow_range(e: Engine, p: Page, d: nonion.Document)
+  if d.focused > 0 and (length(p.shown_field) != 3 or p.shown_field[0] != d.focused)
+    follow_field(e, p, d)
+  if p.selection == undefined
+    return
+  let now = range_now(e, p, d)
+  let old = copy(p.shown_range)
+  if length(now) == 0 and length(old) == 0
+    return
+  if length(now) == length(old)
+    let same = true
+    for i in 0..length(now)
+      if now[i] != old[i]
+        same = false
+    if same
+      return
+  show_selection(e, p, d)
+
+# `selectstart`, when somebody begins to mark something. A script can say no.
+fn tell_marking(e: Engine, p: Page, d: nonion.Document, was: [int])
+  let now = marks_now(d)
+  if now[0] <= 0 or not is_heard(e, p, "selectstart") or now[0] == was[0] and now[1] == was[1] and now[2] == was[2] and now[3] == was[3]
+    return
+  let event = new_event(e, p, "Event", "selectstart", bit_bubbles + bit_cancelable + bit_trusted)
+  let fine = send_event(e, p, d, event, object_of(e, p, now[0]))
+  after_callback(e, p)
+  if not fine
+    d.marking = false
+    d.marked_node = 0
+    d.marks_node = 0
+    d.marked_at = 0
+    d.marks_at = 0
+    d.stale = max(d.stale, 1)
+
+fn selection_told(e: Engine, p: Page, d: nonion.Document, o: int)
+  if is_object(o)
+    fire(e, p, d, o, "selectionchange", bit_bubbles)
+  else
+    fire(e, p, d, object_of(e, p, 0), "selectionchange", 0)
+
+fn field_marks(d: nonion.Document, n: int) -> [int]
+  return [nonion.selection_in(d, n, false), nonion.selection_in(d, n, true)]
+
+# A script selected something in a field.
+fn field_selected(e: Engine, p: Page, d: nonion.Document, n: int, was: [int])
+  let now = field_marks(d, n)
+  if now[0] == was[0] and now[1] == was[1]
+    return
+  tell_selection(p, object_of(e, p, n))
+  if d.focused == n
+    p.shown_field = [n, now[0], now[1]]

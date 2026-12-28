@@ -326,29 +326,51 @@ fn range_do(e: Engine, p: Page, d: nonion.Document, what: WatchDo, o: int, n: in
     else
       return undefined
 
-# Where the elements in a range are. Words count as the element around them.
+# Where a range is: the elements that are in it as a whole, and the words.
 fn range_rects(e: Engine, p: Page, d: nonion.Document, r: int) -> [nonion.Extent]
   let out: [nonion.Extent] = []
+  if length(p.plans) == 0
+    return out
   let from = edge_node(e, r, 0)
   let to = edge_node(e, r, 1)
-  if has_data(d, from) and d.nodes[from].parent > 0
-    let x = extent_of(p, d, d.nodes[from].parent)
-    if x.shown
-      push(out, x)
-    if from == to
-      return out
   let at = from
   if not has_data(d, from)
     at = child_at(d, from, edge_place(e, r, 0))
+    if at == 0
+      at = nonion.following_behind(d, from, 0)
   while at > 0
     let parent = int(d.nodes[at].parent)
-    if parent >= 0 and compare_places(p, d, parent, child_index(d, at) + 1, to, edge_place(e, r, 1)) > 0
+    if at != from and at != to and (parent < 0 or compare_places(p, d, parent, child_index(d, at), to, edge_place(e, r, 1)) >= 0)
       break
     if is_element(d, at)
-      let x = extent_of(p, d, at)
-      if x.shown
-        push(out, x)
+      if at != to and compare_places(p, d, parent, child_index(d, at) + 1, to, edge_place(e, r, 1)) <= 0
+        let x = extent_of(p, d, at)
+        if x.shown
+          push(out, x)
+    else if d.nodes[at].kind == nonion.Kind.words
+      let words = nonion.text_of(d, at)
+      let a = 0
+      let b = length(words)
+      if at == from
+        a = bytes_at(e, words, edge_place(e, r, 0))
+      if at == to
+        b = bytes_at(e, words, edge_place(e, r, 1))
+      for one in joined_lines(nonion.places_of_text(d, p.looks[0], p.plans[0], at, a, b))
+        push(out, copy(one))
+    if at == to and not is_element(d, at)
+      break
     at = nonion.following(d, at, 0)
+  return out
+
+# One place for each line instead of one for each word.
+fn joined_lines(all: [nonion.Extent]) -> [nonion.Extent]
+  let out: [nonion.Extent] = []
+  for one in all
+    let i = length(out) - 1
+    if i >= 0 and out[i].top == one.top and out[i].h == one.h and one.left >= out[i].left
+      out[i].w = max(out[i].w, one.left + one.w - out[i].left)
+    else
+      push(out, copy(one))
   return out
 
 fn insert_in_range(e: Engine, p: Page, d: nonion.Document, r: int, m: int)
@@ -590,6 +612,8 @@ fn selection_do(e: Engine, p: Page, d: nonion.Document, what: WatchDo, o: int, n
       let at = data_count(e, f, 1)
       if e.thrown
         return undefined
+      if root_of(p, d, m, true) != 0
+        return undefined
       if is_empty
         throw_dom(e, p, "InvalidStateError", "nothing is selected")
         return undefined
@@ -628,6 +652,9 @@ fn selection_do(e: Engine, p: Page, d: nonion.Document, what: WatchDo, o: int, n
       return undefined
 
 fn select_places(e: Engine, p: Page, d: nonion.Document, o: int, a: int, i: int, b: int, k: int)
+  if d.nodes[a].kind == nonion.Kind.doctype or d.nodes[b].kind == nonion.Kind.doctype
+    throw_dom(e, p, "InvalidNodeTypeError", "nothing can be selected in a doctype")
+    return
   if i > node_size(e, d, a) or k > node_size(e, d, b)
     throw_dom(e, p, "IndexSizeError", "the node isn't that long")
     return
@@ -644,7 +671,8 @@ fn select_places(e: Engine, p: Page, d: nonion.Document, o: int, a: int, i: int,
   selection_changed(e, p)
 
 fn selection_changed(e: Engine, p: Page)
-  p.selected_anew = true
+  show_selection(e, p, p.documents[0])
+  tell_selection(p, undefined)
 
 # Walkers have 0 their root, 1 what they show, 2 the filter, and 3 where they are. For an iterator, 4 says whether it stands before that node.
 
