@@ -1,0 +1,337 @@
+# The whole screen, https://fullscreen.spec.whatwg.org/, and files that the person chooses for a form.
+use nonion
+
+# An element that wants the whole screen, until the program says whether it gets it. `is_old` is for the names with `webkit`, which have
+# events of their own.
+record FullAsk node=0 promise=-1 is_old=false
+
+# A file field whose files the person is choosing.
+record FileAsk number=0 object=0
+
+# How long after a click or a key a page may ask for something that only the person can want, in ms.
+const act_counts = 5000.0
+
+# Notes a click or a key. Moving the mouse isn't enough, and Escape is there to end things.
+fn person_acts(e: Engine)
+  e.acted_at = time_now()
+  e.has_acted = true
+
+fn person_acted(e: Engine) -> bool
+  return e.acted_at > 0.0 and time_now() - e.acted_at < act_counts
+
+# Whether the attributes of a frame let its page have the whole screen. One of the same website may unless they say no.
+fn frame_lets_full(d: nonion.Document, n: int, is_other: bool) -> bool
+  for part in split(lower_ascii(nonion.attribute(d, n, "allow")), ";")
+    let words = split(trim(part))
+    if length(words) > 0 and words[0] == "fullscreen"
+      return not contains(words, "'none'") and (not is_other or not contains(words, "'self'") or length(words) > 2)
+  return not is_other or nonion.has_attribute(d, n, "allowfullscreen") or nonion.has_attribute(d, n, "webkitallowfullscreen")
+
+# What the frame `n` says about it when a page is sent there.
+fn see_full(around: Page, n: int, q: Page)
+  q.next_same = frame_lets_full(around.documents[0], n, false)
+  q.next_other = frame_lets_full(around.documents[0], n, true)
+
+fn may_be_full(e: Engine, p: Page) -> bool
+  if length(e.around) > 0 and not e.around[0].may_full or p.is_worker or p.is_gone
+    return false
+  let q = p
+  while q.parent >= 0
+    let around = e.pages[q.parent]
+    let other = q.is_alone or origin_text(own_parts(q, q.documents[0])) != origin_text(own_parts(around, around.documents[0]))
+    if other and not q.full_other or not other and not q.full_same
+      return false
+    q = around
+  return true
+
+fn full_event(is_old: bool, word: text) -> text
+  if is_old
+    return "webkitfullscreen" + word
+  return "fullscreen" + word
+
+fn ask_full(e: Engine, p: Page, d: nonion.Document, n: int, is_old: bool) -> int
+  # The old names give no promise back.
+  let out = undefined
+  if not is_old
+    out = new_promise(e)
+    keep(e, out)
+  let why = ""
+  let space = d.nodes[n].space
+  if not is_connected(p, d, n)
+    why = "this element isn't in the page"
+  else if space != nonion.Space.html and d.names[d.nodes[n].name] != "svg" and d.names[d.nodes[n].name] != "math" or is_html(d, n, "dialog")
+    why = "this kind of element can't have the whole screen"
+  else if not may_be_full(e, p)
+    why = "this page may not have the whole screen"
+  else if not person_acted(e)
+    why = "only a click or a key of the person can ask for the whole screen"
+  if why != ""
+    refuse_full(e, p, d, FullAsk(node=n, promise=out, is_old=is_old), why)
+  else
+    # One click is good for one question.
+    e.acted_at = 0.0
+    push(p.full_asks, FullAsk(node=n, promise=out, is_old=is_old))
+    push(p.wants, Want(what=Wants.full, number=1))
+  return out
+
+fn refuse_full(e: Engine, p: Page, d: nonion.Document, one: FullAsk, why: text)
+  tell_full(e, p, d, one.node, one.is_old, "error")
+  if one.promise != undefined
+    reject_promise(e, one.promise, new_error(e, Built.type_error_proto, why))
+
+# The event comes to the element, or to the page when the element has left it.
+fn tell_full(e: Engine, p: Page, d: nonion.Document, n: int, is_old: bool, word: text)
+  let to = 0
+  if n > 0 and nonion.is_there(d, n) and is_connected(p, d, n)
+    to = n
+  let o = object_of(e, p, to)
+  keep(e, o)
+  send_later(e, p, o, new_event(e, p, "Event", full_event(is_old, word), bit_trusted + bit_bubbles + bit_composed))
+
+# The program has given the window the whole screen, or couldn't.
+fn full_came(e: Engine, yes: bool)
+  let was = e.realm
+  e.fresh_at = 0
+  for i in 0..length(e.pages)
+    if not has_page(e, i) or length(e.pages[i].full_asks) == 0
+      continue
+    enter_realm(e, i)
+    let p = e.pages[i]
+    let d = p.documents[0]
+    while length(p.full_asks) > 0
+      let one = copy(p.full_asks[0])
+      keep(e, one.promise)
+      remove(p.full_asks, 0)
+      if not yes or not nonion.is_there(d, one.node) or not is_connected(p, d, one.node)
+        refuse_full(e, p, d, one, "the whole screen can't be had now")
+        continue
+      raise_full(e, p, one.node, one.is_old)
+      if one.promise != undefined
+        resolve_promise(e, one.promise, undefined)
+        after_callback(e, p)
+  enter_realm(e, was)
+  if yes and not any_full(e)
+    push(e.pages[0].wants, Want(what=Wants.full))
+
+fn any_full(e: Engine) -> bool
+  for i in 0..length(e.pages)
+    if has_page(e, i) and length(e.pages[i].fulls) > 0
+      return true
+  return false
+
+# The element has the whole screen now, and so have the frames around its page.
+fn raise_full(e: Engine, p: Page, n: int, is_old: bool)
+  if p.parent >= 0
+    raise_full(e, e.pages[p.parent], p.frame_node, is_old)
+  let d = p.documents[0]
+  if d.full == n
+    return
+  let at = find(p.fulls, n)
+  if at >= 0
+    remove(p.fulls, at)
+  push(p.fulls, n)
+  p.full_old = is_old
+  show_top_full(e, p)
+  tell_full(e, p, d, n, is_old, "change")
+
+fn show_top_full(e: Engine, p: Page)
+  let n = 0
+  if length(p.fulls) > 0
+    n = p.fulls[length(p.fulls) - 1]
+  nonion.show_full(p.documents[0], n)
+
+# Takes the whole screen from the last element that got it, or from all. The one before it has it again then.
+fn drop_full(e: Engine, p: Page, all: bool, was_taken_out: bool)
+  let n = 0
+  if length(p.fulls) > 0
+    n = pop(p.fulls)
+  else if not was_taken_out
+    return
+  if was_taken_out
+    n = 0
+  if all
+    clear(p.fulls)
+  show_top_full(e, p)
+  let was = e.realm
+  enter_realm(e, p.number)
+  tell_full(e, p, p.documents[0], n, p.full_old, "change")
+  enter_realm(e, was)
+  # Whatever is in frames in there goes with it.
+  for _node, i in p.inner
+    if not e.pages[i].is_elsewhere
+      drop_full(e, e.pages[i], true, false)
+
+fn end_full(e: Engine, p: Page, is_old: bool) -> int
+  if is_old
+    if length(p.fulls) > 0
+      push(p.tasks, Task(what=Tasks.leave_full, target=undefined))
+    return undefined
+  let out = new_promise(e)
+  keep(e, out)
+  if length(p.fulls) == 0
+    reject_promise(e, out, new_error(e, Built.type_error_proto, "nothing in this page has the whole screen"))
+    return out
+  push(p.tasks, Task(what=Tasks.leave_full, target=out, value=undefined))
+  return out
+
+# One step back. A frame that has nothing left gives its place in the page around it back too, which hears of it first.
+fn leave_step(e: Engine, p: Page, was_taken_out: bool)
+  if length(p.fulls) <= 1 and p.parent >= 0 and contains(e.pages[p.parent].fulls, p.frame_node)
+    leave_step(e, e.pages[p.parent], false)
+    return
+  drop_full(e, p, false, was_taken_out)
+  if p.parent < 0 and length(p.fulls) == 0
+    push(p.wants, Want(what=Wants.full))
+
+fn leave_all_full(e: Engine)
+  for i in 0..length(e.pages)
+    if has_page(e, i)
+      drop_full(e, e.pages[i], true, false)
+
+# After each step: an element that has left the page doesn't keep the whole screen.
+fn look_at_full(e: Engine, p: Page, d: nonion.Document)
+  let gone = false
+  let i = length(p.fulls) - 1
+  while i >= 0
+    let n = p.fulls[i]
+    if not nonion.is_there(d, n) or not is_connected(p, d, n)
+      gone = gone or i == length(p.fulls) - 1
+      remove(p.fulls, i)
+    i -= 1
+  if gone
+    show_top_full(e, p)
+    push(p.tasks, Task(what=Tasks.leave_full, target=undefined, value=true_value))
+
+fn frame_goes_full(e: Engine, frame: int, yes: bool)
+  for i in 0..length(e.pages)
+    let q = e.pages[i]
+    if not q.in_use or q.frame != frame or q.parent < 0
+      continue
+    let around = e.pages[q.parent]
+    let was = e.realm
+    enter_realm(e, q.parent)
+    if yes
+      raise_full(e, around, q.frame_node, false)
+    else if contains(around.fulls, q.frame_node)
+      leave_step(e, around, false)
+    enter_realm(e, was)
+    return
+
+# What `fullscreenElement` says in the page, or in the shadow `n`: an element in a shadow shows as the one that has the shadow.
+fn full_element(e: Engine, p: Page, d: nonion.Document, n: int) -> int
+  let at = 0
+  for one in p.fulls
+    if nonion.is_there(d, one) and is_connected(p, d, one)
+      at = one
+  while at > 0
+    let top = root_of(p, d, at, false)
+    if top == n
+      return object_of(e, p, at)
+    at = get(p.hosts, top, 0)
+  return null_value
+
+# Files.
+
+fn is_file_field(d: nonion.Document, n: int) -> bool
+  return is_html(d, n, "input") and nonion.field_type(d, n) == "file"
+
+# Asks the person for files. Without a click before it, nothing happens, as in browsers.
+fn ask_for_files(e: Engine, p: Page, d: nonion.Document, n: int)
+  if not person_acted(e) or nonion.is_off(d, n)
+    return
+  e.acted_at = 0.0
+  # A second question takes the place of the first.
+  clear(p.file_asks)
+  let many = 0
+  if nonion.has_attribute(d, n, "multiple")
+    many = 1
+  p.last_files += 1
+  push(p.file_asks, FileAsk(number=p.last_files, object=object_of(e, p, n)))
+  push(p.wants, Want(what=Wants.files, number=p.last_files, address=nonion.attribute(d, n, "accept"), by=many))
+
+# The files that the person chose, or none of them.
+fn files_came(e: Engine, number: int, names: [text], types: [text], times: [number64], bodies: [text])
+  let p = e.pages[e.realm]
+  let d = p.documents[0]
+  if length(p.file_asks) == 0 or p.file_asks[0].number != number
+    return
+  let o = p.file_asks[0].object
+  begin_input(e)
+  keep(e, o)
+  clear(p.file_asks)
+  let n = node_in(e, o)
+  if n > 0 and is_file_field(d, n)
+    if length(names) == 0
+      fire(e, p, d, o, "cancel", bit_bubbles)
+    else
+      let files: [int] = []
+      for i in 0..length(names)
+        let file = chosen_file(e, p, names[i], types[i], times[i], bodies[i])
+        keep(e, file)
+        push(files, file)
+        if not nonion.has_attribute(d, n, "multiple")
+          break
+      put_files(e, p, d, n, files)
+      fire(e, p, d, o, "input", bit_bubbles + bit_composed)
+      after_callback(e, p)
+      fire(e, p, d, o, "change", bit_bubbles)
+  end_input(e, p)
+
+fn chosen_file(e: Engine, p: Page, name: text, type: text, time: number64, body: text) -> int
+  let out = new_file(e, p, byte_letters(e, body), text_value(e, lower_ascii(type)), text_value(e, name))
+  set_field(e, out, 3, number_value(floor_of(time)))
+  return out
+
+fn put_files(e: Engine, p: Page, d: nonion.Document, n: int, files: [int])
+  let list = new_host(e, p, "FileList", list_fields)
+  keep(e, list)
+  fix_list(e, list, files)
+  put_file_list(e, p, d, n, list)
+
+fn put_file_list(e: Engine, p: Page, d: nonion.Document, n: int, list: int)
+  set_extra(e, object_of(e, p, n), Extra.files, list)
+  let names: [text] = []
+  for file in files_in(e, list)
+    push(names, text_from(e, field(e, file, 2)))
+  nonion.show_files(d, n, names)
+
+fn files_in(e: Engine, list: int) -> [int]
+  let out: [int] = []
+  let block = field(e, list, 7)
+  if block == undefined
+    return out
+  for i in 0..field(e, list, 8) - whole_0
+    push(out, e.cells[block - block_0 + 1 + i])
+  return out
+
+# The files of a field, or none.
+fn files_of(e: Engine, p: Page, d: nonion.Document, n: int) -> [int]
+  if n < length(p.objects) and p.objects[n] != 0 and is_file_field(d, n)
+    let list = extra(e, p.objects[n], Extra.files)
+    if list != undefined
+      return files_in(e, list)
+  return []
+
+# Before a form is sent or read: its fields say which files they have. `own_fields` only has them for that moment, because they can be
+# large. With `all`, the files themselves go there and are only named by their place in it.
+fn lay_out_files(e: Engine, p: Page, d: nonion.Document, form: int, all: [int], names_only: bool) -> [int]
+  let out: [int] = []
+  for n in nonion.fields_around(d, form)
+    let files = files_of(e, p, d, n)
+    if length(files) == 0
+      continue
+    let words: [text] = []
+    for file in files
+      push(words, "")
+      if names_only
+        push(words, f"{length(all)}", "", "\n")
+        push(all, file)
+      else
+        add_value(e, words, file)
+    d.own_fields[n] = words
+    push(out, n)
+  return out
+
+fn put_away_files(d: nonion.Document, nodes: [int])
+  for n in nodes
+    remove(d.own_fields, n)

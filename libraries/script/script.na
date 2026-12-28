@@ -80,6 +80,7 @@ use people
 use wordings
 use calendar
 use policy
+use picking
 use popups
 use geometry
 use drawings
@@ -211,6 +212,9 @@ record Engine
   plays_films = false
   # What the program can unpack besides H.264, AAC and MP3: some of "vp8", "vp9" and "opus". Those come in WebM.
   film_kinds: [text]
+  # When the person last clicked or pressed a key. The page may ask for things that only the person can want for a moment then.
+  acted_at: number64
+  has_acted = false
 
   stack: [int]
   top = 0
@@ -398,7 +402,7 @@ record Timer
   kind=0
 
 # Something that has to happen soon: an event, a line of a link, a step in the history, a file that was read, or a picture in one.
-enum Tasks address frame fault channel socket hear base base_stays base_list fire send run history read toggle bitmap measured film
+enum Tasks promise leave_full address frame fault channel socket hear base base_stays base_list fire send run history read toggle bitmap measured film
 
 # What the page wants of a program that can play films. All of it is for the film with the number `film`. Times are whole numbers of 100
 # nanoseconds.
@@ -453,7 +457,7 @@ record Task what=Tasks.fire target=-1 value=-1 words="" by=0 more=""
 # `frame` is the page of an `iframe`: `number` says which frame, and `by` which of its loads. See `begin_frame_page`. In a page that began with
 # `begin_page_in_frame`, `number` is 0 when that page itself wants to go somewhere, -1 for the page around it, and -2 for the one of the window.
 # `frame_gone` says that the frame `number`, which had a page of another website, went away or has a page of this website now.
-enum Wants load stop sheet picture open address history reload close print alert cookie store done frame frame_gone message socket socket_say socket_end base_open base_add base_set base_hold base_tell base_close base_list
+enum Wants load stop sheet picture open address history reload close print alert cookie store done frame frame_gone message socket socket_say socket_end full files base_open base_add base_set base_hold base_tell base_close base_list
 
 # A promise for the names of all databases.
 record BaseList number=0 promise=0 page=0 names:[text] versions:[int]
@@ -487,6 +491,8 @@ record Want
   window=""
   # For a style sheet: the link has `crossorigin`, so the website is asked whether scripts may read it.
   asks_leave=false
+  # For a frame: its page may ask for the whole screen.
+  may_full=false
 
 # A page in the history that has the same document, and what the console says.
 # A page that takes the place of the one in a frame, as words or read by the program already. `kind` is 1 for a page that is somewhere else, and
@@ -495,6 +501,8 @@ record NewFrame frame=0 turn=0 kind=0 address="" words="" document:[nonion.Docum
 
 # What a page needs to know that is in a frame of another website, and runs in an engine of its own. `depth` says how many pages are around it,
 # and `origins` where they are from, beginning with the next one. `sandbox` are the words of that attribute when the `iframe` has it.
+# `may_full` is the one of the `Want` for this frame: without it, the page never gets the whole screen. When the page goes on to another one by
+# itself, it stays as it was.
 record PagesAround
   name=""
   depth=1
@@ -502,6 +510,7 @@ record PagesAround
   referrer=""
   is_sandboxed=false
   sandbox=""
+  may_full=false
 
 # A message that another process sent.
 record FarMessage from=0 origin="" body=""
@@ -592,6 +601,12 @@ record Page
   from_address = ""
   parent = -1
   frame_node = -1
+  # Whether the attributes of its frame let it have the whole screen, if it's of the same website or of another one. Then the same for the
+  # page that is on its way. Only what they said when it was sent there counts.
+  full_same = true
+  full_other = true
+  next_same = true
+  next_other = true
   # The number of its frame, which stays when another page comes, the number of the last load for it, and whether that is still on its way.
   # A frame that begins empty keeps its window when its first page comes.
   frame = 0
@@ -875,6 +890,12 @@ record Page
   hides_nonces = false
   # Sheets that a link was allowed to load, by their address.
   good_sheets: {text: bool}
+  # See picking.na. The elements that have the whole screen, the last one on top, and who waits for it or for files.
+  fulls: [int]
+  full_old = false
+  full_asks: [FullAsk]
+  file_asks: [FileAsk]
+  last_files = 0
   nonces: {int: text}
   module_nonce = ""
   hides_mistakes = false
@@ -1045,7 +1066,7 @@ fn look_at_end(e: Engine, promise: int)
 
 fn begin_page(e: Engine, take page: nonion.Document, take looks: nonion.Looks)
   if length(e.around) == 0
-    push(e.around, PagesAround(depth=0))
+    push(e.around, PagesAround(depth=0, may_full=true))
   set_up_page(e, page, looks)
 
 # Does what there is to do, for at most so many milliseconds. True when there is more to do right away.
@@ -1239,6 +1260,25 @@ fn show_page(e: Engine, on: bool)
 # After the window got another size or other colors, and `looks` has them. The page hears of it with the next frame.
 fn resize_page(e: Engine)
   e.pages[e.realm].is_resized = true
+
+# The answer to `Wants.full` with the number 1: whether the window has the whole screen now, and `looks` its size. With 0, the page wants to
+# give it back, and nobody waits for an answer.
+fn went_full(e: Engine, yes: bool)
+  full_came(e, yes)
+
+# The person left the whole screen, such as with Escape.
+fn leave_full(e: Engine)
+  leave_all_full(e)
+
+# A page in a frame that runs in an engine of its own got the whole screen or gave it back. Its frame gets it too then, which the program
+# tells the page around it.
+fn frame_full(e: Engine, frame: int, yes: bool)
+  frame_goes_full(e, frame, yes)
+
+# The answer to `Wants.files`, for the page that `enter_page` says: the name of each file, its type such as "image/png", when it was changed,
+# in ms since 1970, and what is in it. With nothing in the lists, the person chose none.
+fn give_files(e: Engine, number: int, names: [text], types: [text], times: [number64], bodies: [text])
+  files_came(e, number, names, types, times, bodies)
 
 # Goes to a place in `entries`, after somebody pressed a button of the program.
 fn go_in_history(e: Engine, to: int)

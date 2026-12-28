@@ -53,7 +53,8 @@
         await frame();
       }
     },
-    async bless(intent, action) { return action ? action() : undefined; },
+    async bless(intent, action) { hand('key', 'Shift', '-', '-'); hand('lift', 'Shift', '-', '-'); await frame(); return action ? action() : undefined; },
+    leave() { hand('leave', '-'); return frame(); },
   };
   if (window.test_driver_internal) Object.assign(window.test_driver_internal, own, {in_automation: true});
   else window.hand = own;

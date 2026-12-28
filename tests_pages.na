@@ -494,6 +494,10 @@ fn use_hand(e: script.Engine, words: [text]) or mistake
     else if not script.press_key(e, words[2], letter, keys, false) and letter != "" and not keys.ctrl and not keys.meta
       script.type_text(e, letter, false)
     return
+  if what == "leave"
+    # As with Escape, which the program sees itself.
+    script.leave_full(e)
+    return
   let x = number(words[2]) else 0.0
   let y = number(words[3]) else 0.0
   if what == "move"
@@ -511,7 +515,7 @@ fn use_hand(e: script.Engine, words: [text]) or mistake
 
 # A page in a frame of another website has an engine of its own. `parent` is the engine around it, `frame` the number of the frame there, and
 # `turn` the load that brought the page. `origin` is where the page is from.
-record Link parent=-1 frame=0 turn=0 origin="" depth=0 origins:[text] ended=false
+record Link parent=-1 frame=0 turn=0 origin="" depth=0 origins:[text] ended=false may_full=true
 
 # All engines of a page, and the frames that want one.
 fn time_in(p: script.Page) -> number64
@@ -768,7 +772,7 @@ fn one_turn(world: World, k: int) -> bool or mistake
         push(world.wanted_by, k)
       else if want.what == script.Wants.frame and want.number == 0
         # The frame goes on to another page by itself.
-        push(world.wanted, script.Want(what=script.Wants.frame, number=world.links[k].frame, by=world.links[k].turn, address=want.address, window=p.window_name, headers=["Referer", p.documents[0].address]))
+        push(world.wanted, script.Want(what=script.Wants.frame, number=world.links[k].frame, by=world.links[k].turn, address=want.address, window=p.window_name, may_full=world.links[k].may_full, headers=["Referer", p.documents[0].address]))
         push(world.wanted_by, world.links[k].parent)
       else if want.what == script.Wants.socket or want.what == script.Wants.socket_say or want.what == script.Wants.socket_end
         answer_line(world, e, k, want)
@@ -791,7 +795,7 @@ fn one_turn(world: World, k: int) -> bool or mistake
         if p.in_use and not p.is_worker and length(p.frames) > 0
           more = true
   for p in e.pages
-    if p.in_use and length(p.said) > 0
+    if p.in_use and length(p.said) + length(p.wants) > 0
       more = true
   return more
 
@@ -845,7 +849,7 @@ fn begin_elsewhere(world: World, k: int, want: script.Want)
   page.address = want.address
   page.base_from = want.base
   give_policies(page, world.root, want.address)
-  let link = Link(parent=k, frame=want.number, turn=want.by, origin=origin_of(want.address), depth=world.links[k].depth + 1)
+  let link = Link(parent=k, frame=want.number, turn=want.by, origin=origin_of(want.address), depth=world.links[k].depth + 1, may_full=want.may_full)
   if want.is_alone
     link.origin = "null"
   push(link.origins, world.links[k].origin)
@@ -860,7 +864,7 @@ fn begin_elsewhere(world: World, k: int, want: script.Want)
     if p.in_use and p.frame == want.number
       w = p.looks[0].width
       h = p.looks[0].height
-  let around = script.PagesAround(depth=link.depth, is_sandboxed=want.is_alone or want.words != "", sandbox=want.words, origins=copy(link.origins), name=want.window, referrer=referrer)
+  let around = script.PagesAround(depth=link.depth, is_sandboxed=want.is_alone or want.words != "", sandbox=want.words, origins=copy(link.origins), name=want.window, referrer=referrer, may_full=want.may_full)
   let new = begin_engine(page, world.root)
   script.begin_page_in_frame(new, page, nonion.new_looks(w, h), around)
   dress(new.pages[0])
@@ -981,6 +985,14 @@ fn answer(e: script.Engine, p: script.Page, root: text, site: Site, want: script
       return
     let sheet = local_sheet(root, nonion.base(p.documents[0]), want.address)
     script.got_sheet(e, want.address, sheet, sheet != "\n")
+  else if want.what == script.Wants.full and want.number == 1
+    script.went_full(e, true)
+  else if want.what == script.Wants.files
+    print(f"asks for files of {want.address}, more than one: {want.by}")
+    if want.address == "none"
+      script.give_files(e, want.number, [], [], [], [])
+    else
+      script.give_files(e, want.number, ["ä.txt", "a very long name of a picture.png"], ["text/plain", "image/png"], [1000.0, 2000.0], ["Hällo\n", from_bytes([137, 0, 255])])
   else if want.what == script.Wants.picture
     hand_picture(e, root, want.address, want.words)
   else if root == ""

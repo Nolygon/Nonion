@@ -66,6 +66,16 @@ fn field_do(e: Engine, p: Page, d: nonion.Document, what: FieldDo, o: int, n: in
     FieldDo.fieldForm, FieldDo.labelForm, FieldDo.optionForm, FieldDo.legendForm
       return object_or_null(e, p, form_for(d, n, what))
     FieldDo.showPicker
+      if nonion.is_off(d, n) and is_html(d, n, "input")
+        throw_dom(e, p, "InvalidStateError", "this field is off")
+      else if nonion.has_attribute(d, n, "readonly") and not contains(["button", "checkbox", "color", "file", "hidden", "image", "radio", "range", "reset", "submit"], nonion.field_type(d, n))
+        throw_dom(e, p, "InvalidStateError", "this field can't be changed")
+      else if not person_acted(e)
+        throw_dom(e, p, "NotAllowedError", "only a click or a key of the person can open this")
+      else if is_file_field(d, n)
+        ask_for_files(e, p, d, n)
+      else
+        e.acted_at = 0.0
       return undefined
     FieldDo.caption, FieldDo.tHead, FieldDo.tFoot
       return object_or_null(e, p, table_part(d, n, lower_ascii(text(what))))
@@ -431,6 +441,11 @@ fn field_set(e: Engine, p: Page, d: nonion.Document, what: FieldDo, o: int, n: i
       set_from(e, p, d, n, "enctype", v)
     FieldDo.formMethod
       set_from(e, p, d, n, "method", v)
+    FieldDo.files
+      if is_file_field(d, n) and is_named(e, p, v, "FileList")
+        put_file_list(e, p, d, n, v)
+      else if not is_nullish(v) and not is_named(e, p, v, "FileList")
+        throw_type(e, "`files` can only be a list of files")
     FieldDo.checked
       nonion.set_tick(d, n, to_bool(e, v))
     FieldDo.indeterminate
@@ -453,7 +468,9 @@ fn field_set(e: Engine, p: Page, d: nonion.Document, what: FieldDo, o: int, n: i
         return
       let type = nonion.field_type(d, n)
       if type == "file"
-        if given != ""
+        if given == ""
+          put_files(e, p, d, n, [])
+        else
           throw_dom(e, p, "InvalidStateError", "a script can't say which files are chosen")
         return
       if contains(["hidden", "submit", "image", "reset", "button", "checkbox", "radio"], type)
@@ -596,6 +613,9 @@ fn value_of_field(p: Page, d: nonion.Document, n: int) -> text
   if contains(["hidden", "submit", "image", "reset", "button"], type) and is_html(d, n, "input")
     return nonion.attribute(d, n, "value")
   if type == "file" and is_html(d, n, "input")
+    let names = nonion.files_shown(d, n)
+    if length(names) > 0
+      return "C:\\fakepath\\" + names[0]
     return ""
   return nonion.field_value(d, n)
 
@@ -968,11 +988,15 @@ fn send_click(e: Engine, p: Page, d: nonion.Document, event: int, n: int) -> boo
       if other > 0
         nonion.set_tick(d, other, true)
     return false
-  if type == "checkbox" or type == "radio"
+  # A script may have made it another kind of field meanwhile.
+  if (type == "checkbox" or type == "radio") and nonion.field_type(d, found) == type
     if is_connected(p, d, found) and nonion.is_checked(d, found) != was
       let o = object_of(e, p, found)
       fire(e, p, d, o, "input", bit_bubbles + bit_composed)
       fire(e, p, d, o, "change", bit_bubbles)
+    return true
+  if is_file_field(d, found)
+    ask_for_files(e, p, d, found)
     return true
   let form = nonion.form_around(d, found)
   if form > 0 and is_html(d, found, "button") and (nonion.has_attribute(d, found, "commandfor") or nonion.has_attribute(d, found, "command"))
@@ -1068,7 +1092,9 @@ fn submit_now(e: Engine, p: Page, d: nonion.Document, form: int, button: int)
       go_to_address(e, p, d, trim(to), "", false)
     return
   let count = length(d.wishes)
+  let filled = lay_out_files(e, p, d, form, [], false)
   nonion.send_fields(d, form, button)
+  put_away_files(d, filled)
   if length(d.wishes) > count
     if not may_do(p, "allow-forms") or not may_get(e, p, d, Asked(kind="form-action", address=d.wishes[count].address, node=form))
       remove(d.wishes, count)
@@ -1076,6 +1102,9 @@ fn submit_now(e: Engine, p: Page, d: nonion.Document, form: int, button: int)
 fn reset_fields(e: Engine, p: Page, d: nonion.Document, form: int)
   if fire(e, p, d, object_of(e, p, form), "reset", bit_bubbles + bit_cancelable) and not e.stopped
     nonion.reset_fields_of(d, form)
+    for one in nonion.fields_around(d, form)
+      if is_file_field(d, one)
+        put_files(e, p, d, one, [])
     if length(d.own_fields) > 0
       let all: [int] = []
       gather_fields(p, d, Gather.fields, form, all)

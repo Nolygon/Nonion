@@ -155,6 +155,9 @@ fn take_place(e: Engine, p: Page, d: nonion.Document, n: int, q: Page)
   q.in_use = true
   q.parent = p.number
   q.frame_node = n
+  see_full(p, n, q)
+  q.full_same = q.next_same
+  q.full_other = q.next_other
   q.languages = copy(p.languages)
   q.agent = p.agent
   # A page of the same website has the same cookies and the same store.
@@ -299,6 +302,8 @@ fn frame_goes_to(e: Engine, q: Page, to: text, how: Want)
   let by = e.pages[caller_realm(e)]
   q.sent_by = before_hash(own_address(by, by.documents[0]))
   q.turn += 1
+  if q.parent >= 0
+    see_full(e.pages[q.parent], q.frame_node, q)
   let alone = q.is_sandboxed and not has_word(q.sandbox, "allow-same-origin") or starts_with(to, "data:")
   q.is_alone = alone
   if before_hash(to) == "about:blank" and not alone
@@ -322,7 +327,7 @@ fn frame_goes_to(e: Engine, q: Page, to: text, how: Want)
     if before_hash(to) == "about:srcdoc"
       base = base_of(e.pages[q.parent], e.pages[q.parent].documents[0])
     # A page somewhere else has no wants, so the one around it says it.
-    push(e.pages[q.parent].wants, Want(what=Wants.frame, number=q.frame, by=q.turn, address=to, method=how.method, headers=copy(how.headers), body=how.body, by_person=e.by_person, words=q.sandbox, is_alone=alone, base=base, window=q.window_name))
+    push(e.pages[q.parent].wants, Want(what=Wants.frame, number=q.frame, by=q.turn, address=to, method=how.method, headers=copy(how.headers), body=how.body, by_person=e.by_person, words=q.sandbox, is_alone=alone, base=base, window=q.window_name, may_full=may_be_full(e, e.pages[q.parent]) and q.next_other))
 
 fn wish_method(one: nonion.Wish) -> text
   if one.errand == nonion.Errand.send
@@ -458,6 +463,10 @@ fn replace_page(e: Engine, one: NewFrame)
   q.is_sandboxed = old.is_sandboxed
   q.sandbox = old.sandbox
   q.window_name = old.window_name
+  q.full_same = old.next_same
+  q.full_other = old.next_other
+  q.next_same = old.next_same
+  q.next_other = old.next_other
   q.referrer = old.sent_by
   if one.kind == 1
     # The window becomes one that says no to nearly everything, for all that have it.
@@ -526,6 +535,10 @@ fn end_page(e: Engine, i: int, tells: bool)
     q.parent = -1
     return
   let was = e.realm
+  if length(q.fulls) > 0 and q.parent >= 0 and contains(e.pages[q.parent].fulls, q.frame_node)
+    clear(q.fulls)
+    enter_realm(e, q.parent)
+    leave_step(e, e.pages[q.parent], false)
   enter_realm(e, i)
   for n, inner in copy(q.inner)
     end_page(e, inner, true)
