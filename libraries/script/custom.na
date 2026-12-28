@@ -1,0 +1,434 @@
+# Own elements: those that a script defines with `customElements.define`. https://html.spec.whatwg.org/multipage/custom-elements.html
+
+# The fields of `ElementInternals`: its element, what it stands for in a form and what it has to remember, what is wrong with it as an
+# object with flags, the words for that, its states, what it says about itself to those who can't see it, and where the words belong.
+const in_element = 0
+const in_value = 1
+const in_state = 2
+const in_flags = 3
+const in_message = 4
+const in_states = 5
+const in_roles = 6
+const in_anchor = 7
+const in_fields = 8
+
+# What a class can have for something that happens, by the place in `Definition.calls`.
+const own_connected = 0
+const own_disconnected = 1
+const own_adopted = 3
+const own_attribute = 4
+const own_form = 5
+const own_reset = 6
+const own_disabled = 7
+
+fn definition_named(p: Page, name: text) -> int
+  return get(p.definition_names, name, -1)
+
+# The definition that an element is for, or -1.
+fn definition_for(p: Page, d: nonion.Document, n: int) -> int
+  if length(p.definitions) == 0 or d.nodes[n].kind != nonion.Kind.element or d.nodes[n].space != nonion.Space.html
+    return -1
+  let local = d.names[d.nodes[n].name]
+  let name = local
+  if get(p.definition_names, name, -1) < 0 or not contains(name, "-")
+    if d.nodes[n].attributes == 0 and not contains(p.asked_is, n)
+      return -1
+    name = get(p.asked_is, n, "")
+    if name == ""
+      name = nonion.attribute(d, n, "is")
+    if name == ""
+      return -1
+  let at = get(p.definition_names, name, -1)
+  # Only the page itself has them, and no document that a script made.
+  if at < 0 or p.definitions[at].local != local or document_for(p, d, n) != 0
+    return -1
+  return at
+
+fn define_element(e: Engine, p: Page, d: nonion.Document, f: int)
+  let name = text_arg(e, f, 0)
+  let maker = arg(e, f, 1)
+  if e.thrown
+    return
+  if not is_maker(e, maker)
+    throw_type(e, "an own element needs a class")
+    return
+  if not is_custom_name(name)
+    throw_dom(e, p, "SyntaxError", "`" + name + "` can't be the name of an own element")
+    return
+  if contains(p.definition_names, name)
+    throw_dom(e, p, "NotSupportedError", "`" + name + "` is defined already")
+    return
+  for one in p.definitions
+    if one.maker == maker
+      throw_dom(e, p, "NotSupportedError", "the class of `" + name + "` is defined already")
+      return
+  let out = Definition(name=name, local=name, maker=maker)
+  let base = option(e, arg(e, f, 2), "extends")
+  if e.thrown
+    return
+  if not is_nullish(base)
+    out.local = text_from(e, to_text(e, base))
+    if e.thrown
+      return
+    if is_custom_name(out.local) or not contains(p.tags, out.local)
+      throw_dom(e, p, "NotSupportedError", "`" + out.local + "` can't be extended")
+      return
+  if p.is_defining
+    throw_dom(e, p, "NotSupportedError", "another element is being defined right now")
+    return
+  p.is_defining = true
+  read_definition(e, out)
+  p.is_defining = false
+  if e.thrown or e.stopped
+    return
+  push(p.definitions, out)
+  p.definition_names[name] = length(p.definitions) - 1
+  let found: [int] = []
+  gather_custom(p, d, 0, length(p.definitions) - 1, found)
+  for n in found
+    upgrade(e, p, d, n, length(p.definitions) - 1)
+  if contains(p.awaited, name)
+    let promise = p.awaited[name]
+    remove(p.awaited, name)
+    resolve_promise(e, promise, maker)
+
+# Asks a class for what it does and wants.
+fn read_definition(e: Engine, out: Definition)
+  let maker = out.maker
+  let proto = get_named(e, maker, Built.key_prototype)
+  if not e.thrown and not is_object(proto)
+    throw_type(e, "the class has no prototype")
+  if e.thrown
+    return
+  keep(e, proto)
+  read_calls(e, out, proto, ["connectedCallback", "disconnectedCallback", "connectedMoveCallback", "adoptedCallback", "attributeChangedCallback"])
+  if e.thrown
+    return
+  if out.calls[own_attribute] != undefined
+    out.observed = own_words(e, maker, "observedAttributes")
+  if e.thrown
+    return
+  for word in own_words(e, maker, "disabledFeatures")
+    if word == "shadow"
+      out.no_shadow = true
+    else if word == "internals"
+      out.no_internals = true
+  if e.thrown
+    return
+  let forms = option(e, maker, "formAssociated")
+  if e.thrown
+    return
+  out.for_forms = to_bool(e, forms)
+  if out.for_forms
+    read_calls(e, out, proto, ["formAssociatedCallback", "formResetCallback", "formDisabledCallback", "formStateRestoreCallback"])
+
+fn read_calls(e: Engine, out: Definition, proto: int, words: [text])
+  for word in words
+    let one = option(e, proto, word)
+    if not e.thrown and one != undefined and not is_function(e, one)
+      throw_type(e, "`" + word + "` isn't a function")
+    if e.thrown
+      return
+    keep(e, one)
+    push(out.calls, one)
+
+fn own_words(e: Engine, maker: int, name: text) -> [text]
+  let out: [text] = []
+  let names = option(e, maker, name)
+  if e.thrown or names == undefined
+    return out
+  let list = new_list_with(e, 2)
+  spread_into(e, list, names)
+  if e.thrown
+    return out
+  for one in items_of(e, list)
+    let word = text_from(e, to_text(e, one))
+    if e.thrown
+      return out
+    push(out, word)
+  return out
+
+# All elements in a tree, also in its shadows, that a definition is for. -1 stands for any of them.
+fn gather_custom(p: Page, d: nonion.Document, top: int, which: int, out: [int])
+  let at = top
+  while true
+    if is_element(d, at)
+      if not contains(p.custom, at)
+        let one = definition_for(p, d, at)
+        if one >= 0 and (which < 0 or one == which)
+          push(out, at)
+      if contains(p.shadows, at)
+        gather_custom(p, d, p.shadows[at], which, out)
+    at = nonion.following(d, at, top)
+    if at <= 0
+      return
+
+# Makes an own element out of one that is there: its class gets to work on it.
+fn upgrade(e: Engine, p: Page, d: nonion.Document, n: int, which: int)
+  if which < 0 or contains(p.custom, n)
+    return
+  p.custom[n] = which
+  let maker = p.definitions[which].maker
+  let o = object_of(e, p, n)
+  keep(e, o)
+  let made = undefined
+  if p.definitions[which].for_forms
+    d.own_fields[n] = []
+    d.traits += 1
+  push(p.building, n)
+  if p.definitions[which].no_shadow and contains(p.shadows, n)
+    throw_dom(e, p, "NotSupportedError", "this element can't have a shadow root")
+  else
+    made = construct(e, maker, [], maker)
+  pop(p.building)
+  if not e.thrown and made != o
+    throw_type(e, "the class of an own element has to give back that element")
+  if e.stopped
+    return
+  if e.thrown
+    e.thrown = false
+    p.custom[n] = -1
+    if contains(d.own_fields, n)
+      remove(d.own_fields, n)
+    report(e, p, e.error)
+    return
+  if length(p.definitions[which].observed) > 0
+    let names: [text] = []
+    let spaces: [nonion.Space] = []
+    let at = int(d.nodes[n].attributes)
+    while at > 0
+      push(names, d.names[d.attributes[at].name])
+      push(spaces, d.attributes[at].space)
+      at = d.attributes[at].next
+    for i, name in names
+      let there = nonion.attribute_at(d, n, name, spaces[i])
+      if there > 0
+        tell_custom(e, p, d, n, name, null_value, text_value(e, nonion.attribute_value(d, there)), spaces[i])
+  if is_connected(p, d, n)
+    call_custom(e, p, n, own_connected, [])
+  field_moved(e, p, d, n)
+
+fn upgrade_tree(e: Engine, p: Page, d: nonion.Document, top: int)
+  if length(p.definitions) == 0
+    return
+  let found: [int] = []
+  gather_custom(p, d, top, -1, found)
+  for n in found
+    upgrade(e, p, d, n, definition_for(p, d, n))
+
+# What `createElement` gives: for an own element, what its class makes. When that fails, the page hears of it and gets a plain element.
+fn made_element(e: Engine, p: Page, d: nonion.Document, m: int, is: text) -> int
+  if is != ""
+    p.asked_is[m] = is
+  let which = definition_for(p, d, m)
+  if which < 0
+    return object_of(e, p, m)
+  if p.definitions[which].local != p.definitions[which].name
+    let o = object_of(e, p, m)
+    keep(e, o)
+    upgrade(e, p, d, m, which)
+    return o
+  let maker = p.definitions[which].maker
+  let out = construct(e, maker, [], maker)
+  if e.stopped
+    return undefined
+  if not e.thrown
+    let n = node_in(e, out)
+    if n < 0 or not is_element(d, n) or d.nodes[n].space != nonion.Space.html
+      throw_type(e, "the class of an own element has to make an element")
+    else if d.nodes[n].attributes > 0 or d.nodes[n].first > 0 or d.nodes[n].parent >= 0 or d.names[d.nodes[n].name] != d.names[d.nodes[m].name]
+      throw_dom(e, p, "NotSupportedError", "a new element can't have attributes, children or a parent yet")
+    else
+      return out
+  e.thrown = false
+  report(e, p, e.error)
+  p.custom[m] = -1
+  let o = object_of(e, p, m)
+  give_proto(e, o - object_0, p.interfaces[p.numbers["HTMLUnknownElement"]].proto)
+  return o
+
+fn call_custom(e: Engine, p: Page, n: int, which: int, args: [int])
+  let at = get(p.custom, n, -1)
+  # An element whose class is still at work doesn't hear of anything yet.
+  if at < 0 or which >= length(p.definitions[at].calls) or contains(p.building, n) or contains(p.building, -n)
+    return
+  let f = p.definitions[at].calls[which]
+  if f == undefined
+    return
+  call(e, f, object_of(e, p, n), args)
+  if e.thrown and not e.stopped
+    e.thrown = false
+    report(e, p, e.error)
+
+fn tell_custom(e: Engine, p: Page, d: nonion.Document, n: int, name: text, old: int, new: int, space: nonion.Space)
+  if length(p.definitions) == 0
+    return
+  let at = get(p.custom, n, -1)
+  if at >= 0 and contains(p.definitions[at].observed, name)
+    call_custom(e, p, n, own_attribute, [text_value(e, name), old, new, text_or_null(e, uri_of(space, ""))])
+
+# Tells own elements in a tree that it came into another document.
+fn tell_adopted(e: Engine, p: Page, d: nonion.Document, top: int, from: int, to: int)
+  if from == to or length(p.custom) == 0
+    return
+  let own: [int] = []
+  gather_left(p, d, top, own)
+  for n in own
+    call_custom(e, p, n, own_adopted, [object_of(e, p, from), object_of(e, p, to)])
+
+# `new MyElement()`, or the part of it that `super()` does. `i` is the interface that the class extends.
+fn make_own_element(e: Engine, p: Page, d: nonion.Document, i: int, f: int) -> int
+  let target = e.stack[f + 3]
+  let which = -1
+  for at, one in p.definitions
+    if one.maker == target
+      which = at
+  if which < 0 or target == e.stack[f]
+    throw_type(e, "this class can't make elements before it's defined")
+    return undefined
+  let wanted = p.numbers["HTMLElement"]
+  if p.definitions[which].local != p.definitions[which].name
+    wanted = get(p.tags, p.definitions[which].local, wanted)
+  if i != wanted
+    throw_type(e, "the class has to extend " + p.interfaces[wanted].name)
+    return undefined
+  let proto = get_named(e, target, Built.key_prototype)
+  if e.thrown
+    return undefined
+  let count = length(p.building)
+  if count > 0 and get(p.custom, abs(p.building[count - 1]), -1) == which
+    let n = p.building[count - 1]
+    if n < 0
+      throw_type(e, "this element is made already")
+      return undefined
+    let o = object_of(e, p, n)
+    if is_object(proto)
+      give_proto(e, o - object_0, proto)
+    p.building[count - 1] = -n
+    return o
+  let n = new_element(p, d, p.definitions[which].local, nonion.Space.html, 0)
+  if p.definitions[which].local != p.definitions[which].name
+    p.asked_is[n] = p.definitions[which].name
+  p.custom[n] = which
+  if p.definitions[which].for_forms
+    d.own_fields[n] = []
+    d.traits += 1
+  let o = object_of(e, p, n)
+  if is_object(proto)
+    give_proto(e, o - object_0, proto)
+  return o
+
+# Own elements in forms.
+
+fn attach_internals(e: Engine, p: Page, d: nonion.Document, o: int, n: int) -> int
+  let which = get(p.custom, n, -1)
+  if which < 0
+    which = definition_for(p, d, n)
+  if which < 0 or p.definitions[which].no_internals or p.definitions[which].local != p.definitions[which].name
+    throw_dom(e, p, "NotSupportedError", "only own elements have these")
+    return undefined
+  if extra(e, o, Extra.internals) != undefined
+    throw_dom(e, p, "NotSupportedError", "this element has its internals already")
+    return undefined
+  let out = new_thing(e, p, "ElementInternals", in_fields)
+  set_field(e, out, in_element, o)
+  set_extra(e, o, Extra.internals, out)
+  return out
+
+fn internals_do(e: Engine, p: Page, d: nonion.Document, what: WatchDo, o: int, n: int, f: int) -> int
+  match what
+    WatchDo.internalsForm
+      return object_or_null(e, p, nonion.form_around(d, n))
+    WatchDo.internalsLabels
+      return own_list(e, p, d, object_of(e, p, n), n, Extra.labels, Gather.labels, "NodeList")
+    WatchDo.setFormValue
+      let v = arg(e, f, 0)
+      let words: [text] = []
+      if is_named(e, p, v, "FormData")
+        for one in items_of(e, field(e, v, 0))
+          push(words, text_from(e, one))
+      else if not is_nullish(v)
+        push(words, "", text_from(e, to_text(e, v)))
+        if e.thrown
+          return undefined
+      set_field(e, o, in_value, v)
+      set_field(e, o, in_state, v)
+      if arg_count(e, f) > 1
+        set_field(e, o, in_state, arg(e, f, 1))
+      d.own_fields[n] = words
+      return undefined
+    WatchDo.setValidity
+      return set_validity(e, p, d, o, n, f)
+    WatchDo.internalsWill
+      return truth(can_be_wrong(d, n))
+    WatchDo.internalsValidity
+      return field_do(e, p, d, FieldDo.validity, object_of(e, p, n), n, f)
+    WatchDo.internalsMessage
+      return text_value(e, field_complaint(p, d, n))
+    else
+      return truth(check_fields(e, p, d, n, what == WatchDo.internalsReport))
+
+const wrong_words = "valueMissing typeMismatch patternMismatch tooLong tooShort rangeUnderflow rangeOverflow stepMismatch badInput customError"
+
+fn set_validity(e: Engine, p: Page, d: nonion.Document, o: int, n: int, f: int) -> int
+  let flags = plain_object(e)
+  keep(e, flags)
+  let any = false
+  for word in split(wrong_words)
+    let on = option_on(e, arg(e, f, 0), word)
+    if e.thrown
+      return undefined
+    any = any or on
+    put_named(e, flags, word, truth(on), all_flags)
+  let words = ""
+  if any
+    if not is_nullish(arg(e, f, 1))
+      words = text_from(e, to_text(e, arg(e, f, 1)))
+    if e.thrown
+      return undefined
+    if words == ""
+      throw_type(e, "something wrong needs words for it")
+      return undefined
+  let anchor = arg(e, f, 2)
+  if not is_nullish(anchor)
+    let at = node_in(e, anchor)
+    if at < 0 or not is_element(d, at)
+      throw_type(e, "the place for the words has to be an element")
+      return undefined
+    if at != n and not covers(p, d, get(p.shadows, n, -1), at) and not is_inside(d, at, n)
+      throw_dom(e, p, "NotFoundError", "the place for the words has to be in this element")
+      return undefined
+  set_field(e, o, in_flags, flags)
+  if words == ""
+    if contains(p.own_words, n)
+      remove(p.own_words, n)
+  else
+    p.own_words[n] = words
+  set_field(e, o, in_anchor, anchor)
+  d.judged = false
+  return undefined
+
+# After an own element of a form may have come into another form, or was turned on or off.
+fn field_moved(e: Engine, p: Page, d: nonion.Document, n: int)
+  if not contains(d.own_fields, n)
+    return
+  let form = nonion.form_around(d, n)
+  if form != get(p.own_forms, n, 0)
+    p.own_forms[n] = form
+    call_custom(e, p, n, own_form, [object_or_null(e, p, form)])
+  let off = nonion.is_off(d, n)
+  if off != get(p.own_off, n, false)
+    p.own_off[n] = off
+    call_custom(e, p, n, own_disabled, [truth(off)])
+
+fn fields_moved(e: Engine, p: Page, d: nonion.Document, top: int)
+  if length(d.own_fields) == 0
+    return
+  let all: [int] = []
+  let at = top
+  while at > 0
+    if contains(d.own_fields, at)
+      push(all, at)
+    at = nonion.following(d, at, top)
+  for n in all
+    field_moved(e, p, d, n)

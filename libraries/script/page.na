@@ -14,7 +14,10 @@ const page_class = 35
 # The numbers of functions of the page begin here: twice the place in the lists of members, and one more for what sets it.
 const page_first = 10240
 
-enum Member method getter flag words whole address handler style maker constant fast animated
+enum Member method getter flag words whole address handler style maker constant fast animated choice
+
+# Attributes that only have some words: the name of the list, what it says without the attribute, what it says with any other word, and the
+# words. `-` is null, and then setting null takes the attribute away. `*` stands for any words, and `null` for them gives "" there.
 
 # The areas. Each has an enum of what it can do.
 enum Area node element watch event window field stream shape drawing
@@ -47,6 +50,9 @@ record Line name="" parent="" tags:[text] members:[text] number=-1
 record Entry how=Member.method does=0 count=0 name="" word="" sets=false
 
 fn read_interfaces(e: Engine, p: Page)
+  for line in split(embed("choices.txt"), "\n")
+    if line != ""
+      push(p.choices, split(line))
   let known: {text: int} = {}
   add_area(known, Area.node, int(NodeDo.end_of_nodes))
   add_area(known, Area.element, int(ElementDo.end_of_elements))
@@ -215,6 +221,13 @@ fn read_members(e: Engine, p: Page, known: {text: int}, line: text, interface: i
       else if sign == 94
         one.how = Member.animated
         one.sets = false
+      else if sign == 47
+        one.how = Member.choice
+        let cut = split(one.word, ",")
+        one.word = cut[0]
+        for i, choice in p.choices
+          if choice[0] == cut[1]
+            one.count = i
       else if sign == 35
         one.how = Member.whole
         let cut = split(one.word, ",")
@@ -255,7 +268,7 @@ fn mark_in(word: text) -> int
     let c = word[i]
     if c == 61 or c == 58
       return -1
-    if c == 33 or c == 35 or c == 63 or c == 64 or c == 94 or c == 126
+    if c == 33 or c == 35 or c == 63 or c == 64 or c == 94 or c == 126 or c == 47
       return i
   return -1
 
@@ -442,7 +455,7 @@ fn is_custom_name(name: text) -> bool
     return false
   for b_at in 0..length(name)
     let b = name[b_at]
-    if b >= 65 and b <= 90
+    if b >= 65 and b <= 90 or b == 0 or b == 9 or b == 10 or b == 12 or b == 13 or b == 32 or b == 47 or b == 62
       return false
   return not contains(["annotation-xml", "color-profile", "font-face", "font-face-src", "font-face-uri", "font-face-format", "font-face-name", "missing-glyph"], name)
 
@@ -542,6 +555,8 @@ fn page_call(e: Engine, id: int, f: int) -> int
       return undefined
     return get_handler(e, p, d, o, p.words[i])
   let name = p.words[i]
+  if how == Member.choice
+    return choice_do(e, p, d, o, n, name, p.counts[i], f, sets)
   if sets
     return reflect_attribute(e, p, d, n, how, name, arg(e, f, 0), p.counts[i])
   let at = nonion.attribute_at(d, n, name, nonion.Space.plain)
@@ -550,13 +565,68 @@ fn page_call(e: Engine, id: int, f: int) -> int
   if how == Member.whole
     if at == 0
       return whole_0 + p.counts[i]
-    return whole_0 + whole_in(nonion.attribute_value(d, at), p.counts[i])
+    let whole = whole_in(nonion.attribute_value(d, at), p.counts[i])
+    if name == "colspan" or name == "span"
+      whole = min(max(whole, 1), 1000)
+    else if name == "rowspan"
+      whole = min(max(whole, 0), 65534)
+    return whole_0 + whole
   if at == 0
     return letters_of_nothing(e)
   let v = nonion.attribute_value(d, at)
   if how == Member.address and v != ""
     v = nonion.resolve(nonion.base(d), v)
   return text_value(e, v)
+
+fn choice_do(e: Engine, p: Page, d: nonion.Document, o: int, n: int, name: text, which: int, f: int, sets: bool) -> int
+  let choice = copy(p.choices[which])
+  let is_any = choice[3] == "*"
+  if n < 0
+    # `ElementInternals` remember these themselves.
+    let own = field(e, o, in_roles)
+    if not is_object(own)
+      own = plain_object(e)
+      set_field(e, o, in_roles, own)
+    if sets
+      let v = arg(e, f, 0)
+      if not is_nullish(v)
+        v = to_text(e, v)
+      else
+        v = null_value
+      if not e.thrown
+        put_named(e, own, name, v, all_flags)
+      return undefined
+    let v = option(e, own, name)
+    if v == undefined
+      return null_value
+    return v
+  if sets
+    let v = arg(e, f, 0)
+    if choice[1] == "-" and is_nullish(v)
+      lose_attribute(e, p, d, n, name, nonion.Space.plain)
+    else if choice[0] == "empty" and v == null_value
+      change_attribute(e, p, d, n, name, nonion.Space.plain, "")
+    else
+      let words = text_from(e, to_text(e, v))
+      if not e.thrown
+        change_attribute(e, p, d, n, name, nonion.Space.plain, words)
+    return undefined
+  let at = nonion.attribute_at(d, n, name, nonion.Space.plain)
+  let out = choice[1]
+  if at > 0
+    let words = nonion.attribute_value(d, at)
+    if is_any
+      return text_value(e, words)
+    out = choice[2]
+    words = lower_ascii(words)
+    for i in 3..length(choice)
+      if choice[i] == words
+        out = words
+  if out == "-"
+    return null_value
+  if out == "\"\""
+    out = ""
+  return text_value(e, out)
 
 # Whether a member gives a promise, which tells about mistakes too.
 fn fails_later(p: Page, i: int) -> bool
@@ -575,6 +645,9 @@ fn reflect_attribute(e: Engine, p: Page, d: nonion.Document, n: int, how: Member
   if how == Member.whole
     let count = to_int32(e, v)
     if e.thrown
+      return undefined
+    if name == "size" and count == 0 and default == 20
+      throw_dom(e, p, "IndexSizeError", "this can't be 0")
       return undefined
     if default == -1 and count < 0
       throw_dom(e, p, "IndexSizeError", "this can't be less than 0")
@@ -740,6 +813,11 @@ fn sweep_page(e: Engine)
     if is_marked(e, r - object_0)
       push(ranges, r)
   p.ranges = ranges
+  let iterators: [int] = []
+  for one in p.iterators
+    if is_marked(e, one - object_0)
+      push(iterators, one)
+  p.iterators = iterators
   let left: [int] = []
   for n in p.loose
     if bit_and(d.nodes[n].flags, nonion.flag_free) != 0
@@ -793,6 +871,33 @@ fn forget_tree(p: Page, d: nonion.Document, top: int)
       nonion.free_node(d, shadow)
     if contains(p.shadow_hosts, at)
       remove(p.shadow_hosts, at)
+    if contains(p.adopted_in, at)
+      remove(p.adopted_in, at)
+    if contains(p.delegates, at)
+      remove(p.delegates, at)
+    if contains(p.by_hand, at)
+      remove(p.by_hand, at)
+    if contains(p.shadow_traits, at)
+      remove(p.shadow_traits, at)
+    if contains(p.asked_is, at)
+      remove(p.asked_is, at)
+    if contains(d.own_fields, at)
+      remove(d.own_fields, at)
+      forget_key(p.own_forms, at)
+      if contains(p.own_off, at)
+        remove(p.own_off, at)
+    if contains(p.given_to, at)
+      let slot = p.given_to[at]
+      if contains(p.given, slot)
+        let nodes = p.given[slot]
+        let there = find(nodes, at)
+        if there >= 0
+          remove(nodes, there)
+      remove(p.given_to, at)
+    if contains(p.given, at)
+      for one in p.given[at]
+        forget_key(p.given_to, one)
+      remove(p.given, at)
     if contains(p.prefixes, at)
       remove(p.prefixes, at)
     if contains(p.spaces, at)

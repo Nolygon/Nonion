@@ -1,0 +1,43 @@
+<!doctype html><body><div id=h>one<i slot=a>A</i></div><form id=f><fieldset id=fs><my-field id=mf name=color></my-field></fieldset><input name=x value=1></form>
+<div id=dec><template shadowrootmode=open shadowrootserializable><slot name=q>none</slot></template><b slot=q>Q</b></div>
+<script>
+const log=[];const say=(...a)=>console.log(a.map(x=>x===undefined?'undefined':x===null?'null':String(x)).join(' '));
+const name=x=>x===window?'window':x===document?'document':x instanceof ShadowRoot?'#shadow':x.id||x.tagName||x.nodeName;
+const h=document.getElementById('h');const s=h.attachShadow({mode:'open'});
+s.innerHTML='<p id=in><slot name=a id=sa></slot><slot id=sd>empty</slot></p>';
+const sa=s.getElementById('sa'),sd=s.getElementById('sd');
+say('assigned',sa.assignedNodes().map(name),sd.assignedNodes().map(name),h.querySelector('i').assignedSlot===sa,document.getElementById('in'));
+h.querySelector('i').addEventListener('click',e=>say('path',e.composedPath().map(name)));
+document.body.addEventListener('click',e=>say('body',name(e.target)));
+s.addEventListener('click',e=>say('shadow',name(e.target),e.eventPhase));
+h.querySelector('i').click();s.getElementById('in').click();
+const c=document.createElement('div');const cs=c.attachShadow({mode:'closed',clonable:true});cs.innerHTML='<u>x</u>';document.body.append(c);
+c.addEventListener('click',e=>say('closed',e.composedPath().map(name),name(e.target)));cs.firstChild.click();
+say('closed',c.shadowRoot,cs.mode,cs.clonable,c.cloneNode(true).shadowRoot);
+const slots=[];s.addEventListener('slotchange',e=>slots.push(name(e.target)));
+const j=document.createElement('i');j.slot='a';h.append(j);
+Promise.resolve().then(()=>{h.querySelector('i').slot='';}).then(()=>new Promise(r=>setTimeout(r))).then(()=>{
+ say('after',slots.splice(0).sort(),sa.assignedElements().length,sd.assignedNodes().length);
+ sa.name='zz';return new Promise(r=>setTimeout(r));
+}).then(()=>{
+ say('renamed',slots);const m=document.createElement('div');const ms=m.attachShadow({mode:'open',slotAssignment:'manual'});ms.innerHTML='<slot></slot><slot></slot>';m.innerHTML='<b>1</b><b>2</b>';
+ ms.firstChild.assign(m.lastChild);say('by hand',ms.slotAssignment,ms.firstChild.assignedNodes()[0].textContent,ms.lastChild.assignedNodes().length,m.firstChild.assignedSlot);
+ const d=document.getElementById('dec');say('declared',d.shadowRoot.serializable,d.innerHTML,d.getHTML({serializableShadowRoots:true}));
+ class A extends HTMLElement{static observedAttributes=['b','a'];constructor(){super();log.push('new '+this.isConnected)}connectedCallback(){log.push('in')}disconnectedCallback(){log.push('out')}attributeChangedCallback(...x){log.push(x.slice(0,3).join('/'))}adoptedCallback(){log.push('adopted')}}
+ document.body.insertAdjacentHTML('beforeend','<x-a a=1 b=2 id=xa></x-a>');customElements.define('x-a',A);const xa=document.getElementById('xa');xa.setAttribute('a','3');xa.removeAttribute('b');xa.remove();
+ document.implementation.createHTMLDocument('').body.append(xa);say('own',log);log.length=0;
+ class B extends HTMLButtonElement{constructor(){super();log.push('B')}}customElements.define('x-b',B,{extends:'button'});
+ const b=document.createElement('button',{is:'x-b'});say('built in',b instanceof B,b.localName,b.hasAttribute('is'),log,document.createElement('x-b') instanceof B);
+ customElements.define('x-bad',class extends HTMLElement{constructor(){super();this.append('no')}});
+ addEventListener('error',e=>{say('error',e.error.name);e.preventDefault()},{once:true});say('bad',document.createElement('x-bad') instanceof HTMLUnknownElement);
+ try{new (class extends HTMLElement{})}catch(e){say(e.name)}
+ class F extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals()}formAssociatedCallback(f){log.push('form '+(f&&f.id))}formDisabledCallback(x){log.push('off '+x)}formResetCallback(){log.push('reset')}}
+ log.length=0;customElements.define('my-field',F);const mf=document.getElementById('mf'),f=document.getElementById('f');mf.i.setFormValue('red');
+ say('form',f.elements.length,f.elements.color===mf,mf.i.form===f,[...new FormData(f)].join(';'),log);
+ mf.i.setValidity({valueMissing:true},'please');say('wrong',mf.i.validity.valueMissing,mf.i.validity.valid,mf.i.validationMessage,f.checkValidity());mf.i.setValidity({});say('right',mf.i.validity.valid,f.checkValidity());
+ document.getElementById('fs').disabled=true;say('off',[...new FormData(f)].join(';'),mf.i.willValidate);f.reset();mf.remove();say(log);
+ mf.i.role='button';mf.i.ariaLabel='x';say('roles',mf.i.role,mf.i.ariaLabel,mf.i.ariaBusy,mf.hasAttribute('role'));mf.i.states.add('on');say('states',mf.i.states.has('on'),mf.i.states.size);
+ const im=new Image;im.loading='LAZY';im.crossOrigin='x';say('words',im.loading,im.crossOrigin,im.decoding,im.ariaLabel,document.createElement('input').formMethod);
+ const css=new CSSStyleSheet;css.replaceSync('u{color:rgb(1,2,3)}');cs.adoptedStyleSheets=[css];say('sheets',getComputedStyle(cs.firstChild).color,getComputedStyle(document.body).color);css.insertRule('u{color:rgb(4,5,6)!important}');say('sheets',getComputedStyle(cs.firstChild).color);
+});
+</script>

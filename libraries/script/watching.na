@@ -3,7 +3,7 @@
 enum WatchDo
   watchChanges stopWatching takeChanges changeType changeTarget addedNodes removedNodes changePrevious changeNext attributeName attributeNamespace changeOld
   watchRoot rootMargin thresholds watchSight unwatchSight endSight takeSight watchSize unwatchSize endSize
-  defineElement definedElement definedName whenDefined upgradeElements attachInternals internalsRoot internalsForm setFormValue setValidity internalsValid
+  defineElement definedElement definedName whenDefined upgradeElements attachInternals internalsRoot internalsForm setFormValue setValidity internalsWill internalsValidity internalsMessage internalsCheck internalsReport internalsLabels internalsStates
   signal abortNow aborted abortReason throwIfAborted abortedSignal timeoutSignal anySignal
   createRange startContainer startOffset endContainer endOffset collapsed commonAncestorContainer setStart setEnd setStartBefore setStartAfter
   setEndBefore setEndAfter collapse selectNode selectNodeContents compareBoundaryPoints deleteContents extractContents cloneContents insertNode
@@ -114,24 +114,26 @@ fn watch_do(e: Engine, p: Page, d: nonion.Document, what: WatchDo, o: int, n: in
         upgrade_tree(e, p, d, m)
       return undefined
     WatchDo.attachInternals
-      if not contains(p.custom, n)
-        throw_dom(e, p, "NotSupportedError", "only own elements have these")
-        return undefined
-      if extra(e, o, Extra.internals) != undefined
-        throw_dom(e, p, "NotSupportedError", "this element has its internals already")
-        return undefined
-      let out = new_thing(e, p, "ElementInternals", 2)
-      set_field(e, out, 0, o)
-      set_extra(e, o, Extra.internals, out)
-      return out
+      return attach_internals(e, p, d, o, n)
     WatchDo.internalsRoot
-      return object_or_null(e, p, get(p.shadows, node_in(e, field(e, o, 0)), 0))
-    WatchDo.internalsForm
-      return object_or_null(e, p, nonion.form_around(d, node_in(e, field(e, o, 0))))
-    WatchDo.setFormValue, WatchDo.setValidity
-      return undefined
-    WatchDo.internalsValid
-      return true_value
+      let host = node_in(e, field(e, o, in_element))
+      let shadow = get(p.shadows, host, 0)
+      if bit_and(get(p.shadow_traits, shadow, 0), 8) == 0
+        return null_value
+      return object_of(e, p, shadow)
+    WatchDo.internalsForm, WatchDo.internalsLabels, WatchDo.setFormValue, WatchDo.setValidity, WatchDo.internalsWill, WatchDo.internalsValidity, WatchDo.internalsMessage, WatchDo.internalsCheck, WatchDo.internalsReport
+      let host = node_in(e, field(e, o, in_element))
+      if not contains(d.own_fields, host)
+        throw_dom(e, p, "NotSupportedError", "only own elements with `formAssociated` have this")
+        return undefined
+      return internals_do(e, p, d, what, o, host, f)
+    WatchDo.internalsStates
+      let there = field(e, o, in_states)
+      if there == undefined
+        there = new_object(e, built(e, Built.set_proto), set_class)
+        set_own_cell(e, there, 0, new_map_table(e, 4) + block_0)
+        set_field(e, o, in_states, there)
+      return there
     WatchDo.signal
       return field(e, o, 0)
     WatchDo.abortNow
@@ -328,6 +330,8 @@ fn follow_removed(e: Engine, p: Page, d: nonion.Document, node: int, parent: int
 
 fn note_children(e: Engine, p: Page, d: nonion.Document, n: int, added: [int], removed: [int], previous: int, next: int)
   words_changed(e, p, d, n)
+  if length(p.shadows) > 0
+    slots_after(e, p, d, n, added, removed, next)
   if p.watchers == 0
     return
   tell_observers(e, p, d, "childList", n, "", "", undefined, added, removed, previous, next)
@@ -404,6 +408,10 @@ fn tell_observers(e: Engine, p: Page, d: nonion.Document, type: text, n: int, na
     push_to_list(e, field(e, o, 1), change)
     if not contains(p.pending, o)
       push(p.pending, o)
+  tell_soon(e, p)
+
+# Has the observers called once the script that runs now is done.
+fn tell_soon(e: Engine, p: Page)
   if not p.will_tell
     p.will_tell = true
     add_job(e, for_page, undefined, undefined, 0, undefined)
@@ -413,6 +421,8 @@ fn call_observers(e: Engine, p: Page, d: nonion.Document)
   p.will_tell = false
   let who = copy(p.pending)
   clear(p.pending)
+  let slots = copy(p.signals)
+  clear(p.signals)
   for o in who
     keep(e, o)
   for o in who
@@ -428,6 +438,10 @@ fn call_observers(e: Engine, p: Page, d: nonion.Document)
       if e.thrown
         e.thrown = false
         report(e, p, e.error)
+  for slot in slots
+    send_event(e, p, d, new_event(e, p, "Event", "slotchange", bit_bubbles + bit_trusted), object_of(e, p, slot))
+    if e.stopped
+      return
 
 # A job of the page: what `queueMicrotask` was given, or the observers.
 fn page_job(e: Engine, callback: int)
@@ -543,179 +557,6 @@ fn size_list(e: Engine, w: number, h: number) -> int
 
 # Elements that pages define: https://html.spec.whatwg.org/#custom-elements
 
-fn definition_named(p: Page, name: text) -> int
-  for i, one in p.definitions
-    if one.name == name
-      return i
-  return -1
-
-fn definition_for(p: Page, d: nonion.Document, n: int) -> int
-  if length(p.definitions) == 0 or d.nodes[n].kind != nonion.Kind.element or d.nodes[n].space != nonion.Space.html
-    return -1
-  let name = d.names[d.nodes[n].name]
-  let is = ""
-  if not contains(name, "-")
-    is = nonion.attribute(d, n, "is")
-    if is == ""
-      return -1
-  for i, one in p.definitions
-    if is == "" and one.name == name and one.local == name or is != "" and one.name == is and one.local == name
-      return i
-  return -1
-
-fn define_element(e: Engine, p: Page, d: nonion.Document, f: int)
-  let name = text_arg(e, f, 0)
-  let maker = arg(e, f, 1)
-  if e.thrown
-    return
-  if not is_maker(e, maker)
-    throw_type(e, "an own element needs a class")
-    return
-  if not is_custom_name(name)
-    throw_dom(e, p, "SyntaxError", "`" + name + "` can't be the name of an own element")
-    return
-  for one in p.definitions
-    if one.name == name or one.maker == maker
-      throw_dom(e, p, "NotSupportedError", "`" + name + "` or its class is defined already")
-      return
-  let out = Definition(name=name, local=name, maker=maker)
-  let base = option(e, arg(e, f, 2), "extends")
-  if not is_nullish(base)
-    out.local = text_from(e, to_text(e, base))
-  let proto = get_named(e, maker, Built.key_prototype)
-  if not e.thrown and not is_object(proto)
-    throw_type(e, "the class has no prototype")
-  if e.thrown
-    return
-  for word in ["connectedCallback", "disconnectedCallback", "adoptedCallback", "attributeChangedCallback"]
-    let one = option(e, proto, word)
-    if not e.thrown and one != undefined and not is_function(e, one)
-      throw_type(e, "`" + word + "` isn't a function")
-    if e.thrown
-      return
-    push(out.calls, one)
-  if out.calls[3] != undefined
-    let names = option(e, maker, "observedAttributes")
-    if names != undefined
-      let list = new_list_with(e, 2)
-      spread_into(e, list, names)
-      for one in items_of(e, list)
-        push(out.observed, text_from(e, to_text(e, one)))
-    if e.thrown
-      return
-  push(p.definitions, out)
-  let found: [int] = []
-  gather_custom(p, d, 0, length(p.definitions) - 1, found)
-  for n in found
-    upgrade(e, p, d, n, length(p.definitions) - 1)
-  if contains(p.awaited, name)
-    let promise = p.awaited[name]
-    remove(p.awaited, name)
-    resolve_promise(e, promise, maker)
-
-# All elements in a tree, also in its shadows, that a definition is for.
-fn gather_custom(p: Page, d: nonion.Document, top: int, which: int, out: [int])
-  let at = top
-  while true
-    if at > 0 and is_element(d, at)
-      if definition_for(p, d, at) == which and not contains(p.custom, at)
-        push(out, at)
-      if contains(p.shadows, at)
-        gather_custom(p, d, p.shadows[at], which, out)
-    at = nonion.following(d, at, top)
-    if at <= 0
-      return
-
-# Makes an own element out of one that is there: its class gets to work on it.
-fn upgrade(e: Engine, p: Page, d: nonion.Document, n: int, which: int)
-  if contains(p.custom, n)
-    return
-  p.custom[n] = which
-  let maker = p.definitions[which].maker
-  push(p.building, n)
-  let o = object_of(e, p, n)
-  let made = construct(e, maker, [], maker)
-  pop(p.building)
-  if not e.thrown and made != o
-    throw_type(e, "the class of an own element has to give back that element")
-  if e.stopped
-    return
-  if e.thrown
-    e.thrown = false
-    p.custom[n] = -1
-    report(e, p, e.error)
-    return
-  let one = p.definitions[which]
-  if length(one.observed) > 0
-    for name in copy(one.observed)
-      let at = nonion.attribute_at(d, n, name, nonion.Space.plain)
-      if at > 0
-        tell_custom(e, p, d, n, name, null_value, text_value(e, nonion.attribute_value(d, at)), nonion.Space.plain)
-  if is_connected(p, d, n)
-    call_custom(e, p, n, 0, [])
-
-fn upgrade_tree(e: Engine, p: Page, d: nonion.Document, top: int)
-  if length(p.definitions) == 0
-    return
-  for which in 0..length(p.definitions)
-    let found: [int] = []
-    gather_custom(p, d, top, which, found)
-    for n in found
-      upgrade(e, p, d, n, which)
-
-fn make_custom(e: Engine, p: Page, d: nonion.Document, n: int, now: bool)
-  let which = definition_for(p, d, n)
-  if which >= 0
-    upgrade(e, p, d, n, which)
-
-fn call_custom(e: Engine, p: Page, n: int, which: int, args: [int])
-  let at = get(p.custom, n, -1)
-  if at < 0
-    return
-  let f = p.definitions[at].calls[which]
-  if f == undefined
-    return
-  call(e, f, object_of(e, p, n), args)
-  if e.thrown and not e.stopped
-    e.thrown = false
-    report(e, p, e.error)
-
-fn tell_custom(e: Engine, p: Page, d: nonion.Document, n: int, name: text, old: int, new: int, space: nonion.Space)
-  if length(p.definitions) == 0
-    return
-  let at = get(p.custom, n, -1)
-  if at >= 0 and contains(p.definitions[at].observed, name)
-    call_custom(e, p, n, 3, [text_value(e, name), old, new, text_or_null(e, uri_of(space, ""))])
-
-# `new MyElement()`, or the part of it that `super()` does.
-fn make_own_element(e: Engine, p: Page, d: nonion.Document, f: int) -> int
-  let target = e.stack[f + 3]
-  let which = -1
-  for i, one in p.definitions
-    if one.maker == target
-      which = i
-  if which < 0
-    throw_type(e, "this class can't make elements before it's defined")
-    return undefined
-  let proto = get_named(e, target, Built.key_prototype)
-  if e.thrown
-    return undefined
-  let count = length(p.building)
-  if count > 0 and p.building[count - 1] > 0 and get(p.custom, p.building[count - 1], -1) == which
-    let o = object_of(e, p, p.building[count - 1])
-    if is_object(proto)
-      give_proto(e, o - object_0, proto)
-    p.building[count - 1] = 0
-    return o
-  let n = new_element(p, d, p.definitions[which].local, nonion.Space.html, 0)
-  if p.definitions[which].local != p.definitions[which].name
-    nonion.put_attribute(d, n, "is", nonion.Space.plain, p.definitions[which].name)
-  p.custom[n] = which
-  let o = object_of(e, p, n)
-  if is_object(proto)
-    give_proto(e, o - object_0, proto)
-  return o
-
 # Nodes that came into some place. If that is in a document, elements begin to do what they do.
 fn arrived(e: Engine, p: Page, d: nonion.Document, nodes: [int])
   if length(nodes) == 0 or not is_connected(p, d, nodes[0])
@@ -732,7 +573,8 @@ fn arrived(e: Engine, p: Page, d: nonion.Document, nodes: [int])
       return
     if contains(p.custom, n)
       if is_connected(p, d, n)
-        call_custom(e, p, n, 0, [])
+        call_custom(e, p, n, own_connected, [])
+        field_moved(e, p, d, n)
     else
       upgrade(e, p, d, n, definition_for(p, d, n))
   let details: [int] = []
@@ -753,7 +595,7 @@ fn gather_arrived(p: Page, d: nonion.Document, top: int, scripts: [int], own: [i
   while at > 0
     if d.nodes[at].kind == nonion.Kind.element
       let name = d.names[d.nodes[at].name]
-      if any and definition_for(p, d, at) >= 0
+      if any and (contains(p.custom, at) or definition_for(p, d, at) >= 0)
         push(own, at)
       if name == "script"
         push(scripts, at)
@@ -771,7 +613,8 @@ fn left_page(e: Engine, p: Page, d: nonion.Document, node: int)
   for n in own
     keep(e, object_of(e, p, n))
   for n in own
-    call_custom(e, p, n, 1, [])
+    call_custom(e, p, n, own_disconnected, [])
+    field_moved(e, p, d, n)
 
 fn gather_left(p: Page, d: nonion.Document, top: int, own: [int])
   let at = top

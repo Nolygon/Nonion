@@ -702,6 +702,8 @@ fn is_field(d: nonion.Document, n: int) -> bool
   if not is_element(d, n) or d.nodes[n].space != nonion.Space.html
     return false
   let name = d.names[d.nodes[n].name]
+  if contains(d.own_fields, n)
+    return true
   if name == "input"
     return nonion.field_type(d, n) != "image"
   return contains(["button", "fieldset", "object", "output", "select", "textarea"], name)
@@ -825,6 +827,8 @@ fn put_option(e: Engine, p: Page, d: nonion.Document, list: int, i: int, v: int)
 
 fn can_be_wrong(d: nonion.Document, n: int) -> bool
   let name = d.names[d.nodes[n].name]
+  if contains(d.own_fields, n)
+    return not nonion.is_off(d, n) and not nonion.has_attribute(d, n, "readonly") and not is_in_datalist(d, n)
   if name != "input" and name != "select" and name != "textarea" and name != "button"
     return false
   if name == "input" and contains(["hidden", "reset", "button"], nonion.field_type(d, n)) or name == "button" and contains(["reset", "button"], lower_ascii(nonion.attribute(d, n, "type")))
@@ -833,11 +837,21 @@ fn can_be_wrong(d: nonion.Document, n: int) -> bool
     return false
   return not nonion.is_off(d, n)
 
+fn is_in_datalist(d: nonion.Document, n: int) -> bool
+  let at = int(d.nodes[n].parent)
+  while at > 0
+    if is_html(d, at, "datalist")
+      return true
+    at = d.nodes[at].parent
+  return false
+
 fn field_complaint(p: Page, d: nonion.Document, n: int) -> text
   if not can_be_wrong(d, n)
     return ""
   if contains(p.own_words, n)
     return p.own_words[n]
+  if contains(d.own_fields, n)
+    return ""
   return nonion.complaint_of(d, n)
 
 fn check_fields(e: Engine, p: Page, d: nonion.Document, n: int, tells: bool) -> bool
@@ -875,6 +889,11 @@ fn field_thing_do(e: Engine, p: Page, d: nonion.Document, what: FieldDo, o: int,
       return whole_0 + selected_index(d, node_in(e, field(e, o, 2)))
     FieldDo.valueMissing, FieldDo.typeMismatch, FieldDo.patternMismatch, FieldDo.tooLong, FieldDo.tooShort, FieldDo.rangeUnderflow, FieldDo.rangeOverflow, FieldDo.stepMismatch, FieldDo.badInput, FieldDo.customError, FieldDo.valid
       let n = node_in(e, field(e, o, 0))
+      if contains(d.own_fields, n)
+        let internals = extra(e, field(e, o, 0), Extra.internals)
+        if internals != undefined and is_object(field(e, internals, in_flags)) and what != FieldDo.valid
+          return option(e, field(e, internals, in_flags), text(what))
+        return truth(what == FieldDo.valid and not contains(p.own_words, n))
       let words = field_complaint(p, d, n)
       if what == FieldDo.valid
         return truth(words == "")
@@ -1078,6 +1097,11 @@ fn submit_now(e: Engine, p: Page, d: nonion.Document, form: int, button: int)
 fn reset_fields(e: Engine, p: Page, d: nonion.Document, form: int)
   if fire(e, p, d, object_of(e, p, form), "reset", bit_bubbles + bit_cancelable) and not e.stopped
     nonion.reset_fields_of(d, form)
+    if length(d.own_fields) > 0
+      let all: [int] = []
+      gather_fields(p, d, Gather.fields, form, all)
+      for one in all
+        call_custom(e, p, one, own_reset, [])
 
 # Gives the keys to an element, or takes them away with 0, and tells everybody.
 fn focus_element(e: Engine, p: Page, d: nonion.Document, n: int)
@@ -1093,9 +1117,8 @@ fn focus_element(e: Engine, p: Page, d: nonion.Document, n: int)
       return
   give_focus(e, p, d, to)
 
-# Nothing in a shadow has a place yet, so it counts as shown.
 fn is_shown(p: Page, d: nonion.Document, n: int) -> bool
-  return d.nodes[n].space != nonion.Space.html or in_shadow(p, d, n) or extent_of(p, d, n).shown
+  return d.nodes[n].space != nonion.Space.html or extent_of(p, d, n).shown
 
 # The element in `top` that gets the keys first: the one with `autofocus`, or else the first that can have them. 0 without any.
 fn first_with_keys(p: Page, d: nonion.Document, top: int, only_wanted: bool) -> int

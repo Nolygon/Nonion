@@ -13,7 +13,7 @@ enum NodeDo
   createProcessingInstruction createAttribute createAttributeNS createDocumentType createDocument createHTMLDocument hasFeature
   implementation doctype documentElement contentType compatMode parseFromString serializeToString
   getElementsByTagName getElementsByTagNameNS getElementsByClassName getElementsByName
-  shadowMode shadowHost delegatesFocus slotAssignment
+  shadowMode shadowHost delegatesFocus slotAssignment clonable serializable
   end_of_nodes
 
 const html_space = "http://www.w3.org/1999/xhtml"
@@ -462,9 +462,11 @@ fn node_do(e: Engine, p: Page, d: nonion.Document, what: NodeDo, o: int, n: int,
       if contains(p.shadow_hosts, m)
         throw_dom(e, p, "HierarchyRequestError", "a shadow root stays with its element")
         return undefined
+      let from = document_for(p, d, m)
       if d.nodes[m].parent >= 0
         remove_from(e, p, d, m)
       set_owner(p, m, n)
+      tell_adopted(e, p, d, m, from, n)
       return arg(e, f, 0)
     NodeDo.createElement
       let name = text_arg(e, f, 0)
@@ -479,10 +481,10 @@ fn node_do(e: Engine, p: Page, d: nonion.Document, what: NodeDo, o: int, n: int,
       let space = nonion.Space.html
       if not is_known
         space = nonion.Space.plain
-      let m = new_element(p, d, name, space, n)
-      let made = object_of(e, p, m)
-      make_custom(e, p, d, m, true)
-      return made
+      let is = is_option(e, f, 1)
+      if e.thrown
+        return undefined
+      return made_element(e, p, d, new_element(p, d, name, space, n), is)
     NodeDo.createElementNS
       let uri = nullable_text(e, f, 0)
       let name = text_arg(e, f, 1)
@@ -494,8 +496,12 @@ fn node_do(e: Engine, p: Page, d: nonion.Document, what: NodeDo, o: int, n: int,
         p.prefixes[m] = parts.prefix
       if uri != "" and space_named(uri) == nonion.Space.plain
         p.spaces[m] = uri
-      let made = object_of(e, p, m)
-      make_custom(e, p, d, m, true)
+      let is = is_option(e, f, 2)
+      if e.thrown
+        return undefined
+      let made = made_element(e, p, d, m, is)
+      if parts.prefix != "" and is_object(made)
+        p.prefixes[node_in(e, made)] = parts.prefix
       return made
     NodeDo.createDocumentFragment
       return object_of(e, p, new_node(p, d, nonion.Kind.fragment, "", "", n))
@@ -572,7 +578,13 @@ fn node_do(e: Engine, p: Page, d: nonion.Document, what: NodeDo, o: int, n: int,
     NodeDo.delegatesFocus
       return truth(contains(p.delegates, n))
     NodeDo.slotAssignment
+      if contains(p.by_hand, n)
+        return text_value(e, "manual")
       return text_value(e, "named")
+    NodeDo.clonable
+      return truth(bit_and(get(p.shadow_traits, n, 0), 1) != 0)
+    NodeDo.serializable
+      return truth(bit_and(get(p.shadow_traits, n, 0), 2) != 0)
     else
       return undefined
 
@@ -650,6 +662,15 @@ fn nullable_text(e: Engine, f: int, i: int) -> text
   if is_nullish(arg(e, f, i))
     return ""
   return text_arg(e, f, i)
+
+# `{is: "my-button"}` of `createElement`.
+fn is_option(e: Engine, f: int, i: int) -> text
+  if not is_object(arg(e, f, i))
+    return ""
+  let v = option(e, arg(e, f, i), "is")
+  if e.thrown or v == undefined
+    return ""
+  return text_from(e, to_text(e, v))
 
 # Making nodes.
 
@@ -762,6 +783,11 @@ fn can_insert(e: Engine, p: Page, d: nonion.Document, node: int, parent: int, be
 # Changing the tree. Everything that scripts move goes through `insert` and `remove_from`, so that those who watch hear of it.
 
 fn insert_nodes(e: Engine, p: Page, d: nonion.Document, node: int, parent: int, before: int)
+  let from = 0
+  let to = 0
+  if length(p.custom) > 0
+    from = document_for(p, d, node)
+    to = document_for(p, d, parent)
   let nodes: [int] = []
   if d.nodes[node].kind == nonion.Kind.fragment
     let child = first_child(d, node)
@@ -782,6 +808,9 @@ fn insert_nodes(e: Engine, p: Page, d: nonion.Document, node: int, parent: int, 
     previous = d.nodes[before].previous
   put_all(e, p, d, nodes, parent, before)
   note_children(e, p, d, parent, nodes, [], previous, before)
+  if from != to
+    for one in nodes
+      tell_adopted(e, p, d, one, from, to)
   arrived(e, p, d, nodes)
 
 fn put_all(e: Engine, p: Page, d: nonion.Document, nodes: [int], parent: int, before: int)
@@ -994,6 +1023,8 @@ fn copy_more(p: Page, d: nonion.Document, from: int, to: int, deep: bool)
   while a > 0 and b > 0
     if contains(p.prefixes, a)
       p.prefixes[b] = p.prefixes[a]
+    if contains(p.asked_is, a)
+      p.asked_is[b] = p.asked_is[a]
     if contains(p.spaces, a)
       p.spaces[b] = p.spaces[a]
     if contains(d.typed, a)
@@ -1004,6 +1035,8 @@ fn copy_more(p: Page, d: nonion.Document, from: int, to: int, deep: bool)
       p.script_state[b] = p.script_state[a]
     if contains(p.doctype_parts, a)
       p.doctype_parts[b] = p.doctype_parts[a]
+    if contains(p.shadows, a)
+      copy_shadow(p, d, a, b)
     if not deep
       return
     a = nonion.following(d, a, from)

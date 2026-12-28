@@ -186,7 +186,9 @@ This is how fast the engine is in Octane, an old collection of speed tests from 
 
 Scripts can ask for the sizes, places and paths of SVG drawings, and a click finds the shape under it. Text in drawings is measured without its fonts when a page runs outside of a window.
 
-Popovers and dialogs work with their buttons, events, the Escape key and clicks outside. Of the browsers' own 3,942 checks for them, 3,530 pass. Most of the others need pages inside of pages, shadow trees or full screen.
+Popovers and dialogs work with their buttons, events, the Escape key and clicks outside. Of the browsers' own 3,942 checks for them, 3,530 pass. Most of the others need pages inside of pages or full screen.
+
+Web components work: `attachShadow`, slots, `slotchange`, templates with `shadowrootmode`, own elements with all their callbacks, also those that extend a built-in one, and own elements as fields of a form. `slot.assign` answers scripts, but the page doesn't show it yet. A test page with most of that says the same as in Chromium.
 
 `Intl` writes numbers, dates and lists in 398 languages and regions, with the data of Unicode's CLDR 49.1. `locales.bin` and `zones.bin` hold that data and the time zones of the world. Two Python scripts packed them. The engine counts in UTC and writes in English until the program sets `engine.zone_name = script.system_time_zone()` and `engine.language = "vi"`.
 

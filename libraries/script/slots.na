@@ -1,0 +1,557 @@
+# Slots: which children of a host a `slot` in its shadow shows, and `slotchange`. https://dom.spec.whatwg.org/#shadow-tree-slots
+
+fn is_slot(d: nonion.Document, n: int) -> bool
+  return d.nodes[n].kind == nonion.Kind.element and d.nodes[n].space == nonion.Space.html and d.names[d.nodes[n].name] == "slot"
+
+fn is_slottable(d: nonion.Document, n: int) -> bool
+  return d.nodes[n].kind == nonion.Kind.element or d.nodes[n].kind == nonion.Kind.words
+
+# The name of the slot that a child of a host asks for.
+fn wanted_slot(d: nonion.Document, n: int) -> text
+  if d.nodes[n].kind == nonion.Kind.element
+    return nonion.attribute(d, n, "slot")
+  return ""
+
+# The first slot with a name in a shadow, or 0. What is in one of `without` doesn't count.
+fn first_slot(d: nonion.Document, shadow: int, name: text, without: [int]) -> int
+  let at = nonion.following(d, shadow, shadow)
+  while at > 0
+    if is_slot(d, at) and nonion.attribute(d, at, "name") == name
+      let counts = true
+      for one in without
+        if is_inside(d, at, one)
+          counts = false
+      if counts
+        return at
+    at = nonion.following(d, at, shadow)
+  return 0
+
+# The slot that shows a node, or 0.
+fn slot_for(p: Page, d: nonion.Document, n: int) -> int
+  if length(p.shadows) == 0 or not is_slottable(d, n)
+    return 0
+  let host = int(d.nodes[n].parent)
+  if host <= 0 or not contains(p.shadows, host)
+    return 0
+  let shadow = p.shadows[host]
+  if contains(p.by_hand, shadow)
+    let slot = get(p.given_to, n, 0)
+    if slot > 0 and root_of(p, d, slot, false) == shadow
+      return slot
+    return 0
+  return first_slot(d, shadow, wanted_slot(d, n), [])
+
+# What a slot shows of its host.
+fn slot_nodes(p: Page, d: nonion.Document, slot: int) -> [int]
+  let out: [int] = []
+  let root = root_of(p, d, slot, false)
+  if not contains(p.shadow_hosts, root)
+    return out
+  let host = p.hosts[root]
+  if contains(p.by_hand, root)
+    if not contains(p.given, slot)
+      return out
+    for n in p.given[slot]
+      if d.nodes[n].parent == host and get(p.given_to, n, 0) == slot
+        push(out, n)
+    return out
+  let name = nonion.attribute(d, slot, "name")
+  if first_slot(d, root, name, []) != slot
+    return out
+  let at = first_child(d, host)
+  while at > 0
+    if is_slottable(d, at) and wanted_slot(d, at) == name
+      push(out, at)
+    at = d.nodes[at].next
+  return out
+
+# The same with the slots among them replaced by what those show, and with a slot's own children when it has nothing else.
+fn flat_nodes(p: Page, d: nonion.Document, slot: int, out: [int])
+  if not contains(p.shadow_hosts, root_of(p, d, slot, false))
+    return
+  let nodes = slot_nodes(p, d, slot)
+  if length(nodes) == 0
+    let at = first_child(d, slot)
+    while at > 0
+      if is_slottable(d, at)
+        push(nodes, at)
+      at = d.nodes[at].next
+  for n in nodes
+    if is_slot(d, n) and contains(p.shadow_hosts, root_of(p, d, n, false))
+      flat_nodes(p, d, n, out)
+    else
+      push(out, n)
+
+fn assigned(e: Engine, p: Page, d: nonion.Document, n: int, only_elements: bool, flatten: bool) -> int
+  let nodes: [int] = []
+  if flatten
+    flat_nodes(p, d, n, nodes)
+  else
+    nodes = slot_nodes(p, d, n)
+  let out = new_list_with(e, 2)
+  for one in nodes
+    if not only_elements or is_element(d, one)
+      push_to_list(e, out, object_of(e, p, one))
+  return out
+
+# `slot.assign(a, b)`, which only counts in a shadow with `slotAssignment: "manual"`.
+fn assign_slot(e: Engine, p: Page, d: nonion.Document, slot: int, f: int)
+  let nodes: [int] = []
+  for i in 0..arg_count(e, f)
+    let n = node_in(e, arg(e, f, i))
+    if n < 0 or not is_slottable(d, n)
+      throw_type(e, "a slot only shows elements and texts")
+      return
+    if not contains(nodes, n)
+      push(nodes, n)
+  let old = slot_nodes(p, d, slot)
+  if contains(p.given, slot)
+    for n in p.given[slot]
+      if get(p.given_to, n, 0) == slot
+        remove(p.given_to, n)
+  let others: [int] = []
+  let had: [[int]] = []
+  for n in nodes
+    let last = get(p.given_to, n, 0)
+    if last > 0
+      if not contains(others, last)
+        push(others, last)
+        push(had, slot_nodes(p, d, last))
+      let left = p.given[last]
+      remove(left, find(left, n))
+    p.given_to[n] = slot
+  p.given[slot] = nodes
+  if slot_nodes(p, d, slot) != old
+    signal_slot(e, p, slot)
+  for i, one in others
+    if slot_nodes(p, d, one) != had[i]
+      signal_slot(e, p, one)
+  let root = root_of(p, d, slot, false)
+  if contains(p.by_hand, root)
+    nonion.show_shadow(d, p.hosts[root], root)
+
+# Notes that a slot shows something else now. Those who listen hear of it with the observers.
+fn signal_slot(e: Engine, p: Page, slot: int)
+  if not contains(p.signals, slot)
+    push(p.signals, slot)
+    object_of(e, p, slot)
+  tell_soon(e, p)
+
+# After children of `n` came or left.
+fn slots_after(e: Engine, p: Page, d: nonion.Document, n: int, added: [int], removed: [int], next: int)
+  if contains(p.shadows, n)
+    let shadow = p.shadows[n]
+    for one in added
+      let slot = slot_for(p, d, one)
+      if slot > 0
+        signal_slot(e, p, slot)
+    for one in removed
+      if is_slottable(d, one)
+        let slot = 0
+        if contains(p.by_hand, shadow)
+          slot = get(p.given_to, one, 0)
+        else
+          slot = first_slot(d, shadow, wanted_slot(d, one), [])
+        if slot > 0
+          signal_slot(e, p, slot)
+  let root = root_of(p, d, n, false)
+  if not contains(p.shadow_hosts, root)
+    return
+  if is_slot(d, n) and length(slot_nodes(p, d, n)) == 0
+    signal_slot(e, p, n)
+  let host = p.hosts[root]
+  if contains(p.by_hand, root)
+    return
+  let names: [text] = []
+  for one in added
+    for slot in slots_in(d, one)
+      let name = nonion.attribute(d, slot, "name")
+      if not contains(names, name)
+        push(names, name)
+        if first_slot(d, root, name, []) == slot and has_wanting(d, host, name)
+          let other = first_slot(d, root, name, added)
+          if other > 0
+            signal_slot(e, p, other)
+          signal_slot(e, p, slot)
+  names = []
+  for one in removed
+    for slot in slots_in(d, one)
+      let name = nonion.attribute(d, slot, "name")
+      if not contains(names, name)
+        push(names, name)
+        let first = first_slot(d, root, name, added)
+        if (first == 0 or not comes_before(d, first, n, next, root)) and has_wanting(d, host, name)
+          if first > 0
+            signal_slot(e, p, first)
+          signal_slot(e, p, slot)
+
+# Whether `a` comes before the place in `parent` that is right before `next`, or at its end when that is 0.
+fn comes_before(d: nonion.Document, a: int, parent: int, next: int, root: int) -> bool
+  let limit = next
+  if limit == 0
+    limit = parent
+    while limit != root and d.nodes[limit].next == 0
+      limit = d.nodes[limit].parent
+    if limit == root
+      return true
+    limit = d.nodes[limit].next
+  let at = root
+  while at > 0
+    if at == limit
+      return false
+    if at == a
+      return true
+    at = nonion.following(d, at, root)
+  return true
+
+fn slots_in(d: nonion.Document, top: int) -> [int]
+  let out: [int] = []
+  let at = top
+  while at > 0
+    if is_slot(d, at)
+      push(out, at)
+    at = nonion.following(d, at, top)
+  return out
+
+fn has_wanting(d: nonion.Document, host: int, name: text) -> bool
+  let at = first_child(d, host)
+  while at > 0
+    if is_slottable(d, at) and wanted_slot(d, at) == name
+      return true
+    at = d.nodes[at].next
+  return false
+
+# Which slots a change of the attribute `slot` or `name` is about: those with the old and the new value. Asked before and after.
+fn slots_of_names(p: Page, d: nonion.Document, n: int, name: text, old: text, new: text) -> [int]
+  let out: [int] = []
+  if name == "slot"
+    let parent = int(d.nodes[n].parent)
+    if parent > 0 and contains(p.shadows, parent)
+      push(out, slot_for(p, d, n))
+  else if is_slot(d, n)
+    let root = root_of(p, d, n, false)
+    if contains(p.shadow_hosts, root) and not contains(p.by_hand, root)
+      for word in [old, new]
+        let first = first_slot(d, root, word, [])
+        if not has_wanting(d, p.hosts[root], word)
+          first = 0
+        push(out, first)
+  return out
+
+fn slots_moved(e: Engine, p: Page, before: [int], after: [int])
+  for i, one in before
+    if one != after[i]
+      if one > 0
+        signal_slot(e, p, one)
+      if after[i] > 0
+        signal_slot(e, p, after[i])
+
+# The way of an event through shadows and slots: https://dom.spec.whatwg.org/#concept-event-dispatch
+
+# What stands for `n` where `at` is: `n` itself, or the host of a shadow that `at` isn't in.
+fn retarget(e: Engine, p: Page, d: nonion.Document, n: int, at: int) -> int
+  let out = n
+  while true
+    let root = root_of(p, d, out, false)
+    if not contains(p.shadow_hosts, root) or covers(p, d, root, at)
+      return object_of(e, p, out)
+    out = p.hosts[root]
+  return undefined
+
+# Whether a node is in the tree with this root, or in a shadow somewhere in it.
+fn covers(p: Page, d: nonion.Document, root: int, n: int) -> bool
+  let at = n
+  while at >= 0
+    let top = root_of(p, d, at, false)
+    if top == root
+      return true
+    if not contains(p.shadow_hosts, top)
+      return false
+    at = p.hosts[top]
+  return false
+
+fn in_shadow(p: Page, d: nonion.Document, n: int) -> bool
+  return length(p.shadow_hosts) > 0 and contains(p.shadow_hosts, root_of(p, d, n, false))
+
+fn is_closed_root(p: Page, n: int) -> bool
+  return contains(p.shadow_hosts, n) and not p.shadow_hosts[n]
+
+# Where an event goes, from the inside out. False when it stays where it began, because it is about two things in one shadow.
+fn find_way(e: Engine, p: Page, d: nonion.Document, event: int, o: int, way: Way) -> bool
+  let n = node_in(e, o)
+  if n < 0
+    add_stop(way, o, o, undefined, 0)
+    return true
+  let loads = text_from(e, field(e, event, ev_type)) == "load"
+  if length(p.shadow_hosts) == 0
+    let at = n
+    let who = o
+    while at >= 0
+      add_stop(way, whole_0 + at, who, undefined, 0)
+      who = undefined
+      if at == 0
+        if not loads
+          push(way.places, e.global)
+          push(way.targets, undefined)
+          push(way.others, undefined)
+          push(way.marks, 0)
+        return true
+      at = int(d.nodes[at].parent)
+    return true
+  let composed = bit_and(event_bits(e, event), bit_composed) != 0
+  let given = event_more(e, event, EventDo.relatedTarget)
+  let r = -1
+  if given != absent
+    r = node_in(e, given)
+  let other = undefined
+  if r >= 0
+    other = retarget(e, p, d, r, n)
+    if other == o and r != n
+      return false
+  add_stop(way, whole_0 + n, o, other, mark_of(p, n))
+  let first_root = root_of(p, d, n, false)
+  let target_root = first_root
+  let at = n
+  while true
+    let up = -1
+    let mark = 0
+    let slot = slot_for(p, d, at)
+    if slot > 0
+      up = slot
+      if is_closed_root(p, root_of(p, d, slot, false))
+        mark = 2
+    else
+      if at > 0
+        up = int(d.nodes[at].parent)
+      if up < 0
+        if contains(p.shadow_hosts, at)
+          if not composed and at == first_root
+            return true
+          up = p.hosts[at]
+        else
+          if at == 0 and not loads
+            if r >= 0
+              other = retarget(e, p, d, r, 0)
+            push(way.places, e.global)
+            push(way.targets, undefined)
+            push(way.others, other)
+            push(way.marks, 0)
+          return true
+    mark += mark_of(p, up)
+    if r >= 0
+      other = retarget(e, p, d, r, up)
+    if covers(p, d, target_root, up)
+      add_stop(way, whole_0 + up, undefined, other, mark)
+    else
+      let here = object_of(e, p, up)
+      if here == other
+        return true
+      target_root = root_of(p, d, up, false)
+      add_stop(way, whole_0 + up, here, other, mark)
+    at = up
+  return true
+
+fn add_stop(way: Way, place: int, target: int, other: int, mark: int)
+  push(way.places, place)
+  push(way.targets, target)
+  push(way.others, other)
+  push(way.marks, mark)
+
+fn mark_of(p: Page, n: int) -> int
+  if is_closed_root(p, n)
+    return 1
+  return 0
+
+# `event.composedPath()`: what is in a closed shadow stays hidden from those outside of it.
+fn event_path(e: Engine, p: Page, d: nonion.Document, event: int) -> int
+  let out = new_list_with(e, 4)
+  let block = field(e, event, ev_path)
+  if block == undefined
+    return out
+  let from = block - block_0 + 1
+  let count = size_at(e, from - 1) - 1
+  let marks: [int] = []
+  let shown: [bool] = []
+  for i in 0..count
+    let v = e.cells[from + i]
+    if is_whole(v)
+      push(marks, whole_of(v) % 4)
+    else
+      push(marks, 0)
+    push(shown, false)
+  let spot = field_int(e, event, ev_spot)
+  let level = 0
+  let limit = 0
+  let i = spot
+  shown[spot] = true
+  while i > 0
+    # Inwards from the one who asks.
+    if bit_and(marks[i], 2) != 0
+      level -= 1
+      if level < limit
+        limit = level
+    i -= 1
+    if bit_and(marks[i], 1) != 0
+      level += 1
+    shown[i] = level <= limit
+  level = 0
+  limit = 0
+  i = spot
+  while i < count - 1
+    if bit_and(marks[i], 1) != 0
+      level -= 1
+      if level < limit
+        limit = level
+    i += 1
+    if bit_and(marks[i], 2) != 0
+      level += 1
+    shown[i] = level <= limit
+  for j in 0..count
+    if shown[j]
+      let v = e.cells[from + j]
+      if is_whole(v)
+        v = place_object(e, p, whole_of(v) // 4 - 1)
+      push_to_list(e, out, v)
+  return out
+
+# The object at a place on the way: a node, or the window for -1.
+fn place_object(e: Engine, p: Page, n: int) -> int
+  if n < 0
+    return e.global
+  return object_of(e, p, n)
+
+# `getHTML` with the shadow roots that are meant to be written out, or that were asked for.
+fn html_with_shadows(e: Engine, p: Page, d: nonion.Document, n: int, how: int) -> text
+  let all = option_on(e, how, "serializableShadowRoots")
+  let wanted: [int] = []
+  let list = option(e, how, "shadowRoots")
+  if not e.thrown and not is_nullish(list)
+    let items = new_list_with(e, 2)
+    spread_into(e, items, list)
+    if not e.thrown
+      for one in items_of(e, items)
+        push(wanted, node_in(e, one))
+  if e.thrown or not all and length(wanted) == 0 or length(p.shadows) == 0
+    return nonion.html_of(d, n, true)
+  return html_and_shadow(p, d, n, all, wanted)
+
+fn html_and_shadow(p: Page, d: nonion.Document, n: int, all: bool, wanted: [int]) -> text
+  let out = ""
+  if contains(p.shadows, n)
+    let shadow = p.shadows[n]
+    let traits = get(p.shadow_traits, shadow, 0)
+    if all and bit_and(traits, 2) != 0 or contains(wanted, shadow)
+      out += "<template shadowrootmode=\""
+      if p.shadow_hosts[shadow]
+        out += "open"
+      else
+        out += "closed"
+      out += "\""
+      if contains(p.delegates, shadow)
+        out += " shadowrootdelegatesfocus=\"\""
+      if bit_and(traits, 2) != 0
+        out += " shadowrootserializable=\"\""
+      if contains(p.by_hand, shadow)
+        out += " shadowrootslotassignment=\"manual\""
+      if bit_and(traits, 1) != 0
+        out += " shadowrootclonable=\"\""
+      out += ">" + html_and_shadow(p, d, shadow, all, wanted) + "</template>"
+  let from = n
+  if is_html(d, n, "template") and d.nodes[n].from > 0
+    from = d.nodes[n].from
+  let at = first_child(d, from)
+  while at > 0
+    if d.nodes[at].kind == nonion.Kind.element
+      let end = nonion.end_tag(d, at)
+      out += nonion.start_tag(d, at)
+      if end != ""
+        out += html_and_shadow(p, d, at, all, wanted) + end
+    else
+      out += nonion.whole_html_of(d, at, true)
+    at = d.nodes[at].next
+  return out
+
+# `attachShadow`.
+fn attach_shadow(e: Engine, p: Page, d: nonion.Document, n: int, how: int) -> int
+  let mode = text_option(e, how, "mode")
+  if e.thrown
+    return undefined
+  if mode != "open" and mode != "closed"
+    throw_type(e, "`mode` has to be `open` or `closed`")
+    return undefined
+  let by_hand = false
+  let kind = option(e, how, "slotAssignment")
+  if not e.thrown and kind != undefined
+    let word = text_from(e, to_text(e, kind))
+    by_hand = word == "manual"
+    if word != "manual" and word != "named"
+      throw_type(e, "`slotAssignment` has to be `named` or `manual`")
+  if e.thrown
+    return undefined
+  let which = -1
+  if can_have_shadow(d, n)
+    which = definition_for(p, d, n)
+  if not can_have_shadow(d, n) or which >= 0 and p.definitions[which].no_shadow
+    throw_dom(e, p, "NotSupportedError", "this element can't get a shadow root")
+    return undefined
+  if contains(p.shadows, n)
+    let there = p.shadows[n]
+    let traits = get(p.shadow_traits, there, 0)
+    if bit_and(traits, 4) == 0 or p.shadow_hosts[there] != (mode == "open")
+      throw_dom(e, p, "NotSupportedError", "this element has a shadow root already")
+      return undefined
+    # The one from a template is taken over, without what is in it.
+    p.shadow_traits[there] = bit_or(traits - 4, 8)
+    replace_all(e, p, d, 0, there)
+    return object_of(e, p, there)
+  let traits = 0
+  if option_on(e, how, "clonable")
+    traits += 1
+  if option_on(e, how, "serializable")
+    traits += 2
+  if contains(p.custom, n)
+    # Its internals may tell of it, even when it's closed.
+    traits += 8
+  let shadow = nonion.make_node(d, nonion.Kind.fragment, "", "")
+  give_shadow(p, d, n, shadow, mode == "open", option_on(e, how, "delegatesFocus"), by_hand, traits)
+  return object_of(e, p, shadow)
+
+fn give_shadow(p: Page, d: nonion.Document, host: int, shadow: int, open: bool, delegates: bool, by_hand: bool, traits: int)
+  p.shadows[host] = shadow
+  p.hosts[shadow] = host
+  p.shadow_hosts[shadow] = open
+  if delegates
+    p.delegates[shadow] = true
+  if by_hand
+    p.by_hand[shadow] = true
+  if traits > 0
+    p.shadow_traits[shadow] = traits
+  nonion.show_shadow(d, host, shadow)
+
+# `<template shadowrootmode>` makes a shadow root out of what is in it: https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inhead
+fn take_shadow(p: Page, d: nonion.Document, n: int)
+  let mode = lower_ascii(nonion.attribute(d, n, "shadowrootmode"))
+  let host = int(d.nodes[n].parent)
+  let shadow = int(d.nodes[n].from)
+  if mode != "open" and mode != "closed" or host <= 0 or shadow <= 0 or contains(p.shadows, host) or not can_have_shadow(d, host)
+    return
+  let which = definition_for(p, d, host)
+  if which >= 0 and p.definitions[which].no_shadow
+    return
+  let traits = 12
+  if nonion.has_attribute(d, n, "shadowrootclonable")
+    traits += 1
+  if nonion.has_attribute(d, n, "shadowrootserializable")
+    traits += 2
+  nonion.take_out(d, n)
+  give_shadow(p, d, host, shadow, mode == "open", nonion.has_attribute(d, n, "shadowrootdelegatesfocus"), lower_ascii(nonion.attribute(d, n, "shadowrootslotassignment")) == "manual", traits)
+
+# A copy of a host has a copy of its shadow, if that wants it.
+fn copy_shadow(p: Page, d: nonion.Document, from: int, to: int)
+  let shadow = p.shadows[from]
+  let traits = get(p.shadow_traits, shadow, 0)
+  if bit_and(traits, 1) == 0 or contains(p.shadows, to)
+    return
+  let out = nonion.copy_node(d, shadow, true)
+  copy_more(p, d, shadow, out, true)
+  give_shadow(p, d, to, out, p.shadow_hosts[shadow], contains(p.delegates, shadow), contains(p.by_hand, shadow), traits)

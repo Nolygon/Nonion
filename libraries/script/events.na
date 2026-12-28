@@ -26,7 +26,9 @@ const ev_path = 6
 const ev_more = 7
 # The node that it is about before shadows hide it.
 const ev_real = 8
-const ev_fields = 9
+# Where on its way it is.
+const ev_spot = 9
+const ev_fields = 10
 
 const bit_bubbles = 1
 const bit_cancelable = 2
@@ -340,84 +342,57 @@ fn send_event(e: Engine, p: Page, d: nonion.Document, event: int, o: int) -> boo
   set_field(e, event, ev_real, o)
   let type = field(e, event, ev_type)
   let bits = event_bits(e, event)
-  let composed = bit_and(bits, bit_composed) != 0
-  let path: [int] = []
   let n = node_in(e, o)
-  if n < 0
-    push(path, o)
-  else
-    let at = n
-    while true
-      push(path, whole_0 + at)
-      if at == 0
-        break
-      let up = int(d.nodes[at].parent)
-      if up < 0
-        if composed and contains(p.shadow_hosts, at)
-          up = p.hosts[at]
-        else
+  let way = Way()
+  if find_way(e, p, d, event, o, way)
+    let count = length(way.places)
+    let block = new_values(e, count + 1, undefined)
+    for i, one in way.places
+      if is_whole(one)
+        one = whole_0 + (whole_of(one) + 1) * 4 + way.marks[i]
+      else if one == e.global
+        one = whole_0
+      e.cells[block + 1 + i] = one
+    set_field(e, event, ev_path, block + block_0)
+    if get(p.heard, type, false)
+      let last = count - 1
+      while last >= 0
+        if bit_and(event_bits(e, event), bit_stopped) != 0
           break
-      at = up
-    if at == 0 and text_from(e, type) != "load"
-      push(path, e.global)
-  let block = new_values(e, length(path) + 1, undefined)
-  for i, one in path
-    e.cells[block + 1 + i] = one
-  set_field(e, event, ev_path, block + block_0)
-  if get(p.heard, type, false)
-    let last = length(path) - 1
-    while last >= 0
-      if bit_and(event_bits(e, event), bit_stopped) != 0
-        break
-      visit(e, p, d, event, path[last], n, last == 0, true)
-      last -= 1
-    for i in 0..length(path)
-      if bit_and(event_bits(e, event), bit_stopped) != 0
-        break
-      if i > 0 and bit_and(bits, bit_bubbles) == 0
-        # A host is a target too, when the event comes out of its shadow.
-        if not is_target(e, p, d, path[i], n)
-          continue
-      visit(e, p, d, event, path[i], n, i == 0, false)
+        visit(e, p, d, event, way, last, true)
+        last -= 1
+      for i in 0..count
+        if bit_and(event_bits(e, event), bit_stopped) != 0
+          break
+        if way.targets[i] != undefined or bit_and(bits, bit_bubbles) != 0
+          visit(e, p, d, event, way, i, false)
+    tell_place(e, event, way, count - 1)
+    if n >= 0 and length(p.shadow_hosts) > 0
+      # Nobody outside learns afterwards what it was about.
+      let outer = field(e, event, ev_target)
+      if in_shadow(p, d, node_in(e, outer))
+        set_field(e, event, ev_target, null_value)
+        if event_more(e, event, EventDo.relatedTarget) != absent
+          set_event_more(e, event, EventDo.relatedTarget, null_value)
   set_field(e, event, ev_phase, whole_0)
   set_field(e, event, ev_current, null_value)
   set_field(e, event, ev_path, undefined)
   drop_event_bit(e, event, bit_busy + bit_stopped + bit_stopped_now)
-  if n > 0 and in_shadow(p, d, n)
-    set_field(e, event, ev_target, retarget(e, p, d, n, 0))
   return bit_and(event_bits(e, event), bit_prevented) == 0
 
-fn in_shadow(p: Page, d: nonion.Document, n: int) -> bool
-  return length(p.shadow_hosts) > 0 and contains(p.shadow_hosts, root_of(p, d, n, false))
+# Which targets whoever is at a place on the way gets to see.
+fn tell_place(e: Engine, event: int, way: Way, i: int)
+  let at = i
+  while at > 0 and way.targets[at] == undefined
+    at -= 1
+  set_field(e, event, ev_target, way.targets[at])
+  if way.others[i] != undefined
+    set_event_more(e, event, EventDo.relatedTarget, way.others[i])
 
-fn is_target(e: Engine, p: Page, d: nonion.Document, place: int, n: int) -> bool
-  if n < 0 or not is_whole(place) or not contains(p.shadows, whole_of(place))
-    return false
-  return node_in(e, retarget(e, p, d, n, whole_of(place))) == whole_of(place)
-
-# What somebody at `at` sees as the target: the host, when the real one is in a shadow that `at` isn't in.
-fn retarget(e: Engine, p: Page, d: nonion.Document, n: int, at: int) -> int
-  let out = n
-  while true
-    let root = root_of(p, d, out, false)
-    if not contains(p.shadow_hosts, root)
-      return object_of(e, p, out)
-    let one = at
-    while one > 0 and root_of(p, d, one, false) != root
-      let top = root_of(p, d, one, false)
-      if not contains(p.shadow_hosts, top)
-        one = 0
-      else
-        one = p.hosts[top]
-    if one > 0
-      return object_of(e, p, out)
-    out = p.hosts[root]
-  return undefined
-
-fn visit(e: Engine, p: Page, d: nonion.Document, event: int, place: int, n: int, first: bool, capture: bool)
-  let o = place
-  if is_whole(place)
-    let at = whole_of(place)
+fn visit(e: Engine, p: Page, d: nonion.Document, event: int, way: Way, i: int, capture: bool)
+  let o = way.places[i]
+  if is_whole(o)
+    let at = whole_of(o)
     # Whoever has no object has no listeners.
     if at >= length(p.objects) or p.objects[at] == 0
       return
@@ -426,15 +401,12 @@ fn visit(e: Engine, p: Page, d: nonion.Document, event: int, place: int, n: int,
   if list == undefined
     return
   let phase = 3
-  if first or is_target(e, p, d, place, n)
+  if way.targets[i] != undefined
     phase = 2
   else if capture
     phase = 1
-  if length(p.shadow_hosts) > 0 and n > 0
-    let at = 0
-    if is_whole(place)
-      at = whole_of(place)
-    set_field(e, event, ev_target, retarget(e, p, d, n, at))
+  tell_place(e, event, way, i)
+  set_field(e, event, ev_spot, whole_0 + i)
   set_field(e, event, ev_phase, whole_0 + phase)
   set_field(e, event, ev_current, o)
   let type = field(e, event, ev_type)
@@ -768,7 +740,7 @@ fn event_do(e: Engine, p: Page, d: nonion.Document, what: EventDo, o: int, n: in
     else
       let v = event_more(e, o, what)
       # Nobody outside of a shadow sees what is in it.
-      if (what == EventDo.toggleSource or what == EventDo.relatedTarget) and v != absent and length(p.shadow_hosts) > 0 and node_in(e, v) > 0
+      if what == EventDo.toggleSource and v != absent and length(p.shadow_hosts) > 0 and node_in(e, v) > 0
         let from = field(e, o, ev_current)
         if is_nullish(from)
           from = field(e, o, ev_target)
@@ -782,26 +754,6 @@ fn event_set(e: Engine, p: Page, d: nonion.Document, what: EventDo, o: int, n: i
     add_event_bit(e, o, bit_stopped)
   else if what == EventDo.eventReturn and not to_bool(e, v)
     prevent(e, o)
-
-fn event_path(e: Engine, p: Page, d: nonion.Document, event: int) -> int
-  let out = new_list_with(e, 4)
-  let block = field(e, event, ev_path)
-  if block == undefined
-    return out
-  let here = node_in(e, field(e, event, ev_current))
-  let at = block - block_0
-  for i in 1..size_at(e, at)
-    let v = e.cells[at + i]
-    if is_whole(v)
-      let n = whole_of(v)
-      # What is in a closed shadow stays hidden from those outside of it.
-      let root = root_of(p, d, n, false)
-      if contains(p.shadow_hosts, root) and not p.shadow_hosts[root] and (here < 0 or root_of(p, d, here, false) != root)
-        continue
-      push_to_list(e, out, object_of(e, p, n))
-    else
-      push_to_list(e, out, v)
-  return out
 
 # `document.createEvent("MouseEvents")`.
 fn old_event(e: Engine, p: Page, name: text) -> int
