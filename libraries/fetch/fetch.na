@@ -110,6 +110,9 @@ record Load
   is_bytes=false
   parts:[text]
   heard_size=0
+  # The same for the parts of a message that isn't whole yet. `watched` is for the program, which can note there that it waits for the socket.
+  parts_size=0
+  watched=false
 
 # A connection. Before it stands, `tries` has all sockets that are on their way, `homes` whether each goes to a place that isn't on
 # the internet, and `places` where that is. `place` is where the connection goes, `took` how long it took to
@@ -251,12 +254,23 @@ fn end_with(w: Web, id: int, problem: text)
     l.raw = none
     l.body = bytes(0)
     l.asks = Request()
+    l.heard = []
+    l.parts = []
+    l.heard_size = 0
+    l.parts_size = 0
 
 # How much memory something takes that is on its way or there.
 fn size_of_load(l: Load) -> int
   let out = l.got + length(l.body)
   if l.asks
     out += length(l.asks.body)
+    let wire = l.wire
+    if l.asks.is_line and wire
+      out += l.heard_size + l.parts_size
+      out += room_in(wire.into) + room_in(wire.out)
+      let tls = wire.tls
+      if tls
+        out += room_in(tls.plain) + room_in(tls.out)
   return out
 
 # The website that somebody owns, such as "one.example" for "www.one.example".
