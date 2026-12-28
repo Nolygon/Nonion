@@ -103,6 +103,10 @@ fn know_policies(e: Engine, p: Page)
     for one in q.policies
       push(p.policies, copy(one))
     guard_styles(p)
+  if p.number == 0 and not p.is_worker and length(e.around) > 0 and is_made_here(d.address)
+    for one in e.around[0].policies
+      take_policy(p, one)
+    guard_styles(p)
   for one in p.policies
     if contains(one.directives, "sandbox") and not one.only_tells
       let both: [text] = []
@@ -111,6 +115,31 @@ fn know_policies(e: Engine, p: Page)
           push(both, lower_ascii(word))
       p.is_sandboxed = true
       p.sandbox = join(both, " ")
+
+fn is_made_here(address: text) -> bool
+  return address == "" or starts_with(address, "about:") or starts_with(address, "blob:") or starts_with(address, "data:")
+
+# What a page in an engine of its own has to know of the policies of this one: where each is from, whether it only tells, and its words.
+fn policies_for(e: Engine, p: Page, to: text) -> [text]
+  let out: [text] = []
+  if not is_made_here(to)
+    return out
+  know_policies(e, p)
+  for one in p.policies
+    let how = "="
+    if one.only_tells
+      how = "?"
+    push(out, how + address_text(one.own[0]) + " " + one.text)
+  return out
+
+fn take_policy(p: Page, one: text)
+  let at = find(one, " ")
+  let own = Address()
+  if at < 1 or not read_address(slice(one, 1, at), [], own)
+    own = Address(scheme="about", opaque=true, rest="blank")
+  if at >= 1
+    # A comma in there would make two of it, but each of these is one already.
+    read_policies(p, slice(one, at + 1, length(one)), own, false, one[0] == 63)
 
 # What `'self'` means in the page itself. One without an address counts as the page around it.
 fn policy_origin(e: Engine, p: Page, d: nonion.Document) -> Address
