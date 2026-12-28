@@ -1,0 +1,30 @@
+# Numbers that nobody can guess, from the system. Pages make keys with them.
+
+library "libc.so.6"
+  fn l_chance(out: bytes, count: int, how: int32) -> int = "getrandom"
+
+library "libSystem.B.dylib"
+  fn m_chance(out: bytes, count: int) -> int32 = "getentropy"
+
+library "bcrypt.dll"
+  fn w_chance(way: int, out: bytes, count: int32, how: int32) -> int32 = "BCryptGenRandom"
+
+# An empty list when the system has none. Then whoever wanted them has to fail, because other numbers wouldn't be safe.
+fn chance_bytes(count: int) -> [int]
+  let all: [int] = []
+  while length(all) < count
+    # Systems give at most 256 at once.
+    let size = min(count - length(all), 256)
+    let out = bytes(size)
+    let fine = false
+    if platform() == "windows"
+      fine = w_chance(0, out, size, 2) == 0
+    else if platform() == "mac"
+      fine = m_chance(out, size) == 0
+    else
+      fine = l_chance(out, size, 0) == size
+    if not fine
+      return []
+    for i in 0..size
+      push(all, get_byte(out, i))
+  return all
