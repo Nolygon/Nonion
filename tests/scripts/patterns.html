@@ -1,0 +1,60 @@
+<!doctype html>
+<title>URL patterns</title>
+<script>
+const any = new URLPattern()
+console.log('defaults', [any.protocol, any.username, any.password, any.hostname,
+  any.port, any.pathname, any.search, any.hash].join('|'), any.hasRegExpGroups)
+console.log('any', any.test(), any.test('https://example.test/'), any.test('not a URL'))
+
+const book = new URLPattern('https://:sub.example.test/books/:id(\\d+){/:chapter}?\\?q=:term#top')
+console.log('book', [book.protocol, book.hostname, book.port, book.pathname, book.search, book.hash].join('|'),
+  book.hasRegExpGroups)
+const hit = book.exec('https://LIBRARY.example.test:443/books/42?q=red%20fox#top')
+console.log('match', hit.inputs[0], hit.hostname.groups.sub, hit.pathname.input, hit.pathname.groups.id,
+  Object.hasOwn(hit.pathname.groups, 'chapter'), hit.pathname.groups.chapter, hit.search.groups.term)
+console.log('misses', book.test('https://library.example.test/books/no?q=x#top'),
+  book.test('https://library.example.test:8443/books/42?q=x#top'),
+  book.exec('https://library.example.test/books/42?q=x#bottom') === null)
+
+const base = 'https://me:pw@example.test:8443/root/index?q=old#old'
+const relative = new URLPattern('users/:name', base)
+console.log('base', [relative.protocol, relative.username, relative.password, relative.hostname,
+  relative.port, relative.pathname, relative.search, relative.hash].join('|'))
+const rel = relative.exec('users/Ada', base)
+console.log('relative', rel.inputs.length, rel.inputs[0], rel.inputs[1] === base, rel.pathname.groups.name)
+const relativeObject = new URLPattern({baseURL: base, pathname: 'users/*'})
+const relObj = relativeObject.exec({baseURL: base, pathname: 'users/Bea'})
+console.log('base object', relativeObject.pathname, relObj.inputs[0].baseURL === base,
+  relObj.pathname.groups[0], relative.test('https://example.test:8443/root/users/Bea', 'wrong base'))
+
+const parts = new URLPattern({protocol: 'https:', hostname: 'EXAMPLE.TEST', port: '443',
+  pathname: '/Books/:id', search: '?Q=*', hash: '#Top'}, {ignoreCase: true})
+const obj = parts.exec({protocol: 'https', hostname: 'example.test', port: '443',
+  pathname: '/books/A', search: '?q=Yes', hash: '#top'})
+console.log('object', [parts.protocol, parts.hostname, parts.port, parts.pathname, parts.search, parts.hash].join('|'),
+  obj.inputs[0].search, obj.search.groups[0], obj.pathname.groups.id, parts.hasRegExpGroups)
+console.log('case', new URLPattern({pathname: '/Books/:id'}).test('https://example.test/books/A'),
+  error(() => parts.test({pathname: '/books/A'}, base)))
+
+const repeated = new URLPattern({pathname: '/files{/:part}+'})
+console.log('repeat', repeated.pathname, repeated.exec('https://example.test/files/a/b/c').pathname.groups.part,
+  repeated.test('https://example.test/files'))
+const unnamed = new URLPattern({pathname: '/(a|b)/*'})
+const simpleGroups = unnamed.exec('https://example.test/b/a/c').pathname.groups
+console.log('unnamed', unnamed.hasRegExpGroups, simpleGroups[0], simpleGroups[1])
+const literal = new URLPattern({pathname: '/literal/\\:x/a\\+b'})
+console.log('literal', literal.pathname, literal.test('https://example.test/literal/:x/a+b'))
+const ipv6 = new URLPattern('http://[\\:\\:1]:80/:name')
+console.log('ipv6', ipv6.hostname, ipv6.port === '', ipv6.test('http://[::1]/yes'))
+const mail = new URLPattern('mailto\\::who')
+console.log('opaque', mail.exec('mailto:a@example.test').pathname.groups.who)
+
+function error(fn) {
+  try { fn(); return 'none' } catch (e) { return e.name }
+}
+console.log('errors', error(() => new URLPattern('/relative')),
+  error(() => new URLPattern({pathname: '/:id/:id'})),
+  error(() => new URLPattern({pathname: '/:id((x))'})),
+  error(() => new URLPattern({pathname: '/path'}, base)),
+  error(() => URLPattern.prototype.test.call(URLPattern)))
+</script>

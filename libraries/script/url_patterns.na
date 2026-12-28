@@ -1,0 +1,755 @@
+# URL patterns for scripts, after https://urlpattern.spec.whatwg.org/
+
+enum UrlPatternPiece protocol username password hostname port pathname search hash
+enum UrlPatternDo patternProtocol patternUsername patternPassword patternHostname patternPort patternPathname patternSearch patternHash patternHasGroups patternTest patternExec end_of_url_patterns
+enum UrlTokenKind word escaped name regexp star modifier open close invalid end
+enum UrlPartKind fixed segment full regexp
+
+record UrlToken kind=UrlTokenKind.end word="" at=0
+record UrlPatternReader tokens:[UrlToken] at=0 next_name=0 names:{text: bool} wrong=false
+record UrlPart prefix="" suffix="" name="" word="" modifier="" kind=UrlPartKind.fixed
+record UrlPatternCode words="" program=-1 names:[text] has_groups=false
+record UrlPatternInput pieces:{UrlPatternPiece: text} base="" has_base=false
+
+fn url_regexp_end(words: [int], start: int) -> int
+  let depth = 1
+  let brackets = 0
+  let i = start + 1
+  if i == length(words) or words[i] == 63
+    return -1
+  while i < length(words)
+    let c = words[i]
+    if c >= 128
+      return -1
+    if c == 92
+      i += 1
+      if i == length(words) or words[i] >= 128
+        return -1
+    else if c == 91
+      brackets += 1
+    else if c == 93 and brackets > 0
+      brackets -= 1
+    else if brackets == 0
+      if c == 40
+        if i + 1 == length(words) or words[i + 1] != 63
+          return -1
+        depth += 1
+      else if c == 41
+        depth -= 1
+        if depth == 0
+          if i == start + 1
+            return -1
+          return i
+    i += 1
+  return -1
+
+fn url_pattern_tokens(source: text) -> [UrlToken]
+  let words = code_points(source)
+  let out: [UrlToken] = []
+  let at = 0
+  let i = 0
+  while i < length(words)
+    let c = words[i]
+    let token = UrlToken(kind=UrlTokenKind.word, word=letter_text(c), at=at)
+    let end = i + 1
+    if c == 42
+      token.kind = UrlTokenKind.star
+    else if c == 43 or c == 63
+      token.kind = UrlTokenKind.modifier
+    else if c == 123
+      token.kind = UrlTokenKind.open
+    else if c == 125
+      token.kind = UrlTokenKind.close
+    else if c == 92
+      token.kind = UrlTokenKind.invalid
+      if end < length(words)
+        token.kind = UrlTokenKind.escaped
+        token.word = letter_text(words[end])
+        end += 1
+    else if c == 58
+      token.kind = UrlTokenKind.invalid
+      if end < length(words) and begins_name(words[end])
+        token.kind = UrlTokenKind.name
+        token.word = letter_text(words[end])
+        end += 1
+        while end < length(words) and is_in_name(words[end])
+          token.word += letter_text(words[end])
+          end += 1
+    else if c == 40
+      token.kind = UrlTokenKind.invalid
+      let close = url_regexp_end(words, i)
+      if close >= 0
+        token.kind = UrlTokenKind.regexp
+        token.word = ""
+        for k in end..close
+          token.word += letter_text(words[k])
+        end = close + 1
+    while i < end
+      at += length(letter_text(words[i]))
+      i += 1
+    push(out, token)
+  push(out, UrlToken(at=length(source)))
+  return out
+
+fn url_token_is(token: UrlToken, word: text) -> bool
+  return token.word == word and (token.kind == UrlTokenKind.word or token.kind == UrlTokenKind.escaped or token.kind == UrlTokenKind.invalid)
+
+fn url_search_mark(tokens: [UrlToken], i: int) -> bool
+  if url_token_is(tokens[i], "?")
+    return true
+  if tokens[i].kind != UrlTokenKind.modifier or tokens[i].word != "?"
+    return false
+  if i == 0
+    return true
+  let before = tokens[i - 1].kind
+  return before != UrlTokenKind.name and before != UrlTokenKind.regexp and before != UrlTokenKind.close and before != UrlTokenKind.star
+
+fn url_token_slice(source: text, tokens: [UrlToken], from: int, end: int) -> text
+  return slice(source, tokens[from].at, tokens[end].at)
+
+# Finds URL separators outside pattern groups.
+fn split_url_pattern(e: Engine, source: text, has_base: bool, out: {UrlPatternPiece: text}) -> bool
+  let tokens = url_pattern_tokens(source)
+  let last = length(tokens) - 1
+  let start = 0
+  let depth = 0
+  let authority = false
+  let special = false
+  for i in 0..last
+    let token = tokens[i]
+    if token.kind == UrlTokenKind.open
+      depth += 1
+    else if token.kind == UrlTokenKind.close and depth > 0
+      depth -= 1
+    else if depth == 0
+      if url_token_is(token, "/") or url_token_is(token, "#") or url_search_mark(tokens, i)
+        break
+      if url_token_is(token, ":")
+        out[UrlPatternPiece.protocol] = url_token_slice(source, tokens, 0, i)
+        let code = compile_url_piece(e, UrlPatternPiece.protocol, out[UrlPatternPiece.protocol], "", true, false)
+        if code.program < 0
+          return false
+        special = url_matches_special(e, code.program)
+        authority = special
+        if e.stopped
+          return false
+        start = i + 1
+        break
+  if start == 0 and not has_base
+    return false
+  if start + 1 < last and url_token_is(tokens[start], "/") and url_token_is(tokens[start + 1], "/")
+    authority = true
+    start += 2
+  if authority
+    let end = start
+    depth = 0
+    let at_sign = -1
+    while end < last
+      let token = tokens[end]
+      if token.kind == UrlTokenKind.open
+        depth += 1
+      else if token.kind == UrlTokenKind.close and depth > 0
+        depth -= 1
+      else if depth == 0
+        if url_token_is(token, "/") or url_token_is(token, "#") or url_search_mark(tokens, end)
+          break
+        if url_token_is(token, "@")
+          at_sign = end
+      end += 1
+    if at_sign >= 0
+      let colon = at_sign
+      depth = 0
+      for i in start..at_sign
+        if tokens[i].kind == UrlTokenKind.open
+          depth += 1
+        else if tokens[i].kind == UrlTokenKind.close and depth > 0
+          depth -= 1
+        else if depth == 0 and url_token_is(tokens[i], ":")
+          colon = i
+          break
+      out[UrlPatternPiece.username] = url_token_slice(source, tokens, start, colon)
+      if colon < at_sign
+        out[UrlPatternPiece.password] = url_token_slice(source, tokens, colon + 1, at_sign)
+      start = at_sign + 1
+    let colon = end
+    let brackets = 0
+    depth = 0
+    for i in start..end
+      let token = tokens[i]
+      if token.kind == UrlTokenKind.open
+        depth += 1
+      else if token.kind == UrlTokenKind.close and depth > 0
+        depth -= 1
+      else if depth == 0
+        if url_token_is(token, "[")
+          brackets += 1
+        else if brackets > 0 and url_token_is(token, "]")
+          brackets -= 1
+        else if brackets == 0 and url_token_is(token, ":")
+          colon = i
+          break
+    out[UrlPatternPiece.hostname] = url_token_slice(source, tokens, start, colon)
+    out[UrlPatternPiece.port] = ""
+    if colon < end
+      out[UrlPatternPiece.port] = url_token_slice(source, tokens, colon + 1, end)
+    start = end
+  else if contains(out, UrlPatternPiece.protocol)
+    out[UrlPatternPiece.hostname] = ""
+    out[UrlPatternPiece.port] = ""
+  let search = -1
+  let hash = last
+  depth = 0
+  for i in start..last
+    let token = tokens[i]
+    if token.kind == UrlTokenKind.open
+      depth += 1
+    else if token.kind == UrlTokenKind.close and depth > 0
+      depth -= 1
+    else if depth == 0
+      if url_token_is(token, "#")
+        hash = i
+        break
+      if search < 0 and url_search_mark(tokens, i)
+        search = i
+  # What was left out before a part that is there is empty, and not anything.
+  let begun = start > 0
+  let path_end = hash
+  if search >= 0
+    path_end = search
+    out[UrlPatternPiece.search] = url_token_slice(source, tokens, search + 1, hash)
+  if hash < last
+    out[UrlPatternPiece.hash] = url_token_slice(source, tokens, hash + 1, last)
+  if path_end > start or begun and not authority
+    out[UrlPatternPiece.pathname] = url_token_slice(source, tokens, start, path_end)
+    begun = true
+  else if begun and path_end < last
+    out[UrlPatternPiece.pathname] = ""
+    if special
+      out[UrlPatternPiece.pathname] = "/"
+  if begun and search < 0 and hash < last
+    out[UrlPatternPiece.search] = ""
+  return true
+
+fn escape_url_words(words: text, signs: text) -> text
+  let out: [int] = []
+  for i in 0..length(words)
+    if contains_byte(signs, words[i])
+      push(out, 92)
+    push(out, words[i])
+  return from_bytes(out)
+
+fn escape_url_pattern(words: text) -> text
+  return escape_url_words(words, "+*?:{}()\\")
+
+fn escape_url_regexp(words: text) -> text
+  return escape_url_words(words, ".+*?^$()[]{}|\\/")
+
+fn url_bad_piece(r: UrlPatternReader) -> text
+  r.wrong = true
+  return ""
+
+fn url_piece_words(r: UrlPatternReader, piece: UrlPatternPiece, words: text, scheme: text, special: bool, ipv6: bool) -> text
+  if words == ""
+    return ""
+  match piece
+    UrlPatternPiece.protocol
+      for i in 0..length(words)
+        let c = words[i]
+        if not (is_letter_ascii(c) or is_digit_ascii(c) or contains_byte("+.-", c))
+          return url_bad_piece(r)
+      return lower_ascii(words)
+    UrlPatternPiece.username, UrlPatternPiece.password
+      return percent_letters(words, stays_in_user)
+    UrlPatternPiece.hostname
+      if ipv6
+        for i in 0..length(words)
+          if hex_of_byte(words[i]) < 0 and not contains_byte("[]:", words[i])
+            return url_bad_piece(r)
+        return lower_ascii(words)
+      let host = url_pattern_host(words)
+      if host == ""
+        return url_bad_piece(r)
+      return host
+    UrlPatternPiece.port
+      let digits = url_pattern_digits(words)
+      let n = port_in(digits)
+      if n < 0 or digits == ""
+        return url_bad_piece(r)
+      if scheme != "file" and n == usual_port(scheme)
+        return ""
+      return text(n)
+    UrlPatternPiece.pathname
+      if not special
+        return percent_letters(words, "")
+      let a = Address(scheme="https")
+      let path = replace(words, "?", "%3F")
+      if not starts_with(path, "/")
+        path = "/-" + path
+      read_path_part(path, a)
+      let result = path_text(a)
+      if starts_with(path, "/-") and not starts_with(words, "/") and starts_with(result, "/-")
+        return slice(result, 2, length(result))
+      return result
+    UrlPatternPiece.search
+      return query_letters(words, "https")
+    UrlPatternPiece.hash
+      return percent_letters(words, stays_in_fragment)
+
+# A host or a port ends where the address would go on with something else, and new lines and tabs in it count for nothing.
+fn url_pattern_host(words: text) -> text
+  let all = without_breaks(words)
+  let end = 0
+  while end < length(all) and not contains_byte("/?#\\", all[end])
+    end += 1
+  return read_host(slice(all, 0, end), true)
+
+fn url_pattern_digits(words: text) -> text
+  let all = without_breaks(words)
+  let end = 0
+  while end < length(all) and is_digit_ascii(all[end])
+    end += 1
+  return slice(all, 0, end)
+
+fn without_breaks(words: text) -> text
+  return replace(replace(replace(words, "\t", ""), "\n", ""), "\r", "")
+
+fn url_take_words(r: UrlPatternReader) -> text
+  let out = ""
+  while r.tokens[r.at].kind == UrlTokenKind.word or r.tokens[r.at].kind == UrlTokenKind.escaped
+    out += r.tokens[r.at].word
+    r.at += 1
+  return out
+
+fn url_take_modifier(r: UrlPatternReader) -> text
+  let kind = r.tokens[r.at].kind
+  if kind != UrlTokenKind.modifier and kind != UrlTokenKind.star
+    return ""
+  let word = r.tokens[r.at].word
+  r.at += 1
+  return word
+
+fn url_take_part(r: UrlPatternReader, p: UrlPart, segment: text)
+  if r.tokens[r.at].kind == UrlTokenKind.name
+    p.name = r.tokens[r.at].word
+    r.at += 1
+  if r.tokens[r.at].kind == UrlTokenKind.regexp
+    p.word = r.tokens[r.at].word
+    p.kind = UrlPartKind.regexp
+    if p.word == ".*"
+      p.kind = UrlPartKind.full
+    else if p.word == segment
+      p.kind = UrlPartKind.segment
+    r.at += 1
+  else if p.name != ""
+    p.word = segment
+    p.kind = UrlPartKind.segment
+  else if r.tokens[r.at].kind == UrlTokenKind.star
+    p.word = ".*"
+    p.kind = UrlPartKind.full
+    r.at += 1
+  if p.kind == UrlPartKind.fixed
+    return
+  if p.name == ""
+    p.name = text(r.next_name)
+    r.next_name += 1
+  if contains(r.names, p.name)
+    r.wrong = true
+  r.names[p.name] = true
+
+fn url_parts_from(r: UrlPatternReader, piece: UrlPatternPiece, special: bool, ipv6: bool, prefix: text, segment: text) -> [UrlPart]
+  let out: [UrlPart] = []
+  let words = ""
+  while not r.wrong and r.tokens[r.at].kind != UrlTokenKind.end
+    let kind = r.tokens[r.at].kind
+    if kind == UrlTokenKind.word or kind == UrlTokenKind.escaped
+      let word = r.tokens[r.at].word
+      let next = r.tokens[r.at + 1].kind
+      if kind != UrlTokenKind.word or word != prefix or next != UrlTokenKind.name and next != UrlTokenKind.regexp and next != UrlTokenKind.star
+        words += word
+        r.at += 1
+        continue
+    let p = UrlPart()
+    if kind == UrlTokenKind.word
+      p.prefix = r.tokens[r.at].word
+      r.at += 1
+    if kind == UrlTokenKind.open
+      r.at += 1
+      p.prefix = url_take_words(r)
+    url_take_part(r, p, segment)
+    if kind == UrlTokenKind.open
+      p.suffix = url_take_words(r)
+      if r.tokens[r.at].kind != UrlTokenKind.close
+        r.wrong = true
+        break
+      r.at += 1
+    else if p.kind == UrlPartKind.fixed
+      r.wrong = true
+      break
+    p.modifier = url_take_modifier(r)
+    if p.kind == UrlPartKind.fixed
+      if p.modifier == ""
+        words += p.prefix
+        continue
+      if p.prefix == ""
+        continue
+      p.word = url_piece_words(r, piece, p.prefix, "", special, ipv6)
+      p.prefix = ""
+    else
+      p.prefix = url_piece_words(r, piece, p.prefix, "", special, ipv6)
+      p.suffix = url_piece_words(r, piece, p.suffix, "", special, ipv6)
+    if words != ""
+      let fixed = url_piece_words(r, piece, words, "", special, ipv6)
+      if fixed != ""
+        push(out, UrlPart(word=fixed))
+      words = ""
+    push(out, p)
+  if words != ""
+    let fixed = url_piece_words(r, piece, words, "", special, ipv6)
+    if fixed != ""
+      push(out, UrlPart(word=fixed))
+  return out
+
+fn url_part_regexp(p: UrlPart) -> text
+  let mod = p.modifier
+  if p.kind == UrlPartKind.fixed
+    let words = escape_url_regexp(p.word)
+    if mod == ""
+      return words
+    return "(?:" + words + ")" + mod
+  let prefix = escape_url_regexp(p.prefix)
+  let suffix = escape_url_regexp(p.suffix)
+  let capture = "(" + p.word + ")"
+  if prefix == "" and suffix == ""
+    if mod == "+" or mod == "*"
+      return "((?:" + p.word + ")" + mod + ")"
+    return capture + mod
+  if mod == "" or mod == "?"
+    return "(?:" + prefix + capture + suffix + ")" + mod
+  let repeated = "(?:" + p.word + ")"
+  let out = "(?:" + prefix + "(" + repeated + "(?:" + suffix + prefix + repeated + ")*)" + suffix + ")"
+  if mod == "*"
+    out += "?"
+  return out
+
+fn url_part_pattern(parts: [UrlPart], i: int, prefix: text) -> text
+  let p = parts[i]
+  if p.kind == UrlPartKind.fixed
+    let words = escape_url_pattern(p.word)
+    if p.modifier == ""
+      return words
+    return "{" + words + "}" + p.modifier
+  let named = not is_digit_ascii(p.name[0])
+  let braces = p.suffix != "" or p.prefix != "" and p.prefix != prefix
+  if i > 0 and p.prefix == "" and prefix != ""
+    let before = parts[i - 1]
+    if before.kind == UrlPartKind.fixed and before.modifier == "" and ends_with(before.word, prefix)
+      braces = true
+  if i + 1 < length(parts) and named and p.kind == UrlPartKind.segment and p.modifier == ""
+    let after = parts[i + 1]
+    if after.kind == UrlPartKind.fixed
+      braces = braces or is_in_name(code_points(after.word)[0])
+    else if after.prefix == "" and after.suffix == ""
+      braces = braces or is_digit_ascii(after.name[0])
+  let out = escape_url_pattern(p.prefix)
+  if named
+    out += ":" + p.name
+  if p.kind == UrlPartKind.full
+    if named or not braces and p.prefix == "" and i > 0 and parts[i - 1].kind != UrlPartKind.fixed and parts[i - 1].modifier == ""
+      out += "(.*)"
+    else
+      out += "*"
+  else if not named or p.kind == UrlPartKind.regexp
+    out += "(" + p.word + ")"
+  if named and p.kind == UrlPartKind.segment and p.suffix != "" and is_in_name(code_points(p.suffix)[0])
+    out += "\\"
+  out += escape_url_pattern(p.suffix)
+  if braces
+    out = "{" + out + "}"
+  return out + p.modifier
+
+fn compile_url_piece(e: Engine, piece: UrlPatternPiece, words: text, scheme: text, special: bool, ignore_case: bool) -> UrlPatternCode
+  let out = UrlPatternCode()
+  let r = UrlPatternReader(tokens=url_pattern_tokens(words))
+  let ipv6 = piece == UrlPatternPiece.hostname and (starts_with(words, "[") or starts_with(words, "\\[") or starts_with(words, "{["))
+  let prefix = ""
+  let segment = "[^]+?"
+  if piece == UrlPatternPiece.hostname
+    segment = "[^.]+?"
+  else if piece == UrlPatternPiece.pathname and special
+    prefix = "/"
+    segment = "[^\\/]+?"
+  let parts = url_parts_from(r, piece, special, ipv6, prefix, segment)
+  if r.wrong
+    return out
+  if piece == UrlPatternPiece.port and scheme != "file" and length(parts) == 1 and parts[0].kind == UrlPartKind.fixed and parts[0].modifier == "" and port_in(words) == usual_port(scheme)
+    clear(parts)
+  let regexp = "^"
+  for i, p in parts
+    regexp += url_part_regexp(p)
+    out.words += url_part_pattern(parts, i, prefix)
+    if p.kind != UrlPartKind.fixed
+      push(out.names, p.name)
+    if p.kind == UrlPartKind.regexp
+      out.has_groups = true
+  let flags = has_sets
+  if ignore_case and int(piece) >= int(UrlPatternPiece.pathname)
+    flags += ignores_case
+  let reader = PatternReader()
+  let program = program_for(e, text_value(e, regexp + "$"), flags, reader)
+  if program >= 0 and e.programs[program].groups >= length(out.names)
+    out.program = program
+  return out
+
+fn url_matches_special(e: Engine, program: int) -> bool
+  for scheme in ["http", "https", "ws", "wss", "ftp", "file"]
+    if find_match(e, e.programs[program], flat(e, text_value(e, scheme)), 0, true)
+      return true
+    if e.stopped
+      break
+  return false
+
+fn url_pattern_address(a: Address) -> [text]
+  return [a.scheme, a.user, a.password, a.host, port_text(a), path_text(a), a.query, a.fragment]
+
+fn url_pattern_unmark(piece: UrlPatternPiece, words: text) -> text
+  if piece == UrlPatternPiece.protocol and ends_with(words, ":")
+    return slice(words, 0, length(words) - 1)
+  if piece == UrlPatternPiece.search and starts_with(words, "?") or piece == UrlPatternPiece.hash and starts_with(words, "#")
+    return slice(words, 1, length(words))
+  return words
+
+fn url_pattern_base_words(words: text, pattern: bool) -> text
+  if pattern
+    return escape_url_pattern(words)
+  return words
+
+fn url_pattern_absolute_path(words: text, pattern: bool) -> bool
+  return starts_with(words, "/") or pattern and (starts_with(words, "\\/") or starts_with(words, "{/"))
+
+# Defaults from the base stop at the first component that was given.
+fn url_pattern_defaults(given: UrlPatternInput, pattern: bool, out: [text]) -> bool
+  let base = Address()
+  if given.has_base and not read_address(given.base, [], base)
+    return false
+  let base_words = url_pattern_address(base)
+  let inherit = given.has_base
+  let inherit_host = inherit and not contains(given.pieces, UrlPatternPiece.protocol)
+  let inherit_port = inherit_host and not contains(given.pieces, UrlPatternPiece.hostname)
+  let inherit_user = inherit_port and not contains(given.pieces, UrlPatternPiece.port)
+  let reader = UrlPatternReader()
+  for i in 0..8
+    let piece = UrlPatternPiece(i)
+    if i == int(UrlPatternPiece.username) or i == int(UrlPatternPiece.password)
+      if not pattern and inherit_user and not contains(given.pieces, piece) and (piece == UrlPatternPiece.username or not contains(given.pieces, UrlPatternPiece.username))
+        out[i] = base_words[i]
+    else
+      inherit = inherit and not contains(given.pieces, piece)
+      if inherit
+        out[i] = url_pattern_base_words(base_words[i], pattern)
+    if not contains(given.pieces, piece)
+      continue
+    let words = url_pattern_unmark(piece, given.pieces[piece])
+    if piece == UrlPatternPiece.pathname and given.has_base and not base.opaque and not url_pattern_absolute_path(words, pattern)
+      let path = base_words[i]
+      let end = length(path)
+      while end > 0 and path[end - 1] != 47
+        end -= 1
+      words = url_pattern_base_words(slice(path, 0, end), pattern) + words
+    if pattern
+      out[i] = words
+    else if piece == UrlPatternPiece.hostname
+      if words != ""
+        out[i] = url_pattern_host(words)
+        if out[i] == ""
+          return false
+    else
+      out[i] = url_piece_words(reader, piece, words, out[0], out[0] == "" or is_special(out[0]), false)
+  return not reader.wrong
+
+fn url_pattern_usv(e: Engine, v: int) -> text
+  let s = to_text(e, v)
+  if e.thrown
+    return ""
+  let units = units_of(e, s)
+  let i = 0
+  while i < length(units)
+    let c = units[i]
+    if c >= 55296 and c <= 57343
+      if c <= 56319 and i + 1 < length(units) and units[i + 1] >= 56320 and units[i + 1] <= 57343
+        i += 1
+      else
+        units[i] = 65533
+    i += 1
+  return text_of_units(units)
+
+fn url_pattern_dictionary(v: int) -> bool
+  return v == undefined or v == null_value or is_object(v)
+
+# Dictionary members are read in order of their names.
+fn read_url_pattern_input(e: Engine, value: int, out: UrlPatternInput)
+  for name in ["baseURL", "hash", "hostname", "password", "pathname", "port", "protocol", "search", "username"]
+    let v = option(e, value, name)
+    if e.thrown
+      return
+    if v != undefined
+      let words = url_pattern_usv(e, v)
+      if e.thrown
+        return
+      if name == "baseURL"
+        out.has_base = true
+        out.base = words
+      else
+        let piece = UrlPatternPiece(name) else UrlPatternPiece.protocol
+        out.pieces[piece] = words
+
+fn url_pattern_input_object(e: Engine, input: UrlPatternInput) -> int
+  let out = plain_object(e)
+  if input.has_base
+    put_named(e, out, "baseURL", text_value(e, input.base), visible_flags)
+  for piece, words in input.pieces
+    put_named(e, out, text(piece), text_value(e, words), visible_flags)
+  return out
+
+# Field 0 says whether there is a regexp part. Each component has its pattern, program number and group names.
+fn make_url_pattern(e: Engine, p: Page, f: int) -> int
+  let value = arg(e, f, 0)
+  let second = arg(e, f, 1)
+  let has_base = arg_count(e, f) >= 3 or not url_pattern_dictionary(second)
+  let input = UrlPatternInput()
+  let source = ""
+  let dictionary = url_pattern_dictionary(value)
+  if dictionary
+    read_url_pattern_input(e, value, input)
+  else
+    source = url_pattern_usv(e, value)
+  if e.thrown
+    return undefined
+  let options = second
+  let base = ""
+  if has_base
+    base = url_pattern_usv(e, second)
+    options = arg(e, f, 2)
+  if e.thrown
+    return undefined
+  if not url_pattern_dictionary(options)
+    throw_type(e, "URLPattern options need an object")
+    return undefined
+  let ignore_case = option_on(e, options, "ignoreCase")
+  if e.thrown
+    return undefined
+  if dictionary and has_base
+    throw_type(e, "a URLPattern object has its own baseURL")
+    return undefined
+  if not dictionary
+    input.has_base = has_base
+    input.base = base
+    if not split_url_pattern(e, source, has_base, input.pieces)
+      if not e.stopped
+        throw_type(e, "this isn't a URL pattern")
+      return undefined
+  let words = filled(8, "*")
+  if not url_pattern_defaults(input, true, words)
+    throw_type(e, "the URL pattern's base isn't an address")
+    return undefined
+  let out = new_thing(e, p, "URLPattern", 25)
+  let special = false
+  let scheme = ""
+  let has_groups = false
+  for i in 0..8
+    let code = compile_url_piece(e, UrlPatternPiece(i), words[i], scheme, special, ignore_case)
+    if code.program < 0
+      throw_type(e, "the URL pattern has a bad " + text(UrlPatternPiece(i)))
+      return undefined
+    if i == 0
+      special = url_matches_special(e, code.program)
+      scheme = words[0]
+      if e.stopped
+        return undefined
+    has_groups = has_groups or code.has_groups
+    let names: [int] = []
+    for name in code.names
+      push(names, key_of_text(e, text_value(e, name)))
+    set_field(e, out, 1 + i * 3, text_value(e, code.words))
+    set_field(e, out, 2 + i * 3, whole_0 + code.program)
+    set_field(e, out, 3 + i * 3, new_list_object(e, names))
+  set_field(e, out, 0, truth(has_groups))
+  return out
+
+fn url_pattern_match(e: Engine, o: int, f: int, details: bool) -> int
+  let value = arg(e, f, 0)
+  let base = arg(e, f, 1)
+  let input = UrlPatternInput()
+  let source = ""
+  let dictionary = url_pattern_dictionary(value)
+  if dictionary
+    read_url_pattern_input(e, value, input)
+  else
+    source = url_pattern_usv(e, value)
+  if e.thrown
+    return undefined
+  let base_words = ""
+  if base != undefined
+    base_words = url_pattern_usv(e, base)
+  if e.thrown
+    return undefined
+  let no_match = false_value
+  if details
+    no_match = null_value
+  let words = filled(8, "")
+  if dictionary
+    if base != undefined
+      throw_type(e, "an object for a URLPattern has its own baseURL")
+      return undefined
+    if not url_pattern_defaults(input, false, words)
+      return no_match
+  else
+    let bases: [Address] = []
+    if base != undefined
+      let around = Address()
+      if not read_address(base_words, [], around)
+        return no_match
+      push(bases, around)
+    let a = Address()
+    if not read_address(source, bases, a)
+      return no_match
+    words = url_pattern_address(a)
+  let result = true_value
+  if details
+    result = plain_object(e)
+    let inputs = new_list_with(e, 2)
+    if dictionary
+      push_to_list(e, inputs, url_pattern_input_object(e, input))
+    else
+      push_to_list(e, inputs, text_value(e, source))
+    if base != undefined
+      push_to_list(e, inputs, text_value(e, base_words))
+    put_named(e, result, "inputs", inputs, visible_flags)
+  for i, word in words
+    let s = text_value(e, word)
+    let program = field_int(e, o, 2 + i * 3)
+    if not find_match(e, e.programs[program], flat(e, s), 0, true)
+      if e.stopped
+        return undefined
+      return no_match
+    if details
+      let component = plain_object(e)
+      let groups = plain_object(e)
+      let names = items_of(e, field(e, o, 3 + i * 3))
+      for k, name in names
+        put(e, groups, name, group_text(e, s, e.marks, 0, k + 1), visible_flags)
+      put_named(e, component, "input", s, visible_flags)
+      put_named(e, component, "groups", groups, visible_flags)
+      put_named(e, result, text(UrlPatternPiece(i)), component, visible_flags)
+  return result
+
+fn url_pattern_do(e: Engine, what: UrlPatternDo, o: int, f: int) -> int
+  if not is_class(e, o, page_class)
+    throw_type(e, "this needs a URLPattern")
+    return undefined
+  match what
+    UrlPatternDo.patternTest, UrlPatternDo.patternExec
+      return url_pattern_match(e, o, f, what == UrlPatternDo.patternExec)
+    UrlPatternDo.patternHasGroups
+      return field(e, o, 0)
+    else
+      return field(e, o, 1 + int(what) * 3)
