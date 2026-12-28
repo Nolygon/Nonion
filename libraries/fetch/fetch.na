@@ -87,13 +87,18 @@ record Load
   since=0
 
 # A connection. Before it stands, `tries` has all sockets that are on their way, `homes` whether each goes to a place that isn't on
-# the internet, and `places` where that is. `place` is where the connection goes.
-record Wire key="" socket=-1 tries:[int] homes:[bool] places:[text] place="" near=false next=0 began=0 used=false secure=false tls:Tls out:Pipe into:Pipe gone=false since=0
+# the internet, and `places` where that is. `place` is where the connection goes, `took` how long it took to
+# get there, and `quiet` how many connections said nothing before this one.
+record Wire key="" socket=-1 tries:[int] homes:[bool] places:[text] place="" near=false next=0 began=0 used=false secure=false tls:Tls out:Pipe into:Pipe gone=false since=0 took=0 quiet=0
 
 record House names:Names jar:Jar roots:Roots idle:[Wire] open:{text: int} room:bytes language="en" silent:{text: bool}
 
-# How long a server can say nothing at the beginning of a safe connection before another one of the same website is tried.
+# How long a server can say nothing at the beginning of a safe connection before another one of the same website is tried, and how long at
+# least when it took the connection quickly. Then how many connections are tried, and after how many of them each gets more time.
 const most_quiet = 4000000
+const least_quiet = 1000000
+const most_quiet_tries = 12
+const quick_tries = 8
 
 # All that is going on. One for each person or window that has its own cookies.
 record Web loads:[Load] house:House count=0
@@ -614,6 +619,16 @@ fn place_to_try(asked: Lookup, next: int, h: House) -> text
       return copy(place)
   return copy(asked.places[next])
 
+# How long to wait for the first word of a server.
+fn patience(w: Wire, places: int) -> int
+  if places < 2 and w.quiet == 0
+    # It's perhaps only busy.
+    return most_quiet
+  let out = max(min(w.took * 10, most_quiet), least_quiet)
+  if w.quiet >= quick_tries
+    out = min(out * 2, most_quiet)
+  return out
+
 # Tries one address after the other, each a moment after the last one, and takes the first that answers.
 fn connect_wire(l: Load, w: Wire, h: House) -> bool
   let i = 0
@@ -640,6 +655,7 @@ fn connect_wire(l: Load, w: Wire, h: House) -> bool
     w.socket = s
     w.place = place
     w.near = near
+    w.took = clock() - w.began
     l.near = near
     return begin_talk(l, w, h)
   let more = false
@@ -759,9 +775,17 @@ fn talk(l: Load, w: Wire, h: House, end: int) -> bool
     hang_up(l, h)
     fail_load(l, l.host + " ended the connection too early")
     return false
-  if l.stage == Stage.securing and clock() - l.since > most_quiet and l.asked and w.next < length(l.asked.places)
-    # Some servers take connections and then say nothing. Websites often have others.
+  if l.stage == Stage.securing and l.asked and w.quiet < most_quiet_tries and clock() - l.since > patience(w, length(l.asked.places))
+    # Some servers take connections and then say nothing. Websites often have others, and the same one can answer the next time.
     h.silent[w.place] = true
+    w.quiet += 1
+    let asked = l.asked
+    if asked
+      if w.next >= length(asked.places)
+        w.next = 0
+        for place in asked.places
+          if contains(h.silent, place)
+            remove(h.silent, place)
     close_socket(w.socket)
     w.socket = -1
     w.tls = none
