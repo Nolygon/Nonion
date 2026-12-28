@@ -131,6 +131,9 @@ record Choices nodes:[int] said=0 needs=false
 # 4 is for a node that came into the page, and 5 for one that moves. 6 and 7 change no style, but with 7 places can change. `at` is what `edits` was then.
 record Edit what=0 node=0 name=0 at=0
 
+# What a sheet was when it was read: how long, and a number for its words.
+record SheetMark size=0 sum=0
+
 # What reading a part of a page needs, kept for the next time.
 record Desk page:Document parser:Parser
 
@@ -542,6 +545,13 @@ record Looks
   targets:{int: {int: bool}}
   # Which names are in a `:has()`, where a change can count for others around it.
   in_has:{int: bool}
+  # The sheets that the rules came from, whether the last of them ends behind a whole rule, and what the rules that a page added since the
+  # last styles are for. See `add_sheets`.
+  sheet_list:[SheetMark]
+  ends_whole=false
+  sign_rest=""
+  scheme=""
+  fresh:{int: bool}
   # How large the containers were, and the elements under the mouse, those held and those around the keys when the styles were worked out.
   room_sizes:{int: Size}
   warm:{int: bool}
@@ -966,6 +976,8 @@ fn dress(page: Document, looks: Looks)
   if length(page.shadows) > 0
     settle_slots(page)
     new = settle_sheets(looks, page)
+  if looks.sign != "" and looks.sign != sign and add_sheets(looks, page, sign)
+    looks.sign = sign
   if looks.sign != "" and looks.sign == sign and not new
     settle_radios(page)
     note_arrivals(looks, page)
@@ -975,6 +987,7 @@ fn dress(page: Document, looks: Looks)
     count_why(page, looks.why, length(page.nodes))
     rewind(looks)
   else
+    looks.fresh = {}
     read_sheets(looks, page)
     mark_sheets(looks, page)
     looks.sign = sign
@@ -986,9 +999,14 @@ fn dress(page: Document, looks: Looks)
 fn keep_places(page: Document, looks: Looks, plan: Plan) -> bool
   return not page.uproots and keep_plan(page, looks, plan)
 
-# Whether `dress` can use these looks again: the sheets and the window are the same as the last time.
+# Whether `dress` can use these looks again: the window is the same as the last time, and the sheets are too or only got more rules.
 fn still_fits(page: Document, looks: Looks) -> bool
-  return looks.sign != "" and looks.sign == sheets_sign(looks, page) and (length(page.shadows) == 0 or not settle_sheets(looks, page))
+  if looks.sign == ""
+    return false
+  let sign = sheets_sign(looks, page)
+  if looks.sign != sign and add_sheets(looks, page, sign)
+    looks.sign = sign
+  return looks.sign == sign and (length(page.shadows) == 0 or not settle_sheets(looks, page))
 
 # The value of a property for a node, as a browser would tell it to a script: `rgb(0, 0, 0)` or `16px`.
 fn value_text(looks: Looks, node: int, property: text) -> text
@@ -1248,6 +1266,11 @@ fn marked_text(page: Document, looks: Looks, plan: Plan) -> text
 
 fn mark_all(page: Document, plan: Plan)
   mark_everything(page, plan)
+
+# After a script changed the sheets in `sheets` of the page.
+fn sheets_changed(page: Document)
+  page.sheets_touched = true
+  grow_state(page, false)
 
 # After something got another size without a change of the page, such as a film that came.
 fn places_changed(page: Document)

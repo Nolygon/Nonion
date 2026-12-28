@@ -1016,14 +1016,25 @@ fn settle_page(e: Engine, p: Page, d: nonion.Document)
   if length(p.dead) > 0 and nonion.is_read(d)
     free_dead(p, d)
 
+# For `notes_places`: adds up what else takes time.
+fn count_time(e: Engine, name: text, begun: int)
+  if not e.notes_places
+    return
+  e.place_notes[name] = get(e.place_notes, name, 0) + 1
+  e.place_times[name] = get(e.place_times, name, 0) + clock() - begun
+
 # What comes before each new picture of the page.
 fn do_frames(e: Engine, p: Page, d: nonion.Document)
+  let begun = clock()
   if p.is_resized
     p.is_resized = false
     fire(e, p, d, e.global, "resize", 0)
     after_callback(e, p)
     look_at_media(e, p, d)
+    count_time(e, "the page hearing of its new size", begun)
+  begun = clock()
   move_all(e, p, d)
+  count_time(e, "what moves by itself", begun)
   let now = number_value(p.frame_time)
   let all: [Timer] = []
   while length(p.frames) > 0
@@ -1034,17 +1045,25 @@ fn do_frames(e: Engine, p: Page, d: nonion.Document)
   while length(all) > 0
     let one = pop(all)
     if one.number > 0 and not contains(p.dropped, one.number)
+      begun = clock()
       call_back(e, p, one.what, [now])
       after_callback(e, p)
+      count_time(e, "requestAnimationFrame", begun)
     if e.stopped
       break
   clear(p.dropped)
+  begun = clock()
   send_scrolls(e, p, d)
+  count_time(e, "scroll", begun)
   if not p.is_painted and length(p.plans) > 0
     note_painted(e, p)
   if length(p.watching) > 0 and length(p.plans) > 0
+    begun = clock()
     look_around(e, p, d)
+    count_time(e, "looking for those who watch sizes and sight", begun)
+    begun = clock()
     after_callback(e, p)
+    count_time(e, "those who watch sizes and sight", begun)
 
 fn send_scrolls(e: Engine, p: Page, d: nonion.Document)
   let all = copy(p.scrolled)

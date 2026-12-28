@@ -113,14 +113,124 @@ fn read_tree(l: Looks, d: Document, top: int)
       if name == n_style and sheet_counts(d, at)
         let type = small_letters(attribute(d, at, "type"))
         if (type == "" or type == "text/css") and media_text_fits(l, attribute(d, at, "media"))
+          let first = length(l.cuts)
           read_sheet(l, d, sheet_words(d, at), level_sheet)
+          l.ends_whole = ends_whole(l, first)
       else if name == n_link and has_attribute(d, at, "href") and not has_attribute(d, at, "disabled")
         let words = split(small_letters(attribute(d, at, "rel")))
         if contains(words, "stylesheet") and not contains(words, "alternate") and media_text_fits(l, attribute(d, at, "media"))
           read_file_of(l, d, trim(attribute(d, at, "href")), Around(level=level_sheet, layer=no_layer))
+          l.ends_whole = true
     at = next_node(d, at, top)
   if contains(d.sheets, top)
+    let first = length(l.cuts)
     read_sheet(l, d, d.sheets[top], level_sheet)
+    l.ends_whole = ends_whole(l, first)
+
+# Like `read_tree`, but only what the sheets are. The words of plain `style` elements and those that scripts added stand after a letter "s".
+fn list_sheets(l: Looks, d: Document) -> [text]
+  let out: [text] = []
+  let at = next_node(d, 0, 0)
+  while at > 0
+    if d.nodes[at].kind == Kind.element and (d.nodes[at].space == Space.html or d.nodes[at].space == Space.svg and d.nodes[at].name == n_style)
+      let name = d.nodes[at].name
+      if name == n_style and sheet_counts(d, at)
+        let type = small_letters(attribute(d, at, "type"))
+        let media = trim(attribute(d, at, "media"))
+        if (type == "" or type == "text/css") and media == ""
+          push(out, "s" + sheet_words(d, at))
+        else
+          push(out, f"other {type} {media}\n{sheet_words(d, at)}")
+      else if name == n_link and has_attribute(d, at, "href")
+        push(out, f"link {has_attribute(d, at, "disabled")} {attribute(d, at, "rel")} {attribute(d, at, "media")} {attribute(d, at, "href")}")
+    at = next_node(d, at, 0)
+  if contains(d.sheets, 0)
+    push(out, "s" + d.sheets[0])
+  return out
+
+fn sheet_sum(words: text, size: int) -> int
+  let out = 7
+  for i in 0..size
+    out = bit_and(out * 31 + words[i], 1125899906842623)
+  return out
+
+fn mark_list(l: Looks, d: Document)
+  l.sheet_list = []
+  for one in list_sheets(l, d)
+    push(l.sheet_list, SheetMark(size=length(one), sum=sheet_sum(one, length(one))))
+
+# Whether the words that were read last end behind a whole rule, so that more rules can follow them.
+fn ends_whole(l: Looks, first: int) -> bool
+  let end = length(l.cuts) - 1
+  let at = first
+  let last = -1
+  while at < end
+    if l.cuts[at].sign != Sign.space
+      last = at
+    at = after(l, at)
+  if last < 0
+    return true
+  if l.cuts[last].sign != Sign.open_curly or l.cuts[last].close >= end
+    return false
+  # Nothing may follow, such as the beginning of a comment.
+  let rest = slice(l.source, l.cuts[l.cuts[last].close].start, length(l.source))
+  return trim(rest) == "}"
+
+# Reads only what is new when nothing changed but rules that came behind all others, as scripts add them one by one. False when more than
+# that changed. The rules between are those of elements, which count more anyway, so new ones can stand behind them.
+fn add_sheets(l: Looks, d: Document, sign: text) -> bool
+  if length(d.shadows) > 0 or length(l.tree_homes) > 0 or l.done < 0 or length(l.sheet_list) == 0 or not l.ends_whole
+    return false
+  if l.sign_rest != sign_around(l, d) or l.scheme != scheme_asked(d)
+    return false
+  let now = list_sheets(l, d)
+  let many = length(l.sheet_list)
+  if length(now) < many
+    return false
+  let new: [text] = []
+  for i, one in now
+    if i >= many
+      if one[0] != 115
+        return false
+      push(new, slice(one, 1, length(one)))
+      continue
+    let old = l.sheet_list[i]
+    if length(one) < old.size or length(one) > old.size and (i < many - 1 or one[0] != 115)
+      return false
+    if sheet_sum(one, old.size) != old.sum
+      return false
+    if length(one) > old.size
+      push(new, slice(one, old.size, length(one)))
+  for words in new
+    # Fonts, layers and others like them can change what is there already.
+    let parts = split(words, "@")
+    for i in 1..length(parts)
+      if not starts_with(parts[i], "media") and not starts_with(parts[i], "supports") and not starts_with(parts[i], "container")
+        return false
+  let from = length(l.selectors)
+  let used = length(l.used)
+  l.tree = 0
+  for words in new
+    if not l.ends_whole
+      return false
+    let first = length(l.cuts)
+    read_sheet(l, d, words, level_sheet)
+    l.ends_whole = ends_whole(l, first)
+    l.asks_room = l.asks_room or find(words, "cq") >= 0
+  mark_sheets_from(l, d, l.marks[0], l.marks[14], from)
+  # Lists of names begin as long as there were names.
+  while length(l.by_name) < length(d.names)
+    push(l.by_name, -1)
+    push(l.by_class, -1)
+    push(l.by_id, -1)
+  for i in used..length(l.used)
+    place_selector(l, l.used[i])
+    for one in targets_of(l, l.used[i])
+      l.fresh[one] = true
+  l.sheet_list = []
+  for one in now
+    push(l.sheet_list, SheetMark(size=length(one), sum=sheet_sum(one, length(one))))
+  return true
 
 # Whether the policy of the page lets this `style` element count. What a script makes of its rules later is the script's.
 fn sheet_counts(d: Document, node: int) -> bool
@@ -149,8 +259,12 @@ fn sheets_sign(l: Looks, d: Document) -> text
       d.sheet_turn += 1
     d.sheets_touched = false
     d.sheet_loose = loose
+  return sign_around(l, d) + f" {d.sheet_turn}"
+
+# The same without what the sheets of the page say.
+fn sign_around(l: Looks, d: Document) -> text
   # What the program hides only ever gets more.
-  let out = f"{l.width} {l.height} {l.dots} {l.dark} {d.quirks == Quirks.full} {length(d.letter_sizes)} {d.sheet_turn} {length(d.hides)}"
+  let out = f"{l.width} {l.height} {l.dots} {l.dark} {d.quirks == Quirks.full} {length(d.letter_sizes)} {length(d.hides)}"
   for address, sheet in l.files
     out += f"\n{address} {length(sheet)}"
   return out
@@ -180,6 +294,9 @@ const reach_has = 5
 
 # What an element has to have so that a selector can be for it, as one number, and 0 when it can be any element.
 const any_target = 0
+# Any element, but only right inside of the one that changes, or beside it.
+const any_child = -1
+const any_beside = -2
 
 fn target_key(part: Part) -> int
   if part.check == Check.id
@@ -214,6 +331,9 @@ fn targets_of(l: Looks, selector: int) -> [int]
 fn state_key(state: int) -> int
   return -100 - state
 
+# How the element that a selector is for stands to the one that a part of it is about: the same, a child, one behind it, or anything else.
+enum Way same child beside far
+
 # Where an element is among those beside it: for selectors that ask this about the element itself, and for those that ask it about one around
 # or beside theirs. And whether an element is empty.
 const order_key = -200
@@ -223,7 +343,7 @@ const empty_key = -202
 fn has_key(set: int) -> int
   return -1000 - set
 
-fn note_name(l: Looks, name: int, reach: int, targets: [int])
+fn note_name(l: Looks, name: int, reach: int, way: Way, targets: [int])
   if reach == reach_has
     l.in_has[name] = true
     return
@@ -232,7 +352,12 @@ fn note_name(l: Looks, name: int, reach: int, targets: [int])
     if not contains(l.targets, name)
       l.targets[name] = {}
     for one in targets
-      l.targets[name][one] = true
+      if one == any_target and way == Way.child
+        l.targets[name][any_child] = true
+      else if one == any_target and way == Way.beside
+        l.targets[name][any_beside] = true
+      else
+        l.targets[name][one] = true
 
 # Whether a selector is one of the browser's own for formulas. They ask where any element is among others, which only pages with formulas
 # have to look after, see `restyle`.
@@ -247,49 +372,60 @@ fn is_for_math(l: Looks, d: Document, selector: int) -> bool
           return true
   return false
 
+# One more step away. Several steps to those beside are one, and all others together can lead anywhere.
+fn pick_way(before: Way, plain: bool, step: Way) -> Way
+  if plain and (before == Way.same or before == Way.beside and step == Way.beside)
+    return step
+  return Way.far
+
 # Walks through a selector from its last element to its first one, and through those in `:is()` and others like it.
-fn note_reach(l: Looks, selector: int, start: int, targets: [int], seen: {int: bool}, sorts: bool)
+fn note_reach(l: Looks, selector: int, start: int, begun: Way, targets: [int], seen: {int: bool}, sorts: bool)
   let reach = start
+  let way = begun
   for i in l.selectors[selector].from..l.selectors[selector].to
     let part = l.parts[i]
     let check = part.check
     if sorts and (check == Check.next or check == Check.later or check == Check.nth or check == Check.nth_last or check == Check.nth_type or check == Check.nth_last_type or check == Check.begins or check == Check.ends)
       if reach == reach_self
-        note_name(l, order_key, reach, targets)
+        note_name(l, order_key, reach, Way.same, targets)
       else
-        note_name(l, order_above_key, reach, targets)
+        note_name(l, order_above_key, reach, Way.far, targets)
     if check == Check.child or check == Check.below
       reach = max(reach, reach_inside)
+      way = pick_way(way, check == Check.child, Way.child)
     else if check == Check.next or check == Check.later
       reach = max(reach, reach_beside)
+      way = pick_way(way, true, Way.beside)
     else if check == Check.class
-      note_name(l, part.name, reach, targets)
+      note_name(l, part.name, reach, way, targets)
     else if check == Check.attribute
-      note_name(l, part.name, reach, targets)
-      note_name(l, part.other, reach, targets)
+      note_name(l, part.name, reach, way, targets)
+      note_name(l, part.other, reach, way, targets)
     else if check == Check.state
-      note_name(l, state_key(part.name), reach, targets)
+      note_name(l, state_key(part.name), reach, way, targets)
     else if check == Check.empty
-      note_name(l, empty_key, reach, targets)
+      note_name(l, empty_key, reach, way, targets)
     else if check == Check.has
-      note_name(l, has_key(part.other), reach, targets)
+      note_name(l, has_key(part.other), reach, way, targets)
     let inner = -1
     let begin = reach
+    let inner_way = way
     if check == Check.is or check == Check.unless
       inner = part.other
     else if check == Check.nth or check == Check.nth_last
       inner = part.other
       begin = max(reach, reach_beside)
+      inner_way = Way.far
     else if check == Check.has
       inner = part.other
       begin = reach_has
     else if check == Check.host or check == Check.slotted
       inner = part.other
       begin = max(reach, reach_all)
-    if inner >= 0 and not contains(seen, inner * 8 + begin)
-      seen[inner * 8 + begin] = true
+    if inner >= 0 and not contains(seen, (inner * 8 + begin) * 4 + int(inner_way))
+      seen[(inner * 8 + begin) * 4 + int(inner_way)] = true
       for at in l.sets[inner].from..l.sets[inner].to
-        note_reach(l, l.members[at], begin, targets, seen, sorts)
+        note_reach(l, l.members[at], begin, inner_way, targets, seen, sorts)
 
 fn count_why(d: Document, why: text, many: int)
   d.now_why[why] = get(d.now_why, why, 0) + many
@@ -306,10 +442,29 @@ fn spread_name(l: Looks, d: Document, node: int, name: int, alone: [int], spread
   let top = node
   if reach == reach_beside and node != l.root
     top = d.nodes[node].parent
+  let far = false
+  for one, _yes in l.targets[name]
+    if one == any_child
+      push_elements(d, d.nodes[node].first, alone)
+    else if one == any_beside
+      push_elements(d, d.nodes[node].next, alone)
+    else
+      far = true
+  if not far
+    return
   if not contains(spreads, top)
     spreads[top] = {}
   for one, _yes in l.targets[name]
-    spreads[top][one] = true
+    if one >= 0
+      spreads[top][one] = true
+
+# This element and all behind it.
+fn push_elements(d: Document, first: int, out: [int])
+  let at = first
+  while at > 0
+    if d.nodes[at].kind == Kind.element
+      push(out, at)
+    at = d.nodes[at].next
 
 # Goes through all in an element, tells those that are wanted, and renews what is known about the names above them.
 fn find_wanted(l: Looks, d: Document, top: int, wanted: {int: bool}, alone: [int])
@@ -420,15 +575,42 @@ fn same_letters(a: Style, b: Style) -> bool
       return false
   return true
 
+# The style of an element whose rules stay the same, after the one around it got another. `parts` are its other styles, as in `Former`.
+fn inherit_again(l: Looks, d: Document, node: int, old: int, parts: [int])
+  read_classes(l, d, node)
+  let style = shared_style(l, d, int(l.style_of[above_seen(d, node)]), copy(l.styles[old].keys))
+  l.style_of[node] = style
+  note_mover(l, node, style)
+  for i, one in parts
+    if one < 0
+      continue
+    let new = shared_style(l, d, style, copy(l.styles[one].keys))
+    if i == 0
+      l.before[node] = new
+      note_mover(l, node + pseudo_key, new)
+    else if i == 1
+      l.behind[node] = new
+      note_mover(l, node + pseudo_key * 2, new)
+    else if i == 2
+      l.mark_of[node] = new
+    else if i == 3
+      l.hint_of[node] = new
+    else
+      l.back_of[node] = new
+
 # Works out the style of one element, and goes on with those inside of it only when they get something else from it now.
+# `done` has true for those that were gone through with all rules, and false for those that only got something else from around.
 fn restyle_alone(l: Looks, d: Document, top: int, lists: Ranks, done: {int: bool}) -> bool
   let waiting = [top]
+  let moves = length(d.moving) + length(d.turning) > 0
+  let has_rooms = l.asks_room or length(l.rooms) > 1
   while length(waiting) > 0
     let node = pop(waiting)
     let old = int(l.style_of[node])
     if old == 0
       return false
     let based = contains(l.base_of, node)
+    let parts = [get(l.before, node, -1), get(l.behind, node, -1), get(l.mark_of, node, -1), get(l.hint_of, node, -1), get(l.back_of, node, -1)]
     if contains(done, node)
       # What it was before all of this is noted already.
       let stay = l.roots_stay
@@ -437,9 +619,14 @@ fn restyle_alone(l: Looks, d: Document, top: int, lists: Ranks, done: {int: bool
       l.roots_stay = stay
     else
       forget_style(l, d, node)
-      done[node] = true
-    style_node(l, d, node, lists)
+      done[node] = false
     d.now_elements += 1
+    if node != top and not moves and not l.asks_room
+      # The same rules fit as before, and only what it gets from around is new.
+      inherit_again(l, d, node, old, parts)
+    else
+      style_node(l, d, node, lists)
+      done[node] = true
     let new = int(l.style_of[node])
     if node == l.root
       l.root_style = new
@@ -447,9 +634,9 @@ fn restyle_alone(l: Looks, d: Document, top: int, lists: Ranks, done: {int: bool
         return false
     if not based and not contains(l.base_of, node) and gives_same(l, old, new)
       continue
-    if l.asks_room and l.styles[old].values[p_container_type].word != l.styles[new].values[p_container_type].word
+    if has_rooms and l.styles[old].values[p_container_type].word != l.styles[new].values[p_container_type].word
       return false
-    if l.asks_room and l.styles[old].values[p_container_name].word != l.styles[new].values[p_container_name].word
+    if has_rooms and l.styles[old].values[p_container_name].word != l.styles[new].values[p_container_name].word
       return false
     # There are no shadows here, see `change_reach`.
     let at = d.nodes[node].first
@@ -462,12 +649,19 @@ fn restyle_alone(l: Looks, d: Document, top: int, lists: Ranks, done: {int: bool
 # Remembers how much there is after reading the sheets. What comes later is by the elements, and `rewind` takes it away again.
 fn mark_sheets(l: Looks, d: Document)
   l.style_name = name_id(d, "style")
-  for i in 0..length(l.cuts)
+  mark_list(l, d)
+  l.sign_rest = sign_around(l, d)
+  l.scheme = scheme_asked(d)
+  mark_sheets_from(l, d, 0, 0, 0)
+
+fn mark_sheets_from(l: Looks, d: Document, cut: int, one_part: int, selector: int)
+  for i in cut..length(l.cuts)
     if l.cuts[i].sign == Sign.function and l.cuts[i].size == 4 and small_letters(cut_text(l, i)) == "attr"
       let word = after_space(l, i + 1, l.cuts[i].close)
       if word < l.cuts[i].close and l.cuts[word].sign == Sign.ident
         l.shown_names[small_id(l, d, word)] = true
-  for part in l.parts
+  for i in one_part..length(l.parts)
+    let part = l.parts[i]
     let check = part.check
     if check == Check.attribute
       l.asked_names[part.name] = true
@@ -484,9 +678,9 @@ fn mark_sheets(l: Looks, d: Document)
       if check == Check.state and (part.name == st_valid or part.name == st_invalid)
         l.asks_judged = true
   let seen: {int: bool} = {}
-  for i in 0..length(l.selectors)
+  for i in selector..length(l.selectors)
     clear(seen)
-    note_reach(l, i, reach_self, targets_of(l, i), seen, not is_for_math(l, d, i))
+    note_reach(l, i, reach_self, Way.same, targets_of(l, i), seen, not is_for_math(l, d, i))
   l.marks = [length(l.cuts), length(l.homes), length(l.declared), length(l.rules), length(l.customs), length(l.bends), length(l.tracks), length(l.areas), length(l.edges), length(l.contents), length(l.rows), length(l.texts), length(l.sets), length(l.selectors), length(l.parts), length(l.members), length(l.used), length(l.source), length(l.made), length(l.lists)]
 
 fn rewind(l: Looks)
@@ -600,13 +794,16 @@ fn sort_selectors(l: Looks, d: Document)
   l.inner = {}
   l.part_rules = []
   for selector in l.used
-    if set_aside(l, selector)
-      continue
-    let above = bits_above(l, selector)
-    let best = best_part(l, selector)
-    if best.check == Check.any and put_choices(l, selector, above)
-      continue
-    put_spot(l, selector, above, best)
+    place_selector(l, selector)
+
+fn place_selector(l: Looks, selector: int)
+  if set_aside(l, selector)
+    return
+  let above = bits_above(l, selector)
+  let best = best_part(l, selector)
+  if best.check == Check.any and put_choices(l, selector, above)
+    return
+  put_spot(l, selector, above, best)
 
 fn put_spot(l: Looks, selector: int, above: int, best: Part)
   let spot = Spot(selector=selector, above=above)
@@ -833,6 +1030,14 @@ fn style_node(l: Looks, d: Document, node: int, lists: Ranks)
       l.base_of[node] = base
       put_moving(l, d, node, lists.ranks)
   let style = shared_style(l, d, above, lists.ranks)
+  if length(l.rooms) > 1
+    # What stands before and behind its content can ask how large the element itself is, so that has to be known first.
+    let old = l.styles[l.style_of[node]]
+    let new = l.styles[style]
+    if old.values[p_container_type].word != new.values[p_container_type].word or old.values[p_container_name].word != new.values[p_container_name].word
+      l.style_of[node] = style
+      style_node(l, d, node, lists)
+      return
   l.style_of[node] = style
   note_mover(l, node, style)
   if length(lists.before) > 0
@@ -894,7 +1099,7 @@ fn restyle(l: Looks, d: Document) -> bool
   l.roots_stay = true
   if l.done < 0
     return give_up(l, "the first time")
-  if length(l.styles) > l.first_styles * 2 + 1000 or length(l.cuts) > l.first_cuts * 2 + 10000
+  if length(l.styles) > l.first_styles * 3 + 2000 or length(l.cuts) > l.first_cuts * 2 + 10000
     return give_up(l, "too many old styles")
   # Something that nobody noted, such as a tick in a box, can change anything.
   let noted = 0
@@ -1039,6 +1244,16 @@ fn restyle(l: Looks, d: Document) -> bool
     push(l.type_last, 0)
     push(l.style_of, 0)
     push(l.names_above, 0)
+  if length(l.fresh) > 0
+    # Classes and ids that only the new rules name have no number in the lists of the elements yet.
+    l.classes = []
+    for i in 0..count
+      l.class_from[i] = -1
+    let fresh = take l.fresh
+    l.fresh = {}
+    if contains(fresh, any_target)
+      return give_up(l, "new rules for any element")
+    find_wanted(l, d, l.root, fresh, alone)
   for top, _yes in mixed
     spread_order(l, d, top, alone, spreads)
   for top, wanted in spreads
@@ -1113,7 +1328,7 @@ fn restyle(l: Looks, d: Document) -> bool
       let above = one
       while above > 0 and not contains(whole, above)
         above = above_seen(d, above)
-      if above == 0 and not contains(done, one)
+      if above == 0 and not get(done, one, false)
         if not restyle_alone(l, d, one, lists, done)
           return give_up(l, "the letters of the root")
   remember_state(l, d)
