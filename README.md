@@ -171,6 +171,8 @@ Streams work too, with 1,095 of 1,303 public tests right. Most of the others nee
 
 `crypto.subtle` works on pages with encryption: SHA, HMAC, AES, RSA, the curves P-256, P-384 and P-521, Ed25519, X25519, HKDF and PBKDF2, with 17,206 of 19,055 public tests right. Nearly all of the others are for the curves Ed448 and X448, which aren't there. Everything is done at once, so a page stands still while it makes an RSA key, about a tenth of a second for 2048 bits. The encryption is in `libraries/fetch` and written in Noira. Nobody outside of this project has reviewed it yet.
 
+`EventSource` works, with 134 of 140 public tests right. The other six measure pauses with a clock that our test program lets run ahead. A `fetch` whose answer takes a while hands its script what is there so far, so chats that write word by word do that here too. The program says how a load goes on with `load_began`, `load_brings` and `load_ended`.
+
 `WebSocket` works, with 655 of 730 public tests right. Most of the others need a server that our test program doesn't play. The line itself is in `libraries/fetch` (`begin_line`), and the program carries what both sides say between it and the page.
 
 `importScripts`, an `XMLHttpRequest` that isn't `async`, `confirm` and `prompt` make a script wait in the middle of a function. The program gives `asks_now` the address of a function for that, which the engine calls and which comes back with the answer. `question_at` in `script.na` says how.

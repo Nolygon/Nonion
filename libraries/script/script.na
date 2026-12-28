@@ -94,6 +94,7 @@ use whole_films
 use feeds
 use workers
 use sockets
+use hearing
 use direct
 use secrets
 
@@ -380,7 +381,7 @@ record Timer
   kind=0
 
 # Something that has to happen soon: an event, a line of a link, a step in the history, a file that was read, or a picture in one.
-enum Tasks address frame fault channel socket fire send run history read toggle bitmap measured film
+enum Tasks address frame fault channel socket hear fire send run history read toggle bitmap measured film
 
 # What the page wants of a program that can play films. All of it is for the film with the number `film`. Times are whole numbers of 100
 # nanoseconds.
@@ -408,6 +409,8 @@ record Task what=Tasks.fire target=-1 value=-1 words="" by=0 more=""
 #   load      to load `address` with `method`, `headers` (names and values in turn) and `body`, and to call `got_load` or `lost_load` with
 #             `number`. `words` says what it's for: `fetch`, `ask`, `script`, `module` or `nothing`. `sends_cookies` and `redirects`, which is
 #             `follow`, `error` or `manual`, say how.
+#             With `in_pieces`, the answer can also come with `load_began`, `load_brings` and `load_ended`. For an `EventSource`, where `words`
+#             is `events`, it has to, since those answers don't end.
 #   stop      to forget a load
 #   sheet     the style sheet that the page calls `address`, for `got_sheet`
 #   picture   the picture at `words`, for `got_picture` with `address`
@@ -443,6 +446,8 @@ record Want
   has_words=false
   sends_cookies=false
   redirects="follow"
+  # For a load: the page also takes the answer in pieces, see `load_began`.
+  in_pieces=false
   # For a frame: its `sandbox` lets it have no website of its own, so it needs a process of its own whatever its address is. `words` are those
   # of `sandbox` then, and for `srcdoc` the page is in `body`.
   is_alone=false
@@ -478,7 +483,7 @@ record Said kind="log" words=""
 
 record Marked name="" kind="" at:number64=0.0 object=-1
 
-enum Transfers fetch ask script module nothing worker imported passed film
+enum Transfers fetch ask script module nothing worker imported passed film events stream
 
 # A load that is on its way.
 record Transfer
@@ -502,7 +507,14 @@ record Question what=Wants.load own=0 page=0 number=0 address="" method="GET" he
 record Imported fine=false is_other=false words=""
 
 # What came back from one.
-record Arrival number=0 failed=false status=0 words="" address="" headers:[text] body=""
+record Arrival number=0 failed=false status=0 words="" address="" headers:[text] body="" stage=Stages.whole is_final=false
+
+# An answer comes as a whole, or it begins with its headers, brings bytes any number of times, and ends. `is_final` is for a load that would
+# fail again if somebody asked once more.
+enum Stages whole begins brings ends
+
+# What an `EventSource` has read: `rest` is a line that hasn't ended yet, `last` the name of the last event, and `id` the one for the next.
+record Hearing object=0 load=0 rest="" id="" last="" type="" data="" origin="" wait=3000 has_begun=false after_return=false
 
 # An own element, and which of its functions the page calls: when it comes into the page, leaves it, moves, or changes.
 # The way of an event from the inside out: the numbers of nodes or an object, what is the target there or undefined, what
@@ -805,6 +817,7 @@ record Page
   last_load = 0
   transfers: [Transfer]
   arrivals: [Arrival]
+  hearings: [Hearing]
   adopted: [int]
   # The same for each shadow root that has some.
   adopted_in: {int: [int]}
@@ -1197,6 +1210,17 @@ fn no_answer_at(place: int)
 
 fn got_load(e: Engine, number: int, status: int, words: text, address: text, headers: [text], body: text)
   push(e.pages[e.realm].arrivals, Arrival(number=number, status=status, words=words, address=address, headers=copy(headers), body=body))
+
+# An answer that isn't all there yet, for a want with `in_pieces`: first the headers, then the bytes as they come, and in the end whether
+# that was all of it.
+fn load_began(e: Engine, number: int, status: int, words: text, address: text, headers: [text])
+  push(e.pages[e.realm].arrivals, Arrival(number=number, status=status, words=words, address=address, headers=copy(headers), stage=Stages.begins))
+
+fn load_brings(e: Engine, number: int, body: text)
+  push(e.pages[e.realm].arrivals, Arrival(number=number, body=body, stage=Stages.brings))
+
+fn load_ended(e: Engine, number: int, fine: bool)
+  push(e.pages[e.realm].arrivals, Arrival(number=number, failed=not fine, stage=Stages.ends))
 
 # The line with this number stands. `protocol` is the one that the server chose, or "".
 fn socket_opened(e: Engine, number: int, protocol: text)

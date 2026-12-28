@@ -29,7 +29,7 @@ enum StreamStep
   nextPiece nextEnd nextMistake askNext nextOver
   listNext listGot listStop
   gatherPiece gatherEnd gatherMistake
-  bytesPull bodyRead
+  bytesPull bodyRead loadCancel
   sinkStarted sinkStartFailed sinkWritten sinkWriteFailed sinkClosed sinkCloseFailed abortDone abortFailed
   pipeReady pipePiece pipeEnd pipeMistake pipeSourceBroke pipeSourceClosed pipeSinkBroke pipeSettled pipeActed pipeActFailed pipeStopped
   bothFine bothFailed
@@ -636,6 +636,12 @@ fn stream_of_bytes(e: Engine, p: Page, bytes: int) -> int
   begin_readable(e, p, out, undefined, undefined, step_with(e, StreamStep.bytesPull, block + block_0, undefined, undefined), undefined, Weight(most=whole_0), true)
   return out
 
+# The answer of the load with this number, as far as it is there.
+fn stream_of_load(e: Engine, p: Page, number: int) -> int
+  let out = new_thing(e, p, "ReadableStream", 5)
+  begin_readable(e, p, out, undefined, undefined, undefined, step_with(e, StreamStep.loadCancel, whole_0 + number, undefined, undefined), Weight(most=whole_0), true)
+  return out
+
 # Reads a whole stream, and gives back a promise for its bytes as one text of bytes.
 fn read_all_bytes(e: Engine, p: Page, stream: int) -> int
   let reader = new_reader(e, p, stream)
@@ -738,6 +744,9 @@ fn stream_call(e: Engine, i: int, f: int) -> int
         add_piece(e, v, byte_list(e, slice_letters(e, e.cells[block + 1], from, to)))
       if to >= all and not e.thrown
         close_controller(e, v)
+    StreamStep.loadCancel
+      # Nobody reads the rest of this answer.
+      drop_transfer(p, whole_of(a))
     StreamStep.bodyRead
       return body_as(e, p, a, WindowDo(whole_of(kept_value(e, f, 2))), v)
     StreamStep.countSize

@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<title>EventSource and answers in pieces</title>
+<script>
+function say(...words) { console.log(words.join(" ")); }
+async function run() {
+  // What stands in the address needs no server.
+  const words = "\u{feff}: a comment\rdata: one\r\ndata:two\ndata\n\nevent: other\nid: 7\ndata: {\"a\":1}\n\nid: 8\n\nretry: 20\ndata: last\n\ndata: cut";
+  const s = new EventSource("data:text/event-stream," + encodeURIComponent(words));
+  say(s.url.slice(0, 22), s.readyState, s.withCredentials, String(s), EventSource.CLOSED, s.OPEN);
+  let turns = 0;
+  await new Promise(done => {
+    s.onopen = e => say("open", e.type, e.isTrusted, s.readyState);
+    s.onmessage = e => say("message", JSON.stringify(e.data), JSON.stringify(e.lastEventId), e.origin, e instanceof MessageEvent);
+    s.addEventListener("other", e => say("other", JSON.parse(e.data).a, e.lastEventId));
+    s.onerror = e => {
+      say("error", s.readyState);
+      if (++turns == 2) { s.close(); say("closed", s.readyState); done(); }
+    };
+  });
+  const wrong = new EventSource("data:text/plain,data: x%0a%0a", { withCredentials: true });
+  await new Promise(done => wrong.onerror = () => { say("wrong kind", wrong.readyState, wrong.withCredentials); done(); });
+  for (const make of [() => new EventSource("http://[/"), () => new EventSource(), () => EventSource("x")])
+    try { make(); } catch (e) { say(e.name); }
+
+  // `fetch` gives the answer before all of it is there.
+  const address = "hearing.html?in-pieces";
+  const all = await (await fetch(address)).text();
+  say("text", all.length, all.startsWith("<!DOCTYPE html>"), all.trimEnd().endsWith("</" + "script>"));
+  const answer = await fetch(address);
+  const copy = answer.clone();
+  const reader = answer.body.getReader();
+  let count = 0, size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    count++; size += value.length;
+  }
+  say("pieces", count > 1, size == (await copy.arrayBuffer()).byteLength, answer.bodyUsed);
+  const half = await fetch(address);
+  const other = half.body.getReader();
+  await other.read();
+  await other.cancel("enough");
+  say("stopped", (await other.read()).done);
+  try { await (await fetch(address + "-broken")).text(); } catch (e) { say(e.name, e.message); }
+  const control = new AbortController();
+  const late = await fetch(address, { signal: control.signal });
+  const third = late.body.getReader();
+  control.abort();
+  try { for (;;) if ((await third.read()).done) break; say("never here"); } catch (e) { say(e.name); }
+}
+run().then(() => say("DONE"), e => say("failed", e.stack));
+</script>

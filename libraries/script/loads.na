@@ -850,6 +850,8 @@ fn begin_load(e: Engine, p: Page, d: nonion.Document, take one: Transfer, method
   one.mode = mode
   let answer = Arrival(number=number)
   if local_answer(e, p, to, answer)
+    if method != "GET" and starts_with(to, "blob:")
+      answer = Arrival(number=number, failed=true)
     push(p.arrivals, answer)
     push(p.transfers, one)
     return number
@@ -859,16 +861,16 @@ fn begin_load(e: Engine, p: Page, d: nonion.Document, take one: Transfer, method
   let other = origin_text(there) != origin_text(here) or origin_text(here) == "null"
   one.is_other = other
   if not fine or other and mode == "same-origin"
-    push(p.arrivals, Arrival(number=number, failed=true))
+    push(p.arrivals, Arrival(number=number, failed=true, is_final=true))
     push(p.transfers, one)
     return number
   let sends = credentials == "include" or credentials == "same-origin" and not other
   one.with_cookies = sends
-  let want = Want(what=Wants.load, number=number, address=address_text(there), method=method, headers=copy(headers), body=body, words=one_word(one.what), sends_cookies=sends, redirects=redirects)
+  let want = Want(what=Wants.load, number=number, address=address_text(there), method=method, headers=copy(headers), body=body, words=one_word(one.what), sends_cookies=sends, redirects=redirects, in_pieces=one.what == Transfers.fetch or one.what == Transfers.events)
   if other and mode == "cors" or method != "GET" and method != "HEAD"
     push(want.headers, "origin", origin_text(here))
   let special: [text] = []
-  if other and mode == "cors"
+  if other and mode == "cors" and one.what != Transfers.events
     for i in 0..length(headers) // 2
       if not is_plain_header(headers[i * 2], headers[i * 2 + 1])
         push(special, headers[i * 2])
@@ -921,6 +923,19 @@ fn stop_load(e: Engine, p: Page, number: int, reason: int)
   remove(p.transfers, i)
   if what == Transfers.fetch
     reject_promise(e, target, reason)
+  else if what == Transfers.stream
+    break_controller(e, field(e, target, 3), reason)
+
+# `window.stop` ends what scripts wait for.
+fn stop_loads(e: Engine, p: Page)
+  for one in copy(p.transfers)
+    if one.what == Transfers.fetch or one.what == Transfers.stream
+      throw_type(e, "Failed to fetch")
+      e.thrown = false
+      stop_load(e, p, whole_0 + one.number, e.error)
+  for one in copy(p.hearings)
+    end_hearing(e, p, one.object)
+    push(p.tasks, Task(what=Tasks.fire, target=one.object, words="error"))
 
 fn arrival_header(one: Arrival, name: text) -> text
   let out = ""
@@ -951,17 +966,23 @@ fn arrive(e: Engine, p: Page, d: nonion.Document, take one: Arrival)
       return
     one.failed = true
   let t = copy(p.transfers[i])
-  remove(p.transfers, i)
+  if one.stage == Stages.whole or one.stage == Stages.ends
+    remove(p.transfers, i)
   if t.what == Transfers.passed
     passed_arrived(e, t, one)
     return
   keep(e, t.target)
   keep(e, t.value)
+  if one.stage == Stages.brings or one.stage == Stages.ends
+    more_arrived(e, p, t, one)
+    return
   if not one.failed and one.address != "" and not starts_with(one.address, "data:") and not starts_with(one.address, "blob:")
     if is_elsewhere(p, d, one.address)
       t.is_other = true
     if t.mode == "cors" and t.is_other and not allows_other(p, d, t, one)
       one.failed = true
+      one.is_final = true
+      drop_transfer(p, one.number)
       say(p, "error", "the server doesn't let this page read " + one.address)
   match t.what
     Transfers.fetch
@@ -975,6 +996,17 @@ fn arrive(e: Engine, p: Page, d: nonion.Document, take one: Arrival)
       if not opaque and one.status != 204 and one.status != 205 and one.status != 304
         body = byte_letters(e, one.body)
       let out = new_response(e, p, one.status, one.words, body)
+      if one.stage == Stages.begins
+        keep(e, out)
+        set_field(e, out, 3, null_value)
+        if body == null_value
+          drop_transfer(p, one.number)
+        else
+          let stream = stream_of_load(e, p, one.number)
+          set_field(e, out, body_field, stream)
+          let at = transfer_at(p, one.number)
+          p.transfers[at].what = Transfers.stream
+          p.transfers[at].target = stream
       if opaque
         set_field(e, out, 0, whole_0)
         set_field(e, out, 5, text_value(e, "opaque"))
@@ -988,12 +1020,41 @@ fn arrive(e: Engine, p: Page, d: nonion.Document, take one: Arrival)
           set_field(e, out, 5, text_value(e, "basic"))
         take_headers(e, p, field(e, field(e, out, 2), 0), one, t.is_other)
       resolve_promise(e, t.target, out)
+    Transfers.events
+      events_arrived(e, p, d, t.target, one)
     Transfers.ask
       ask_arrived(e, p, d, t, one)
     Transfers.nothing
       return
     else
       part_arrived(e, p, d, t, one)
+
+# More of an answer that came in pieces, or its end.
+fn more_arrived(e: Engine, p: Page, t: Transfer, one: Arrival)
+  if t.what == Transfers.events
+    if one.stage == Stages.brings
+      events_came(e, p, t.target, one.body)
+    else
+      pause_hearing(p, t.target)
+  else if t.what == Transfers.stream
+    let c = field(e, t.target, 3)
+    if one.failed
+      throw_type(e, "network error")
+      e.thrown = false
+      break_controller(e, c, e.error)
+    else if not can_add(e, c)
+      return
+    else if one.stage == Stages.ends
+      close_controller(e, c)
+    else if one.body != ""
+      let piece = byte_list(e, byte_letters(e, one.body))
+      keep(e, piece)
+      add_piece(e, c, piece)
+  else if t.what == Transfers.fetch
+    # It ended before it began.
+    throw_type(e, "Failed to fetch")
+    e.thrown = false
+    reject_promise(e, t.target, e.error)
 
 fn allows_request(want: Want, one: Arrival) -> bool
   let methods = split(replace(arrival_header(one, "access-control-allow-methods"), " ", ""), ",")

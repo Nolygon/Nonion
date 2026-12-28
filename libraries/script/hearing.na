@@ -1,0 +1,186 @@
+# `EventSource`: https://html.spec.whatwg.org/multipage/server-sent-events.html
+#
+# The answer of the server never has to end, so it comes in pieces, see `load_began`. The object has its address, its state, and whether
+# cookies go along. What was read so far stands in `Page.hearings` until the object is closed.
+
+const es_address = 0
+const es_state = 1
+const es_cookies = 2
+
+# What waits in `Page.tasks`, in the order of the server.
+const hears_open = 0
+const hears_event = 1
+const hears_pause = 2
+
+fn make_event_source(e: Engine, p: Page, d: nonion.Document, f: int) -> int
+  if e.stack[f + 6] < 1
+    throw_type(e, "`EventSource` needs an address")
+    return undefined
+  let words = text_arg(e, f, 0)
+  if e.thrown
+    return undefined
+  let cookies = to_bool(e, option(e, arg(e, f, 1), "withCredentials"))
+  if e.thrown
+    return undefined
+  let to = Address()
+  if not address_from(words, base_of(p, d), to)
+    throw_dom(e, p, "SyntaxError", "this isn't an address: " + words)
+    return undefined
+  let out = new_thing(e, p, "EventSource", 3)
+  set_field(e, out, es_address, text_value(e, address_text(to)))
+  set_field(e, out, es_state, whole_0)
+  set_field(e, out, es_cookies, truth(cookies))
+  push(p.hearings, Hearing(object=out))
+  ask_for_events(e, p, d, length(p.hearings) - 1)
+  return out
+
+fn hearing_of(p: Page, o: int) -> int
+  for i, one in p.hearings
+    if one.object == o
+      return i
+  return -1
+
+fn ask_for_events(e: Engine, p: Page, d: nonion.Document, i: int)
+  let o = p.hearings[i].object
+  let headers = ["accept", "text/event-stream", "cache-control", "no-cache"]
+  if p.hearings[i].last != ""
+    push(headers, "last-event-id", p.hearings[i].last)
+  let cookies = "same-origin"
+  if field(e, o, es_cookies) == true_value
+    cookies = "include"
+  let one = Transfer(what=Transfers.events, target=o, value=undefined)
+  p.hearings[i].load = begin_load(e, p, d, one, "GET", text_from(e, field(e, o, es_address)), headers, "", "cors", cookies, "follow")
+
+# The first line and the headers are there, or all of it.
+fn events_arrived(e: Engine, p: Page, d: nonion.Document, o: int, one: Arrival)
+  let i = hearing_of(p, o)
+  if i < 0
+    return
+  if one.failed and not one.is_final
+    pause_hearing(p, o)
+    return
+  let type = lower_ascii(trim(split(arrival_header(one, "content-type") + ";", ";")[0]))
+  if one.failed or one.status != 200 or type != "text/event-stream"
+    if not one.failed
+      say(p, "error", f"{one.address} answers an `EventSource` with status {one.status} and the kind `{type}`")
+    drop_transfer(p, one.number)
+    end_hearing(e, p, o)
+    push(p.tasks, Task(what=Tasks.fire, target=o, words="error"))
+    return
+  let hearing = p.hearings[i]
+  hearing.origin = ""
+  let from = Address()
+  if read_address(one.address, [], from)
+    hearing.origin = origin_text(from)
+  hearing.rest = ""
+  hearing.id = hearing.last
+  hearing.type = ""
+  hearing.data = ""
+  hearing.has_begun = false
+  hearing.after_return = false
+  push(p.tasks, Task(what=Tasks.hear, target=o, by=hears_open))
+  if one.stage == Stages.whole
+    events_came(e, p, o, one.body)
+    pause_hearing(p, o)
+
+fn end_hearing(e: Engine, p: Page, o: int)
+  set_field(e, o, es_state, whole_0 + 2)
+  let i = hearing_of(p, o)
+  if i >= 0
+    drop_transfer(p, p.hearings[i].load)
+    remove(p.hearings, i)
+
+fn pause_hearing(p: Page, o: int)
+  push(p.tasks, Task(what=Tasks.hear, target=o, by=hears_pause))
+
+# More of the answer. Lines end with a line feed, a carriage return or both, and the two can come in different pieces.
+fn events_came(e: Engine, p: Page, o: int, piece: text)
+  let i = hearing_of(p, o)
+  if i < 0 or piece == ""
+    return
+  let one = p.hearings[i]
+  let words = piece
+  if one.after_return and starts_with(words, "\n")
+    words = slice(words, 1, length(words))
+  one.after_return = ends_with(piece, "\r")
+  if contains(words, "\r")
+    words = replace(replace(words, "\r\n", "\n"), "\r", "\n")
+  if not contains(words, "\n")
+    one.rest += words
+    return
+  let parts = split(words, "\n")
+  parts[0] = one.rest + parts[0]
+  one.rest = parts[length(parts) - 1]
+  for at in 0..length(parts) - 1
+    let line = parts[at]
+    if not one.has_begun
+      one.has_begun = true
+      if starts_with(line, from_bytes([239, 187, 191]))
+        line = slice(line, 3, length(line))
+    if line == ""
+      send_heard(e, p, one)
+    else
+      read_event_line(one, line)
+
+fn read_event_line(one: Hearing, line: text)
+  let name = line
+  let value = ""
+  let at = find(line, ":")
+  if at >= 0
+    name = slice(line, 0, at)
+    value = slice(line, at + 1, length(line))
+    if starts_with(value, " ")
+      value = slice(value, 1, length(value))
+  if name == "data"
+    one.data += value
+    one.data += "\n"
+  else if name == "event"
+    one.type = value
+  else if name == "id"
+    if not contains(value, from_bytes([0]))
+      one.id = value
+  else if name == "retry" and value != "" and length(value) < 10
+    for i in 0..length(value)
+      if value[i] < 48 or value[i] > 57
+        return
+    one.wait = int(value) else one.wait
+
+# An empty line: the event is complete.
+fn send_heard(e: Engine, p: Page, one: Hearing)
+  one.last = one.id
+  let type = clean_text(one.type)
+  let data = one.data
+  one.type = ""
+  one.data = ""
+  if data == ""
+    return
+  if type == ""
+    type = "message"
+  let event = new_event(e, p, "MessageEvent", type, bit_trusted)
+  keep(e, event)
+  set_event_more(e, event, EventDo.eventData, text_value(e, clean_text(slice(data, 0, length(data) - 1))))
+  set_event_more(e, event, EventDo.eventOrigin, text_value(e, one.origin))
+  set_event_more(e, event, EventDo.lastEventId, text_value(e, clean_text(one.last)))
+  push(p.tasks, Task(what=Tasks.hear, target=one.object, value=event, by=hears_event))
+
+fn hear_step(e: Engine, p: Page, d: nonion.Document, one: Task)
+  let o = one.target
+  let i = hearing_of(p, o)
+  if i < 0
+    return
+  if one.by == hears_open
+    set_field(e, o, es_state, whole_0 + 1)
+    fire(e, p, d, o, "open", 0)
+  else if one.by == hears_event
+    send_event(e, p, d, one.value, o)
+  else
+    set_field(e, o, es_state, whole_0)
+    p.last_timer += 1
+    push(p.timers, Timer(number=p.last_timer, what=o, at=page_time(p) + number64(p.hearings[i].wait), kind=3))
+    fire(e, p, d, o, "error", 0)
+
+# The time to wait before the next try is over.
+fn hear_again(e: Engine, p: Page, d: nonion.Document, o: int)
+  let i = hearing_of(p, o)
+  if i >= 0
+    ask_for_events(e, p, d, i)
