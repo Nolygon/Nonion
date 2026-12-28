@@ -357,8 +357,15 @@ fn lay_block(d: Document, l: Looks, g: Plan, box: int, base: number, high: numbe
       inner_high = -1.0
     # Floats inside don't stick out.
     let own = Floats()
-    lay_content(d, l, g, box, inner_left, inner_w, inner_high, own, flow)
+    let columns = Columns(w=inner_w)
+    if shape == Shape.block and control == 0
+      columns = columns_of(l, s, inner_w)
+    let piece = length(g.pieces)
+    let span = length(g.spans)
+    lay_content(d, l, g, box, inner_left, columns.w, inner_high, own, flow)
     bottom = max(flow_top(flow), own.lowest)
+    if columns.count > 1
+      bottom = inner_top + divide(l, g, box, columns, inner_top, bottom, piece, span)
   else
     lay_content(d, l, g, box, inner_left, inner_w, inner_high, f, flow)
     bottom = flow.y
@@ -671,6 +678,11 @@ fn measure_box(d: Document, l: Looks, g: Plan, box: int)
           beside = 0.0
           wide = max(wide, one.down)
       child = g.boxes[child].next
+  if has_columns(s)
+    # Each is as wide as the content, if there are so many.
+    let columns = columns_of(l, s, 0.0)
+    if s.values[p_column_count].word != w_auto
+      wide = wide * number(columns.count) + columns.gap * number(columns.count - 1)
   let edges = sum_edges_across(l, s, 0.0)
   narrow += edges
   wide += edges
@@ -882,7 +894,8 @@ fn move_dots(g: Plan, box: int, across: number, down: number)
 # How large a picture is by itself, or what the page says of one that isn't there yet. `room` is how wide it can be, or below 0.
 fn own_size(d: Document, node: int, picture: Picture, room: number) -> Size
   let name = d.nodes[node].name
-  if name == n_img
+  if name == n_img or not is_replaced(d, node)
+    # The other ones are in `content`.
     if picture.w > 0.0 and picture.h > 0.0
       if picture.fits and room > 0.0
         return Size(w=room, h=room * picture.h / picture.w)

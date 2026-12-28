@@ -82,12 +82,12 @@ fn is_placed(l: Looks, g: Plan, box: int) -> bool
   if shape == Shape.words or g.boxes[box].count == 0 and g.boxes[box].node == 0
     return false
   let s = style_in(l, g, box)
-  return word_in(s, p_position) != w_static or is_shifted(s) or is_clipped(s) or s.values[p_opacity].size < 1.0 or s.values[p_filter].word >= own_text or g.boxes[box].item > 0 and s.values[p_z_index].word != w_auto
+  return word_in(s, p_position) != w_static or is_shifted(s) or is_clipped(s) or s.values[p_opacity].size < 1.0 or word_in(s, p_isolation) == w_isolate or s.values[p_filter].word >= own_text or g.boxes[box].item > 0 and s.values[p_z_index].word != w_auto
 
 # Whether everything in a box is drawn together, so that nothing from outside comes between.
 fn is_closed(l: Looks, g: Plan, box: int) -> bool
   let s = style_in(l, g, box)
-  return s.values[p_z_index].word != w_auto or is_shifted(s) or word_in(s, p_position) == w_fixed or word_in(s, p_position) == w_sticky or s.values[p_opacity].size < 1.0 or s.values[p_filter].word >= own_text or is_clipped(s)
+  return s.values[p_z_index].word != w_auto or is_shifted(s) or word_in(s, p_position) == w_fixed or word_in(s, p_position) == w_sticky or s.values[p_opacity].size < 1.0 or word_in(s, p_isolation) == w_isolate or s.values[p_filter].word >= own_text or is_clipped(s)
 
 record Layer box:int32 z:int32
 
@@ -144,6 +144,8 @@ fn paint_closed(d: Document, l: Looks, g: Plan, box: int)
   let clipped = false
   if is_clipped(s) and g.boxes[box].shape != Shape.inline
     let part = clip_of(l, s, g.boxes[box])
+    if length(part) != 4
+      part = ends_of_polygon(l, s, g.boxes[box])
     if length(part) == 4
       if round(part[2]) <= round(part[0]) or round(part[3]) <= round(part[1])
         g.change = change_before
@@ -191,6 +193,31 @@ fn paint_closed(d: Document, l: Looks, g: Plan, box: int)
   g.change = change_before
   if clipped
     show(g, Drawing(kind=Draw.uncut))
+
+# The box around `clip-path: polygon(...)`, or nothing for another one. The background gets the shape itself, if it has no dents.
+fn ends_of_polygon(l: Looks, s: Style, b: Box) -> [number]
+  # TODO: letters and pictures that stand between the lines of the shape and this box should go too. The program can only cut to boxes.
+  if s.values[p_clip_path].word < own_text
+    return []
+  let row = tokens_for(l, s, p_clip_path, 0)
+  if length(row) != 1 or l.cuts[row[0]].sign != Sign.function or small_letters(cut_text(l, row[0])) != "polygon"
+    return []
+  let m = measures_of(l, s)
+  let end = l.cuts[row[0]].close
+  let at = after_space(l, row[0] + 1, end)
+  let out = [1000000.0, 1000000.0, -1000000.0, -1000000.0]
+  let count = 0
+  while at < end
+    if l.cuts[at].sign != Sign.comma and plain_word(l, at) != "evenodd" and plain_word(l, at) != "nonzero"
+      let side = count % 2
+      let place = length_at(l, at, m, pick(side == 0, b.w, b.h)) + pick(side == 0, b.left, b.top)
+      out[side] = min(out[side], place)
+      out[side + 2] = max(out[side + 2], place)
+      count += 1
+    at = after_space(l, after(l, at), end)
+  if count < 2
+    return []
+  return out
 
 fn paint_layer(d: Document, l: Looks, g: Plan, box: int, outer: int)
   # What cuts off the boxes around it cuts it off too.
@@ -507,6 +534,20 @@ fn show_plain(g: Plan, color: int, left: number, top: number, w: number, h: numb
 fn corner_size(l: Looks, s: Style, which: int, w: number) -> number
   return length_of(l, s.values[p_border_top_left_radius + which], w)
 
+# How far the color of a box stays away from its four edges, or nothing when it goes up to them.
+fn color_edges(l: Looks, s: Style, wide: number, sizes: [number]) -> [number]
+  if s.values[p_background_clip].word < own_text
+    return []
+  # The color belongs to the last layer, and nearly always there is only one.
+  let clip = tokens_for(l, s, p_background_clip, 0)
+  let out = copy(sizes)
+  if says_word(l, clip, "content-box")
+    for i in 0..4
+      out[i] += length_of(l, s.values[p_padding_top + i], wide)
+  else if not says_word(l, clip, "padding-box")
+    return []
+  return out
+
 fn paint_box(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, h: number, first: bool, last: bool, bare: bool)
   let x = round(left)
   let y = round(top)
@@ -564,7 +605,11 @@ fn paint_box(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, 
     if colors[side] != colors[0] or sizes[side] != sizes[0] or s.values[p_border_top_style + side].word != s.values[p_border_top_style].word
       same = false
   let line = word_in(s, p_border_top_style)
-  if masked
+  let kept = color_edges(l, s, wide, sizes)
+  if length(kept) == 4 and not masked
+    if not bare
+      show_round(g, Drawing(kind=Draw.box, left=x + kept[3], top=y + kept[0], w=max(wide - kept[1] - kept[3], 0.0), h=max(high - kept[0] - kept[2], 0.0), color=back), inner_corners(corners, kept[0], kept[1], kept[2], kept[3]))
+  else if masked
     paint_masked(l, g, s, x, y, wide, high, back)
   else if radius > 0.0 and not bare
     # Under a solid line it ends in the middle of the line, or its color would show around the outer edge.

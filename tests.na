@@ -398,11 +398,33 @@ fn test_drawing()
   # The page, the word behind everything, the red box, the line under the other word, the word and the picture.
   expect(kinds == ["box 0 0 1000 800", "a", "box 0 0 50 20", "box 0 34 16 1", "b", "c.png"])
 
+# Columns get about the same height, and end between blocks.
+fn test_columns()
+  let start = "<style>p{margin:0;height:10px;background:red}div{columns:3;column-gap:20px;width:340px}</style>"
+  expect(drawn(start + "<div><p></p><p></p><p></p><p></p><p></p></div>") == "box 0 0 100 10 #ffff0000, box 0 10 100 10 #ffff0000, box 120 0 100 10 #ffff0000, box 120 10 100 10 #ffff0000, box 240 0 100 10 #ffff0000")
+  # As many as fit, and the margin between two of them goes when a column ends there.
+  expect(drawn(start + "<div style='columns:150px'><p></p><p style='margin-top:30px'></p></div>") == "box 0 0 160 10 #ffff0000, box 180 0 160 10 #ffff0000")
+  # What must not be divided stays together.
+  expect(drawn(start + "<div style='columns:2;column-gap:40px'><section style='break-inside:avoid'><p></p><p></p></section><p></p></div>") == "box 0 0 150 10 #ffff0000, box 0 10 150 10 #ffff0000, box 190 0 150 10 #ffff0000")
+
 # What a page draws besides words and plain boxes: tests/fills.html shows more of it.
 fn test_fills()
   expect(drawn("<i style='background:url(a.png) no-repeat right/10px'>") == "picture a.png 90 5 10 10")
   expect(drawn("<i style='background:url(a.png) 0 0/50px 50px repeat-x'>") == "picture a.png 0 0 50 20 of 0 0 1 0.4, picture a.png 50 0 50 20 of 0 0 1 0.4")
   expect(drawn("<i style='background:red;mask:url(\"a.png\") center/20px no-repeat'>") == "tinted a.png 40 0 20 20 #ffff0000")
+  # A shape cuts off what is in the box too, at the box around it. One without any room shows nothing.
+  expect(not contains(drawn("<i style='background:red;clip-path:polygon(0 0,0 0)'>x</i>"), "red"))
+  expect(drawn("<i style='background:red;clip-path:polygon(0 0,0 0)'></i>") == "")
+  # The color ends at the line or at the room inside of it when the page says so.
+  expect(drawn("<i style='box-sizing:border-box;border:2px solid transparent;padding:3px;background:red;background-clip:content-box'>") == "box 5 5 90 10 #ffff0000")
+  # `isolation` keeps what is behind everything in a box inside of it.
+  expect(drawn("<i style='background:red;isolation:isolate'><b style='position:absolute;z-index:-1;width:9px;height:9px;background:blue'></b></i>") == "box 0 0 100 20 #ffff0000, box 0 0 9 9 #ff0000ff")
+  # A picture in `content`, and a box with a place of its own in a table.
+  expect(drawn("<style>i:after{content:url(a.png)}</style><i></i>") == "picture a.png 0 0 20 20")
+  expect(drawn("<style>p{display:table;position:relative;width:50px;height:20px;margin:0}p:before{content:'';position:absolute;right:0;bottom:0;width:9px;height:5px;background:red}</style><p></p>") == "box 41 15 9 5 #ffff0000")
+  # The margin of `body` is the one of its first block too, also when its `overflow` belongs to the window.
+  expect(drawn("<style>body{margin:6px 0;overflow-x:hidden}i{margin-top:9px;background:red}</style><i></i>") == "box 0 9 100 20 #ffff0000")
+  expect(drawn("<i style='width:calc(20px + env(safe-area-inset-top) + env(other, 5px));background:red'></i>") == "box 0 0 25 20 #ffff0000")
   # Without the shape there is nothing to see, and no box in its color either.
   expect(drawn("<i style='background:red;mask-image:url(gone.png)'>") == "")
   expect(drawn("<i style='background:linear-gradient(to right,red 50%,blue 50%)'>") == "box 0 0 50 20 #ffff0000, box 50 0 50 20 #ff0000ff")

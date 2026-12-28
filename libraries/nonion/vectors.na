@@ -248,10 +248,8 @@ fn write_head(d: Document, l: Looks, drawn: Drawn, node: int, depth: int)
     let value = value_of(d, at)
     if name == "id"
       drawn.inside[value] = true
-    if name == "mask" and starts_with(value, "url(#")
-      push(drawn.out, f" opacity=\"{mask_strength(d, find_id(d, trim(replace(slice(value, 5, length(value)), ")", ""))))}\"")
-      at = d.attributes[at].next
-      continue
+    if name == "style"
+      write_cuts(drawn, value)
     if name == "href" and starts_with(value, "#")
       push(drawn.ids, slice(value, 1, length(value)))
     let from = find(value, "url(#")
@@ -315,26 +313,16 @@ fn write_part(d: Document, l: Looks, drawn: Drawn, node: int, depth: int)
       write_element(d, l, drawn, child, depth + 1)
     child = d.nodes[child].next
 
-# About how much a mask lets through. The drawing is as weak as that everywhere, because masks themselves aren't drawn.
-fn mask_strength(d: Document, mask: int) -> number
-  if mask <= 0
-    return 1.0
-  let child = next_node(d, mask, mask)
-  while child > 0
-    let fill = ""
-    if d.nodes[child].kind == Kind.element
-      fill = attribute(d, child, "fill")
-    if starts_with(fill, "url(#")
-      let sum = 0.0
-      let count = 0.0
-      let stop = d.nodes[find_id(d, trim(replace(slice(fill, 5, length(fill)), ")", "")))].first
-      while stop > 0
-        if d.nodes[stop].kind == Kind.element and d.names[d.nodes[stop].name] == "stop"
-          let said = attribute(d, stop, "stop-opacity")
-          sum += number(said) else 1.0
-          count += 1.0
-        stop = d.nodes[stop].next
-      if count > 0.0
-        return clamp(sum / count, 0.0, 1.0)
-    child = next_node(d, child, mask)
-  return 1.0
+# What a `style` says about cutting. The program that reads the drawing follows it, and the sheets know it only for boxes.
+fn write_cuts(drawn: Drawn, style: text)
+  for rule in split(style, ";")
+    let at = find(rule, ":")
+    if at < 0
+      continue
+    let name = small_letters(trim(slice(rule, 0, at)))
+    let value = trim(replace(replace(slice(rule, at + 1, length(rule)), "\"", ""), "'", ""))
+    if name != "clip-path" and name != "mask" and name != "mask-type" and name != "clip-rule" and name != "overflow"
+      continue
+    if starts_with(value, "url(#") and find(value, ")") > 5
+      push(drawn.ids, slice(value, 5, find(value, ")")))
+    push(drawn.out, " " + name + "=\"" + drawn_value(value) + "\"")

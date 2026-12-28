@@ -1,0 +1,141 @@
+# Several columns beside each other: https://www.w3.org/TR/css-multicol-1/
+#
+# All of it is laid out in one long column first. That is divided where a line or a block ends, so that the columns get about the same
+# height, and then each part moves up and to the right. `column-span` and `column-rule` are left out.
+
+record Columns count=1 w=0.0 gap=0.0
+
+# A place where a column can end. The room between both isn't there when it does.
+record Break ends=0.0 begins=0.0
+
+# How many columns are in `wide` px, or one when the page asks for none.
+fn columns_of(l: Looks, s: Style, wide: number) -> Columns
+  let count = s.values[p_column_count]
+  let size = s.values[p_column_width]
+  if count.word == w_auto and size.word == w_auto
+    return Columns(w=wide)
+  let gap = gap_of(l, s, p_column_gap, wide)
+  if s.values[p_column_gap].word > 0
+    gap = s.values[p_font_size].size
+  let out = most_columns
+  if size.word != w_auto
+    out = int(clamp((wide + gap) / max(length_of(l, size, wide) + gap, 1.0), 1.0, number(most_columns)))
+  if count.word != w_auto
+    out = min(out, int(clamp(count.size, 1.0, number(most_columns))))
+  return Columns(count=out, w=max((wide - gap * number(out - 1)) / number(out), 0.0), gap=gap)
+
+const most_columns = 1000
+
+fn has_columns(s: Style) -> bool
+  return s.values[p_column_count].word != w_auto or s.values[p_column_width].word != w_auto
+
+# Divides what is in a box between `top` and `bottom`, and returns how high the columns are. Its words begin at `piece` and `span`.
+fn divide(l: Looks, g: Plan, box: int, columns: Columns, top: number, bottom: number, piece: int, span: int) -> number
+  if columns.count < 2 or bottom <= top
+    return bottom - top
+  let breaks: [Break] = []
+  find_breaks(l, g, box, top, breaks)
+  sort(breaks, by=begins)
+  let low = (bottom - top) / number(columns.count)
+  let high = bottom - top
+  for i in 0..24
+    if high - low < 0.05
+      break
+    let middle = (low + high) / 2.0
+    if length(starts_with_height(breaks, top, bottom, middle, columns.count)) > 0
+      high = middle
+    else
+      low = middle
+  let starts = starts_with_height(breaks, top, bottom, high, columns.count)
+  if length(starts) < 2
+    return bottom - top
+  for i in piece..length(g.pieces)
+    let k = column_at(starts, g.pieces[i].base - 0.01)
+    g.pieces[i].left += number(k) * (columns.w + columns.gap)
+    g.pieces[i].base += top - starts[k]
+  for i in span..length(g.spans)
+    let k = column_at(starts, (g.spans[i].top + g.spans[i].bottom) / 2.0)
+    let across = number(k) * (columns.w + columns.gap)
+    g.spans[i].left += across
+    g.spans[i].right += across
+    g.spans[i].top += top - starts[k]
+    g.spans[i].bottom += top - starts[k]
+  move_into_columns(g, box, columns, starts, top, high)
+  return high
+
+# Where each column begins when none is higher than `high`, or nothing when there would be too many or one is higher.
+fn starts_with_height(breaks: [Break], top: number, bottom: number, high: number, most: int) -> [number]
+  let out = [top]
+  let i = 0
+  while bottom - out[length(out) - 1] > high + 0.01
+    let start = out[length(out) - 1]
+    let next = start
+    while i < length(breaks) and breaks[i].ends - start <= high + 0.01
+      next = max(next, breaks[i].begins)
+      i += 1
+    if next <= start or length(out) >= most
+      return []
+    push(out, next)
+  return out
+
+fn column_at(starts: [number], y: number) -> int
+  let out = 0
+  for i, start in starts
+    if y >= start
+      out = i
+  return out
+
+fn find_breaks(l: Looks, g: Plan, box: int, top: number, breaks: [Break])
+  if g.boxes[box].lines
+    # The lines are as far from each other as the letters on them. Two of them always stay together at each end.
+    let bases: [number] = []
+    for i in g.boxes[box].pieces..g.boxes[box].pieces_to
+      push(bases, g.pieces[i].base)
+    sort(bases)
+    if length(bases) == 0
+      return
+    let up = bases[0] - top
+    let lines = [bases[0]]
+    for base in bases
+      # Small letters can stand a little higher or lower on their line.
+      if base - lines[length(lines) - 1] > max(up * 0.6, 1.0)
+        push(lines, base)
+    for i in 2..length(lines) - 1
+      push(breaks, Break(ends=lines[i] - up, begins=lines[i] - up))
+    return
+  let before = -1.0
+  let child = g.boxes[box].first
+  while child > 0
+    if not is_out(g, child)
+      if before >= 0.0 and g.boxes[child].top >= before - 0.01
+        push(breaks, Break(ends=before, begins=g.boxes[child].top))
+      before = g.boxes[child].top + g.boxes[child].h
+      let s = style_in(l, g, child)
+      if g.boxes[child].shape == Shape.block and not g.boxes[child].flexible and g.boxes[child].control == 0 and g.boxes[child].formula == 0 and not has_columns(s) and word_in(s, p_break_inside) == w_auto and word_in(s, p_overflow_y) == w_visible
+        find_breaks(l, g, child, g.boxes[child].top + edge_top(l, s, g.boxes[child].w), breaks)
+    child = g.boxes[child].next
+
+fn move_into_columns(g: Plan, box: int, columns: Columns, starts: [number], top: number, high: number)
+  let child = g.boxes[box].first
+  while child > 0
+    let old = g.boxes[child].top
+    let end = old + g.boxes[child].h
+    let k = column_at(starts, old + 0.01)
+    let across = number(k) * (columns.w + columns.gap)
+    let down = top - starts[k]
+    g.boxes[child].left += across
+    g.boxes[child].top += down
+    if column_at(starts, end - 0.01) > k
+      # The rest of its background would be in the next column.
+      g.boxes[child].h = max(high - (old - starts[k]), 0.0)
+    if g.boxes[child].base > no_base
+      g.boxes[child].base += down
+      g.boxes[child].first_base += down
+    let mark = g.boxes[child].mark
+    if mark > 0
+      let own = column_at(starts, g.marks[mark].base - 0.01)
+      g.marks[mark].left += number(own) * (columns.w + columns.gap)
+      g.marks[mark].base += top - starts[own]
+    move_dots(g, child, across, down)
+    move_into_columns(g, child, columns, starts, top, high)
+    child = g.boxes[child].next

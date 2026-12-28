@@ -116,7 +116,10 @@ fn grow_box(d: Document, l: Looks, g: Plan, node: int, parent: int) -> int
   g.boxes[box].raised = g.boxes[box].apart and length(d.raised) > 0 and contains(d.raised, node)
   g.boxes[box].floats = word_in(s, p_float) != w_none
   let flows = word_in(s, p_overflow_x) == w_visible or word_in(s, p_overflow_x) == w_clip
-  g.boxes[box].alone = replaced or g.boxes[box].apart or g.boxes[box].floats or not flows or display != w_block and display != w_list_item or word_in(s, p_align_content) != w_normal
+  if d.nodes[node].name == n_body and d.nodes[node].space == Space.html and l.root > 0 and word_in(l.styles[l.style_of[l.root]], p_overflow_x) == w_visible
+    # The window has its `overflow`.
+    flows = true
+  g.boxes[box].alone = replaced or g.boxes[box].apart or g.boxes[box].floats or not flows or display != w_block and display != w_list_item or word_in(s, p_align_content) != w_normal or has_columns(s)
   if d.nodes[node].name == n_math and d.nodes[node].space == Space.math
     g.boxes[box].shape = Shape.block
     grow_formula(d, l, g, box, node, attribute(d, node, "display") == "block")
@@ -196,6 +199,9 @@ fn add_picture(d: Document, l: Looks, g: Plan, box: int, node: int)
     g.boxes[box].from = length(g.pictures)
     push(g.pictures, Picture(w=300.0, h=150.0, frame=node))
     return
+  add_picture_at(g, box, address, shape, dense)
+
+fn add_picture_at(g: Plan, box: int, address: text, shape: bool, dense: number)
   let known = copy(address)
   if dense != 1.0
     known = f"{dense} {address}"
@@ -264,15 +270,34 @@ fn grow_pseudo(d: Document, l: Looks, g: Plan, parent: int, node: int, style: in
   g.boxes[box].alone = g.boxes[box].apart or g.boxes[box].floats or word_in(s, p_display) != w_block
   if not is_table_shape(shape)
     g.boxes[box].count = 0
-  let what = content_text(d, l, g, node, l.contents[content - own_text])
-  if what != ""
-    let words = add_box(g, Shape.words, node, style)
-    g.boxes[words].from = -1 - length(g.texts)
-    push(g.texts, what)
-    join_box(g, box, words)
+  let whole = l.contents[content - own_text]
+  let from = int(whole.from)
+  let at = from
+  while at < whole.to
+    let address = picture_named(l, at)
+    let next = after_space(l, after(l, at), whole.to)
+    if address != ""
+      add_content_words(d, l, g, box, node, style, Content(from=from, to=at))
+      # It has none of the declarations of the `::before`, apart from those that all boxes hand on.
+      let picture = add_box(g, Shape.picture, node, plain_style(l, d, style))
+      g.boxes[picture].alone = true
+      add_picture_at(g, picture, address, false, 1.0)
+      join_box(g, box, picture)
+      from = next
+    at = next
+  add_content_words(d, l, g, box, node, style, Content(from=from, to=whole.to))
   if shape != Shape.inline
     settle_children(d, l, g, box)
   join_box(g, parent, box)
+
+fn add_content_words(d: Document, l: Looks, g: Plan, box: int, node: int, style: int, content: Content)
+  let what = content_text(d, l, g, node, content)
+  if what == ""
+    return
+  let words = add_box(g, Shape.words, node, style)
+  g.boxes[words].from = -1 - length(g.texts)
+  push(g.texts, what)
+  join_box(g, box, words)
 
 fn content_text(d: Document, l: Looks, g: Plan, node: int, content: Content) -> text
   let out = ""
@@ -453,6 +478,10 @@ fn settle_table(d: Document, l: Looks, g: Plan, box: int, children: [int])
       if around > 0
         settle_children(d, l, g, around)
         around = 0
+      join_box(g, box, one)
+      continue
+    if g.boxes[one].apart and not group
+      # `lay_table` leaves it for later.
       join_box(g, box, one)
       continue
     if is_blank_box(d, l, g, one) or g.boxes[one].apart
