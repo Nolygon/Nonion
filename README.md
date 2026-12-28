@@ -338,7 +338,6 @@ On Windows, put `-c core.autocrlf=false` behind the `git` words that clone, beca
 - Selecting text on the page. It only works in fields
 - Forms that send with POST have nowhere to go in `view.na`. The program gets what to send
 - Text that goes from right to left, `::first-letter`, `::first-line`, shadows of letters and columns
-- `ex` and `ch` are always half of the size of the letters
 
 The first goal was a simple article that looks right, without scripts or the internet. Flexible boxes, form fields and grids are in too now, because nearly every website uses them.
 

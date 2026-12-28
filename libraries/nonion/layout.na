@@ -51,6 +51,7 @@ fn within(l: Looks, s: Style, size: number, least: int, most: int, base: number,
 
 fn lay_page(d: Document, l: Looks, g: Plan)
   g.pieces = []
+  g.dots = {}
   g.spans = []
   g.inks = []
   g.waiting = []
@@ -779,6 +780,43 @@ fn measure_lines(d: Document, l: Looks, g: Plan, box: int)
 record Size w=0.0 h=0.0
 
 # How large a picture is by itself, or what the page says of one that isn't there yet. `room` is how wide it can be, or below 0.
+# Remembers what only a plan shows and the styles need. See `lay_out`.
+fn learn(d: Document, l: Looks, g: Plan)
+  for key, asked in l.asks_sizes
+    if contains(d.letter_sizes, key)
+      continue
+    let face = face_for(l, g, asked[0], asked[1], asked[2] != 0)
+    let word = get(g.shelves[face].places, "0", 0)
+    if word > 0 and g.words[word].w > 0.0
+      d.letter_sizes[key] = [g.words[word].w, g.faces[face].low]
+      d.stale = 3
+  for i in 1..length(g.boxes)
+    let node = int(g.boxes[i].node)
+    if g.boxes[i].shape != Shape.picture or d.nodes[node].name != n_svg
+      continue
+    let box = drawing_box(d, node)
+    if box.w > 0.0
+      continue
+    let s = style_in(l, g, i)
+    let w = g.boxes[i].w - sum_edges_across(l, s, g.boxes[i].w)
+    let h = g.boxes[i].h - sum_edges_down(l, s, g.boxes[i].w)
+    let old = Size()
+    if contains(d.drawing_sizes, node)
+      old = copy(d.drawing_sizes[node])
+    if w > 0.0 and h > 0.0 and (abs(w - old.w) >= 1.0 or abs(h - old.h) >= 1.0)
+      let known = s.values[p_width]
+      let high = s.values[p_height]
+      if old.w == 0.0 and abs(known.size - w) < 1.0 and abs(high.size - h) < 1.0
+        continue
+      d.drawing_sizes[node] = Size(w=w, h=h)
+      d.stale = max(d.stale, 2)
+
+fn move_dots(g: Plan, box: int, across: number, down: number)
+  if contains(g.dots, box)
+    for one in g.dots[box]
+      one.left += across
+      one.base += down
+
 fn own_size(d: Document, node: int, picture: Picture, room: number) -> Size
   let name = d.nodes[node].name
   if name == n_img
@@ -797,6 +835,13 @@ fn own_size(d: Document, node: int, picture: Picture, room: number) -> Size
   # Everything else is this large until somebody says otherwise.
   return Size(w=300.0, h=150.0)
 
+# Whether the height of something follows from its width.
+fn has_shape(d: Document, node: int) -> bool
+  let name = d.nodes[node].name
+  if name == n_svg
+    return drawing_box(d, node).w > 0.0
+  return name < n_none or not contains(["iframe", "object", "embed", "audio"], d.names[name])
+
 fn picture_size(d: Document, l: Looks, g: Plan, box: int, base: number, high: number) -> Size
   let s = style_in(l, g, box)
   let node = g.boxes[box].node
@@ -809,7 +854,7 @@ fn picture_size(d: Document, l: Looks, g: Plan, box: int, base: number, high: nu
   let own_w = own.w
   let own_h = own.h
   let ratio = 0.0
-  if own_w > 0.0 and own_h > 0.0
+  if own_w > 0.0 and own_h > 0.0 and has_shape(d, node)
     ratio = own_w / own_h
   if s.values[p_aspect_ratio].size > 0.0 and (s.values[p_aspect_ratio].word != w_auto or ratio == 0.0)
     ratio = s.values[p_aspect_ratio].size
@@ -888,6 +933,7 @@ fn move_parts(g: Plan, box: int, across: number, down: number, done: bool)
     for i in g.boxes[box].pieces..g.boxes[box].pieces_to
       g.pieces[i].left += across
       g.pieces[i].base += down
+    move_dots(g, box, across, down)
     for i in g.boxes[box].spans..g.boxes[box].spans_to
       g.spans[i].left += across
       g.spans[i].right += across

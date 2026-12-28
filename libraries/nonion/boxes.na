@@ -22,8 +22,9 @@ record Bit
   # The word with a hyphen behind it, for a line that ends at a soft hyphen here.
   soft:int32
 
-# While the bits of one box are made: whether a space here would be one too many.
-record Filling after_space=true bits=0 some=false
+# While the bits of one box are made: whether a space here would be one too many. `cuts` says that a line can end in the middle of a word,
+# with three dots behind it.
+record Filling after_space=true bits=0 some=false cuts=false
 
 fn style_in(l: Looks, g: Plan, box: int) -> Style
   return l.styles[g.boxes[box].style]
@@ -70,6 +71,9 @@ fn grow_plan(d: Document, l: Looks) -> Plan
       word_id(g, " ", face_of(l, g, style))
   for i in 1..length(g.boxes)
     need_pictures(l, g, g.boxes[i].style)
+  for key, asked in l.asks_sizes
+    word_id(g, "0", face_for(l, g, asked[0], asked[1], asked[2] != 0))
+  for i in 1..length(g.boxes)
     if g.boxes[i].shape == Shape.table and word_in(style_in(l, g, i), p_border_collapse) == w_collapse
       join_edges(l, g, i)
   return g
@@ -451,7 +455,9 @@ fn make_lines(d: Document, l: Looks, g: Plan, box: int)
   g.boxes[box].lines = true
   # The boxes inside have their own bits by now, so these are all in one piece.
   g.boxes[box].from = length(g.bits)
-  let f = Filling(bits=length(g.bits))
+  let f = Filling(bits=length(g.bits), cuts=ends_in_dots(style_in(l, g, box)))
+  if f.cuts
+    word_id(g, three_dots, face_of(l, g, g.boxes[box].style))
   let child = g.boxes[box].first
   while child > 0
     fill_bits(d, l, g, child, f)
@@ -544,16 +550,18 @@ fn face_of(l: Looks, g: Plan, style: int) -> int
   if g.style_faces[style] >= 0
     return g.style_faces[style]
   let s = l.styles[style]
-  let slanted = word_in(s, p_font_style) != w_normal
-  let weight = int(s.values[p_font_weight].size)
-  let key = f"{weight} {slanted} {word_in(s, p_font_family)}"
+  let face = face_for(l, g, word_in(s, p_font_family), int(s.values[p_font_weight].size), word_in(s, p_font_style) != w_normal)
+  g.style_faces[style] = face
+  return face
+
+fn face_for(l: Looks, g: Plan, family: int, weight: int, slanted: bool) -> int
+  let key = f"{weight} {slanted} {family}"
   let face = get(g.face_at, key, -1)
   if face < 0
     face = length(g.faces)
     g.face_at[key] = face
-    push(g.faces, Face(families=l.families[word_in(s, p_font_family)], weight=weight, slanted=slanted))
+    push(g.faces, Face(families=l.families[family], weight=weight, slanted=slanted))
     push(g.shelves, Shelf())
-  g.style_faces[style] = face
   return face
 
 # Cuts the text of a box into words, and leaves out the spaces that don't count.
@@ -631,7 +639,7 @@ fn fill_words(l: Looks, g: Plan, box: int, source: text, f: Filling)
           soft = word_id(g, own + "-", face)
       if own != ""
         word = word_id(g, own, face)
-        if every
+        if every or f.cuts
           add_letters(g, own, face)
     let spaces = 0
     if at < size and is_space(what[at])
@@ -718,6 +726,9 @@ fn can_break(what: text, at: int) -> bool
     return a != b
   if a == 8208 or a == 8211
     return true
+  if a >= 8192 and a <= 8202 and a != 8199 or a == 8287
+    # Thin spaces and others with a width of their own.
+    return b != 160 and b != 8239 and b != 8288
   if a == 160 or b == 160 or a == 8239 or b == 8239 or a == 8288 or b == 8288 or a == 65279 or b == 65279
     return false
   let wide_a = is_wide_letter(a)

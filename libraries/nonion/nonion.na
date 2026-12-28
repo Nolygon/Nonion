@@ -210,6 +210,10 @@ record Document
   held_back=false
   # What scripts made of the sheets in `style` elements, by their node. 0 has those that a script adds to the page without an element.
   sheets:{int: text}
+  # What only a plan showed: how wide a `0` and how high an `x` is in some kinds of letters, for `ch` and `ex`, and how large drawings are
+  # that have no `viewBox`.
+  letter_sizes:{text: [number]}
+  drawing_sizes:{int: Size}
   # What still reads the page, while it isn't all there.
   readers:[Parser]
   # Goes up with each change. Whoever changes the nodes without the functions here has to do that too.
@@ -273,6 +277,10 @@ record Looks
   root_style=0
   # The element that `:scope` means while a script looks for something, or 0 for the first one of the page.
   scope=0
+
+  # What `letter_part` found in the page, and the kinds of letters that it asks for.
+  letter_sizes:{text: [number]}
+  asks_sizes:{text: [int]}
 
   # What css.na cuts.
   source=""
@@ -503,6 +511,8 @@ record Placed
   left=0.0
   base=0.0
   w=0.0
+  # Another word that shows in its place, or -1 for nothing, where a line ends in three dots.
+  shown:int32
 
 # The part of an inline box that is on one line. `first` and `last` say whether the box begins and ends here.
 record Span
@@ -567,6 +577,8 @@ record Plan
   boxes:[Box]
   pieces:[Placed]
   spans:[Span]
+  # The three dots at the ends of lines that are too long, by the box that has the lines.
+  dots:{int: [Placed]}
   root=0
   # How large the page is with all that sticks out of it.
   width=0.0
@@ -769,13 +781,16 @@ fn make_plan(page: Document, looks: Looks) -> Plan
     ask_letters(plan)
   return plan
 
-# Gives everything its place, for the width of the window that the looks were made for. It can be called again.
+# Gives everything its place, for the width of the window that the looks were made for. It can be called again. Sometimes the styles need
+# to know what only the letters show, such as how wide 60 of them are. Then `page.stale` is 3 or 2 afterwards, once for each page or a few
+# times, and `dress` or `make_plan` is due again.
 fn lay_out(page: Document, looks: Looks, plan: Plan)
   if page.scripted
     forget_now(page)
     remember_sizes(page, plan)
   lay_page(page, looks, plan)
   settle_scrolling(page, looks, plan)
+  learn(page, looks, plan)
 
 # Where one element is in the middle of a script, in px on the page.
 #   shown                 whether it has a box at all. The rest is 0 without one, and an element in lines only has the first four

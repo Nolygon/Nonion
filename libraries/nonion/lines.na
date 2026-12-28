@@ -261,6 +261,11 @@ fn lay_lines(d: Document, l: Looks, g: Plan, box: int, left: number, right: numb
   let open: [Open] = []
   let at = 0
   let count = 0
+  # With `line-clamp`, only so many lines count, and the last of them ends in three dots.
+  let most_lines = 0
+  if ends_in_dots(own) and own.values[p_line_clamp].size >= 1.0
+    most_lines = int(min(own.values[p_line_clamp].size, 100000.0))
+  let last_top = 0.0
   # Floats that didn't fit beside the words before them wait for the end of the line.
   let waiting: [int] = []
   while at < length(bits)
@@ -441,8 +446,14 @@ fn lay_lines(d: Document, l: Looks, g: Plan, box: int, left: number, right: numb
       let shift = 0.0
       if count == 0
         shift = indent
+      let first_piece = length(g.pieces)
       top = finish_line(d, l, g, bits, box, line, open, from + shift, to, top, base, ink)
       count += 1
+      let is_cut = count == most_lines and next < length(bits)
+      if is_cut or word_in(own, p_text_overflow) == w_ellipsis and most_lines == 0 and ends_in_dots(own)
+        cut_line(g, box, first_piece, to, is_cut, ink)
+      if count == most_lines
+        last_top = top
       flow.y = top
       flow.up = 0.0
       flow.down = 0.0
@@ -472,8 +483,66 @@ fn lay_lines(d: Document, l: Looks, g: Plan, box: int, left: number, right: numb
     if next == line.from and block == 0
       # Nothing fits here at all, which can't happen, but would never end.
       at += 1
+  if most_lines > 0 and count > most_lines
+    # The others are still there, but take no room.
+    flow.y = last_top
   g.boxes[box].pieces_to = length(g.pieces)
   g.boxes[box].spans_to = length(g.spans)
+
+const three_dots = "…"
+
+# Whether what doesn't fit into this box gives way to three dots.
+fn ends_in_dots(s: Style) -> bool
+  return (word_in(s, p_text_overflow) == w_ellipsis or s.values[p_line_clamp].size >= 1.0) and word_in(s, p_overflow_x) != w_visible
+
+# Puts three dots at the end of a line that reaches further than `to`, or of any line with `always`.
+fn cut_line(g: Plan, box: int, first: int, to: number, always: bool, ink: Ink)
+  let dots = get(g.shelves[ink.face].places, three_dots, 0)
+  if first >= length(g.pieces) or dots == 0 or g.words[dots].w < 0.0
+    return
+  let last = copy(g.pieces[length(g.pieces) - 1])
+  if not always and last.left + last.w <= to + 0.02
+    return
+  let wide = word_wide(g, ink, dots)
+  let limit = to - wide
+  let end = g.pieces[first].left
+  let full = false
+  for i in first..length(g.pieces)
+    let piece = copy(g.pieces[i])
+    if full
+      g.pieces[i].shown = -1
+      continue
+    if piece.left + piece.w <= limit + 0.02
+      end = piece.left + piece.w
+      continue
+    full = true
+    let what = copy(g.words[piece.word].what)
+    let face = int(g.words[piece.word].face)
+    # The letters of this word are as large as the word itself says.
+    let by = 0.0
+    if g.words[piece.word].w > 0.0
+      by = piece.w / g.words[piece.word].w
+    let at = 0
+    let size = 0.0
+    while at < length(what)
+      let next = at + letter_length(what, at)
+      let letter = get(g.shelves[face].places, slice(what, at, next), 0)
+      if letter == 0 or piece.left + size + g.words[letter].w * by > limit + 0.02
+        break
+      size += g.words[letter].w * by
+      at = next
+    if at == 0
+      g.pieces[i].shown = -1
+      continue
+    let part = word_id(g, slice(what, 0, at), face)
+    if g.words[part].w < 0.0
+      g.words[part].w = size / max(by, 0.0001)
+    g.pieces[i].shown = part
+    g.pieces[i].w = size
+    end = piece.left + size
+  if not contains(g.dots, box)
+    g.dots[box] = []
+  push(g.dots[box], Placed(box=box, word=dots, left=end, base=last.base, w=wide))
 
 fn keeps_spaces(space: int) -> bool
   return space == w_pre_wrap or space == w_break_spaces or space == w_pre

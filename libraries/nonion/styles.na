@@ -35,7 +35,7 @@ record Style
   # Its elements are out of the usual flow, or have a box around lines although they said they had none.
   next:int32=-1
 
-record Bend from:int32 to:int32 em=0.0 rem=0.0 line=0.0 root_line=0.0 positive=false
+record Bend from:int32 to:int32 em=0.0 rem=0.0 line=0.0 root_line=0.0 positive=false family=-1 weight:int32 slanted=false
 
 # The tokens of custom properties, by the number of their names.
 record Custom from:int32 to:int32
@@ -60,6 +60,7 @@ fn first_value(l: Looks, property: int) -> Value
 
 fn read_sheets(l: Looks, d: Document)
   settle_radios(d)
+  l.letter_sizes = copy(d.letter_sizes)
   l.id_name = name_id(d, "id")
   l.class_name = name_id(d, "class")
   read_sheet(l, d, embed("browser.css"), level_browser)
@@ -98,7 +99,7 @@ fn media_text_fits(l: Looks, media: text) -> bool
 # What the rules of a page were read from: its sheets and links, the files that are there, and the window. The same text means the same
 # rules.
 fn sheets_sign(l: Looks, d: Document) -> text
-  let out = f"{l.width} {l.height} {l.dots} {l.dark} {d.quirks == Quirks.full}"
+  let out = f"{l.width} {l.height} {l.dots} {l.dark} {d.quirks == Quirks.full} {length(d.letter_sizes)}"
   for address, sheet in l.files
     out += f"\n{address} {length(sheet)}"
   let at = next_node(d, 0, 0)
@@ -731,6 +732,9 @@ fn word_size(word: int, even: bool) -> number
 fn measures_of(l: Looks, s: Style) -> Measures
   let size = s.values[p_font_size].size
   let m = Measures(em=size, rem=size, width=l.width, height=l.height, line=line_size(s))
+  m.family = word_in(s, p_font_family)
+  m.weight = int(s.values[p_font_weight].size)
+  m.slanted = word_in(s, p_font_style) != w_normal
   m.root_line = m.line
   if l.root > 0
     m.rem = l.styles[l.root_style].values[p_font_size].size
@@ -830,7 +834,7 @@ fn set_value(l: Looks, d: Document, s: Style, parent: Style, property: int, decl
         out.size = l.declared[which].value
       else
         m = measures_here(l, s, parent, property)
-        out.size = l.declared[which].value * unit_size(m, unit)
+        out.size = l.declared[which].value * unit_size(l, m, unit)
     Worth.sum
       m = measures_here(l, s, parent, property)
       if property == p_font_size or property == p_line_height
@@ -848,7 +852,7 @@ fn set_value(l: Looks, d: Document, s: Style, parent: Style, property: int, decl
         out.size = clamp(sum.size + sum.part / 100.0, 0.0, 1.0)
         out.part = 0.0
       if sum.bent
-        push(l.bends, Bend(from=from, to=to, em=m.em, rem=m.rem, line=m.line, root_line=m.root_line, positive=kind.positive))
+        push(l.bends, Bend(from=from, to=to, em=m.em, rem=m.rem, line=m.line, root_line=m.root_line, positive=kind.positive, family=m.family, weight=m.weight, slanted=m.slanted))
         out = Value(word=first_bend - length(l.bends))
       else if kind.positive and out.part == 0.0
         out.size = max(out.size, 0.0)
@@ -1137,7 +1141,7 @@ fn color_in(s: Style, property: int) -> int
 fn length_of(l: Looks, value: Value, base: number) -> number
   if value.word <= first_bend
     let bend = l.bends[first_bend - value.word - 1]
-    let m = Measures(em=bend.em, rem=bend.rem, line=bend.line, root_line=bend.root_line, width=l.width, height=l.height, base=base)
+    let m = Measures(em=bend.em, rem=bend.rem, line=bend.line, root_line=bend.root_line, width=l.width, height=l.height, base=base, family=bend.family, weight=bend.weight, slanted=bend.slanted)
     let size = add_up(l, bend.from, bend.to, m).size
     if bend.positive
       return even_size(max(size, 0.0))

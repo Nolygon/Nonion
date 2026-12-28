@@ -6,6 +6,10 @@ record Measures
   rem=16.0
   line=19.2
   root_line=19.2
+  # The letters, for `ch` and `ex`. The family is -1 where nobody knows them.
+  family=-1
+  weight=400
+  slanted=false
   width=0.0
   height=0.0
   base=-1.0
@@ -28,7 +32,7 @@ fn unit_id(l: Looks, at: int) -> int
   return out
 
 # How many px one of a unit is. The numbers are places in `unit_names`.
-fn unit_size(m: Measures, unit: int) -> number
+fn unit_size(l: Looks, m: Measures, unit: int) -> number
   if unit == 0
     return 1.0
   if unit == 1
@@ -48,7 +52,7 @@ fn unit_size(m: Measures, unit: int) -> number
   if unit == 8
     return m.rem
   if unit == 9 or unit == 10
-    return m.em * 0.5
+    return m.em * letter_part(l, m, unit == 10)
   if unit == 11
     return m.line
   if unit == 12
@@ -71,6 +75,19 @@ fn unit_size(m: Measures, unit: int) -> number
     return min(m.width, m.height) / 100.0
   else
     return max(m.width, m.height) / 100.0
+
+# How wide a `0` or how high an `x` is, as a part of the size of the letters. Half of it as long as nobody has measured them.
+fn letter_part(l: Looks, m: Measures, wide: bool) -> number
+  if m.family < 0
+    return 0.5
+  let key = f"{m.weight} {m.slanted} {l.families[m.family]}"
+  if contains(l.letter_sizes, key)
+    if wide
+      return l.letter_sizes[key][0]
+    return l.letter_sizes[key][1]
+  if not contains(l.asks_sizes, key)
+    l.asks_sizes[key] = [m.family, m.weight, number_of(m.slanted)]
+  return 0.5
 
 fn wrong_sum() -> Sum
   return Sum()
@@ -98,7 +115,7 @@ fn sum_value(l: Looks, at: int, m: Measures, depth: int, inside: bool) -> Sum
       let unit = unit_id(l, at)
       if unit < 0
         return wrong_sum()
-      return Sum(kind=Worth.length, size=value * unit_size(m, unit))
+      return Sum(kind=Worth.length, size=value * unit_size(l, m, unit))
     Sign.open_round
       if inside
         return sum_of(l, at + 1, l.cuts[at].close, m, depth + 1)
