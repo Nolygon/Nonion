@@ -300,6 +300,9 @@ record Looks
   rows:[Layers]
   homes:[Home]
   bends:[Bend]
+  # What the sheets were read from, and how long the lists were after that.
+  sign=""
+  marks:[int]
 
 record WebFamily fonts:[int]
 
@@ -650,10 +653,22 @@ fn new_looks(width: number, height: number) -> Looks
   return new_looks_of(width, height)
 
 # Reads the sheets of a page and works out the style of every element. Sheets with a file of their own have to be in `files` before.
-# Those that weren't are in `missing` then, and the program can get them and begin again with new looks.
+# Those that weren't are in `missing` then, and the program can get them and begin again with new looks. The same looks can be used
+# again after a change of the page as long as `still_fits` says so, which is much faster because the sheets aren't read again.
 fn dress(page: Document, looks: Looks)
-  read_sheets(looks, page)
+  let sign = sheets_sign(looks, page)
+  if looks.sign != "" and looks.sign == sign
+    settle_radios(page)
+    rewind(looks)
+  else
+    read_sheets(looks, page)
+    mark_sheets(looks)
+    looks.sign = sign
   style_all(looks, page)
+
+# Whether `dress` can use these looks again: the sheets and the window are the same as the last time.
+fn still_fits(page: Document, looks: Looks) -> bool
+  return looks.sign != "" and looks.sign == sheets_sign(looks, page)
 
 # The value of a property for a node, as a browser would tell it to a script: `rgb(0, 0, 0)` or `16px`.
 fn value_text(looks: Looks, node: int, property: text) -> text
