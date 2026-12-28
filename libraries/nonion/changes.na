@@ -80,40 +80,70 @@ fn picture_of_change(g: Plan, slow: Slow, w: number, h: number, thin: bool) -> i
 
 # The picture that such an address stands for, as a .bmp file. "" when something is wrong with it, since pages can write one too.
 fn change_in_address(what: text) -> text
+  let made = grid_in(what)
+  let w = made.w
+  let h = made.h
+  if w == 0
+    return ""
+  let size = 54 + w * h * 4
+  let out: [int] = [66, 77]
+  for value in [size, 0, 54, 40, w, h, 2097153, 0, size - 54, 2835, 2835, 0, 0]
+    push_four(out, value)
+  for up in 0..h
+    for column in 0..w
+      let at = ((h - 1 - up) * w + column) * 4
+      push(out, get_byte(made.dots, at + 2), get_byte(made.dots, at + 1), get_byte(made.dots, at), get_byte(made.dots, at + 3))
+  return from_bytes(out)
+
+# How many colors are worked out ahead for a large picture.
+const most_ahead = 2048
+
+# The dots of such a picture. `w` is 0 when something is wrong with it.
+fn grid_in(what: text) -> Dots
+  let empty = Dots()
   let values: [int] = []
   for part in split(what, "_")
     let value = int(part) else -1
     push(values, int(clamp(value, -100000000, 4294967295)))
   if length(values) < 10
-    return ""
+    return empty
   let turns = values[3] == 2
   # One number more is before the colors.
   let head = pick_word(turns, 9, 8)
   let units = pick(turns, number(turn_units), 1000.0)
   let count = (length(values) - head) // 2
   if count < 1 or count > most_stops or (length(values) - head) % 2 != 0
-    return ""
+    return empty
   let w = values[0]
   let h = values[1]
   if w < 1 or h < 1 or w > most_sharp or h > most_sharp
-    return ""
+    return empty
   let stops: [Stop] = []
   for i in 0..count
     let color = values[head + i * 2]
     if color < 0
-      return ""
+      return empty
     push(stops, Stop(color=color, at=number(values[head + 1 + i * 2]) / units))
   let line: [number] = []
   for i in 4..head
     push(line, number(values[i]) / units)
   let first = stops[0].at
   let long = stops[count - 1].at - first
-  let size = 54 + w * h * 4
-  let out: [int] = [66, 77]
-  for value in [size, 0, 54, 40, w, h, 2097153, 0, size - 54, 2835, 2835, 0, 0]
-    push_four(out, value)
-  for up in 0..h
-    let y = (number(h - 1 - up) + 0.5) / number(h)
+  let again = values[2] == 1 and long > 0.0
+  # Between two stops, the nearest of many colors is close enough. A place next to a stop is worked out, since the color may jump there.
+  let ahead: [int] = []
+  let step = long / number(most_ahead)
+  if w * h > most_ahead * 2 and long > 0.0
+    for i in 0..most_ahead
+      push(ahead, color_along(stops, first + (number(i) + 0.5) * step))
+    for stop in stops
+      let near = int(floor((stop.at - first) / step))
+      for i in max(near - 1, 0)..min(near + 2, most_ahead)
+        ahead[i] = -1
+  let out = Dots(w=w, h=h, dots=bytes(w * h * 4))
+  let to = 0
+  for down in 0..h
+    let y = (number(down) + 0.5) / number(h)
     for column in 0..w
       let x = (number(column) + 0.5) / number(w)
       let at = x * line[0] + y * line[1] + line[2]
@@ -130,10 +160,19 @@ fn change_in_address(what: text) -> text
           at = atan2(a, b) / 6.283185307
         at -= line[4]
         at -= floor(at)
-      if values[2] == 1 and long > 0.0
+      if again
         at = first + at - first - floor((at - first) / long) * long
-      push_four(out, color_along(stops, at))
-  return from_bytes(out)
+      let color = -1
+      if length(ahead) > 0 and at > first and at < first + long
+        color = ahead[clamp(int((at - first) / step), 0, most_ahead - 1)]
+      if color < 0
+        color = color_along(stops, at)
+      put_byte(out.dots, to, color // 65536 % 256)
+      put_byte(out.dots, to + 1, color // 256 % 256)
+      put_byte(out.dots, to + 2, color % 256)
+      put_byte(out.dots, to + 3, color // 16777216 % 256)
+      to += 4
+  return out
 
 fn push_four(out: [int], value: int)
   push(out, value % 256)
