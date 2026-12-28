@@ -33,7 +33,8 @@ use x25519
 # and also says whose cookies are kept. `redirects` is "follow", "error", "manual" for getting the answer that would lead on, or "same" for
 # only following within the same origin. `names_origin` says in every request to another origin who asks. `most` is how many bytes may come, or
 # 0 for any number, and with `only_https` nothing leads on to a website without encryption.
-record Request address="" from="" opens=true method="GET" type="" body="" accepts="*/*" public=false headers:[text] cookies="all" redirects="follow" names_origin=false most=0 only_https=false is_line=false protocols:[text]
+# An answer that doesn't end needs a line of its own, which `apart` gives it, and `plain` asks for one that isn't packed, for `take_so_far`.
+record Request address="" from="" opens=true method="GET" type="" body="" accepts="*/*" public=false headers:[text] cookies="all" redirects="follow" names_origin=false most=0 only_https=false is_line=false protocols:[text] apart=false plain=false
 
 # Bytes from something that can also fail, and then gives none.
 record Bytes b:bytes
@@ -65,6 +66,8 @@ record Load
   # How many bytes came so far, and how many the website promised, or -1. Packed pages count as they are sent.
   got=0
   expected=-1
+  # How many of them `take_so_far` has given away.
+  taken=0
   # True when it came over https and the website never said that this was all, so someone may have cut off the end.
   cut=false
   # True when the answer came from this computer or its network, and not from the internet.
@@ -113,6 +116,8 @@ record Load
   # The same for the parts of a message that isn't whole yet. `watched` is for the program, which can note there that it waits for the socket.
   parts_size=0
   watched=false
+  # The same for whether it takes this answer in pieces.
+  flows=false
 
 # A connection. Before it stands, `tries` has all sockets that are on their way, `homes` whether each goes to a place that isn't on
 # the internet, and `places` where that is. `place` is where the connection goes, `took` how long it took to
@@ -231,6 +236,20 @@ fn is_done(w: Web, id: int) -> bool
       return l.done
   return true
 
+# Whether `take_so_far` can give the bytes of the answer while more of them are on their way: the head is there, it's no answer that leads
+# somewhere else, and nothing is packed.
+fn can_take(l: Load) -> bool
+  let packs = lower(value_of(l, "content-encoding"))
+  return l.head and not l.is_open and l.raw != none and l.status >= 200 and not (l.status >= 300 and l.status < 400) and (packs == "" or packs == "identity")
+
+# What came of the body and nobody took yet. What `body` has in the end is only the rest. `most` counts all that came, and with `apart` only what nobody took.
+fn take_so_far(l: Load) -> bytes
+  let raw = l.raw
+  if not raw
+    return bytes(0)
+  l.taken += held(raw)
+  return drawn(raw, held(raw))
+
 # Ends something, or forgets it once it's done and used.
 fn stop(w: Web, id: int)
   for i in 0..length(w.loads)
@@ -261,7 +280,7 @@ fn end_with(w: Web, id: int, problem: text)
 
 # How much memory something takes that is on its way or there.
 fn size_of_load(l: Load) -> int
-  let out = l.got + length(l.body)
+  let out = l.got - l.taken + length(l.body)
   if l.asks
     out += length(l.asks.body)
     let wire = l.wire
@@ -618,7 +637,7 @@ fn take_wire(l: Load, h: House) -> bool
     l.port = 443
     l.address = "https" + slice(l.address, 4, length(l.address))
   let key = wire_key(l)
-  if l.asks and l.asks.is_line
+  if l.asks and (l.asks.is_line or l.asks.apart)
     # Such a line is for nobody else, and takes no place from the others.
     key = f"line {l.id}"
   let far_only = false
@@ -976,7 +995,11 @@ fn ask(l: Load, w: Wire, h: House)
     if l.port != 443 and l.secure or l.port != 80 and not l.secure
       host += f":{l.port}"
     let out: [text] = [f"{asks.method} {l.path} HTTP/1.1\r\nHost: {host}\r\n"]
-    push(out, "User-Agent: " + agent() + "\r\nAccept-Encoding: gzip, deflate\r\n")
+    push(out, "User-Agent: " + agent() + "\r\n")
+    if asks.plain
+      push(out, "Accept-Encoding: identity\r\n")
+    else
+      push(out, "Accept-Encoding: gzip, deflate\r\n")
     let origin = origin_of(l.address)
     let from = origin_of(asks.from)
     let given: [text] = []
@@ -1003,7 +1026,7 @@ fn ask(l: Load, w: Wire, h: House)
       else if l.secure or starts_with(from, "http://")
         push(out, "Referer: " + only_plain(from) + "/\r\n")
     if not asks.is_line and (asks.method != "GET" and asks.method != "HEAD" or asks.names_origin and (from != origin or l.tainted))
-      if starts_with(from, "http") and not l.far and not l.tainted
+      if starts_with(from, "http") and not l.tainted
         push(out, "Origin: " + only_plain(from) + "\r\n")
       else if asks.from != ""
         push(out, "Origin: null\r\n")
@@ -1243,7 +1266,10 @@ fn percent_back(what: text) -> text
 
 fn is_too_much(l: Load) -> bool
   if l.asks
-    return l.asks.most > 0 and l.got > l.asks.most
+    let count = l.got
+    if l.asks.apart
+      count -= l.taken
+    return l.asks.most > 0 and count > l.asks.most
   return false
 
 # Moves what came into `raw`. 1 when all is there, 0 when more has to come, and -1 when it's wrong.
