@@ -102,6 +102,8 @@ fn paint_page(d: Document, l: Looks, g: Plan)
   g.tones = []
   g.blur = 0.0
   g.change = []
+  g.from = d.paint_from
+  g.to = d.paint_to
   if g.root == 0
     return
   note_marks(d, l, g)
@@ -131,6 +133,14 @@ fn paint_page(d: Document, l: Looks, g: Plan)
   paint_closed(d, l, g, g.root)
   paint_raised(d, l, g)
   paint_menu(d, l, g)
+
+# Shadows and other things reach out of their box, but not further than this.
+const most_reach = 600.0
+
+# Whether something is so far from the part that is drawn that nothing of it can be in there. What stays in sight or is turned can be
+# anywhere.
+fn is_out_of_sight(g: Plan, top: number, bottom: number) -> bool
+  return (bottom < g.from - most_reach or top > g.to + most_reach) and g.pin == 0 and length(g.change) == 0
 
 # A box with all that is in it, with the boxes that have a place of their own sorted by `z-index`.
 fn paint_closed(d: Document, l: Looks, g: Plan, box: int)
@@ -565,6 +575,8 @@ fn color_edges(l: Looks, s: Style, wide: number, sizes: [number]) -> [number]
   return out
 
 fn paint_box(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, h: number, first: bool, last: bool, bare: bool)
+  if is_out_of_sight(g, top, top + h)
+    return
   let x = on_dot(l, left)
   let y = on_dot(l, top)
   let wide = on_dot(l, left + w) - x
@@ -988,6 +1000,8 @@ fn paint_words(d: Document, l: Looks, g: Plan, lines: int, only: int)
       g.targets[count].piece = i + 1
     if g.lights
       paint_lit(d, l, g, i, next, ink)
+    else if is_out_of_sight(g, piece.base - ink.up, piece.base + ink.down)
+      continue
     let strength = g.strength
     if g.boxes[piece.box].from < 0 and get(l.hint_of, int(g.boxes[piece.box].node), -1) == style
       # `opacity` of `::placeholder`, which has no box of its own.
