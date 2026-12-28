@@ -139,11 +139,18 @@ fn media_text_fits(l: Looks, media: text) -> bool
 # What the rules of a page were read from: its sheets and links, the files that are there, and the window. The same text means the same
 # rules.
 fn sheets_sign(l: Looks, d: Document) -> text
-  let out = f"{l.width} {l.height} {l.dots} {l.dark} {d.quirks == Quirks.full} {length(d.letter_sizes)}"
-  out += " " + scheme_asked(d)
+  let loose = d.edits - d.noted
+  if d.sheets_touched or loose != d.sheet_loose or not is_read(d)
+    let words = scheme_asked(d) + tree_sign(d, 0)
+    if words != d.sheet_words or d.sheet_turn == 0
+      d.sheet_words = words
+      d.sheet_turn += 1
+    d.sheets_touched = false
+    d.sheet_loose = loose
+  let out = f"{l.width} {l.height} {l.dots} {l.dark} {d.quirks == Quirks.full} {length(d.letter_sizes)} {d.sheet_turn}"
   for address, sheet in l.files
     out += f"\n{address} {length(sheet)}"
-  return out + tree_sign(d, 0)
+  return out
 
 fn tree_sign(d: Document, top: int) -> text
   let out = ""
@@ -163,8 +170,16 @@ fn tree_sign(d: Document, top: int) -> text
 # Remembers how much there is after reading the sheets. What comes later is by the elements, and `rewind` takes it away again.
 fn mark_sheets(l: Looks, d: Document)
   l.style_name = name_id(d, "style")
+  for i in 0..length(l.cuts)
+    if l.cuts[i].sign == Sign.function and l.cuts[i].size == 4 and small_letters(cut_text(l, i)) == "attr"
+      let word = after_space(l, i + 1, l.cuts[i].close)
+      if word < l.cuts[i].close and l.cuts[word].sign == Sign.ident
+        l.shown_names[small_id(l, d, word)] = true
   for part in l.parts
     let check = part.check
+    if check == Check.attribute
+      l.asked_names[part.name] = true
+      l.asked_names[part.other] = true
     if check == Check.nth or check == Check.nth_last or check == Check.nth_type or check == Check.nth_last_type or check == Check.next or check == Check.later
       l.asks_order = true
     else if check == Check.empty
@@ -560,6 +575,7 @@ fn remember_state(l: Looks, d: Document)
 fn restyle(l: Looks, d: Document) -> bool
   l.formers = []
   l.done_before = l.done
+  l.roots_stay = true
   if l.room_version != d.room_version and (length(l.rooms) > 1 or l.asks_room)
     return false
   if l.done < 0 or l.state != [d.over, d.held, d.focused, d.aimed, d.full] or l.raised != d.raised
@@ -575,6 +591,13 @@ fn restyle(l: Looks, d: Document) -> bool
     if edit.what != 4
       noted += 1
     let node = int(edit.node)
+    if edit.what == 1 or edit.what == 3 or edit.what == 4
+      l.roots_stay = false
+    else if edit.what == 2 and edit.name != l.style_name and d.names[edit.name] != "class"
+      if not is_free_attribute(d, node, edit.name) or contains(l.shown_names, edit.name)
+        l.roots_stay = false
+      else if not contains(l.asked_names, edit.name)
+        continue
     if node >= length(d.nodes) or node > 0 and bit_and(d.nodes[node].flags, flag_inside) == 0
       continue
     if node == 0 or node == l.root
@@ -700,7 +723,7 @@ fn forget_styles(l: Looks, d: Document, top: int) -> bool
     at = d.nodes[at].next
   let node = top
   while node > 0
-    if d.nodes[node].kind == Kind.element and not d.uproots
+    if d.nodes[node].kind == Kind.element and l.roots_stay
       note_former(l, node)
     if l.asks_checked and d.nodes[node].kind == Kind.element and (d.nodes[node].name == n_input or d.nodes[node].name == n_option)
       return false

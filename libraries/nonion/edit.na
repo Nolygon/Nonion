@@ -19,9 +19,28 @@ fn note_edit(d: Document, what: int, node: int, name: int)
     d.judged = false
   d.stale = 3
   # A style or a class can turn out to change only the drawing.
-  if what != 5 and (what != 2 or not contains(["style", "class"], d.names[name]))
+  if what != 5 and (what != 2 or not contains(["style", "class"], d.names[name]) and not is_free_attribute(d, node, name))
     d.uproots = true
   d.edits += 1
+  d.noted += 1
+  if what == 2 and holds_sheet(d, node) or (what == 1 or what == 3) and node > 0 and (holds_sheet(d, node) or holds_sheet(d, d.nodes[node].parent))
+    d.sheets_touched = true
+
+# Whether an attribute only counts where a sheet asks for it: those that websites make up, and those for people who can't see the page.
+fn is_free_attribute(d: Document, node: int, name: int) -> bool
+  if node <= 0 or d.nodes[node].kind != Kind.element or d.nodes[node].space != Space.html
+    return false
+  let what = d.names[name]
+  if contains(["style", "class", "id", "dir", "lang", "slot", "part", "exportparts", "hidden", "name", "disabled", "readonly", "state", "accept-charset", "http-equiv"], what)
+    return false
+  return find(what, "-") >= 0 or what == "role" or what == "tabindex" or find(d.names[d.nodes[node].name], "-") >= 0
+
+# Whether the sheets of the page hang on this element, see `tree_sign` and `scheme_asked`.
+fn holds_sheet(d: Document, node: int) -> bool
+  if node <= 0 or d.nodes[node].kind != Kind.element
+    return false
+  let name = d.nodes[node].name
+  return name == n_style or name == n_link or d.names[name] == "meta"
 
 fn is_in_page(d: Document, node: int) -> bool
   return node == 0 or bit_and(d.nodes[node].flags, flag_inside) != 0
@@ -34,6 +53,8 @@ fn enter_page(d: Document, top: int)
   let node = top
   while node > 0
     d.nodes[node].flags = bit_or(d.nodes[node].flags, flag_inside)
+    if holds_sheet(d, node)
+      d.sheets_touched = true
     if named and d.nodes[node].attributes > 0 and d.nodes[node].kind == Kind.element
       let id = attribute(d, node, "id")
       if id != ""
@@ -59,6 +80,8 @@ fn leave_page(d: Document, top: int)
   let node = top
   while node > 0
     d.nodes[node].flags -= flag_inside
+    if holds_sheet(d, node)
+      d.sheets_touched = true
     if named and d.nodes[node].attributes > 0 and d.nodes[node].kind == Kind.element
       let id = attribute(d, node, "id")
       if id != ""
