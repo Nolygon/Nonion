@@ -1,0 +1,544 @@
+# Unpacks Brotli (RFC 7932), in which fonts for websites are packed. brotli.bin is the list of words that is part of it, and brotli.txt
+# has the ways to change them: what comes in front, how the word changes, and what comes behind.
+
+# `quick` has the letter for the next 9 bits, times 16, plus how many of them it takes, or -1 for a longer code. Those are looked up
+# by `first`, `counts` and `starts`, with one place for each length, and `list` has the letters in the order of their codes.
+record Coded quick:[int32] first:[int] counts:[int] starts:[int] list:[int32]
+
+# The blocks of one of the three kinds: the letters, the commands and the distances.
+record Turns kinds=1 now=0 before=1 left=16777216 types:Coded sizes:Coded
+
+record Brotli
+  what=""
+  at=0
+  held=0
+  count=0
+  out:bytes
+  size=0
+  wrong=false
+  words=""
+  changes:[text]
+
+# What is packed in `what`, when it unpacks to no more than `most` bytes.
+fn without_brotli(what: text, most: int) -> bytes or mistake
+  let b = Brotli(what=what, words=embed("brotli.bin"), changes=lines(embed("brotli.txt")), out=bytes(clamp(length(what) * 4, 1024, max(most, 1024))))
+  let window = shift_left(1, window_bits(b)) - 16
+  let recent = [4, 11, 15, 16]
+  let last = false
+  while not last and not b.wrong
+    last = next_bits(b, 1) == 1
+    if last and next_bits(b, 1) == 1
+      break
+    let nibbles = next_bits(b, 2) + 4
+    if nibbles == 7
+      # Something that isn't part of it.
+      if next_bits(b, 1) == 1
+        b.wrong = true
+      let bytes_of_size = next_bits(b, 2)
+      let size = 0
+      if bytes_of_size > 0
+        size = next_bits(b, bytes_of_size * 8) + 1
+      to_whole_byte(b)
+      b.at += size
+      continue
+    let size = next_bits(b, nibbles * 4) + 1
+    if b.size + size > most
+      fail "it's too large"
+    brotli_room(b, size, most)
+    if not last and next_bits(b, 1) == 1
+      to_whole_byte(b)
+      if b.at + size > length(what)
+        b.wrong = true
+        break
+      for i in 0..size
+        put_byte(b.out, b.size + i, what[b.at + i])
+      b.at += size
+      b.size += size
+    else
+      read_brotli_part(b, b.size + size, window, recent)
+  if b.wrong or b.at - b.count // 8 > length(what)
+    fail "it's damaged"
+  return slice(b.out, 0, b.size)
+
+fn brotli_room(b: Brotli, extra: int, most: int)
+  if b.size + extra > length(b.out)
+    let out = bytes(min(max(length(b.out) * 2, b.size + extra), max(most, 1024)))
+    put_bytes(out, 0, b.out)
+    b.out = out
+
+fn more_bits(b: Brotli)
+  while b.count <= 48
+    let x = 0
+    if b.at < length(b.what)
+      x = b.what[b.at]
+    else if b.at > length(b.what) + 8
+      b.wrong = true
+    b.at += 1
+    b.held = bit_or(b.held, shift_left(x, b.count))
+    b.count += 8
+
+fn next_bits(b: Brotli, count: int) -> int
+  if b.count < count
+    more_bits(b)
+  let out = bit_and(b.held, shift_left(1, count) - 1)
+  b.held = shift_right(b.held, count)
+  b.count -= count
+  return out
+
+fn to_whole_byte(b: Brotli)
+  next_bits(b, b.count % 8)
+  b.at -= b.count // 8
+  b.held = 0
+  b.count = 0
+
+fn window_bits(b: Brotli) -> int
+  if next_bits(b, 1) == 0
+    return 16
+  let n = next_bits(b, 3)
+  if n > 0
+    return 17 + n
+  n = next_bits(b, 3)
+  if n == 0
+    return 17
+  if n == 1
+    b.wrong = true
+  return 8 + n
+
+# A number from 1 to 256.
+fn next_count_of(b: Brotli) -> int
+  if next_bits(b, 1) == 0
+    return 1
+  let n = next_bits(b, 3)
+  return shift_left(1, n) + 1 + next_bits(b, n)
+
+fn coded(sizes: [int], one: int) -> Coded
+  let out = Coded(quick=filled(512, -1), first=filled(17, 0), counts=filled(17, 0), starts=filled(17, 0))
+  if one >= 0
+    # Only one letter, which takes no bits.
+    for i in 0..512
+      out.quick[i] = one * 16
+    return out
+  for size in sizes
+    if size > 0
+      out.counts[size] += 1
+  let code = 0
+  let start = 0
+  for size in 1..16
+    code = (code + out.counts[size - 1]) * 2
+    out.first[size] = code
+    out.starts[size] = start
+    start += out.counts[size]
+  let next = copy(out.starts)
+  out.list = filled(start, 0)
+  for i, size in sizes
+    if size == 0
+      continue
+    let place = next[size]
+    next[size] += 1
+    out.list[place] = i
+    if size <= 9
+      let x = out.first[size] + place - out.starts[size]
+      let turned = 0
+      for k in 0..size
+        turned = turned * 2 + bit_and(shift_right(x, k), 1)
+      while turned < 512
+        out.quick[turned] = i * 16 + size
+        turned += shift_left(1, size)
+  return out
+
+fn next_code(b: Brotli, codes: Coded) -> int
+  if b.count < 16
+    more_bits(b)
+  let quick = codes.quick[bit_and(b.held, 511)]
+  if quick >= 0
+    b.held = shift_right(b.held, quick % 16)
+    b.count -= quick % 16
+    return quick // 16
+  let code = 0
+  for size in 1..16
+    code = code * 2 + bit_and(b.held, 1)
+    b.held = shift_right(b.held, 1)
+    b.count -= 1
+    let place = code - codes.first[size]
+    if place >= 0 and place < codes.counts[size]
+      return codes.list[codes.starts[size] + place]
+  b.wrong = true
+  return 0
+
+# Reads which code each of `letters` letters has.
+fn read_coded(b: Brotli, letters: int) -> Coded
+  let nothing: [int] = []
+  let skipped = next_bits(b, 2)
+  if skipped == 1
+    let wide = 0
+    while shift_left(1, wide) < letters
+      wide += 1
+    let count = next_bits(b, 2) + 1
+    let list: [int] = []
+    for i in 0..count
+      let letter = next_bits(b, wide)
+      if letter >= letters or contains(list, letter)
+        b.wrong = true
+        return coded(nothing, 0)
+      push(list, letter)
+    if count == 1
+      return coded(nothing, list[0])
+    let sizes = filled(letters, 0)
+    let each = [1, 1]
+    if count == 3
+      each = [1, 2, 2]
+    else if count == 4
+      each = [2, 2, 2, 2]
+      if next_bits(b, 1) == 1
+        each = [1, 2, 3, 3]
+    for i, letter in list
+      sizes[letter] = each[i]
+    return coded(sizes, -1)
+  let sizes = filled(18, 0)
+  let room = 32
+  let used = 0
+  let one = 0
+  for i, place in [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    if i < skipped or room <= 0
+      continue
+    if b.count < 4
+      more_bits(b)
+    let four = bit_and(b.held, 15)
+    next_bits(b, [2, 2, 2, 3, 2, 2, 2, 4][four % 8])
+    let size = [0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5][four]
+    sizes[place] = size
+    if size > 0
+      room -= shift_right(32, size)
+      used += 1
+      one = place
+  if room != 0 and used != 1
+    b.wrong = true
+    return coded(nothing, 0)
+  if used != 1
+    one = -1
+  let codes = coded(sizes, one)
+  let out = filled(letters, 0)
+  let at = 0
+  let before = 8
+  let run = 0
+  let running = 0
+  room = 32768
+  while at < letters and room > 0 and not b.wrong
+    let x = next_code(b, codes)
+    if x < 16
+      run = 0
+      out[at] = x
+      at += 1
+      if x > 0
+        before = x
+        room -= shift_right(32768, x)
+      continue
+    let size = 0
+    if x == 16
+      size = before
+    if running != size
+      run = 0
+      running = size
+    let had = run
+    if run > 0
+      run = shift_left(run - 2, x - 14)
+    run += next_bits(b, x - 14) + 3
+    if at + run - had > letters
+      b.wrong = true
+      return coded(nothing, 0)
+    for i in had..run
+      out[at] = size
+      at += 1
+    if size > 0
+      room -= shift_left(run - had, 15 - size)
+  if room != 0
+    b.wrong = true
+    return coded(nothing, 0)
+  return coded(out, -1)
+
+fn read_turns(b: Brotli) -> Turns
+  let out = Turns(kinds=next_count_of(b))
+  if out.kinds > 1
+    out.types = read_coded(b, out.kinds + 2)
+    out.sizes = read_coded(b, 26)
+    let sizes = out.sizes
+    if sizes
+      out.left = next_turn_size(b, sizes)
+  return out
+
+fn next_turn_size(b: Brotli, sizes: Coded) -> int
+  let x = min(next_code(b, sizes), 25)
+  let starts = [1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625]
+  let extra = [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24]
+  return starts[x] + next_bits(b, extra[x])
+
+# The next block of a kind begins.
+fn turn(b: Brotli, turns: Turns)
+  let types = turns.types
+  let sizes = turns.sizes
+  if not types or not sizes
+    turns.left = 16777216
+    return
+  let x = next_code(b, types)
+  let now = x - 2
+  if x == 0
+    now = turns.before
+  else if x == 1
+    now = (turns.now + 1) % turns.kinds
+  turns.before = turns.now
+  turns.now = min(now, turns.kinds - 1)
+  turns.left = next_turn_size(b, sizes)
+
+# Which of `trees` codes counts in each case.
+fn read_cases(b: Brotli, size: int, trees: int) -> [int]
+  let out = filled(size, 0)
+  if trees < 2
+    return out
+  let runs = 0
+  if next_bits(b, 1) == 1
+    runs = next_bits(b, 4) + 1
+  let codes = read_coded(b, trees + runs)
+  let at = 0
+  while at < size and not b.wrong
+    let x = next_code(b, codes)
+    if x == 0
+      at += 1
+    else if x <= runs
+      at += shift_left(1, x) + next_bits(b, x)
+      if at > size
+        b.wrong = true
+    else
+      out[at] = x - runs
+      at += 1
+  if next_bits(b, 1) == 1
+    # They are written as how far each was from the front of a list, and go to its front.
+    let list: [int] = []
+    for i in 0..256
+      push(list, i)
+    for i in 0..size
+      let place = out[i]
+      let value = list[place]
+      out[i] = value
+      while place > 0
+        list[place] = list[place - 1]
+        place -= 1
+      list[0] = value
+  return out
+
+# How the two bytes before a letter say which code it has: 512 numbers for each of the 4 ways, first for the last byte.
+fn brotli_cases() -> [int]
+  let out = filled(2048, 0)
+  let signs = [0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 12, 16, 12, 12, 20, 12, 16, 24, 28, 12, 12, 32, 12, 36, 12, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 32, 32, 24, 40, 28, 12, 12]
+  let big = [48, 52, 52, 52, 48, 52, 52, 52, 48, 52, 52, 52, 52, 52, 48, 52, 52, 52, 52, 52, 48, 52, 52, 52, 52, 52]
+  for x in 0..256
+    out[x] = x % 64
+    out[512 + x] = x // 4
+    let one = 0
+    let two = 0
+    if x < 65
+      one = signs[x]
+    else if x < 91
+      one = big[x - 65]
+    else if x == 91
+      one = 24
+    else if x == 93
+      one = 28
+    else if x < 97
+      one = 12
+    else if x < 123
+      one = big[x - 97] + 8
+    else if x == 123
+      one = 24
+    else if x == 124 or x == 126
+      one = 12
+    else if x == 125
+      one = 28
+    else if x >= 128
+      one = x % 2 + pick_whole(x >= 192, 2, 0)
+    if x >= 48 and x <= 57 or x >= 65 and x <= 90 or x >= 224
+      two = 2
+    else if x >= 97 and x <= 122
+      two = 3
+    else if x > 32 and x < 127
+      two = 1
+    out[1024 + x] = one
+    out[1280 + x] = two
+    let sign = 0
+    for from in [1, 16, 64, 128, 192, 240, 255]
+      if x >= from
+        sign += 1
+    out[1536 + x] = sign * 8
+    out[1792 + x] = sign
+  return out
+
+fn pick_whole(first: bool, one: int, other: int) -> int
+  if first
+    return one
+  return other
+
+# A part with codes of its own, up to `end`.
+fn read_brotli_part(b: Brotli, end: int, window: int, recent: [int])
+  let letters = read_turns(b)
+  let commands = read_turns(b)
+  let ways = read_turns(b)
+  let small = next_bits(b, 2)
+  let direct = shift_left(next_bits(b, 4), small)
+  let modes: [int] = []
+  for i in 0..letters.kinds
+    push(modes, next_bits(b, 2) * 512)
+  let letter_trees = next_count_of(b)
+  let letter_cases = read_cases(b, letters.kinds * 64, letter_trees)
+  let way_trees = next_count_of(b)
+  let way_cases = read_cases(b, ways.kinds * 4, way_trees)
+  let letter_codes: [Coded] = []
+  for i in 0..letter_trees
+    push(letter_codes, read_coded(b, 256))
+  let command_codes: [Coded] = []
+  for i in 0..commands.kinds
+    push(command_codes, read_coded(b, 704))
+  let way_codes: [Coded] = []
+  for i in 0..way_trees
+    push(way_codes, read_coded(b, 16 + direct + shift_left(48, small)))
+  if b.wrong
+    return
+  let cases = brotli_cases()
+  let new_starts = [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594]
+  let new_more = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24]
+  let old_starts = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118]
+  let old_more = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24]
+  let new_rows = [0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16]
+  let old_rows = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16]
+  let one = 0
+  let two = 0
+  if b.size > 0
+    one = get_byte(b.out, b.size - 1)
+  if b.size > 1
+    two = get_byte(b.out, b.size - 2)
+  while b.size < end and not b.wrong
+    if commands.left == 0
+      turn(b, commands)
+    commands.left -= 1
+    let command = min(next_code(b, command_codes[commands.now]), 703)
+    let new = new_rows[command // 64] + command // 8 % 8
+    let old = old_rows[command // 64] + command % 8
+    let fresh = new_starts[new] + next_bits(b, new_more[new])
+    let count = old_starts[old] + next_bits(b, old_more[old])
+    if b.size + fresh > end
+      b.wrong = true
+      return
+    for i in 0..fresh
+      if letters.left == 0
+        turn(b, letters)
+      letters.left -= 1
+      let mode = modes[letters.now]
+      let case = bit_or(cases[mode + one], cases[mode + 256 + two])
+      two = one
+      one = next_code(b, letter_codes[letter_cases[letters.now * 64 + case]])
+      put_byte(b.out, b.size, one)
+      b.size += 1
+    if b.size >= end or b.wrong
+      return
+    let way = 0
+    if command >= 128
+      if ways.left == 0
+        turn(b, ways)
+      ways.left -= 1
+      way = next_code(b, way_codes[way_cases[ways.now * 4 + min(count - 2, 3)]])
+    let back = 0
+    if way < 4
+      back = recent[way]
+    else if way < 16
+      let step = [-1, 1, -2, 2, -3, 3][(way - 4) % 6]
+      back = recent[(way - 4) // 6] + step
+    else if way < 16 + direct
+      back = way - 15
+    else
+      let rest = way - direct - 16
+      let bits = 1 + shift_right(rest, small + 1)
+      let start = shift_left(2 + bit_and(shift_right(rest, small), 1), bits) - 4
+      back = shift_left(start + next_bits(b, bits), small) + bit_and(rest, shift_left(1, small) - 1) + direct + 1
+    if back <= 0
+      b.wrong = true
+      return
+    let reach = min(window, b.size)
+    if back > reach
+      add_brotli_word(b, back - reach - 1, count, end)
+    else
+      if way != 0
+        insert(recent, 0, back)
+        pop(recent)
+      if b.size + count > end
+        b.wrong = true
+        return
+      let to = b.size
+      for i in 0..count
+        put_byte(b.out, to + i, get_byte(b.out, to - back + i))
+      b.size += count
+    if b.size > 0
+      one = get_byte(b.out, b.size - 1)
+    if b.size > 1
+      two = get_byte(b.out, b.size - 2)
+
+# A word of the list, maybe changed.
+fn add_brotli_word(b: Brotli, which: int, size: int, end: int)
+  if size < 4 or size > 24
+    b.wrong = true
+    return
+  let bits = [10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5]
+  let start = 0
+  for i in 4..size
+    start += shift_left(i, bits[i - 4])
+  let change = shift_right(which, bits[size - 4])
+  if change > 120
+    b.wrong = true
+    return
+  start += bit_and(which, shift_left(1, bits[size - 4]) - 1) * size
+  let row = split(b.changes[change], " ")
+  let word = slice(b.words, start, start + size)
+  let how = int(row[1]) else 0
+  if how < 0
+    word = slice(word, 0, max(size + how, 0))
+  else if how > 0 and how < 10
+    word = slice(word, min(how, size), size)
+  let before = unmasked(row[0])
+  let from = b.size + length(before)
+  let to = from + size
+  let whole = before + word + unmasked(row[2])
+  if b.size + length(whole) > end
+    b.wrong = true
+    return
+  for i in 0..length(whole)
+    put_byte(b.out, b.size + i, whole[i])
+  b.size += length(whole)
+  if how >= 10
+    # Larger letters, as Brotli has them.
+    let i = from
+    while i < to
+      let c = get_byte(b.out, i)
+      if c < 192
+        if c >= 97 and c <= 122
+          put_byte(b.out, i, c - 32)
+        i += 1
+      else if c < 224
+        if i + 1 < to
+          put_byte(b.out, i + 1, bit_xor(get_byte(b.out, i + 1), 32))
+        i += 2
+      else
+        if i + 2 < to
+          put_byte(b.out, i + 2, bit_xor(get_byte(b.out, i + 2), 5))
+        i += 3
+      if how == 10
+        break
+
+# A part of a line in brotli.txt, where `%` stands in front of the number of a sign that would be in the way there.
+fn unmasked(what: text) -> text
+  let out: [int] = []
+  let i = 0
+  while i < length(what)
+    if what[i] == 37 and i + 2 < length(what)
+      push(out, find("0123456789abcdef", slice(what, i + 1, i + 2)) * 16 + find("0123456789abcdef", slice(what, i + 2, i + 3)))
+      i += 2
+    else
+      push(out, what[i])
+    i += 1
+  return from_bytes(out)

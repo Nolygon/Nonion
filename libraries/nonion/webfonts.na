@@ -1,0 +1,223 @@
+# Fonts that a page brings along: `@font-face`, and which of them a kind of letters needs.
+# https://www.w3.org/TR/css-fonts-4/#font-face-rule and #font-matching-algorithm
+use nonion
+use css
+use fills
+use sheets
+use styles
+
+# One `@font-face`. `ranges` has the first and the last number of each stretch of letters that are in the file, or nothing for all. With
+# `locals`, it is only another name for fonts of the computer.
+record WebFont
+  address=""
+  locals:[text]
+  low=400
+  high=400
+  slanted=false
+  ranges:[int]
+  hides=false
+
+fn read_font_face(l: Looks, from: int, to: int)
+  let one = WebFont()
+  let family = ""
+  let at = from
+  while at < to
+    let stop = at
+    while stop < to and l.cuts[stop].sign != Sign.semicolon
+      stop = after(l, stop)
+    stop = min(stop, to)
+    let name = after_space(l, at, stop)
+    at = stop + 1
+    if name >= stop or l.cuts[name].sign != Sign.ident
+      continue
+    let what = small_letters(cut_text(l, name))
+    let value = after_space(l, name + 1, stop)
+    if value >= stop or l.cuts[value].sign != Sign.colon
+      continue
+    value = after_space(l, value + 1, stop)
+    if value >= stop
+      continue
+    if what == "font-family"
+      family = ""
+      while value < stop
+        if family != ""
+          family += " "
+        family += small_letters(cut_text(l, value))
+        value = after_space(l, value + 1, stop)
+    else if what == "src"
+      read_font_sources(l, one, value, stop)
+    else if what == "font-weight"
+      let numbers: [int] = []
+      while value < stop
+        if l.cuts[value].sign == Sign.digits
+          push(numbers, clamp(int(clamp(number(l.cuts[value].value), 1.0, 1000.0)), 1, 1000))
+        else if is_word(l, value, stop, "bold")
+          push(numbers, 700)
+        else if l.cuts[value].sign == Sign.ident
+          push(numbers, 400)
+        value = after(l, value)
+      if length(numbers) > 0
+        one.low = min(numbers[0], numbers[length(numbers) - 1])
+        one.high = max(numbers[0], numbers[length(numbers) - 1])
+    else if what == "font-style"
+      one.slanted = not is_word(l, value, stop, "normal")
+    else if what == "font-display"
+      one.hides = is_word(l, value, stop, "block")
+    else if what == "unicode-range"
+      one.ranges = letter_ranges(cuts_text(l, value, stop))
+  if family == "" or one.address == "" and length(one.locals) == 0
+    return
+  if not contains(l.web_families, family)
+    l.web_families[family] = WebFamily()
+  push(l.web_families[family].fonts, length(l.web_fonts))
+  push(l.web_fonts, one)
+
+fn read_font_sources(l: Looks, one: WebFont, from: int, to: int)
+  one.address = ""
+  one.locals = []
+  let at = from
+  while at < to
+    let end = comma_from(l, at, to)
+    let first = after_space(l, at, end)
+    at = end + 1
+    if first >= end
+      continue
+    if l.cuts[first].sign == Sign.function and small_letters(cut_text(l, first)) == "local"
+      let name = after_space(l, first + 1, l.cuts[first].close)
+      let said = ""
+      while name < l.cuts[first].close
+        if said != ""
+          said += " "
+        said += small_letters(cut_text(l, name))
+        name = after_space(l, name + 1, l.cuts[first].close)
+      if said != ""
+        push(one.locals, said)
+      continue
+    let address = picture_named(l, first)
+    if address == "" or one.address != ""
+      continue
+    let form = ""
+    let next = after_space(l, after(l, first), end)
+    if next < end and l.cuts[next].sign == Sign.function and small_letters(cut_text(l, next)) == "format"
+      let word = after_space(l, next + 1, l.cuts[next].close)
+      if word < l.cuts[next].close
+        form = small_letters(cut_text(l, word))
+    if form == ""
+      # Nothing says what it is, so the end of the address has to do.
+      let plain = small_letters(split(split(address, "#")[0], "?")[0])
+      if not ends_with(plain, ".woff") and not ends_with(plain, ".eot") and not ends_with(plain, ".svg")
+        one.address = address
+    else if contains([" woff2 ", " truetype ", " opentype ", " woff2-variations ", " truetype-variations ", " opentype-variations "], " " + form + " ")
+      one.address = address
+
+# `U+0-FF, U+4??`
+fn letter_ranges(what: text) -> [int]
+  let out: [int] = []
+  for one in split(lower(what), ",")
+    let part = trim(one)
+    if not starts_with(part, "u+")
+      continue
+    let ends = split(slice(part, 2, length(part)), "-")
+    let low = hex_number(replace(ends[0], "?", "0"))
+    let high = hex_number(replace(ends[length(ends) - 1], "?", "f"))
+    if low >= 0 and high >= low
+      push(out, low, high)
+  return out
+
+fn hex_number(what: text) -> int
+  let out = 0
+  if what == "" or length(what) > 6
+    return -1
+  for i in 0..length(what)
+    let digit = hex_digit(what[i])
+    if digit < 0
+      return -1
+    out = out * 16 + digit
+  return out
+
+# What the program tries for a kind of letters, one after the other. See `FontChoice`.
+fn choices_for(l: Looks, g: Plan, which: int) -> [FontChoice]
+  let out: [FontChoice] = []
+  let face = g.faces[which]
+  let used: {int: bool} = {}
+  let looked = false
+  for family in split(face.families, ",")
+    if not contains(l.web_families, family)
+      push(out, FontChoice(family=family))
+      continue
+    if not looked
+      looked = true
+      for word in g.words
+        if word.face == which
+          add_letters_of(word.what, used)
+    add_web_choices(l, out, l.web_families[family].fonts, face.weight, face.slanted, used)
+  return out
+
+fn add_letters_of(what: text, used: {int: bool})
+  let i = 0
+  while i < length(what)
+    let code = what[i]
+    i += 1
+    if code >= 192
+      code -= pick_whole(code >= 240, 240, pick_whole(code >= 224, 224, 192))
+      while i < length(what) and what[i] >= 128 and what[i] < 192
+        code = code * 64 + what[i] - 128
+        i += 1
+    used[code] = true
+
+fn add_web_choices(l: Looks, out: [FontChoice], fonts: [int], weight: int, slanted: bool, used: {int: bool})
+  # Those that lean as wanted, or else all.
+  let leaning: [int] = []
+  for at in fonts
+    if l.web_fonts[at].slanted == slanted
+      push(leaning, at)
+  if length(leaning) == 0
+    leaning = copy(fonts)
+  let best = -1
+  let best_far = 0
+  for at in leaning
+    let far = far_from_weight(l.web_fonts[at].low, l.web_fonts[at].high, weight)
+    if best < 0 or far < best_far
+      best = at
+      best_far = far
+  if best < 0
+    return
+  let low = l.web_fonts[best].low
+  let high = l.web_fonts[best].high
+  # The last one that has a letter counts, as with all rules.
+  for k in 0..length(leaning)
+    let one = l.web_fonts[leaning[length(leaning) - 1 - k]]
+    if one.low != low or one.high != high or not has_some(one.ranges, used)
+      continue
+    if one.address == ""
+      for name in one.locals
+        push(out, FontChoice(family=name))
+      continue
+    push(out, FontChoice(address=one.address, weight=clamp(weight, low, high), slanted=one.slanted, hides=one.hides, bolder=weight >= 600 and high < 600))
+
+# How well a font fits, where less is better: first those on the right side of the weight.
+fn far_from_weight(low: int, high: int, weight: int) -> int
+  if weight >= low and weight <= high
+    return 0
+  if weight >= 400 and weight <= 500
+    if low > weight and low <= 500
+      return low - weight
+    if high < weight
+      return 1000 + weight - high
+    return 3000 + low - weight
+  if weight < 400
+    if high < weight
+      return weight - high
+    return 2000 + low - weight
+  if low > weight
+    return low - weight
+  return 2000 + weight - high
+
+fn has_some(ranges: [int], used: {int: bool}) -> bool
+  if length(ranges) == 0
+    return true
+  for code, there in used
+    for i in 0..length(ranges) // 2
+      if code >= ranges[i * 2] and code <= ranges[i * 2 + 1]
+        return true
+  return false

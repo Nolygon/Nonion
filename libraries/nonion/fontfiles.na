@@ -1,0 +1,766 @@
+# Font files from websites. A WOFF2 file (https://www.w3.org/TR/WOFF2/) becomes a plain .ttf or .otf file, and one that holds a font from
+# thin to bold becomes the font at one place in between. Whatever draws letters only has to read plain files then.
+use brotli
+
+# A part of a font, such as `glyf`.
+record FontPart name="" data=""
+
+# What is read from one place on. Behind the end are only zeros, and `wrong` says that something was wanted there.
+record Reader data="" at=0 end=0 wrong=false
+
+# The outline of a letter: for each line around it which point is the last, and its points. `plain` says which are on the line. A letter that
+# is made of others has `parts` instead: 8 numbers for each, which are its flags, its number, how far it is moved, and how it is turned.
+record Outline ends:[int] x:[int] y:[int] plain:[bool] parts:[int]
+
+# The largest font that is read, unpacked.
+const most_font = 33554432
+
+# A plain font file for what a website has sent, at this weight if the file has several. `italic` is for those that can lean.
+fn plain_font(data: text, weight: number, wide: number, italic: bool) -> text or mistake
+  let parts: [FontPart] = []
+  if starts_with(data, "wOF2")
+    parts = try woff2_parts(data)
+  else if starts_with(data, "wOFF")
+    fail "fonts in the older WOFF form aren't read"
+  else
+    parts = try font_parts(data)
+  if find_part(parts, "fvar") >= 0 and find_part(parts, "gvar") >= 0 and find_part(parts, "glyf") >= 0
+    font_at(parts, weight, wide, italic)
+  else if not starts_with(data, "wOF2")
+    return copy(data)
+  return joined_font(parts)
+
+fn find_part(parts: [FontPart], name: text) -> int
+  for i, part in parts
+    if part.name == name
+      return i
+  return -1
+
+fn font_part(parts: [FontPart], name: text) -> text
+  let at = find_part(parts, name)
+  if at < 0
+    return ""
+  return parts[at].data
+
+fn set_part(parts: [FontPart], name: text, data: text)
+  let at = find_part(parts, name)
+  if at < 0
+    push(parts, FontPart(name=name, data=data))
+  else
+    parts[at].data = data
+
+fn drop_part(parts: [FontPart], name: text)
+  let at = find_part(parts, name)
+  if at >= 0
+    remove(parts, at)
+
+fn get1(data: text, at: int) -> int
+  if at < 0 or at >= length(data)
+    return 0
+  return data[at]
+
+fn get2(data: text, at: int) -> int
+  if at < 0 or at + 1 >= length(data)
+    return 0
+  return data[at] * 256 + data[at + 1]
+
+fn get2_signed(data: text, at: int) -> int
+  let out = get2(data, at)
+  if out >= 32768
+    return out - 65536
+  return out
+
+fn get4(data: text, at: int) -> int
+  return get2(data, at) * 65536 + get2(data, at + 2)
+
+fn read1(r: Reader) -> int
+  if r.at >= r.end
+    r.wrong = true
+    return 0
+  r.at += 1
+  return get1(r.data, r.at - 1)
+
+fn read2(r: Reader) -> int
+  let high = read1(r)
+  return high * 256 + read1(r)
+
+fn read2_signed(r: Reader) -> int
+  let out = read2(r)
+  if out >= 32768
+    return out - 65536
+  return out
+
+fn read4(r: Reader) -> int
+  let high = read2(r)
+  return high * 65536 + read2(r)
+
+fn add2(out: [int], what: int)
+  push(out, bit_and(shift_right(bit_and(what, 65535), 8), 255), bit_and(what, 255))
+
+fn add4(out: [int], what: int)
+  add2(out, bit_and(shift_right(what, 16), 65535))
+  add2(out, bit_and(what, 65535))
+
+fn part_between(data: text, from: int, to: int) -> text
+  let start = clamp(from, 0, length(data))
+  return slice(data, start, clamp(to, start, length(data)))
+
+# The parts of a plain file.
+fn font_parts(data: text) -> [FontPart] or mistake
+  let start = 0
+  if starts_with(data, "ttcf")
+    start = get4(data, 12)
+  let kind = get4(data, start)
+  if kind != 65536 and kind != 1330926671 and kind != 1953658213
+    fail "this isn't a font"
+  let out: [FontPart] = []
+  for i in 0..min(get2(data, start + 4), 100)
+    let at = start + 12 + i * 16
+    let from = get4(data, at + 8)
+    push(out, FontPart(name=part_between(data, at, at + 4), data=part_between(data, from, from + get4(data, at + 12))))
+  return out
+
+fn joined_font(parts: [FontPart]) -> text
+  let out: [int] = []
+  if find_part(parts, "CFF ") >= 0 or find_part(parts, "CFF2") >= 0
+    add4(out, 1330926671)
+  else
+    add4(out, 65536)
+  let count = length(parts)
+  add2(out, count)
+  let power = 1
+  let steps = 0
+  while power * 2 <= count
+    power *= 2
+    steps += 1
+  add2(out, power * 16)
+  add2(out, steps)
+  add2(out, (count - power) * 16)
+  let names: [text] = []
+  for part in parts
+    push(names, copy(part.name))
+  sort(names)
+  let at = 12 + count * 16
+  let bodies: [text] = []
+  for name in names
+    let data = font_part(parts, name)
+    for i in 0..4
+      push(out, get1(name, i))
+    # Nobody looks at the sum of a part.
+    add4(out, 0)
+    add4(out, at)
+    add4(out, length(data))
+    push(bodies, data)
+    at += length(data)
+    while at % 4 != 0
+      push(bodies, from_bytes([0]))
+      at += 1
+  return from_bytes(out) + join(bodies, "")
+
+# A number with 7 bits in each byte.
+fn read_sevens(r: Reader) -> int
+  let out = 0
+  for i in 0..5
+    let x = read1(r)
+    out = out * 128 + x % 128
+    if x < 128
+      return out
+  r.wrong = true
+  return 0
+
+const woff2_names = "cmap head hhea hmtx maxp name OS/2 post cvt_ fpgm glyf loca prep CFF_ VORG EBDT EBLC gasp hdmx kern LTSH PCLT VDMX vhea vmtx BASE GDEF GPOS GSUB EBSC JSTF MATH CBDT CBLC COLR CPAL SVG_ sbix acnt avar bdat bloc bsln cvar fdsc feat fmtx fvar gvar hsty just lcar mort morx opbd prop trak Zapf Silf Glat Gloc Feat Sill"
+
+fn woff2_parts(data: text) -> [FontPart] or mistake
+  let r = Reader(data=data, at=12, end=length(data))
+  let count = read2(r)
+  if get4(data, 4) == 1953784678
+    fail "this file has several fonts"
+  r.at = 20
+  let packed = read4(r)
+  r.at = 48
+  let names = split(woff2_names, " ")
+  let out: [FontPart] = []
+  let sizes: [int] = []
+  let changed: [bool] = []
+  let whole = 0
+  for i in 0..min(count, 100)
+    let flags = read1(r)
+    let name = ""
+    if flags % 64 == 63
+      name = part_between(data, r.at, r.at + 4)
+      r.at += 4
+    else
+      name = replace(names[flags % 64], "_", " ")
+    let size = read_sevens(r)
+    let way = flags // 64
+    let other = way != 0
+    if name == "glyf" or name == "loca"
+      other = way != 3
+    if other
+      size = read_sevens(r)
+    push(out, FontPart(name=name))
+    push(sizes, size)
+    push(changed, other)
+    whole += size
+  if r.wrong or whole > most_font
+    fail "this font is damaged"
+  let unpacked = try without_brotli(part_between(data, r.at, r.at + packed), most_font)
+  let at = 0
+  let all: [int] = []
+  for i in 0..length(unpacked)
+    push(all, get_byte(unpacked, i))
+  let bodies = from_bytes(all)
+  let widths = false
+  let letters = false
+  for i, part in out
+    part.data = part_between(bodies, at, at + sizes[i])
+    at += sizes[i]
+    if changed[i] and part.name == "glyf"
+      letters = true
+    if changed[i] and part.name == "hmtx"
+      widths = true
+  if letters
+    try undo_letters(out)
+  if widths
+    try undo_widths(out)
+  return out
+
+# A number that takes one to three bytes.
+fn read_short(r: Reader) -> int
+  let x = read1(r)
+  if x == 253
+    return read2(r)
+  if x == 255
+    return read1(r) + 253
+  if x == 254
+    return read1(r) + 506
+  return x
+
+fn with_sign(flag: int, size: int) -> int
+  if flag % 2 == 1
+    return size
+  return -size
+
+# WOFF2 sorts what is in the outlines by its kind, which packs better.
+fn undo_letters(parts: [FontPart]) or mistake
+  let data = font_part(parts, "glyf")
+  let count = get2(data, 4)
+  let at = 36
+  let streams: [Reader] = []
+  for i in 0..7
+    let size = get4(data, 8 + i * 4)
+    push(streams, Reader(data=data, at=at, end=min(at + size, length(data))))
+    at += size
+  let lines = streams[0]
+  let points = streams[1]
+  let flags = streams[2]
+  let places = streams[3]
+  let made = streams[4]
+  let boxes = streams[5]
+  let bits = boxes.at
+  boxes.at += (count + 31) // 32 * 4
+  let out = Letters()
+  push(out.places, 0)
+  for which in 0..count
+    let rings = read2_signed(lines)
+    let one = Outline()
+    if rings < 0
+      let goes_on = true
+      let hints = false
+      while goes_on and not made.wrong and length(one.parts) < 800
+        let kind = read2(made)
+        read_font_part(made, kind, one)
+        goes_on = bit_and(kind, 32) != 0
+        hints = hints or bit_and(kind, 256) != 0
+      if hints
+        read_short(places)
+    else if rings > 0
+      let last = -1
+      for i in 0..rings
+        last += read_short(points)
+        push(one.ends, last)
+        if points.wrong or last > 65535
+          fail "this font is damaged"
+      let x = 0
+      let y = 0
+      for i in 0..last + 1
+        let flag = read1(flags)
+        push(one.plain, flag < 128)
+        flag = flag % 128
+        if flag < 10
+          y += with_sign(flag, flag // 2 * 256 + read1(places))
+        else if flag < 20
+          x += with_sign(flag, (flag - 10) // 2 * 256 + read1(places))
+        else if flag < 84
+          let rest = flag - 20
+          let both = read1(places)
+          x += with_sign(flag, 1 + rest // 16 * 16 + both // 16)
+          y += with_sign(flag // 2, 1 + rest // 4 % 4 * 16 + both % 16)
+        else if flag < 120
+          let rest = flag - 84
+          x += with_sign(flag, 1 + rest // 12 * 256 + read1(places))
+          y += with_sign(flag // 2, 1 + rest % 12 // 4 * 256 + read1(places))
+        else if flag < 124
+          let first = read1(places)
+          let both = read1(places)
+          x += with_sign(flag, first * 16 + both // 16)
+          y += with_sign(flag // 2, both % 16 * 256 + read1(places))
+        else
+          x += with_sign(flag, read2(places))
+          y += with_sign(flag // 2, read2(places))
+        push(one.x, x)
+        push(one.y, y)
+      read_short(places)
+    if flags.wrong or places.wrong or made.wrong or lines.wrong
+      fail "this font is damaged"
+    let box: [int] = []
+    if bit_and(get1(data, bits + which // 8), shift_right(128, which % 8)) != 0
+      for i in 0..4
+        push(box, read2_signed(boxes))
+    add_font_letter(out, one, box)
+  set_letters(parts, out)
+
+# All outlines of a font, as they are in a file.
+record Letters data:[int] places:[int] lefts:[int]
+
+fn set_letters(parts: [FontPart], all: Letters)
+  set_part(parts, "glyf", from_bytes(all.data))
+  let places: [int] = []
+  for place in all.places
+    add4(places, place)
+  set_part(parts, "loca", from_bytes(places))
+  let head = font_part(parts, "head")
+  if length(head) >= 54
+    set_part(parts, "head", slice(head, 0, 50) + from_bytes([0, 1]) + slice(head, 52, length(head)))
+
+fn turned_size(kind: int) -> int
+  if bit_and(kind, 8) != 0
+    return 1
+  if bit_and(kind, 64) != 0
+    return 2
+  if bit_and(kind, 128) != 0
+    return 4
+  return 0
+
+# One letter that is a part of another one, behind its flags.
+fn read_font_part(r: Reader, kind: int, one: Outline)
+  push(one.parts, kind, read2(r))
+  if bit_and(kind, 1) != 0
+    push(one.parts, read2_signed(r), read2_signed(r))
+  else
+    let x = read1(r)
+    let y = read1(r)
+    if bit_and(kind, 2) != 0
+      if x > 127
+        x -= 256
+      if y > 127
+        y -= 256
+    push(one.parts, x, y)
+  let turned = [0, 0, 0, 0]
+  let size = turned_size(kind)
+  for i in 0..size
+    turned[i] = read2(r)
+  push(one.parts, turned[0], turned[1], turned[2], turned[3])
+
+fn add_font_letter(all: Letters, one: Outline, box: [int])
+  let out = all.data
+  let sides = copy(box)
+  if length(one.parts) == 0 and length(one.x) > 0 and length(sides) == 0
+    sides = [one.x[0], one.y[0], one.x[0], one.y[0]]
+    for i, x in one.x
+      sides[0] = min(sides[0], x)
+      sides[1] = min(sides[1], one.y[i])
+      sides[2] = max(sides[2], x)
+      sides[3] = max(sides[3], one.y[i])
+  while length(sides) < 4
+    push(sides, 0)
+  push(all.lefts, sides[0])
+  if length(one.parts) > 0
+    add2(out, 65535)
+    for side in sides
+      add2(out, side)
+    let count = length(one.parts) // 8
+    for i in 0..count
+      let kind = one.parts[i * 8]
+      let size = turned_size(kind)
+      # Whole numbers, no hints, and whether another part comes.
+      kind = bit_or(bit_and(kind, 65535 - 32 - 256), 1)
+      if i + 1 < count
+        kind += 32
+      add2(out, kind)
+      for k in 1..4 + size
+        add2(out, one.parts[i * 8 + k])
+  else if length(one.x) > 0
+    add2(out, length(one.ends))
+    for side in sides
+      add2(out, side)
+    for end in one.ends
+      add2(out, end)
+    add2(out, 0)
+    for on_line in one.plain
+      push(out, pick_whole(on_line, 1, 0))
+    add_places(out, one.x)
+    add_places(out, one.y)
+  while length(out) % 4 != 0
+    push(out, 0)
+  push(all.places, length(out))
+
+# How far each place is from the one before it.
+fn add_places(out: [int], places: [int])
+  let before = 0
+  for place in places
+    add2(out, place - before)
+    before = place
+
+# Where the letters start needn't be said, because it is in their outlines.
+fn undo_widths(parts: [FontPart]) or mistake
+  let data = font_part(parts, "hmtx")
+  let r = Reader(data=data, at=1, end=length(data))
+  let flags = get1(data, 0)
+  let count = get2(font_part(parts, "maxp"), 4)
+  let wide = min(get2(font_part(parts, "hhea"), 34), count)
+  let widths: [int] = []
+  for i in 0..wide
+    push(widths, read2(r))
+  let letters = font_part(parts, "glyf")
+  let places = font_part(parts, "loca")
+  let out: [int] = []
+  for i in 0..count
+    if i < wide
+      add2(out, widths[i])
+    if i < wide and bit_and(flags, 1) == 0 or i >= wide and bit_and(flags, 2) == 0
+      add2(out, read2(r))
+    else
+      let at = get4(places, i * 4)
+      if get4(places, i * 4 + 4) > at
+        add2(out, get2(letters, at + 2))
+      else
+        add2(out, 0)
+  if r.wrong
+    fail "this font is damaged"
+  set_part(parts, "hmtx", from_bytes(out))
+
+# The outline of a letter in a plain file.
+fn outline_in(letters: text, from: int, to: int) -> Outline
+  let out = Outline()
+  if to <= from
+    return out
+  let r = Reader(data=letters, at=from, end=min(to, length(letters)))
+  let count = read2_signed(r)
+  r.at += 8
+  if count < 0
+    let goes_on = true
+    while goes_on and not r.wrong and length(out.parts) < 800
+      let kind = read2(r)
+      read_font_part(r, kind, out)
+      goes_on = bit_and(kind, 32) != 0
+    return out
+  let last = -1
+  for i in 0..count
+    last = max(read2(r), last)
+    push(out.ends, last)
+  if r.wrong
+    return Outline()
+  let hints = read2(r)
+  r.at += hints
+  let flags: [int] = []
+  while length(flags) < last + 1 and not r.wrong
+    let flag = read1(r)
+    push(flags, flag)
+    if bit_and(flag, 8) != 0
+      for i in 0..read1(r)
+        push(flags, flag)
+  for flag in flags
+    push(out.plain, flag % 2 == 1)
+  for axis in 0..2
+    let value = 0
+    for i in 0..last + 1
+      if r.wrong
+        return Outline()
+      let short = bit_and(flags[i], shift_left(2, axis)) != 0
+      let same = bit_and(flags[i], shift_left(16, axis)) != 0
+      if short
+        value += with_sign(pick_whole(same, 1, 0), read1(r))
+      else if not same
+        value += read2_signed(r)
+      if axis == 0
+        push(out.x, value)
+      else
+        push(out.y, value)
+  while length(out.plain) > last + 1
+    pop(out.plain)
+  return out
+
+# Moves all points of a font to where they are at this weight.
+fn font_at(parts: [FontPart], weight: number, wide: number, italic: bool)
+  let place = place_in_font(parts, weight, wide, italic)
+  let moves = font_part(parts, "gvar")
+  let axes = length(place)
+  let letters = font_part(parts, "glyf")
+  let places = font_part(parts, "loca")
+  let widths = font_part(parts, "hmtx")
+  let count = get2(font_part(parts, "maxp"), 4)
+  let long = get2(font_part(parts, "head"), 50) != 0
+  let wide_ones = max(get2(font_part(parts, "hhea"), 34), 1)
+  let out = Letters()
+  push(out.places, 0)
+  let new_widths: [int] = []
+  for which in 0..count
+    let from = get2(places, which * 2) * 2
+    let to = get2(places, which * 2 + 2) * 2
+    if long
+      from = get4(places, which * 4)
+      to = get4(places, which * 4 + 4)
+    let one = outline_in(letters, from, to)
+    let row = min(which, wide_ones - 1) * 4
+    let added = 0
+    if axes > 0 and get2(moves, 4) == axes and which < get2(moves, 12)
+      added = move_outline(moves, which, place, one)
+    add_font_letter(out, one, [])
+    add2(new_widths, clamp(get2(widths, row) + added, 0, 65535))
+    add2(new_widths, out.lefts[which])
+  set_letters(parts, out)
+  set_part(parts, "hmtx", from_bytes(new_widths))
+  let across = font_part(parts, "hhea")
+  if length(across) >= 36
+    set_part(parts, "hhea", slice(across, 0, 34) + from_bytes([count // 256, count % 256]) + slice(across, 36, length(across)))
+  for name in ["fvar", "gvar", "avar", "HVAR", "MVAR", "STAT", "cvar", "cvt ", "fpgm", "prep"]
+    drop_part(parts, name)
+
+# How far along each way of changing the font is, from -1 to 1. 0 is how it usually looks.
+fn place_in_font(parts: [FontPart], weight: number, wide: number, italic: bool) -> [number]
+  let data = font_part(parts, "fvar")
+  let bends = font_part(parts, "avar")
+  let at = get2(data, 4)
+  let size = get2(data, 10)
+  let bend = 8
+  let out: [number] = []
+  for i in 0..min(get2(data, 8), 64)
+    let name = part_between(data, at, at + 4)
+    let low = get16_16(data, at + 4)
+    let usual = get16_16(data, at + 8)
+    let high = get16_16(data, at + 12)
+    let value = usual
+    if name == "wght"
+      value = weight
+    else if name == "wdth"
+      value = wide
+    else if name == "ital" and italic
+      value = 1.0
+    else if name == "slnt" and italic
+      value = -12.0
+    value = clamp(value, min(low, usual), max(high, usual))
+    if value < usual and usual > low
+      value = (value - usual) / (usual - low)
+    else if value > usual and high > usual
+      value = (value - usual) / (high - usual)
+    else
+      value = 0.0
+    if get2(bends, 0) == 1 and i < get2(bends, 6)
+      let count = get2(bends, bend)
+      let from = -1.0
+      let to = -1.0
+      for k in 0..count
+        let next_from = get2_14(bends, bend + 2 + k * 4)
+        let next_to = get2_14(bends, bend + 4 + k * 4)
+        if value <= next_from
+          if k > 0 and next_from > from
+            value = to + (value - from) / (next_from - from) * (next_to - to)
+          else
+            value = next_to
+          break
+        from = next_from
+        to = next_to
+      bend += 2 + count * 4
+    push(out, value)
+    at += max(size, 20)
+  return out
+
+fn get16_16(data: text, at: int) -> number
+  return number(get2_signed(data, at)) + number(get2(data, at + 2)) / 65536.0
+
+fn get2_14(data: text, at: int) -> number
+  return number(get2_signed(data, at)) / 16384.0
+
+# Moves the points of a letter, and gives back how much wider it gets.
+fn move_outline(moves: text, which: int, place: [number], one: Outline) -> int
+  let base = get4(moves, 16)
+  let from = get2(moves, 20 + which * 2) * 2
+  let to = get2(moves, 22 + which * 2) * 2
+  if get2(moves, 14) % 2 == 1
+    from = get4(moves, 20 + which * 4)
+    to = get4(moves, 24 + which * 4)
+  if to <= from
+    return 0
+  let axes = length(place)
+  let start = base + from
+  let end = min(base + to, length(moves))
+  let points = length(one.x)
+  let many = length(one.parts) // 8
+  if many > 0
+    points = many
+  # The last four say where the letter begins and ends.
+  let all = points + 4
+  let along = filled(all, 0.0)
+  let down = filled(all, 0.0)
+  let count = get2(moves, start)
+  let r = Reader(data=moves, at=start + get2(moves, start + 2), end=end)
+  let shared: [int] = []
+  let every = true
+  if count >= 32768
+    every = read_point_numbers(r, shared)
+  let head = start + 4
+  for i in 0..count % 4096
+    let size = get2(moves, head)
+    let kind = get2(moves, head + 2)
+    head += 4
+    let peak = get4(moves, 8) + kind % 4096 * axes * 2
+    if bit_and(kind, 32768) != 0
+      peak = head
+      head += axes * 2
+    let limits = -1
+    if bit_and(kind, 16384) != 0
+      limits = head
+      head += axes * 4
+    let share = 1.0
+    for axis in 0..axes
+      let top = get2_14(moves, peak + axis * 2)
+      let here = place[axis]
+      if top == 0.0 or here == top
+        continue
+      let low = min(top, 0.0)
+      let high = max(top, 0.0)
+      if limits >= 0
+        low = get2_14(moves, limits + axis * 2)
+        high = get2_14(moves, limits + (axes + axis) * 2)
+      if here <= low or here >= high
+        share = 0.0
+        break
+      if here < top
+        share *= (here - low) / (top - low)
+      else
+        share *= (high - here) / (high - top)
+    let next = r.at + size
+    if share != 0.0 and next <= end
+      let numbers = copy(shared)
+      let whole = every
+      if bit_and(kind, 8192) != 0
+        numbers = []
+        whole = read_point_numbers(r, numbers)
+      let many_moves = length(numbers)
+      if whole
+        many_moves = all
+      let xs = read_moves(r, many_moves)
+      let ys = read_moves(r, many_moves)
+      if r.wrong
+        return 0
+      if whole
+        for k in 0..all
+          along[k] += number(xs[k]) * share
+          down[k] += number(ys[k]) * share
+      else
+        move_some(one, many > 0, numbers, xs, share, along, 0)
+        move_some(one, many > 0, numbers, ys, share, down, 1)
+    r.at = next
+  if many > 0
+    for i in 0..many
+      if bit_and(one.parts[i * 8], 2) != 0
+        one.parts[i * 8 + 2] += int(round(along[i]))
+        one.parts[i * 8 + 3] += int(round(down[i]))
+  else
+    for i in 0..points
+      one.x[i] += int(round(along[i]))
+      one.y[i] += int(round(down[i]))
+  return int(round(along[points + 1] - along[points]))
+
+# Which points are moved. True when it's all of them.
+fn read_point_numbers(r: Reader, out: [int]) -> bool
+  let count = read1(r)
+  if count == 0
+    return true
+  if count >= 128
+    count = count % 128 * 256 + read1(r)
+  let value = 0
+  while length(out) < count and not r.wrong
+    let run = read1(r)
+    for i in 0..run % 128 + 1
+      if run >= 128
+        value += read2(r)
+      else
+        value += read1(r)
+      push(out, value)
+  return false
+
+fn read_moves(r: Reader, count: int) -> [int]
+  let out: [int] = []
+  while length(out) < count and not r.wrong
+    let run = read1(r)
+    for i in 0..run % 64 + 1
+      if run >= 128
+        push(out, 0)
+      else if run >= 64
+        push(out, read2_signed(r))
+      else
+        let x = read1(r)
+        push(out, x - pick_whole(x > 127, 256, 0))
+  return out
+
+# Only some points say how far they move. Those between them on the same line go along.
+fn move_some(one: Outline, made: bool, numbers: [int], moves: [int], share: number, out: [number], axis: int)
+  let count = length(out)
+  let given = filled(count, false)
+  let by = filled(count, 0.0)
+  for i, point in numbers
+    if point < count and i < length(moves)
+      given[point] = true
+      by[point] += number(moves[i])
+  if not made
+    let places = one.x
+    if axis == 1
+      places = one.y
+    let first = 0
+    for last in one.ends
+      move_between(places, first, last, given, by)
+      first = last + 1
+  for i in 0..count
+    out[i] += by[i] * share
+
+fn move_between(places: [int], first: int, last: int, given: [bool], by: [number])
+  let start = first
+  while start <= last and not given[start]
+    start += 1
+  if start > last
+    return
+  let before = start
+  let i = start
+  # Once around, from one given point to the next.
+  while true
+    let next = i + 1
+    if next > last
+      next = first
+    if given[next]
+      let at = before + 1
+      if at > last
+        at = first
+      while at != next
+        by[at] = moved_between(places[at], places[before], places[next], by[before], by[next])
+        at += 1
+        if at > last
+          at = first
+      before = next
+    i = next
+    if i == start
+      return
+
+fn moved_between(place: int, a: int, b: int, by_a: number, by_b: number) -> number
+  if a == b
+    if by_a == by_b
+      return by_a
+    return 0.0
+  if a > b
+    return moved_between(place, b, a, by_b, by_a)
+  if place <= a
+    return by_a
+  if place >= b
+    return by_b
+  return by_a + (by_b - by_a) * number(place - a) / number(b - a)

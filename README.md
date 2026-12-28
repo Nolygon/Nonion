@@ -48,6 +48,8 @@ Copy the folder `libraries/nonion` into the folder `libraries` of your program.
 | `field_value(page, node)`, `is_checked(page, node)` | What is in a field, and whether it is ticked |
 | `aim(page, name)` | Finds the element that the end of an address names |
 | `title(page)`, `icon(page)`, `base(page)` | The title, the address of the icon, and the address that links count from |
+| `font_choices(looks, plan, which)` | The fonts to try for one of `plan.faces`, those that the page brings included |
+| `font_from(data, weight, slanted)` | A plain font file from one that a website sent, for one weight |
 | `resolve(base, what)` | The whole address for a link |
 | `data_of(address)` | The bytes in an address that begins with `data:` |
 
@@ -57,7 +59,7 @@ All nodes are in the list `page.nodes`. Each one has `kind`, `parent`, `first`, 
 
 After the mouse or a key did something, `page.stale` says what to do again: 0 for nothing, 1 for `paint`, 2 for everything from `make_plan` on, and 3 for everything from `dress` on. Set it back to 0 afterwards. `page.wishes` has what the page wants of the program: to open an address, to send a form, to scroll somewhere, or to show a warning at a field. `page.copied` is what goes onto the clipboard.
 
-It doesn't draw or read fonts either. After `make_plan`, the program says how large the letters of each font in `plan.faces` are and how wide they are on average, how wide each word in `plan.words` is and how large each picture in `plan.pictures` is. Then come `lay_out` and `paint`. A picture that can't be loaded gets the width -2, so that its text shows instead. SVG icons in the page come as pictures whose address begins with `data:`. When a picture has `shape`, all of its dots have to be white, because `Draw.tinted` draws it in a color of the page. `view.na` does all of it.
+It doesn't draw or read fonts either. After `make_plan`, the program says how large the letters of each font in `plan.faces` are and how wide they are on average, how wide each word in `plan.words` is and how large each picture in `plan.pictures` is. Then come `lay_out` and `paint`. A picture that can't be loaded gets the width -2, so that its text shows instead. SVG icons in the page come as pictures whose address begins with `data:`. When a picture has `shape`, all of its dots have to be white, because `Draw.tinted` draws it in a color of the page. `view.na` does all of it, except for the fonts that a page brings along. [Nofu](https://github.com/kynthesis/Nofu) loads those too. `font_choices` says which files a page needs, and `font_from` unpacks them (WOFF2, with Brotli) and takes one weight out of a file that has them all.
 
 ## Opening websites
 
@@ -133,7 +135,7 @@ nonion --do steps.txt page.html
 
 `--do` uses a page as a person would, with steps such as `click 40 12`, `type Hello` and `key Tab`, and prints what is in its fields. `main.na` lists all steps.
 
-The window needs Noice 0.1.143 or newer, and Noice needs Noira 0.3.157. Put the folder `libraries/noice` from [its repository](https://github.com/kynthesis/Noice) next to `libraries/nonion`:
+The window needs Noice 0.1.148 or newer, and Noice needs Noira 0.3.160. Put the folder `libraries/noice` from [its repository](https://github.com/kynthesis/Noice) next to `libraries/nonion`:
 
 ```
 noira build view.na --out view
@@ -228,6 +230,7 @@ git clone --depth 1 https://github.com/html5lib/html5lib-tests
 git clone --depth 1 --filter=blob:none --sparse https://github.com/web-platform-tests/wpt
 git clone --depth 1 https://github.com/servo/rust-cssparser
 git -C wpt sparse-checkout set html/syntax/parsing/resources
+noira test libraries/nonion/checks.na
 noira build tests.na --out tests
 tests wpt/html/syntax/parsing/resources html5lib-tests/tokenizer rust-cssparser/src/css-parsing-tests
 ```
@@ -256,7 +259,7 @@ On Windows, put `-c core.autocrlf=false` behind the `git` words that clone, beca
 - Slow changes of color (`linear-gradient`) go straight across or down, whichever is nearer. In boxes with round corners, and for changes in circles, there is one color in the middle of all of them
 - Pictures that are cut to fit a box with round corners keep sharp ones
 - Masks only cut a shape out of a background, which is what websites use for icons. `clip-path` and most of `filter` are left out
-- Fonts that a website brings along. Its words use a font of the computer
+- Fonts in the older WOFF form, and `font-stretch`, `size-adjust` and `ascent-override`. Fonts in WOFF2, .ttf and .otf files work
 - Fields for dates, times, colors and files show what the page puts in, but you can't change them yet. Their words are always in English
 - Selecting text on the page. It only works in fields
 - Forms that send with POST have nowhere to go in `view.na`. The program gets what to send
@@ -271,6 +274,6 @@ If you want to see Nonion happen, you can [sponsor its development on GitHub](ht
 
 ## License
 
-[Apache 2.0](https://github.com/kynthesis/Nonion/blob/main/LICENSE). Some tables come from the HTML standard, and [NOTICES.txt](https://github.com/kynthesis/Nonion/blob/main/libraries/nonion/NOTICES.txt) has its license. The list of authorities in `libraries/fetch/roots.pem` comes from Mozilla and has [a license of its own](https://github.com/kynthesis/Nonion/blob/main/libraries/fetch/NOTICES.txt).
+[Apache 2.0](https://github.com/kynthesis/Nonion/blob/main/LICENSE). Some tables come from the HTML standard, and [NOTICES.txt](https://github.com/kynthesis/Nonion/blob/main/libraries/nonion/NOTICES.txt) has its license, and the one for the list of words that is part of Brotli. The list of authorities in `libraries/fetch/roots.pem` comes from Mozilla and has [a license of its own](https://github.com/kynthesis/Nonion/blob/main/libraries/fetch/NOTICES.txt).
 
 A changed version needs a name of its own, and [NAMES.md](https://github.com/kynthesis/Nonion/blob/main/NAMES.md) says how you can use ours.

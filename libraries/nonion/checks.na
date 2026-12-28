@@ -1,0 +1,48 @@
+# Tests for parts that a program can't reach: `noira test libraries/nonion/checks.na`.
+use nonion
+use brotli
+use fontfiles
+
+# The two examples are from Google's own packer, at its hardest. The second one has words from the list that is part of Brotli.
+fn test_brotli()
+  expect(unpacked_text([11, 2, 128, 97, 97, 97, 97, 97, 3], 100) == "aaaaa")
+  expect(unpacked_text([27, 50, 0, 248, 37, 195, 200, 220, 250, 16, 78, 128, 25, 70, 135, 208, 2, 46, 40, 105, 193, 188, 208, 113, 2], 100) == "the time of the World, and of the time of the World")
+  expect(unpacked_text([59], 100) == "")
+  for bad in [[17], [27, 50, 0, 248, 37], [11, 2, 128, 97]]
+    expect(unpacked_text(bad, 100) == "it's damaged")
+
+fn unpacked_text(what: [int], most: int) -> text
+  let out = without_brotli(from_bytes(what), most) else problem
+    return copy(problem.message)
+  let all: [int] = []
+  for i in 0..length(out)
+    push(all, get_byte(out, i))
+  return from_bytes(all)
+
+# In tests/fonts/box.woff2, a letter `a` is a box that is 100 wide in the thinnest version, 200 in the usual one and 400 in the
+# boldest, with 50 on both sides. `b` is twice as wide, and `c` has both.
+fn test_fonts()
+  let file = try read_file("tests/fonts/box.woff2")
+  expect(letter_in(file, 400.0, 1) == "300: 50 0, 50 500, 80 520, 250 500, 250 0")
+  expect(letter_in(file, 100.0, 1) == "200: 50 0, 50 500, 80 520, 150 500, 150 0")
+  expect(letter_in(file, 250.0, 2) == "500: 100 0, 100 500, 130 520, 400 500, 400 0")
+  expect(letter_in(file, 650.0, 1) == "400: 50 0, 50 500, 80 520, 350 500, 350 0")
+  expect(letter_in(file, 1000.0, 2) == "1000: 100 0, 100 500, 130 520, 900 500, 900 0")
+  expect(letter_in(file, 900.0, 3) == "1500: a letter 1 at 0 0, a letter 2 at 500 0")
+  for size in [0, 4, 40, 60, 100, length(file) - 40]
+    expect(letter_in(slice(file, 0, size), 400.0, 1) == "no font")
+
+fn letter_in(file: text, weight: number, which: int) -> text
+  let font = plain_font(file, weight, 100.0, false) else problem
+    return "no font"
+  let parts = font_parts(font) else problem
+    return "no plain font"
+  let places = font_part(parts, "loca")
+  let one = outline_in(font_part(parts, "glyf"), get4(places, which * 4), get4(places, which * 4 + 4))
+  let out: [text] = []
+  for i in 0..length(one.x)
+    push(out, f"{one.x[i]} {one.y[i]}")
+  for i in 0..length(one.parts) // 8
+    push(out, f"a letter {one.parts[i * 8 + 1]} at {one.parts[i * 8 + 2]} {one.parts[i * 8 + 3]}")
+  let wide = get2(font_part(parts, "hmtx"), which * 4)
+  return f"{wide}: " + join(out, ", ")

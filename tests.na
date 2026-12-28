@@ -436,6 +436,39 @@ fn hex_of(color: int) -> text
     left = left // 16
   return "#" + out
 
+# Which fonts a page needs, for the letters that it has.
+fn test_web_fonts()
+  let sheet = "@font-face{font-family:'My Font';src:url(a.woff) format('woff'),url(\"a.woff2\") format('woff2');unicode-range:U+0-7F}@font-face{font-family:My Font;src:url(b.woff2);unicode-range:U+1??,U+4000-4fff;font-display:block}@font-face{font-family:My Font;font-weight:500 900;src:url(bold.ttf)}@font-face{font-family:Other;src:local('Arial')}@media print{@font-face{font-family:My Font;src:url(no.woff2)}}"
+  expect(fonts_of(sheet, "font:16px my font,Other,serif", "abc") == "a.woff2 400, arial, serif")
+  expect(fonts_of(sheet, "font:16px 'My Font'", "abć") == "b.woff2 400 hides, a.woff2 400")
+  expect(fonts_of(sheet, "font:bold 16px My Font", "abc") == "bold.ttf 700")
+  expect(fonts_of(sheet, "font:300 16px My Font", "abc") == "a.woff2 400")
+  expect(fonts_of("@font-face{font-family:x;src:url(x.ttf)}", "font:bold italic 16px x", "abc") == "x.ttf 400 bolder")
+  # An address counts from the sheet that it is in.
+  expect(fonts_of("@import 'https://a.com/css/b.css';", "font:16px y,z", "abc") == "https://a.com/f/y.woff2 400, z")
+
+fn fonts_of(sheet: text, style: text, what: text) -> text
+  let page = nonion.parse("<!doctype html><style>" + sheet + "</style><p style=\"" + style + "\">" + what, false)
+  let looks = nonion.new_looks(1000.0, 800.0)
+  looks.files["https://a.com/css/b.css"] = "@font-face{font-family:y;src:url(../f/y.woff2)}"
+  nonion.dress(page, looks)
+  let plan = nonion.make_plan(page, looks)
+  let which = 0
+  for word in plan.words
+    if word.what == what
+      which = word.face
+  let out: [text] = []
+  for one in nonion.font_choices(looks, plan, which)
+    let said = one.family
+    if one.address != ""
+      said = f"{one.address} {one.weight}"
+      if one.hides
+        said += " hides"
+      if one.bolder
+        said += " bolder"
+    push(out, said)
+  return join(out, ", ")
+
 # A form that a person fills in: every step does the same in Chrome.
 fn test_using_a_form()
   let page = nonion.parse("<!doctype html><style>*{margin:0}input,select{display:block;width:200px;height:20px}:checked{width:50px}</style><form action=go?old=1><input name=a required><input name=b type=number value=4 min=0 max=9 step=2><input name=c type=checkbox><input name=r type=radio value=1 checked><input name=r type=radio value=2><select name=s><option>one<option>two</select><button>Send</button></form><a href='../x y.html#end'>next</a>", false)
