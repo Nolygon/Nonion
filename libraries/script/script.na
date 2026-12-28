@@ -89,6 +89,8 @@ use moving
 use packing
 use crossing
 use motions
+use films
+use feeds
 
 # One function of a script, after `steps.na` turned it into steps. `from` is where those begin in `Engine.steps`.
 record Code
@@ -186,6 +188,10 @@ record Engine
   fresh_at = 0
   # Whether what runs now comes from a click or a key of the person.
   by_person = false
+  # Whether the person ever clicked or typed in the page, which sound waits for. And whether the program answers `Page.film_orders`: without
+  # that, no script hears that films can be played.
+  was_used = false
+  plays_films = false
 
   stack: [int]
   top = 0
@@ -349,7 +355,24 @@ record Timer
   kind=0
 
 # Something that has to happen soon: an event, a line of a link, a step in the history, a file that was read, or a picture in one.
-enum Tasks address frame fire send run history read toggle bitmap measured
+enum Tasks address frame fire send run history read toggle bitmap measured film
+
+# What the page wants of a program that can play films. All of it is for the film with the number `film`. Times are whole numbers of 100
+# nanoseconds.
+#   setup    how the samples that follow are packed: `w` and `h` or `channels` and `hertz`, and in `data` what the decoder needs
+#   sample   the next picture or piece of sound, shown from `at` on for `long`. They come in the order in which they have to be unpacked
+#   over     no more samples of this kind come
+#   jump     to forget all samples and go on at `at`. The next samples can begin before that, which nobody sees or hears
+#   play     to go on, and `pause` to stop, where it is
+#   rate     how fast, in `by`, and `volume` how loud, from 0 to 1
+#   close    the film is gone
+# `turn` goes up with each jump. The program hands it back with its news, in `film_told`.
+enum FilmWish setup sample over jump play pause rate volume close
+
+record FilmOrder what=FilmWish.jump film=0 turn=0 is_sound=false at=0 long=0 by=0.0 w=0 h=0 channels=0 hertz=0 data:bytes
+
+# What the program says about a film that should play.
+enum FilmState plays waits ended failed
 
 record Task what=Tasks.fire target=-1 value=-1 words="" by=0
 
@@ -738,6 +761,11 @@ record Page
   sheet_links: [int]
   pictures: {text: Shot}
   picture_nodes: [int]
+  # Films, what the program has to do for them, and what scripts append.
+  films: [Film]
+  last_film = 0
+  film_orders: [FilmOrder]
+  feeds: [Feed]
   # The whole address that each of them waits for. The window can become larger meanwhile, and then another file fits better.
   picture_waits: [text]
   picture_objects: [int]
@@ -974,7 +1002,16 @@ fn next_time(e: Engine) -> number64
         let left = max(one.at - now, 0.0)
         if one.number > 0 and (best < 0.0 or left < best)
           best = left
+      let rest = film_rest(p)
+      if rest >= 0.0 and (best < 0.0 or rest < best)
+        best = rest
   return best
+
+# How far the film with this number is, which plays, waits for samples, came to its end or can't be unpacked. The program says so when that
+# changes, and a few times a second while it plays.
+fn film_told(e: Engine, page: int, film: int, turn: int, state: FilmState, at: int)
+  if has_page(e, page)
+    hear_film(e, e.pages[page], film, turn, state, at)
 
 # Whether scripts wait for the next picture of the page.
 fn wants_frame(e: Engine) -> bool

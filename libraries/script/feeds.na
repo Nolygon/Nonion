@@ -1,0 +1,642 @@
+# Media Source Extensions: scripts hand a film over in pieces. https://www.w3.org/TR/media-source-2/
+#
+# What each thing remembers in its fields:
+#   MediaSource        0 its state (0 closed, 1 open, 2 ended), 1 its list of buffers, 2 how long it is or undefined, 3 the node of its film,
+#                      4 the list of the buffers that know their tracks
+#   SourceBuffer       0 the MediaSource or null once it was taken out, 1 whether it works on something, 2 its mode
+#   SourceBufferList   0 how many there are. They are also its properties 0, 1, 2 and so on
+# What can't live in the engine's memory is in `Page.feeds`.
+use media
+
+# As much of it as a page may keep, like in other browsers.
+const most_pictures = 157286400
+const most_sounds = 12582912
+
+record Feed
+  # Its SourceBuffer, or 0 once that is gone.
+  buffer=0
+  # Only one.
+  readers:[media.Reader]
+  # Pictures and sound, and whether each came with the first piece.
+  stocks:[media.Stock]
+  has:[bool]
+  begun=false
+  # Which start of a file the setups are from.
+  begins=0
+  is_sound=false
+  shift=0
+  first=0
+  last=4503599627370496
+  # What waits to be read, or a stretch to take out.
+  data:bytes
+  drops=false
+  drop_from=0
+  drop_to=0
+  # So that an old job does nothing after `abort`.
+  job=0
+  in_order=false
+  fresh=true
+
+fn make_source(e: Engine, p: Page) -> int
+  let out = new_thing(e, p, "MediaSource", 5)
+  keep(e, out)
+  set_field(e, out, 0, whole_0)
+  let list = new_thing(e, p, "SourceBufferList", 1)
+  set_field(e, list, 0, whole_0)
+  set_field(e, out, 1, list)
+  let active = new_thing(e, p, "SourceBufferList", 1)
+  set_field(e, active, 0, whole_0)
+  set_field(e, out, 4, active)
+  return out
+
+fn buffers_of(e: Engine, source: int) -> [int]
+  let list = field(e, source, 1)
+  let out: [int] = []
+  for i in 0..field_int(e, list, 0)
+    push(out, get_from(e, list, place_key(e, i), list))
+  return out
+
+fn set_buffers(e: Engine, p: Page, source: int, all: [int])
+  fill_list(e, p, field(e, source, 1), all)
+  set_active(e, p, source)
+
+fn set_active(e: Engine, p: Page, source: int)
+  let out: [int] = []
+  for one in buffers_of(e, source)
+    let feed = feed_for(p, one)
+    if feed and feed.begun
+      push(out, one)
+  fill_list(e, p, field(e, source, 4), out)
+
+fn fill_list(e: Engine, p: Page, list: int, all: [int])
+  let before = field_int(e, list, 0)
+  for i, one in all
+    put(e, list, place_key(e, i), one, all_flags)
+  for i in length(all)..max(before, length(all))
+    delete_key(e, list, place_key(e, i))
+  set_field(e, list, 0, whole_0 + length(all))
+  if length(all) > before
+    fire_later(e, p, list, "addsourcebuffer")
+  else if length(all) < before
+    fire_later(e, p, list, "removesourcebuffer")
+
+fn film_with(e: Engine, p: Page, source: int) -> Film?
+  let n = field(e, source, 3)
+  if not is_whole(n)
+    return none
+  let i = film_place(p, whole_of(n))
+  if i < 0
+    return none
+  return p.films[i]
+
+fn feed_for(p: Page, buffer: int) -> Feed?
+  for one in p.feeds
+    if one.buffer == buffer
+      return one
+  return none
+
+fn forget_feed(p: Page, buffer: int)
+  for one in p.feeds
+    if one.buffer == buffer
+      one.buffer = 0
+      one.job += 1
+
+fn attach_source(e: Engine, p: Page, f: Film, source: int)
+  if field(e, source, 0) != whole_0
+    fail_film(e, p, f, 4)
+    return
+  f.source = source
+  set_field(e, source, 3, whole_0 + f.node)
+  set_field(e, source, 0, whole_0 + 1)
+  set_field(e, source, 2, undefined)
+  fire_later(e, p, source, "sourceopen")
+  order_film(p, f, FilmOrder(what=FilmWish.jump, at=0))
+  order_film_sound(p, f)
+
+fn detach_source(e: Engine, p: Page, f: Film)
+  let source = f.source
+  if source == undefined
+    return
+  f.source = undefined
+  set_field(e, source, 0, whole_0)
+  set_field(e, source, 2, undefined)
+  set_field(e, source, 3, undefined)
+  for one in buffers_of(e, source)
+    set_field(e, one, 0, null_value)
+    set_field(e, one, 1, false_value)
+    forget_feed(p, one)
+  if field_int(e, field(e, source, 1), 0) > 0
+    set_buffers(e, p, source, [])
+  fire_later(e, p, source, "sourceclose")
+
+fn source_ended(e: Engine, source: int) -> bool
+  return field(e, source, 0) == whole_0 + 2
+
+# Whether every buffer knows its tracks. Then the film knows its size.
+fn source_begun(e: Engine, p: Page, f: Film) -> bool
+  let all = buffers_of(e, f.source)
+  if length(all) == 0
+    return false
+  for one in all
+    let feed = feed_for(p, one)
+    if not feed
+      return false
+    if not feed.begun
+      return false
+  for one in all
+    let feed = feed_for(p, one)
+    if feed and feed.has[0]
+      let track = feed.stocks[0].setups[0]
+      f.w = track.w
+      f.h = track.h
+      note_film_size(p.documents[0], f)
+  return true
+
+# The samples of a film, pictures or sound.
+fn stock_for(e: Engine, p: Page, source: int, is_sound: bool) -> media.Stock?
+  let which = 0
+  if is_sound
+    which = 1
+  for one in buffers_of(e, source)
+    let feed = feed_for(p, one)
+    if feed and feed.has[which]
+      return feed.stocks[which]
+  return none
+
+fn feed_ranges(e: Engine, feed: Feed, says_end: bool, end: int) -> [int]
+  let out: [int] = []
+  let any = false
+  for i in 0..2
+    if feed.has[i]
+      let ranges = copy(media.ranges_of(feed.stocks[i]))
+      if says_end and length(ranges) > 0
+        ranges[length(ranges) - 1] = max(end, ranges[length(ranges) - 1])
+      if any
+        out = media.in_both(out, ranges)
+      else
+        out = ranges
+      any = true
+  return out
+
+# Where the last sample of all ends.
+fn source_end(e: Engine, p: Page, source: int) -> int
+  let out = 0
+  for one in buffers_of(e, source)
+    let feed = feed_for(p, one)
+    if feed
+      for i in 0..2
+        let ranges = copy(media.ranges_of(feed.stocks[i]))
+        if length(ranges) > 0
+          out = max(out, ranges[length(ranges) - 1])
+  return out
+
+# When the last sample of all begins.
+fn last_start(e: Engine, p: Page, source: int) -> int
+  let out = 0
+  for one in buffers_of(e, source)
+    let feed = feed_for(p, one)
+    if feed
+      for stock in feed.stocks
+        for sample in stock.samples
+          out = max(out, sample.at)
+  return out
+
+fn source_ranges(e: Engine, p: Page, source: int) -> [int]
+  let says_end = source_ended(e, source)
+  let end = 0
+  if says_end
+    end = source_end(e, p, source)
+  let out: [int] = []
+  let any = false
+  for one in buffers_of(e, source)
+    let feed = feed_for(p, one)
+    if not feed
+      continue
+    let ranges = feed_ranges(e, feed, says_end, end)
+    if any
+      out = media.in_both(out, ranges)
+    else
+      out = ranges
+    any = true
+  return out
+
+fn feed_do(e: Engine, p: Page, d: nonion.Document, what: FilmDo, o: int, f: int) -> int
+  match what
+    FilmDo.feedSupports
+      return truth(knows_type(e, text_arg(e, f, 0)) > 0)
+    FilmDo.feedState
+      return text_value(e, ["closed", "open", "ended"][field_int(e, o, 0)])
+    FilmDo.feedDuration
+      if field(e, o, 2) == undefined
+        return not_a_number_value()
+      return field(e, o, 2)
+    FilmDo.feedBuffers
+      return field(e, o, 1)
+    FilmDo.feedActive
+      return field(e, o, 4)
+    FilmDo.listCount
+      return field(e, o, 0)
+    FilmDo.feedAdd
+      return add_buffer(e, p, o, text_arg(e, f, 0))
+    FilmDo.feedRemove
+      remove_buffer(e, p, o, arg(e, f, 0))
+      return undefined
+    FilmDo.feedEnd
+      if e.thrown or not is_open_source(e, p, o)
+        return undefined
+      let why = ""
+      if arg(e, f, 0) != undefined
+        why = text_arg(e, f, 0)
+      if why != "" and why != "network" and why != "decode"
+        throw_type(e, "a film ends with `network`, `decode` or nothing")
+      else
+        end_source(e, p, o, why)
+      return undefined
+    FilmDo.feedLive
+      return undefined
+    else
+      return buffer_do(e, p, d, what, o, f)
+
+fn is_open_source(e: Engine, p: Page, source: int) -> bool
+  if field(e, source, 0) != whole_0 + 1
+    throw_dom(e, p, "InvalidStateError", "this MediaSource isn't open")
+    return false
+  for one in buffers_of(e, source)
+    if field(e, one, 1) == true_value
+      throw_dom(e, p, "InvalidStateError", "a SourceBuffer still works on something")
+      return false
+  return true
+
+fn end_source(e: Engine, p: Page, source: int, why: text)
+  set_field(e, source, 0, whole_0 + 2)
+  fire_later(e, p, source, "sourceended")
+  if why == ""
+    set_source_long(e, p, source, source_end(e, p, source))
+    return
+  let film = film_with(e, p, source)
+  if film
+    if film.ready == 0
+      fail_film(e, p, film, 4)
+    else if why == "network"
+      fail_film(e, p, film, 2)
+    else
+      fail_film(e, p, film, 3)
+
+fn set_source_long(e: Engine, p: Page, source: int, long: int)
+  if long >= forever
+    set_field(e, source, 2, number_value(1.0 / 0.0))
+  else
+    set_field(e, source, 2, number_value(seconds_of(long)))
+  let film = film_with(e, p, source)
+  if film
+    if film.long != long
+      film.long = long
+      if film.ready > 0
+        tell_film(e, p, film, "durationchange")
+        if film_time(p, film) > long
+          seek_film(e, p, film, long)
+
+fn add_buffer(e: Engine, p: Page, source: int, type: text) -> int
+  if e.thrown
+    return undefined
+  if type == ""
+    throw_type(e, "a SourceBuffer needs a type")
+    return undefined
+  if knows_type(e, type) == 0
+    throw_dom(e, p, "NotSupportedError", "this can't be played: " + type)
+    return undefined
+  if field(e, source, 0) != whole_0 + 1
+    throw_dom(e, p, "InvalidStateError", "this MediaSource isn't open")
+    return undefined
+  let all = buffers_of(e, source)
+  if length(all) >= 4
+    throw_dom(e, p, "QuotaExceededError", "there are enough SourceBuffers")
+    return undefined
+  let out = new_thing(e, p, "SourceBuffer", 3)
+  keep(e, out)
+  set_field(e, out, 0, source)
+  set_field(e, out, 1, false_value)
+  set_field(e, out, 2, text_value(e, "segments"))
+  push(p.feeds, Feed(buffer=out, readers=[media.Reader()], stocks=[media.Stock(), media.Stock()], has=[false, false], is_sound=starts_with(lower_ascii(trim(type)), "audio")))
+  push(all, out)
+  set_buffers(e, p, source, all)
+  return out
+
+fn remove_buffer(e: Engine, p: Page, source: int, buffer: int)
+  let all = buffers_of(e, source)
+  let at = find(all, buffer)
+  if at < 0
+    throw_dom(e, p, "NotFoundError", "this SourceBuffer belongs to something else")
+    return
+  stop_buffer(e, p, buffer)
+  remove(all, at)
+  set_buffers(e, p, source, all)
+  set_field(e, buffer, 0, null_value)
+  forget_feed(p, buffer)
+
+# Ends what it works on.
+fn stop_buffer(e: Engine, p: Page, buffer: int)
+  if field(e, buffer, 1) == true_value
+    set_field(e, buffer, 1, false_value)
+    let feed = feed_for(p, buffer)
+    if feed
+      feed.job += 1
+    fire_later(e, p, buffer, "abort")
+    fire_later(e, p, buffer, "updateend")
+
+# The Feed of a buffer that a script may change now, or `none` after a mistake.
+fn free_feed(e: Engine, p: Page, o: int) -> Feed?
+  if e.thrown
+    return none
+  let feed = feed_for(p, o)
+  if not feed or field(e, o, 0) == null_value
+    throw_dom(e, p, "InvalidStateError", "this SourceBuffer was taken out")
+    return none
+  if field(e, o, 1) == true_value
+    throw_dom(e, p, "InvalidStateError", "this SourceBuffer still works on something")
+    return none
+  return feed
+
+# A script may go on after the end.
+fn open_again(e: Engine, p: Page, source: int)
+  if field(e, source, 0) == whole_0 + 2
+    set_field(e, source, 0, whole_0 + 1)
+    fire_later(e, p, source, "sourceopen")
+
+fn buffer_do(e: Engine, p: Page, d: nonion.Document, what: FilmDo, o: int, f: int) -> int
+  match what
+    FilmDo.bufferUpdating
+      return field(e, o, 1)
+    FilmDo.bufferMode
+      return field(e, o, 2)
+    FilmDo.bufferAppend
+      append_buffer(e, p, o, arg(e, f, 0))
+      return undefined
+    FilmDo.bufferAbort
+      let source = field(e, o, 0)
+      if source == null_value or field(e, source, 0) != whole_0 + 1
+        throw_dom(e, p, "InvalidStateError", "this MediaSource isn't open")
+        return undefined
+      let feed = feed_for(p, o)
+      if not feed
+        return undefined
+      if field(e, o, 1) == true_value and feed.drops
+        throw_dom(e, p, "InvalidStateError", "`remove` can't be stopped")
+        return undefined
+      stop_buffer(e, p, o)
+      media.restart(feed.readers[0])
+      end_groups(feed)
+      feed.first = 0
+      feed.last = forever
+      return undefined
+    FilmDo.bufferDrop
+      let from = to_number(e, arg(e, f, 0))
+      let to = to_number(e, arg(e, f, 1))
+      let feed = free_feed(e, p, o)
+      if not feed
+        return undefined
+      let source = field(e, o, 0)
+      if field(e, source, 2) == undefined or from != from or from < 0.0 or from > as_number64(field(e, source, 2)) or to != to or to <= from
+        throw_type(e, "this isn't a stretch of the film")
+        return undefined
+      open_again(e, p, source)
+      feed.drops = true
+      feed.drop_from = steps_of(from)
+      feed.drop_to = steps_of(to)
+      begin_job(e, p, o, feed)
+      return undefined
+    FilmDo.bufferType
+      let type = text_arg(e, f, 0)
+      let feed = free_feed(e, p, o)
+      if not feed
+        return undefined
+      if knows_type(e, type) == 0
+        throw_dom(e, p, "NotSupportedError", "this can't be played: " + type)
+        return undefined
+      open_again(e, p, field(e, o, 0))
+      media.restart(feed.readers[0])
+      return undefined
+    else
+      let feed = feed_for(p, o)
+      if not feed
+        throw_dom(e, p, "InvalidStateError", "this SourceBuffer was taken out")
+        return undefined
+      match what
+        FilmDo.bufferRanges
+          let source = field(e, o, 0)
+          let says_end = source_ended(e, source)
+          let end = 0
+          if says_end
+            end = source_end(e, p, source)
+          return new_ranges(e, p, feed_ranges(e, feed, says_end, end))
+        FilmDo.bufferOffset
+          return number_value(seconds_of(feed.shift))
+        FilmDo.bufferFrom
+          return number_value(seconds_of(feed.first))
+        FilmDo.bufferTo
+          if feed.last >= forever
+            return number_value(1.0 / 0.0)
+          return number_value(seconds_of(feed.last))
+        else
+          return undefined
+
+fn feed_set(e: Engine, p: Page, d: nonion.Document, what: FilmDo, o: int, v: int)
+  if what == FilmDo.bufferMode
+    let mode = text_from(e, to_text(e, v))
+    let feed = free_feed(e, p, o)
+    if feed and (mode == "segments" or mode == "sequence")
+      feed.in_order = mode == "sequence"
+      feed.fresh = true
+      set_field(e, o, 2, text_value(e, mode))
+    return
+  let x = to_number(e, v)
+  if e.thrown
+    return
+  if what == FilmDo.feedDuration
+    if x != x or x < 0.0
+      throw_type(e, "a film can't be this long")
+      return
+    if not is_open_source(e, p, o)
+      return
+    let long = steps_of(x)
+    if field(e, o, 2) != undefined and as_number64(field(e, o, 2)) == x
+      return
+    if long < last_start(e, p, o)
+      throw_dom(e, p, "InvalidStateError", "there is more of the film than that")
+      return
+    set_source_long(e, p, o, max(long, source_end(e, p, o)))
+    return
+  let feed = free_feed(e, p, o)
+  if not feed
+    return
+  if what == FilmDo.bufferOffset
+    if x - x != 0.0
+      throw_type(e, "this has to be a number that isn't endless")
+      return
+    open_again(e, p, field(e, o, 0))
+    feed.shift = steps_of(x)
+    feed.fresh = true
+  else if what == FilmDo.bufferFrom
+    if x != x or x < 0.0 or steps_of(x) >= feed.last
+      throw_type(e, "the start has to be in front of the end")
+      return
+    feed.first = steps_of(x)
+  else if what == FilmDo.bufferTo
+    if x != x or steps_of(x) <= feed.first
+      throw_type(e, "the end has to be behind the start")
+      return
+    feed.last = steps_of(x)
+
+fn end_groups(feed: Feed)
+  for stock in feed.stocks
+    media.end_group(stock)
+  feed.fresh = true
+
+fn append_buffer(e: Engine, p: Page, o: int, v: int)
+  let feed = free_feed(e, p, o)
+  if not feed
+    return
+  let data = plain_bytes(e, v)
+  if length(data) == 0 and not has_bytes(e, v)
+    throw_type(e, "`appendBuffer` needs an ArrayBuffer or a view into one")
+    return
+  let source = field(e, o, 0)
+  let film = film_with(e, p, source)
+  let now = 0
+  if film
+    if film.error != 0
+      throw_dom(e, p, "InvalidStateError", "the film is broken")
+      return
+    now = film_time(p, film)
+  open_again(e, p, source)
+  let room = true
+  for i, stock in feed.stocks
+    let most = most_pictures
+    if i == 1
+      most = most_sounds
+    if not media.make_room(stock, now, length(data), most)
+      room = false
+  if not room
+    throw_dom(e, p, "QuotaExceededError", "there is no room for more of the film")
+    return
+  feed.drops = false
+  feed.data = data
+  begin_job(e, p, o, feed)
+
+fn has_bytes(e: Engine, v: int) -> bool
+  if not is_object(v)
+    return false
+  let class = class_of(e, v)
+  return class == typed_class or class == view_class or class == buffer_class or class == shared_class
+
+# The bytes of a buffer or a view, or none.
+fn plain_bytes(e: Engine, v: int) -> bytes
+  if not is_object(v)
+    return bytes(0)
+  let buffer = v
+  let from = 0
+  let count = 0
+  let class = class_of(e, v)
+  if class == typed_class or class == view_class
+    buffer = own_cell(e, v, 0)
+    from = whole_of(own_cell(e, v, 1))
+    count = max(count_now(e, v), 0)
+    if class == typed_class
+      count *= item_size(kind_of_items(e, v))
+  else if class == buffer_class or class == shared_class
+    if own_cell(e, v, 0) != undefined
+      count = bytes_in(e, v)
+  if count == 0 or own_cell(e, buffer, 0) == undefined
+    return bytes(0)
+  let at = own_cell(e, buffer, 0) - block_0
+  let out = bytes(count)
+  for i in 0..count
+    put_byte(out, i, read_bits(e, at, from + i, 1))
+  return out
+
+fn begin_job(e: Engine, p: Page, o: int, feed: Feed)
+  set_field(e, o, 1, true_value)
+  feed.job += 1
+  fire_later(e, p, o, "updatestart")
+  push(p.tasks, Task(what=Tasks.film, target=o, by=feed.job))
+
+# Does what `appendBuffer` or `remove` asked for.
+fn do_feed(e: Engine, p: Page, d: nonion.Document, o: int, job: int)
+  let feed = feed_for(p, o)
+  if not feed
+    return
+  if feed.job != job
+    return
+  let source = field(e, o, 0)
+  if feed.drops
+    for stock in feed.stocks
+      media.drop_between(stock, feed.drop_from, feed.drop_to)
+    end_groups(feed)
+  else
+    let data = take feed.data
+    feed.data = bytes(0)
+    media.feed(feed.readers[0], data, 0, length(data))
+    take_samples(e, p, source, feed)
+    if feed.readers[0].problem != ""
+      say(p, "warn", "a piece of a film can't be read: " + feed.readers[0].problem)
+      media.restart(feed.readers[0])
+      set_field(e, o, 1, false_value)
+      fire_later(e, p, o, "error")
+      fire_later(e, p, o, "updateend")
+      if field(e, source, 0) == whole_0 + 1
+        end_source(e, p, source, "decode")
+      return
+    # What is known now counts before scripts hear of it.
+    let shown = film_with(e, p, source)
+    if shown
+      step_film(e, p, d, shown)
+  set_field(e, o, 1, false_value)
+  fire_later(e, p, o, "update")
+  fire_later(e, p, o, "updateend")
+  let film = film_with(e, p, source)
+  if film and not feed.drops
+    tell_film(e, p, film, "progress")
+
+fn take_samples(e: Engine, p: Page, source: int, feed: Feed)
+  let r = feed.readers[0]
+  if r.begins != feed.begins
+    feed.begins = r.begins
+    for track in r.tracks
+      let which = 0
+      if track.kind == media.Kind.sound
+        which = 1
+      else if track.kind == media.Kind.other
+        continue
+      if track.codec == "" or not knows_codec(track.codec) or feed.begun and not feed.has[which]
+        r.problem = "a track is packed in a way that nobody here knows"
+        return
+      media.add_setup(feed.stocks[which], track)
+      feed.has[which] = true
+    if not feed.begun
+      feed.begun = true
+      set_active(e, p, source)
+      if field(e, source, 2) == undefined
+        let long = r.long
+        if long < 0
+          long = forever
+        set_source_long(e, p, source, long)
+  let all = take r.samples
+  r.samples = []
+  let any = length(all) > 0
+  for take one in all
+    let which = 0
+    for track in r.tracks
+      if track.id == one.track and track.kind == media.Kind.sound
+        which = 1
+    if feed.in_order and feed.fresh
+      # Each new stretch goes right behind the one before.
+      feed.shift = max(feed.stocks[which].highest, 0) - one.at
+    feed.fresh = false
+    media.add_sample(feed.stocks[which], one, feed.shift, feed.first, feed.last)
+  if not any
+    return
+  # A film can turn out longer than it said.
+  let end = source_end(e, p, source)
+  let long = field(e, source, 2)
+  if long != undefined and steps_of(as_number64(long)) < end
+    set_source_long(e, p, source, end)

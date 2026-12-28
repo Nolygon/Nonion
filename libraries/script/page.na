@@ -22,7 +22,7 @@ enum Member method getter flag words whole address handler style maker constant 
 # words. `-` is null, and then setting null takes the attribute away. `*` stands for any words, and `null` for them gives "" there.
 
 # The areas. Each has an enum of what it can do.
-enum Area node element watch event window field stream shape drawing canvas motion
+enum Area node element watch event window field stream shape drawing canvas motion film
 
 # Gives the engine a page. The program keeps the styles and places in it up to date.
 fn set_up_page(e: Engine, take page: nonion.Document, take looks: nonion.Looks)
@@ -75,6 +75,7 @@ fn read_interfaces(e: Engine, p: Page)
   add_area(known, Area.drawing, int(DrawDo.end_of_drawing))
   add_area(known, Area.canvas, int(CanvasDo.end_of_canvas))
   add_area(known, Area.motion, int(MotionDo.end_of_motion))
+  add_area(known, Area.film, int(FilmDo.end_of_films))
   let all: [Line] = []
   for line in lines(embed("interfaces.txt"))
     if line == "" or line[0] == 35
@@ -189,6 +190,8 @@ fn area_word(area: Area, i: int) -> text
       return text(CanvasDo(i))
     Area.motion
       return text(MotionDo(i))
+    Area.film
+      return text(FilmDo(i))
 
 # Adds one to the lists of members, and gives back the number of its function.
 fn add_member(e: Engine, p: Page, one: Entry, interface: int) -> int
@@ -582,6 +585,11 @@ fn page_call(e: Engine, id: int, f: int) -> int
           motion_set(e, p, d, MotionDo(bit_and(what, 1023)), o, v)
           return undefined
         return motion_do(e, p, d, MotionDo(bit_and(what, 1023)), o, n, f)
+      Area.film
+        if sets
+          film_set(e, p, d, FilmDo(bit_and(what, 1023)), o, n, v)
+          return undefined
+        return film_do(e, p, d, FilmDo(bit_and(what, 1023)), o, n, f)
       Area.shape
         if sets
           shape_set(e, p, ShapeDo(bit_and(what, 1023)), o, v)
@@ -892,6 +900,9 @@ fn sweep_page(e: Engine, p: Page)
         push(gone, o)
     for o in gone
       remove(p.paints, o)
+  for one in p.feeds
+    if one.buffer != 0 and not is_marked(e, one.buffer - object_0)
+      one.buffer = 0
   if length(p.bitmaps) > 0
     let gone: [int] = []
     for o, one in p.bitmaps
@@ -950,6 +961,7 @@ fn forget_tree(p: Page, d: nonion.Document, top: int)
   while at > 0
     # Another node gets this place some day, so everything that is kept by its number has to go.
     forget_numbers(p, at)
+    forget_film(p, d, at)
     if contains(p.unsure, at)
       remove(p.unsure, at)
     if contains(p.own_words, at)

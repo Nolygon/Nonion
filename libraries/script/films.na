@@ -1,0 +1,804 @@
+# `<video>` and `<audio>`: https://html.spec.whatwg.org/multipage/media.html. Nothing here unpacks or shows anything. The page keeps what is
+# still packed, says in `Page.film_orders` what to play, and hears through `film_told` how far that is.
+#
+# Times are whole numbers of 100 nanoseconds, as in `media`. What scripts append is in `feeds.na`.
+use media
+
+enum FilmDo
+  currentTime duration paused ended seeking mediaReady networkState mediaError buffered seekable played muted volume playbackRate
+  defaultPlaybackRate play pause loadMedia canPlayType videoWidth videoHeight fastSeek srcObject preservesPitch videoQuality
+  timesCount rangeStart rangeEnd filmErrorCode filmErrorWords
+  qualityTime qualityAll qualityLost qualityBad
+  feedState feedDuration feedBuffers feedActive feedAdd feedRemove feedEnd feedLive feedSupports
+  bufferUpdating bufferMode bufferRanges bufferOffset bufferFrom bufferTo bufferAppend bufferAbort bufferDrop bufferType
+  listCount
+  end_of_films
+
+# No film is longer than this, 14 years.
+const forever = 4503599627370496
+
+# So much goes to the program before it's needed, and so much has to be there before it begins.
+const fed_ahead = 4 * media.second
+const enough = media.second // 10
+
+# How often `timeupdate` comes, in milliseconds.
+const tick: number64 = 250.0
+
+# What a film was fed with for one of its two tracks: which sample was the last, and which setup it had.
+record Fed number=0 order=0 until=0 setup=-1 begun=false over=false
+
+record Film
+  number=0
+  node=0
+  # The object that it plays, a MediaSource, or undefined.
+  source=-1
+  # The MediaSource behind the address in `src`, which a script may take back right after it was set.
+  offered=-1
+  address=""
+  # Whether a source has to be looked for, which happens after the script that named it.
+  chooses=false
+  network=0
+  ready=0
+  error=0
+  paused=true
+  ended=false
+  seeking=false
+  # Whether `play` came from the attribute.
+  by_itself=true
+  muted=false
+  volume: number64 = 1.0
+  rate: number64 = 1.0
+  usual_rate: number64 = 1.0
+  # Where it is: `time` at `clock`, in the milliseconds of the page, and whether it goes on from there.
+  time=0
+  clock: number64 = 0.0
+  moves=false
+  # Another one after each jump, so that late news about the time before it don't count.
+  turn=0
+  w=0
+  h=0
+  long=-1
+  promises:[int]
+  fed:[Fed]
+  told_play=false
+  ticked: number64 = 0.0
+  played:[int]
+  played_from=-1
+  shown=0
+  has_data=false
+
+fn seconds_of(n: int) -> number64
+  if n >= forever
+    return 1.0 / 0.0 + 1.0
+  return number64(n) / 10000000.0
+
+# A number of seconds in steps. What is too large or no number becomes the end or 0.
+fn steps_of(x: number64) -> int
+  if x != x or x <= -450000000.0
+    return 0
+  if x >= 450000000.0
+    return forever
+  return int(floor(x * 10000000.0 + 0.5))
+
+fn is_film(d: nonion.Document, n: int) -> bool
+  return n > 0 and (is_html(d, n, "video") or is_html(d, n, "audio"))
+
+fn film_of(e: Engine, p: Page, d: nonion.Document, n: int) -> Film
+  let i = film_place(p, n)
+  if i < 0
+    i = length(p.films)
+    p.last_film += 1
+    push(p.films, Film(number=p.last_film, node=n, source=undefined, offered=undefined, muted=nonion.has_attribute(d, n, "muted"), fed=[Fed(), Fed()]))
+  return p.films[i]
+
+fn film_place(p: Page, n: int) -> int
+  for i, f in p.films
+    if f.node == n
+      return i
+  return -1
+
+# Films and what was appended only leave their lists here, between two steps of the page, because much that runs in between holds on to them.
+fn drop_films(p: Page)
+  let k = length(p.films)
+  while k > 0
+    k -= 1
+    if p.films[k].node == 0
+      remove(p.films, k)
+  k = length(p.feeds)
+  while k > 0
+    k -= 1
+    if p.feeds[k].buffer == 0
+      remove(p.feeds, k)
+
+fn tell_film(e: Engine, p: Page, f: Film, type: text)
+  fire_later(e, p, object_of(e, p, f.node), type)
+
+fn film_time(p: Page, f: Film) -> int
+  if not f.moves
+    return f.time
+  let out = f.time + int(clamp((page_time(p) - f.clock) * f.rate, 0.0, 10000000.0) * 10000.0)
+  if f.long >= 0
+    out = min(out, max(f.long, f.time))
+  return out
+
+fn order_film(p: Page, f: Film, take one: FilmOrder)
+  one.film = f.number
+  one.turn = f.turn
+  push(p.film_orders, one)
+
+# What can be played, from the list that `canPlayType` and `isTypeSupported` get: 0 for no, 1 for maybe, 2 for yes.
+fn knows_type(e: Engine, type: text) -> int
+  if not e.plays_films
+    return 0
+  let parts = split(lower_ascii(type), ";")
+  let kind = trim(parts[0])
+  if kind != "video/mp4" and kind != "audio/mp4" and kind != "audio/x-m4a" and kind != "video/x-m4v"
+    return 0
+  let at = find(lower_ascii(type), "codecs")
+  if at < 0
+    return 1
+  let rest = slice(type, at + 6, length(type))
+  let from = find(rest, "=")
+  if from < 0
+    return 0
+  rest = trim(slice(rest, from + 1, length(rest)))
+  if starts_with(rest, "\"")
+    let end = find(slice(rest, 1, length(rest)), "\"")
+    if end < 0
+      return 0
+    rest = slice(rest, 1, end + 1)
+  else
+    rest = trim(split(rest, ";")[0])
+  for one in split(rest, ",")
+    if not knows_codec(trim(one)) or starts_with(kind, "audio") and not starts_with(lower_ascii(trim(one)), "mp4a")
+      return 0
+  return 2
+
+fn knows_codec(what: text) -> bool
+  let name = lower_ascii(what)
+  if name == "mp4a.40.2" or name == "mp4a.40.02" or name == "mp4a.40.5" or name == "mp4a.40.05" or name == "mp4a.40.29"
+    return true
+  if not starts_with(name, "avc1.") and not starts_with(name, "avc3.") or length(name) != 11
+    return false
+  # Baseline, main and high, up to 1080p with 60 pictures a second.
+  let profile = slice(name, 5, 7)
+  let level = 0
+  for i in 9..11
+    let digit = find("0123456789abcdef", slice(name, i, i + 1))
+    if digit < 0
+      return false
+    level = level * 16 + digit
+  return (profile == "42" or profile == "4d" or profile == "64") and level >= 1 and level <= 42
+
+fn new_ranges(e: Engine, p: Page, ranges: [int]) -> int
+  let out = new_thing(e, p, "TimeRanges", 1 + length(ranges))
+  set_field(e, out, 0, whole_0 + length(ranges) // 2)
+  for i, one in ranges
+    set_field(e, out, 1 + i, number_value(seconds_of(one)))
+  return out
+
+# What of the film is there: what all of its tracks have. After the end was said, the shorter one counts as if it went on.
+fn film_ranges(e: Engine, p: Page, f: Film) -> [int]
+  if f.source == undefined
+    return []
+  return source_ranges(e, p, f.source)
+
+fn film_do(e: Engine, p: Page, d: nonion.Document, what: FilmDo, o: int, n: int, f: int) -> int
+  if int(what) >= int(FilmDo.feedState)
+    return feed_do(e, p, d, what, o, f)
+  if int(what) >= int(FilmDo.timesCount)
+    return film_thing_do(e, p, what, o, f)
+  if not is_film(d, n)
+    throw_type(e, "this only works on a video or a sound")
+    return undefined
+  let film = film_of(e, p, d, n)
+  match what
+    FilmDo.currentTime
+      return number_value(seconds_of(film_time(p, film)))
+    FilmDo.duration
+      if film.ready == 0 or film.long < 0
+        return not_a_number_value()
+      if film.long >= forever
+        return number_value(1.0 / 0.0)
+      return number_value(seconds_of(film.long))
+    FilmDo.paused
+      return truth(film.paused)
+    FilmDo.ended
+      return truth(film.ended)
+    FilmDo.seeking
+      return truth(film.seeking)
+    FilmDo.mediaReady
+      return whole_0 + film.ready
+    FilmDo.networkState
+      return whole_0 + film.network
+    FilmDo.mediaError
+      if film.error == 0
+        return null_value
+      let out = new_thing(e, p, "MediaError", 1)
+      set_field(e, out, 0, whole_0 + film.error)
+      return out
+    FilmDo.buffered
+      return new_ranges(e, p, film_ranges(e, p, film))
+    FilmDo.seekable
+      if film.ready == 0 or film.long < 0
+        return new_ranges(e, p, [])
+      let to = film.long
+      if to >= forever
+        to = 0
+        let there = film_ranges(e, p, film)
+        if length(there) == 0
+          return new_ranges(e, p, [])
+        to = there[length(there) - 1]
+      return new_ranges(e, p, [0, to])
+    FilmDo.played
+      note_played(p, film)
+      return new_ranges(e, p, film.played)
+    FilmDo.muted
+      return truth(film.muted)
+    FilmDo.volume
+      return number_value(film.volume)
+    FilmDo.playbackRate
+      return number_value(film.rate)
+    FilmDo.defaultPlaybackRate
+      return number_value(film.usual_rate)
+    FilmDo.preservesPitch
+      return false_value
+    FilmDo.srcObject
+      if film.source != undefined and film.address == ""
+        return film.source
+      return null_value
+    FilmDo.play
+      return play_film(e, p, d, film)
+    FilmDo.pause
+      film.by_itself = false
+      pause_film(e, p, film)
+      return undefined
+    FilmDo.loadMedia
+      load_film(e, p, d, film)
+      return undefined
+    FilmDo.fastSeek
+      if film.ready > 0
+        seek_film(e, p, film, steps_of(to_number(e, arg(e, f, 0))))
+      return undefined
+    FilmDo.canPlayType
+      let known = knows_type(e, text_arg(e, f, 0))
+      if known == 2
+        return text_value(e, "probably")
+      if known == 1
+        return text_value(e, "maybe")
+      return letters_of_nothing(e)
+    FilmDo.videoWidth
+      return whole_0 + film.w
+    FilmDo.videoHeight
+      return whole_0 + film.h
+    FilmDo.videoQuality
+      let out = new_thing(e, p, "VideoPlaybackQuality", 2)
+      set_field(e, out, 0, number_value(page_time(p)))
+      set_field(e, out, 1, whole_0 + film.shown)
+      return out
+    else
+      return undefined
+
+fn film_thing_do(e: Engine, p: Page, what: FilmDo, o: int, f: int) -> int
+  match what
+    FilmDo.timesCount, FilmDo.filmErrorCode, FilmDo.qualityTime
+      return field(e, o, 0)
+    FilmDo.qualityAll
+      return field(e, o, 1)
+    FilmDo.rangeStart, FilmDo.rangeEnd
+      let i = to_int32(e, arg(e, f, 0))
+      if e.thrown
+        return undefined
+      if i < 0 or i >= field_int(e, o, 0)
+        throw_dom(e, p, "IndexSizeError", "there is no range with this number")
+        return undefined
+      if what == FilmDo.rangeEnd
+        return field(e, o, 2 + i * 2)
+      return field(e, o, 1 + i * 2)
+    FilmDo.filmErrorWords
+      return letters_of_nothing(e)
+    else
+      return whole_0
+
+fn film_set(e: Engine, p: Page, d: nonion.Document, what: FilmDo, o: int, n: int, v: int)
+  if int(what) >= int(FilmDo.feedState)
+    feed_set(e, p, d, what, o, v)
+    return
+  if not is_film(d, n)
+    return
+  let film = film_of(e, p, d, n)
+  if what == FilmDo.srcObject
+    if v == null_value
+      load_film(e, p, d, film)
+    else if is_named(e, p, v, "MediaSource")
+      load_film(e, p, d, film)
+      film.address = ""
+      film.chooses = false
+      film.network = 2
+      tell_film(e, p, film, "loadstart")
+      attach_source(e, p, film, v)
+    else
+      throw_type(e, "`srcObject` needs a MediaSource")
+    return
+  if what == FilmDo.muted
+    set_film_sound(e, p, film, to_bool(e, v), film.volume)
+    return
+  if what == FilmDo.preservesPitch
+    return
+  let x = to_number(e, v)
+  if e.thrown
+    return
+  if x - x != 0.0
+    throw_type(e, "this has to be a number that isn't endless")
+    return
+  if what == FilmDo.currentTime
+    if film.ready == 0
+      # It begins there later.
+      film.time = max(steps_of(x), 0)
+    else
+      seek_film(e, p, film, steps_of(x))
+  else if what == FilmDo.volume
+    if x < 0.0 or x > 1.0
+      throw_dom(e, p, "IndexSizeError", "the volume goes from 0 to 1")
+      return
+    set_film_sound(e, p, film, film.muted, x)
+  else if what == FilmDo.playbackRate
+    if x < 0.0 or x > 16.0
+      throw_dom(e, p, "NotSupportedError", "a film can't play this fast")
+      return
+    if x != film.rate
+      let now = film_time(p, film)
+      film.rate = x
+      set_film_time(p, film, now)
+      order_film(p, film, FilmOrder(what=FilmWish.rate, by=number(x)))
+      tell_film(e, p, film, "ratechange")
+  else if what == FilmDo.defaultPlaybackRate
+    if x != film.usual_rate
+      film.usual_rate = x
+      tell_film(e, p, film, "ratechange")
+
+fn set_film_time(p: Page, f: Film, at: int)
+  f.time = at
+  f.clock = page_time(p)
+
+fn set_film_sound(e: Engine, p: Page, f: Film, muted: bool, volume: number64)
+  if muted == f.muted and volume == f.volume
+    return
+  let was_quiet = f.muted or f.volume == 0.0
+  f.muted = muted
+  f.volume = volume
+  order_film_sound(p, f)
+  tell_film(e, p, f, "volumechange")
+  if was_quiet and not (muted or volume == 0.0) and not f.paused and not may_be_heard(e, p)
+    pause_film(e, p, f)
+
+fn order_film_sound(p: Page, f: Film)
+  let volume = number(f.volume)
+  if f.muted
+    volume = 0.0
+  order_film(p, f, FilmOrder(what=FilmWish.volume, by=volume))
+
+# Sound only comes after the person did something in the page.
+fn may_be_heard(e: Engine, p: Page) -> bool
+  if e.by_person
+    e.was_used = true
+  return e.was_used
+
+fn play_film(e: Engine, p: Page, d: nonion.Document, f: Film) -> int
+  let out = new_promise(e)
+  keep(e, out)
+  if not (f.muted or f.volume == 0.0) and not may_be_heard(e, p)
+    reject_promise(e, out, new_mistake(e, p, "NotAllowedError", "the person has to click on the page before it may play sound"))
+    return out
+  if f.error == 4
+    reject_promise(e, out, new_mistake(e, p, "NotSupportedError", "there is nothing here that can be played"))
+    return out
+  push(f.promises, out)
+  begin_film(e, p, d, f)
+  return out
+
+fn begin_film(e: Engine, p: Page, d: nonion.Document, f: Film)
+  if f.network == 0
+    f.chooses = true
+  if f.ended and f.rate >= 0.0
+    seek_film(e, p, f, 0)
+  if f.paused
+    f.paused = false
+    tell_film(e, p, f, "play")
+    if f.ready < 3
+      tell_film(e, p, f, "waiting")
+    else
+      film_plays(e, p, f)
+  else if f.ready >= 3
+    settle_plays(e, p, f, "")
+  f.by_itself = false
+
+fn film_plays(e: Engine, p: Page, f: Film)
+  tell_film(e, p, f, "playing")
+  settle_plays(e, p, f, "")
+
+# Ends all promises of `play`, well or with a mistake of this name.
+fn settle_plays(e: Engine, p: Page, f: Film, mistake: text)
+  let all = take f.promises
+  f.promises = []
+  for one in all
+    if mistake == ""
+      resolve_promise(e, one, undefined)
+    else
+      reject_promise(e, one, new_mistake(e, p, mistake, "something else came before the film could play"))
+
+fn pause_film(e: Engine, p: Page, f: Film)
+  if f.network == 0
+    f.chooses = true
+  if f.paused
+    return
+  let now = film_time(p, f)
+  note_played(p, f)
+  f.paused = true
+  f.moves = false
+  f.played_from = -1
+  set_film_time(p, f, now)
+  tell_film(e, p, f, "timeupdate")
+  tell_film(e, p, f, "pause")
+  settle_plays(e, p, f, "AbortError")
+  drive_film(p, f)
+
+# Tells the program whether it should play, when that isn't what it knows.
+fn drive_film(p: Page, f: Film)
+  let should = not f.paused and not f.ended and f.source != undefined and f.error == 0
+  if should != f.told_play
+    f.told_play = should
+    if should
+      order_film(p, f, FilmOrder(what=FilmWish.play))
+    else
+      order_film(p, f, FilmOrder(what=FilmWish.pause))
+
+# What was played goes into the list of `played`.
+fn note_played(p: Page, f: Film)
+  if f.played_from < 0
+    return
+  let to = film_time(p, f)
+  if to > f.played_from
+    let from = f.played_from
+    let out: [int] = []
+    for i in 0..length(f.played) // 2
+      let a = f.played[i * 2]
+      let b = f.played[i * 2 + 1]
+      if b < from or a > to
+        push(out, a, b)
+      else
+        from = min(from, a)
+        to = max(to, b)
+    let place = 0
+    while place < length(out) and out[place] < from
+      place += 2
+    insert(out, place, to)
+    insert(out, place, from)
+    f.played = out
+
+fn begin_feeding(f: Film)
+  for one in f.fed
+    one.number = 0
+    one.order = 0
+    one.until = 0
+    one.setup = -1
+    one.begun = false
+    one.over = false
+
+fn seek_film(e: Engine, p: Page, f: Film, wanted: int)
+  note_played(p, f)
+  let to = max(wanted, 0)
+  if f.long >= 0
+    to = min(to, f.long)
+  f.seeking = true
+  f.ended = false
+  f.moves = false
+  f.played_from = -1
+  set_film_time(p, f, to)
+  f.turn += 1
+  begin_feeding(f)
+  tell_film(e, p, f, "seeking")
+  order_film(p, f, FilmOrder(what=FilmWish.jump, at=to))
+  if f.ready > 1 and media.end_of_range(film_ranges(e, p, f), to) < 0
+    if f.ready > 2 and not f.paused
+      tell_film(e, p, f, "waiting")
+    f.ready = 1
+
+# The `src` changed, or a script wants everything from the start.
+fn load_film(e: Engine, p: Page, d: nonion.Document, f: Film)
+  settle_plays(e, p, f, "AbortError")
+  if f.network == 1 or f.network == 2
+    tell_film(e, p, f, "abort")
+  detach_source(e, p, f)
+  if f.network != 0
+    tell_film(e, p, f, "emptied")
+    if f.time != 0
+      tell_film(e, p, f, "timeupdate")
+  if f.told_play or f.shown > 0 or f.fed[0].begun or f.fed[1].begun
+    order_film(p, f, FilmOrder(what=FilmWish.close))
+  f.told_play = false
+  f.turn += 1
+  begin_feeding(f)
+  f.network = 0
+  f.ready = 0
+  f.error = 0
+  f.paused = true
+  f.ended = false
+  f.seeking = false
+  f.moves = false
+  f.by_itself = true
+  f.time = 0
+  f.long = -1
+  f.w = 0
+  f.h = 0
+  f.shown = 0
+  f.has_data = false
+  f.played = []
+  f.played_from = -1
+  f.rate = f.usual_rate
+  f.chooses = true
+  f.offered = undefined
+  if nonion.has_attribute(d, f.node, "src")
+    f.offered = source_at(e, p, d, nonion.attribute(d, f.node, "src"))
+  note_film_size(p.documents[0], f)
+
+# The MediaSource that an address stands for, or undefined.
+fn source_at(e: Engine, p: Page, d: nonion.Document, address: text) -> int
+  let to = full_address(p, d, address)
+  if starts_with(to, "blob:")
+    let there = get(p.blobs, before_hash(to), 0)
+    if there != 0 and is_named(e, p, there, "MediaSource")
+      return there
+  return undefined
+
+fn note_film_size(d: nonion.Document, f: Film)
+  if f.w == 0 or f.h == 0
+    if contains(d.films, f.node)
+      remove(d.films, f.node)
+  else
+    d.films[f.node] = nonion.FilmSize(w=f.w, h=f.h)
+  styles_changed(d)
+
+# Looks for something to play: https://html.spec.whatwg.org/multipage/media.html#concept-media-load-algorithm
+fn choose_film(e: Engine, p: Page, d: nonion.Document, f: Film)
+  f.chooses = false
+  let all: [text] = []
+  if nonion.has_attribute(d, f.node, "src")
+    push(all, nonion.attribute(d, f.node, "src"))
+  else
+    let at = int(d.nodes[f.node].first)
+    while at > 0
+      if is_html(d, at, "source") and (not nonion.has_attribute(d, at, "type") or knows_type(e, nonion.attribute(d, at, "type")) > 0)
+        push(all, nonion.attribute(d, at, "src"))
+      at = int(d.nodes[at].next)
+    if length(all) == 0
+      f.network = 0
+      return
+  f.network = 2
+  tell_film(e, p, f, "loadstart")
+  for one in all
+    let to = full_address(p, d, one)
+    f.address = to
+    let there = f.offered
+    if there == undefined
+      there = source_at(e, p, d, one)
+    if e.plays_films and there != undefined and field(e, there, 0) == whole_0
+      f.offered = undefined
+      attach_source(e, p, f, there)
+      return
+  # shortcut: only what scripts append can be played, and not a file that `src` names.
+  fail_film(e, p, f, 4)
+
+# 2 the network, 3 broken, 4 nothing that can be played.
+fn fail_film(e: Engine, p: Page, f: Film, code: int)
+  f.error = code
+  f.network = 3
+  if code != 4
+    f.network = 1
+  set_film_time(p, f, film_time(p, f))
+  f.moves = false
+  tell_film(e, p, f, "error")
+  settle_plays(e, p, f, "NotSupportedError")
+  drive_film(p, f)
+  if code == 4
+    detach_source(e, p, f)
+
+# The page looks after its films between other things. True when it did something.
+fn step_films(e: Engine, p: Page, d: nonion.Document) -> bool
+  let did = false
+  drop_films(p)
+  if not e.plays_films
+    clear(p.film_orders)
+  for f in p.films
+    if f.chooses
+      choose_film(e, p, d, f)
+      did = true
+    if f.source != undefined and f.error == 0
+      if step_film(e, p, d, f)
+        did = true
+  return did
+
+fn step_film(e: Engine, p: Page, d: nonion.Document, f: Film) -> bool
+  let did = false
+  let now = film_time(p, f)
+  let ranges = film_ranges(e, p, f)
+  let end = media.end_of_range(ranges, now)
+  let says_end = source_ended(e, f.source)
+  let ready = f.ready
+  # At its end nothing is missing.
+  let is_done = false
+  if ready == 0
+    if not source_begun(e, p, f)
+      return false
+    ready = 1
+    f.ready = 1
+    tell_film(e, p, f, "durationchange")
+    if f.w > 0
+      tell_film(e, p, f, "resize")
+    tell_film(e, p, f, "loadedmetadata")
+    if f.time > 0
+      seek_film(e, p, f, f.time)
+    did = true
+  if end >= 0
+    ready = 2
+    if end - now >= enough or f.long >= 0 and end >= f.long - enough or says_end
+      ready = 3
+      if end - now >= 3 * media.second or says_end
+        ready = 4
+  else if f.long > 0 and now >= f.long - enough and says_end
+    ready = 2
+    is_done = true
+  else
+    ready = 1
+  if ready != f.ready
+    let before = f.ready
+    f.ready = ready
+    did = true
+    if before < 2 and ready >= 2 and not f.has_data
+      f.has_data = true
+      tell_film(e, p, f, "loadeddata")
+    if before < 3 and ready >= 3
+      tell_film(e, p, f, "canplay")
+      if not f.paused
+        film_plays(e, p, f)
+      else if f.by_itself and nonion.has_attribute(d, f.node, "autoplay") and (f.muted or f.volume == 0.0 or may_be_heard(e, p))
+        begin_film(e, p, d, f)
+    if ready == 4
+      tell_film(e, p, f, "canplaythrough")
+    if before >= 3 and ready < 3 and not is_done and not f.paused and not f.ended
+      set_film_time(p, f, now)
+      f.moves = false
+      tell_film(e, p, f, "timeupdate")
+      tell_film(e, p, f, "waiting")
+  if f.seeking and ready >= 2
+    f.seeking = false
+    did = true
+    tell_film(e, p, f, "timeupdate")
+    tell_film(e, p, f, "seeked")
+    if not f.paused and ready >= 3
+      tell_film(e, p, f, "playing")
+  if feed_film(e, p, f, now)
+    did = true
+  drive_film(p, f)
+  if f.moves
+    if f.played_from < 0
+      f.played_from = f.time
+    if page_time(p) - f.ticked >= tick
+      f.ticked = page_time(p)
+      tell_film(e, p, f, "timeupdate")
+      did = true
+  return did
+
+# Hands the next samples to the program, up to some seconds ahead.
+fn feed_film(e: Engine, p: Page, f: Film, now: int) -> bool
+  let did = false
+  let says_end = source_ended(e, f.source)
+  for i in 0..2
+    let fed = f.fed[i]
+    let stock = stock_for(e, p, f.source, i == 1)
+    if not stock
+      continue
+    while fed.until < now + fed_ahead or not fed.begun
+      let at = -1
+      if fed.begun
+        at = media.next_after(stock, fed.number, fed.order)
+      else
+        at = media.start_for(stock, now)
+      if at < 0
+        break
+      let one = stock.samples[at]
+      if one.setup != fed.setup
+        fed.setup = one.setup
+        let track = stock.setups[one.setup]
+        order_film(p, f, FilmOrder(what=FilmWish.setup, is_sound=i == 1, w=track.w, h=track.h, channels=track.channels, hertz=track.hertz, data=copy(track.setup)))
+        if i == 0 and (track.w != f.w or track.h != f.h)
+          f.w = track.w
+          f.h = track.h
+          note_film_size(p.documents[0], f)
+          tell_film(e, p, f, "resize")
+      order_film(p, f, FilmOrder(what=FilmWish.sample, is_sound=i == 1, at=one.at, long=one.long, data=copy(one.data)))
+      if i == 0
+        f.shown += 1
+      fed.begun = true
+      fed.number = one.number
+      fed.order = one.order
+      fed.until = one.order + one.long
+      fed.over = false
+      did = true
+    let left = -1
+    if fed.begun
+      left = media.next_after(stock, fed.number, fed.order)
+    else
+      left = media.start_for(stock, now)
+    if says_end and not fed.over and left < 0
+      fed.over = true
+      order_film(p, f, FilmOrder(what=FilmWish.over, is_sound=i == 1))
+      did = true
+  return did
+
+# News from the program: the film plays or waits, and where it is.
+fn hear_film(e: Engine, p: Page, number: int, turn: int, state: FilmState, at: int)
+  for f in p.films
+    if f.node == 0 or f.number != number or f.turn != turn or f.source == undefined
+      continue
+    if state == FilmState.failed
+      fail_film(e, p, f, 3)
+      return
+    if state == FilmState.ended
+      if f.ended or f.paused
+        return
+      note_played(p, f)
+      if f.long >= 0 and f.long < forever
+        set_film_time(p, f, f.long)
+      f.moves = false
+      f.played_from = -1
+      if nonion.has_attribute(p.documents[0], f.node, "loop")
+        seek_film(e, p, f, 0)
+        return
+      f.ended = true
+      f.paused = true
+      tell_film(e, p, f, "timeupdate")
+      tell_film(e, p, f, "pause")
+      tell_film(e, p, f, "ended")
+      drive_film(p, f)
+      return
+    if f.paused or f.seeking
+      return
+    set_film_time(p, f, at)
+    f.moves = state == FilmState.plays
+    return
+
+# Milliseconds until a film needs the page again, or -1.
+fn film_rest(p: Page) -> number64
+  for f in p.films
+    if f.chooses
+      return 0.0
+    if f.moves
+      return max(f.ticked + tick - page_time(p), 1.0)
+  return -1.0
+
+fn mark_films(e: Engine, p: Page)
+  for f in p.films
+    let n = f.node
+    if f.source != undefined
+      mark_value(e, f.source)
+      # A film that plays stays, even when it's in no page.
+      if n < length(p.objects) and p.objects[n] != 0
+        mark_value(e, p.objects[n])
+    if f.offered != undefined
+      mark_value(e, f.offered)
+    for one in f.promises
+      mark_value(e, one)
+
+fn forget_film(p: Page, d: nonion.Document, n: int)
+  let i = film_place(p, n)
+  if i >= 0
+    let f = p.films[i]
+    order_film(p, f, FilmOrder(what=FilmWish.close))
+    f.node = 0
+    f.chooses = false
+    f.source = undefined
+    f.offered = undefined
+    clear(f.promises)
+  if contains(d.films, n)
+    remove(d.films, n)

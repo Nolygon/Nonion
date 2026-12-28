@@ -350,7 +350,7 @@ fn want_picture(e: Engine, p: Page, d: nonion.Document, n: int)
   if not contains(p.pictures, to)
     p.pictures[to] = Shot(address=to)
     let asks = to
-    if starts_with(to, "blob:") and contains(p.blobs, before_hash(to))
+    if starts_with(to, "blob:") and contains(p.blobs, before_hash(to)) and is_named(e, p, p.blobs[before_hash(to)], "Blob")
       let blob = p.blobs[before_hash(to)]
       asks = "data:" + text_from(e, field(e, blob, 1)) + ";base64," + base64_text(units_of(e, field(e, blob, 0)))
     push(p.wants, Want(what=Wants.picture, address=to, words=asks))
@@ -402,6 +402,8 @@ fn source_changed(e: Engine, p: Page, d: nonion.Document, n: int)
   let name = d.names[d.nodes[n].name]
   if name == "img"
     want_picture(e, p, d, n)
+  else if name == "video" or name == "audio"
+    load_film(e, p, d, film_of(e, p, d, n))
   else if name == "script"
     if is_connected(p, d, n)
       script_arrived(e, p, d, n)
@@ -612,6 +614,9 @@ fn next_step(e: Engine, p: Page, d: nonion.Document) -> bool
     do_task(e, p, d, one)
     after_callback(e, p)
     return true
+  if length(p.films) + length(p.feeds) > 0 and step_films(e, p, d)
+    after_callback(e, p)
+    return true
   return do_timer(e, p, d)
 
 # A module that ran, or failed.
@@ -739,6 +744,8 @@ fn do_task(e: Engine, p: Page, d: nonion.Document, one: Task)
       finish_reading(e, p, d, one.target, one.value, WindowDo(one.by))
     Tasks.bitmap
       bitmap_came(e, p, d, one.words)
+    Tasks.film
+      do_feed(e, p, d, one.target, one.by)
     Tasks.measured
       call_measurer(e, p, one.target)
 
