@@ -215,13 +215,25 @@ fn put_item(e: Engine, at: int, i: int, v: int, flags: int)
     let far = 65536
     if class_at(e, at) == list_class
       far = 4194304
-    if flags == all_flags and (i <= used or i < used + 1024 or i < used * 2 and i < far or i < used + shift_right(used, 3))
+    if flags == all_flags and (i <= used or i < used + 1024 or i < used * 2 and i < far or i < used + shift_right(used, 3)) and not is_mostly_empty(e, at, i)
       put_near(e, at, i, v)
       note_length(e, at, i)
       return
     make_sparse(e, at)
   put_far(e, at, i, v, undefined, flags)
   note_length(e, at, i)
+
+# Whether room for this one would leave most of the items empty. That only matters when a large list has to grow. The words for flags in
+# TypeScript are such: 1, 2, 4 and so on, with a few sums between them.
+fn is_mostly_empty(e: Engine, at: int, i: int) -> bool
+  let items = e.cells[at + 3]
+  if i < 1024 or items == 0 or i < size_at(e, items) - 2 or i <= e.cells[items + 1]
+    return false
+  let there = 0
+  for k in items + 2..items + 2 + e.cells[items + 1]
+    if e.cells[k] != nothing
+      there += 1
+  return there * 8 < i
 
 fn note_length(e: Engine, at: int, i: int)
   if class_at(e, at) == list_class and i >= e.cells[at + 4]
@@ -256,8 +268,12 @@ fn put_far(e: Engine, at: int, i: int, v: int, setter: int, flags: int)
 fn make_sparse(e: Engine, at: int)
   let old = e.cells[at + 3]
   let used = item_count(e, at)
+  let there = 0
+  for i in 0..used
+    if e.cells[old + 2 + i] != nothing
+      there += 1
   let room = 8
-  while room < used * 2
+  while room < there * 2
     room *= 2
   e.cells[at + 3] = new_table(e, room)
   e.cells[at] = bit_or(e.cells[at], is_sparse)

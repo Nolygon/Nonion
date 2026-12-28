@@ -97,30 +97,33 @@ use direct
 use secrets
 
 # One function of a script, after `steps.na` turned it into steps. `from` is where those begin in `Engine.steps`.
+# Large websites have tens of thousands of functions, so these are small.
 record Code
   name = -1
-  from = 0
-  end = 0
+  from: int32 = 0
+  end: int32 = 0
   # How many places its frame has, how many of them are for what it is called with, and how many of those count for `length`.
-  places = 0
-  params = 0
-  counted = 0
+  places: int32 = 0
+  params: int32 = 0
+  counted: int32 = 0
   # Bits of `code_` in `steps.na`.
-  flags = 0
+  flags: int32 = 0
   # Where its text begins and ends in `Engine.sources[source]`.
-  source = 0
-  text_from = 0
-  text_end = 0
-  # Triples: from which step to which one a mistake goes on where.
-  handlers: [int]
-  # Pairs: a step, and where in the text it comes from.
-  lines: [int]
+  source: int32 = 0
+  text_from: int32 = 0
+  text_end: int32 = 0
+  # Where its triples are in `Engine.handlers`: from which step to which one a mistake goes on where.
+  handlers: int32 = 0
+  handlers_end: int32 = 0
+  # Where its pairs are in `Engine.lines`: a step, and where in the text it comes from.
+  lines: int32 = 0
+  lines_end: int32 = 0
   # The scope around it, for `eval`.
-  scope = -1
+  scope: int32 = -1
   # Which realm it belongs to.
-  realm = 0
+  realm: int32 = 0
   # The place of the first field of a class, for functions that make objects.
-  fields = -1
+  fields: int32 = -1
 
 # What each page of an engine has for itself: the built-in objects, the global object and the names beside it. The realm that runs has its
 # parts in the engine itself, so its own record is empty then. https://tc39.es/ecma262/#sec-code-realms
@@ -163,7 +166,7 @@ record Engine
   run_at = 0
   # How many cells were given out since the last look for free ones, and after how many comes the next.
   used = 0
-  used_most = 4000000
+  used_most = 2000000
   marking: [int]
   weak: [int]
   # For the values of weak maps whose keys nobody saw yet: chains of a value and the place of the next one.
@@ -181,6 +184,9 @@ record Engine
   steps: [int]
   constants: [int]
   codes: [Code]
+  # See `Code`.
+  handlers: [int32]
+  lines: [int32]
   sources: [Source]
   scopes: [Names]
   # Where properties were found the last time: the name, the shape, the place, the object that has it, and `epoch` then.
@@ -1008,6 +1014,11 @@ fn run_page(e: Engine, most: number64) -> bool
 
 # Pages inside of pages: `e.pages` has a place for each, and `has_page` says whether there is one now. `enter_page` says which of them all
 # other calls are for, such as `got_load` or `press_mouse`, until `run_page` or the next `enter_page`. The page of the window is 0.
+
+# For when a page has been quiet for a few seconds, and never while a script runs: frees what no script can reach any more and gives that
+# memory back. A program that also wants to give back its own should call `free_unused` afterwards.
+fn tidy(e: Engine)
+  tidy_cells(e)
 
 fn has_page(e: Engine, i: int) -> bool
   return is_at_work(e, i) and not e.pages[i].is_worker

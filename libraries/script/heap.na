@@ -5,6 +5,15 @@
 # has no mark afterwards is free. That only happens between two steps of a script, so functions here can hold on to what they make until
 # they let a script run. Before that, it has to be somewhere that `clean_up` looks: on the stack below `top`, or in something else.
 
+library "kernel32.dll"
+  fn w_forget(place: int, size: int) -> int32 = "DiscardVirtualMemory"
+
+library "libc.so.6", "libSystem.B.dylib"
+  fn l_forget(place: int, size: int, how: int32) -> int32 = "madvise"
+
+library "ucrtbase.dll", "libc.so.6", "libSystem.B.dylib"
+  fn address_of_cells(cells: [int], more: int, size: int) -> int = "memcpy"
+
 const free_kind = 0
 # Nothing in it leads anywhere: texts, bytes and digits.
 const plain_kind = 1
@@ -245,7 +254,34 @@ fn clean_up(e: Engine)
   sweep(e)
   e.used = 0
   # As much again as is used now, so that cleaning takes about the same part of the time in small and in large scripts.
-  e.used_most = max(4000000, length(e.cells) - free_cells(e))
+  e.used_most = max(2000000, length(e.cells) - free_cells(e))
+
+# Looks for free cells while nothing runs, and gives back what is free. The first cell of a free place says how long it is and stays, and
+# nobody reads the others before they are written.
+fn tidy_cells(e: Engine)
+  if e.used > 100000
+    e.fresh_at = 0
+    clean_up(e)
+  let count = length(e.runs)
+  # A long free end goes away for good. The rest moves then, which is only worth it when that is short.
+  if count > 0 and e.run_at == 0
+    let from = e.runs[count - 2]
+    if e.runs[count - 1] == length(e.cells) and from < length(e.cells) // 2 and length(e.cells) - from > 131072
+      e.cells = slice(e.cells, 0, from)
+      pop(e.runs)
+      pop(e.runs)
+  let start = address_of_cells(e.cells, 0, 0)
+  if start == 0
+    return
+  for i in e.run_at // 2..length(e.runs) // 2
+    # Whole pages of the system between the two ends.
+    let from = (start + e.runs[i * 2] * 8 + 8 + 65535) // 65536 * 65536
+    let end = (start + e.runs[i * 2 + 1] * 8) // 65536 * 65536
+    if end > from
+      if platform() == "windows"
+        w_forget(from, end - from)
+      else
+        l_forget(from, end - from, 4)
 
 fn free_cells(e: Engine) -> int
   let out = 0
