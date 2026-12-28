@@ -53,8 +53,8 @@ fn drawing_address(d: Document, l: Looks, node: int) -> text
     w = 300.0
     h = 150.0
   let by = ceiling(max(l.dots, 1.0))
-  if max(w, h) * by > 2048.0
-    by = 2048.0 / max(w, h)
+  # The program doesn't take more than 8192 dots on a side and 4 million in all.
+  by = min(by, min(8192.0 / max(w, h), sqrt(4000000.0 / (w * h))))
   push(drawn.out, f"<svg width=\"{w * by}\" height=\"{h * by}\" color=\"{sheet_color(word_in(s, p_color))}\"")
   if box.w == 0.0
     push(drawn.out, f" viewBox=\"0 0 {w} {h}\"")
@@ -122,6 +122,21 @@ fn write_part(d: Document, l: Looks, drawn: Drawn, node: int, depth: int)
         rules += "none;"
       else
         rules += sheet_color(color_in(s, property)) + ";"
+  let color = s.values[p_stop_color]
+  if color.word != w_auto
+    rules += "stop-color:" + sheet_color(color_in(s, p_stop_color)) + ";"
+  if s.values[p_stop_opacity].word != w_auto
+    rules += f"stop-opacity:{s.values[p_stop_opacity].size};"
+  for property in [p_fill_opacity, p_stroke_opacity, p_fill_rule, p_stroke_linecap, p_stroke_linejoin]
+    let own = s.values[property]
+    let outer = above.values[property]
+    if own.word == w_auto or depth > 0 and own.word == outer.word and own.size == outer.size
+      continue
+    rules += l.kinds[property].name + ":"
+    if property == p_fill_opacity or property == p_stroke_opacity
+      rules += f"{own.size};"
+    else
+      rules += known_words()[own.word] + ";"
   if word_in(s, p_display) == w_none
     rules += "display:none;"
   if s.values[p_opacity].size < 1.0 and depth > 0

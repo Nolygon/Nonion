@@ -859,13 +859,46 @@ fn paint_words(d: Document, l: Looks, g: Plan, lines: int, only: int)
     let grown = 1.0
     if g.boxes[piece.box].formula > 0
       grown = g.formulas[g.boxes[piece.box].formula].grown
-    show(g, Drawing(kind=Draw.word, which=piece.word, left=piece.left, top=piece.base, size=ink.size * grown, between=ink.between, color=letter_color(l, s), w=piece.w))
+    show_letters(l, g, s, Drawing(kind=Draw.word, which=piece.word, left=piece.left, top=piece.base, size=ink.size * grown, between=ink.between, color=letter_color(l, s), w=piece.w))
     paint_marks(d, l, g, lines, piece, next, ink, true)
   if contains(g.dots, lines) and is_seen(l, g, lines) and belongs(l, g, lines, lines, only)
     let s = style_in(l, g, lines)
     let ink = copy(ink_of(l, g, g.boxes[lines].style))
     for dots in g.dots[lines]
-      show(g, Drawing(kind=Draw.word, which=dots.word, left=dots.left, top=dots.base, size=ink.size, between=ink.between, color=letter_color(l, s), w=dots.w))
+      show_letters(l, g, s, Drawing(kind=Draw.word, which=dots.word, left=dots.left, top=dots.base, size=ink.size, between=ink.between, color=letter_color(l, s), w=dots.w))
+
+# A word on its shadows. A soft one is made of weak copies around its place.
+fn show_letters(l: Looks, g: Plan, s: Style, take word: Drawing)
+  if s.values[p_text_shadow].word >= own_text
+    let m = measures_of(l, s)
+    let count = min(length(l.rows[s.values[p_text_shadow].word - own_text].from), 8)
+    for k in 0..count
+      let sizes: [number] = []
+      let color = word_in(s, p_color)
+      for at in tokens_for(l, s, p_text_shadow, count - 1 - k)
+        let own = read_color(l, at)
+        if own != no_color
+          color = own
+        else if plain_word(l, at) == ""
+          push(sizes, length_at(l, at, m, 0.0))
+      if length(sizes) < 2 or color < 16777216
+        continue
+      let blur = 0.0
+      if length(sizes) > 2
+        blur = max(sizes[2], 0.0)
+      let copies = 1
+      let reach = 0.0
+      if blur > 1.0
+        copies = 8
+        reach = blur * 0.4
+      for i in 0..copies
+        let one = copy(word)
+        let turn = number(i) * 0.7853982
+        one.left += sizes[0] + cos(turn) * reach
+        one.top += sizes[1] + sin(turn) * reach
+        one.color = weaker(color, 1.0 / number(copies))
+        show(g, one)
+  show(g, word)
 
 # The lines under, over and through words, which come from every box around them.
 fn paint_marks(d: Document, l: Looks, g: Plan, lines: int, piece: Placed, next: number, ink: Ink, through: bool)

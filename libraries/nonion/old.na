@@ -358,7 +358,7 @@ fn told_row(l: Looks, s: Style, which: int, w: number, h: number) -> text
     while length(tokens) > 2
       pop(tokens)
     return number_text(place_said(l, tokens, false, false, m, w)) + "px " + number_text(place_said(l, tokens, true, false, m, h)) + "px"
-  let parts = which == p_background_image or which == p_mask_image or which == p_box_shadow
+  let parts = which == p_background_image or which == p_mask_image or which == p_box_shadow or which == p_text_shadow
   parts = parts or which == p_background_size or which == p_mask_size or which == p_background_repeat or which == p_mask_repeat or which == p_background_origin or which == p_background_clip
   if not parts and which != p_background_position_x and which != p_background_position_y and which != p_mask_position
     return ""
@@ -371,8 +371,8 @@ fn told_row(l: Looks, s: Style, which: int, w: number, h: number) -> text
         push(out, "url(\"" + address + "\")")
       else
         push(out, cuts_text(l, row.from[i], row.to[i]))
-    else if which == p_box_shadow
-      push(out, told_shadow(l, s, i))
+    else if which == p_box_shadow or which == p_text_shadow
+      push(out, told_shadow(l, s, which, i))
     else
       let words: [text] = []
       for at in tokens_for(l, s, which, i)
@@ -400,13 +400,13 @@ fn told_token(l: Looks, s: Style, at: int) -> text
     return number_text(sum.part) + "%"
   return "calc(" + number_text(sum.part) + "% + " + number_text(sum.size) + "px)"
 
-# The color comes first, and then four sizes.
-fn told_shadow(l: Looks, s: Style, which: int) -> text
+# The color comes first, and then four sizes, or three for `text-shadow`.
+fn told_shadow(l: Looks, s: Style, property: int, which: int) -> text
   let color = word_in(s, p_color)
   let sizes: [text] = []
   let end = ""
   let m = measures_of(l, s)
-  for at in tokens_for(l, s, p_box_shadow, which)
+  for at in tokens_for(l, s, property, which)
     let own = read_color(l, at)
     if own != no_color
       color = own
@@ -414,7 +414,7 @@ fn told_shadow(l: Looks, s: Style, which: int) -> text
       end = " inset"
     else if plain_word(l, at) == ""
       push(sizes, number_text(length_at(l, at, m, 0.0)) + "px")
-  while length(sizes) < 4
+  while length(sizes) < 4 and (property == p_box_shadow or length(sizes) < 3)
     push(sizes, "0px")
   return color_text(color) + " " + join(sizes, " ") + end
 
@@ -427,7 +427,7 @@ fn told_value(l: Looks, style: int, property: text, w: number, h: number) -> tex
   let value = l.styles[style].values[which]
   let kind = l.kinds[which]
   # What a drawing gets from its attributes isn't in here, so nothing is told when no style says anything.
-  if (which == p_fill or which == p_stroke or which == p_stroke_width) and value.word == w_auto
+  if (which == p_fill or which == p_stroke or which == p_stroke_width or which >= p_stop_color and which <= p_stroke_linejoin) and value.word == w_auto
     return ""
   if (which == p_fill or which == p_stroke) and value.word == w_none
     return "none"
@@ -471,7 +471,7 @@ fn told_value(l: Looks, style: int, property: text, w: number, h: number) -> tex
     return known_words()[value.word]
   if value.word == plain_number and which == p_line_height
     return number_text(line_size(l.styles[style])) + "px"
-  if value.word == plain_number or which == p_font_weight or which == p_opacity or which == p_z_index or which == p_flex_grow or which == p_flex_shrink or which == p_order
+  if value.word == plain_number or which == p_font_weight or which == p_opacity or which >= p_stop_opacity and which <= p_stroke_opacity or which == p_z_index or which == p_flex_grow or which == p_flex_shrink or which == p_order
     return number_text(value.size)
   if which == p_outline_width
     if l.styles[style].values[p_outline_style].word == w_none
