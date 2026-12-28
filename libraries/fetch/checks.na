@@ -164,6 +164,12 @@ fn test_changed_certificates()
   expect(why_not(row, roots, "localhost", "", now) == "")
   expect(why_not(row, roots, "localhost.evil", "", now) != "" and why_not(row, Roots(), "localhost", "", now) != "")
   expect(why_not(row, roots, "localhost", "", 1700000000) != "" and why_not(row, roots, "localhost", "", 9000000000) != "")
+  # Withdrawn by its number, and its authority by its key. OpenSSL and Python made both sums.
+  for sum in ["28fc3f488933001f86b213a07f7f7818", "208a6382033e3250edf73ba880af443f"]
+    roots.withdrawn = {bytes_in_hex(sum): true}
+    expect(why_not(row, roots, "localhost", "", now) != "")
+  roots.withdrawn = {bytes_in_hex("38fc3f488933001f86b213a07f7f7818"): true}
+  expect(why_not(row, roots, "localhost", "", now) == "")
   for i in 0..length(own)
     let other = copy(own)
     put_byte(other, i, bit_xor(get_byte(own, i), shift_left(1, i % 8)))
@@ -337,6 +343,46 @@ fn test_databases_in_files()
   let sites = try list_folder(folder + "/bases")
   let place = folder + "/bases/" + sites[0]
   expect(length(try list_folder(place)) == 0)
+
+fn test_damaged_databases()
+  let folder = "build/damaged"
+  let o = "https://example.com"
+  let k = new_keeper(folder)
+  forget_kept(k, o)
+  open_kept(k, 1, o, "a")
+  add_kept(k, 1, o, "a", "one.", 3)
+  # What no page has a reason to say.
+  hold_kept(k, 1, o, "a", 0, 2)
+  hold_kept(k, 1, o, "a", -1, 0)
+  add_kept(k, 1, o, "a", "no.", 3)
+  hold_kept(k, 1, o, "a", 5, 0)
+  add_kept(k, 1, o, "a", "no.", 3)
+  expect_same(kept_words(k), "1 came 2")
+  hold_kept(k, 1, o, "a", 1, 0)
+  add_kept(k, 1, o, "a", "two.", 3)
+  leave_kept(k, 1)
+  let place = folder + "/bases/" + (try list_folder(folder + "/bases"))[0]
+  if platform() == "windows"
+    for name in try list_folder(place)
+      expect(starts_with(try read_file(place + "/" + name), "pieces sealed") or starts_with(try read_file(place + "/" + name), "sealed by"))
+  # An older version wrote it, and then something damaged the list.
+  let names = read_sealed(place + "/names.txt")
+  try write_file(place + "/names.txt", names + "1 2 zz\n1 2 6\n99999999999999999999 99999999999999999999 62\nx\n")
+  for name in try list_folder(place)
+    if ends_with(name, ".base")
+      try write_file(place + "/" + name, "old.")
+  let next = new_keeper(folder)
+  list_kept(next, 1, o, 7)
+  let there = take_kept(next)
+  expect(length(there) == 1 and join(there[0].names, "|") == "a" and there[0].versions[0] == 3)
+  open_kept(next, 1, o, "a")
+  expect_same(kept_words(next), "1 came old.2")
+  add_kept(next, 1, o, "a", "new.", 3)
+  close_kept(next, 1, o, "a")
+  let last = new_keeper(folder)
+  open_kept(last, 1, o, "a")
+  expect_same(kept_words(last), "1 came old.new.2")
+  forget_kept(last, o)
 
 fn test_who_owns_a_name()
   let all = ["www.example.com", "example.com", "example.com", "example.com", "a.b.example.co.uk", "example.co.uk", "me.github.io", "me.github.io", "github.io", "github.io", "one.two.azurestaticapps.net", "two.azurestaticapps.net", "x.bucket.s3.amazonaws.com", "bucket.s3.amazonaws.com", "aws.amazonaws.com", "amazonaws.com", "a.b.wixsite.com", "b.wixsite.com", "x.y.z.ck", "y.z.ck", "a.www.ck", "www.ck", "a.city.kobe.jp", "city.kobe.jp", "a.b.c.kobe.jp", "b.c.kobe.jp", "a.b.unknownname", "b.unknownname", "localhost", "localhost", "127.0.0.1", "127.0.0.1", "a.xn--p1ai", "a.xn--p1ai", "0.bg", "0.bg", "a.0.bg", "a.0.bg", "zw", "zw"]

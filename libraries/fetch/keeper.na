@@ -10,6 +10,10 @@ use parts
 const most_of_site = 4294967296
 const most_of_base = 1200000000
 const most_names = 1000
+const longest_name = 100000
+
+# A file that Windows sealed has these words, and then each piece with its length in front of it as eight letters.
+const sealed_base = "pieces sealed by Windows 1\n"
 
 fn hex_text(what: bytes, count: int) -> text
   let digits = "0123456789abcdef"
@@ -19,8 +23,12 @@ fn hex_text(what: bytes, count: int) -> text
     put_byte(out, i * 2 + 1, digits[bit_and(get_byte(what, i), 15)])
   return text_of(out, 0, count * 2)
 
+# "" when something else is in there.
 fn unhex_text(what: text) -> text
   let out: [int] = []
+  for i in 0..length(what)
+    if hex_value(what[i]) < 0
+      return ""
   for i in 0..length(what) // 2
     push(out, hex_value(what[i * 2]) * 16 + hex_value(what[i * 2 + 1]))
   return from_bytes(out)
@@ -38,17 +46,27 @@ fn kept_site(k: Keeper, origin: text) -> KeptSite
       return s
   let s = KeptSite(origin=origin)
   if k.folder != ""
-    let list = read_file(place_of_site(k, origin) + "/names.txt") else ""
+    let list = read_sealed(place_of_site(k, origin) + "/names.txt")
     for i, line in lines(list)
       let parts = split(line, " ")
-      if i > 0 and length(parts) == 3 and length(s.names) < most_names
-        let version = int(parts[0]) else 0
-        let size = int(parts[1]) else 0
+      # A line that somebody damaged is left out.
+      if i > 0 and length(parts) == 3 and length(s.names) < most_names and length(parts[2]) % 2 == 0 and (parts[2] == "" or unhex_text(parts[2]) != "")
         push(s.names, unhex_text(parts[2]))
-        push(s.versions, max(version, 0))
-        push(s.sizes, max(size, 0))
+        push(s.versions, count_in(parts[0]))
+        push(s.sizes, min(count_in(parts[1]), most_of_base))
   push(k.sites, s)
   return s
+
+# A whole number up to the largest that a script knows, or 0.
+fn count_in(what: text) -> int
+  if length(what) > 16
+    return 0
+  let out = 0
+  for i in 0..length(what)
+    if what[i] < 48 or what[i] > 57
+      return 0
+    out = out * 10 + what[i] - 48
+  return out
 
 fn save_site(k: Keeper, s: KeptSite)
   if k.folder == ""
@@ -65,7 +83,7 @@ fn save_site(k: Keeper, s: KeptSite)
     return
   if platform() != "windows"
     c_rights(k.folder + "/bases", 448)
-  save_closed(place + "/names.txt", join(out, "")) else problem
+  save_sealed(place + "/names.txt", join(out, "")) else problem
     return
 
 fn index_of_name(s: KeptSite, name: text) -> int
@@ -95,7 +113,74 @@ fn all_of_base(k: Keeper, b: KeptBase) -> text
     clear(b.pieces)
     push(b.pieces, all)
     return all
-  return read_file(file_of(k, b)) else ""
+  let words = read_file(file_of(k, b)) else ""
+  if starts_with(words, sealed_base)
+    return unsealed_pieces(words)
+  if platform() == "windows" and words != ""
+    # One from before there was a seal.
+    save_pieces(file_of(k, b), words) else problem
+      # A sealed piece can't stand behind these words.
+      b.is_broken = true
+      return words
+  return words
+
+# Each piece is for itself, so what comes behind a damaged one is lost, and nothing before it.
+fn unsealed_pieces(all: text) -> text
+  let out: [text] = []
+  let at = length(sealed_base)
+  while at + 8 <= length(all)
+    let size = 0
+    for i in 0..8
+      size = size * 16 + max(hex_value(all[at + i]), 0)
+    at += 8
+    if size == 0 or at + size > length(all)
+      break
+    let piece = sealed_by_windows(slice(all, at, at + size), false)
+    if piece == ""
+      break
+    push(out, piece)
+    at += size
+  return join(out, "")
+
+fn sealed_piece(what: text) -> text or mistake
+  let hidden = sealed_by_windows(what, true)
+  if hidden == ""
+    fail "Windows can't seal this"
+  let size = ""
+  for i in 0..8
+    size += slice("0123456789abcdef", bit_and(shift_right(length(hidden), 28 - i * 4), 15), bit_and(shift_right(length(hidden), 28 - i * 4), 15) + 1)
+  return size + hidden
+
+# Writes a whole database.
+fn save_pieces(path: text, what: text) or mistake
+  if platform() != "windows"
+    try save_closed(path, what)
+    return
+  try save_closed(path, sealed_base + try sealed_piece(what))
+
+# Seals what older versions wrote, once for each folder. Nothing says which of them somebody opens again.
+fn seal_old_bases(k: Keeper)
+  let bases = k.folder + "/bases"
+  if platform() != "windows" or k.folder == "" or exists(bases + "/sealed.txt") or not exists(bases)
+    return
+  let sites = list_folder(bases) else problem
+    return
+  let all = true
+  for site in sites
+    let names = list_folder(bases + "/" + site) else problem
+      continue
+    for name in names
+      let path = bases + "/" + site + "/" + name
+      let what = read_file(path) else ""
+      if name == "names.txt" and what != "" and not is_sealed(path)
+        save_sealed(path, what) else problem
+          all = false
+      else if ends_with(name, ".base") and what != "" and not starts_with(what, sealed_base)
+        save_pieces(path, what) else problem
+          all = false
+  if all
+    write_file(bases + "/sealed.txt", "all of these are sealed\n") else problem
+      return
 
 fn say_kept(k: Keeper, b: KeptBase, who: int, kind: KeptKinds, words: text, how: int)
   push(k.answers, KeptAnswer(who=who, kind=kind, name=b.name, words=words, how=how))
@@ -117,7 +202,7 @@ fn add_to_base(k: Keeper, who: int, origin: text, name: text, what: text, versio
     return
   let b = k.bases[i]
   let u = user_at(b, who)
-  if u < 0 or b.users[u].holds == 0 or b.is_broken or not has_room(k, b, length(what))
+  if u < 0 or b.users[u].holds <= 0 or what == "" or b.is_broken or not has_room(k, b, length(what))
     return
   # The list knows a database before there is a file.
   note_version(k, b, version, b.size + length(what))
@@ -135,9 +220,11 @@ fn add_to_base(k: Keeper, who: int, origin: text, name: text, what: text, versio
 
 fn append_kept(path: text, what: text, is_new: bool) or mistake
   if is_new
-    try write_file(path, "")
-    keep_private(path)
-  try append_file(path, what)
+    try save_pieces(path, what)
+  else if platform() == "windows"
+    try append_file(path, try sealed_piece(what))
+  else
+    try append_file(path, what)
 
 fn put_base(k: Keeper, who: int, origin: text, name: text, what: text, version: int)
   let i = base_at(k, origin, name)
@@ -145,7 +232,7 @@ fn put_base(k: Keeper, who: int, origin: text, name: text, what: text, version: 
     return
   let b = k.bases[i]
   let u = user_at(b, who)
-  if u < 0 or b.users[u].holds == 0 or not has_room(k, b, length(what) - b.size)
+  if u < 0 or b.users[u].holds <= 0 or not has_room(k, b, length(what) - b.size)
     return
   if what == ""
     forget_base(k, b)
@@ -155,7 +242,7 @@ fn put_base(k: Keeper, who: int, origin: text, name: text, what: text, version: 
     clear(b.pieces)
     push(b.pieces, what)
   else
-    save_closed(file_of(k, b), what) else problem
+    save_pieces(file_of(k, b), what) else problem
       return
   b.size = length(what)
   b.is_broken = false
@@ -163,14 +250,15 @@ fn put_base(k: Keeper, who: int, origin: text, name: text, what: text, version: 
 fn has_room(k: Keeper, b: KeptBase, more: int) -> bool
   let s = kept_site(k, b.origin)
   let sum = b.size + more
-  if sum > most_of_base or index_of_name(s, b.name) < 0 and length(s.names) >= most_names
+  if sum > most_of_base or length(b.name) > longest_name or index_of_name(s, b.name) < 0 and length(s.names) >= most_names
     return false
   for i, name in s.names
     if name != b.name
       sum += s.sizes[i]
   return sum <= most_of_site
 
-fn note_version(k: Keeper, b: KeptBase, version: int, size: int)
+fn note_version(k: Keeper, b: KeptBase, given: int, size: int)
+  let version = min(max(given, 0), 9007199254740991)
   let s = kept_site(k, b.origin)
   let i = index_of_name(s, b.name)
   if i < 0
@@ -203,6 +291,8 @@ fn forget_base(k: Keeper, b: KeptBase)
 
 # `was` is what the process had when it said so. When it got more meanwhile, it doesn't know that yet, and will let go of that later.
 fn hold_base(k: Keeper, who: int, origin: text, name: text, how: int, was: int)
+  if how < 0 or how > 2 or was < 0 or was > 2
+    return
   let i = base_at(k, origin, name)
   if i < 0
     return
@@ -324,12 +414,13 @@ fn serve_base(k: Keeper, b: KeptBase)
         return
     let who = b.waits[0]
     remove(b.waits, 0)
+    if length(b.users) == 0
+      b.is_broken = false
     let what = all_of_base(k, b)
     b.size = length(what)
     let holds = 0
     if length(b.users) == 0
       holds = 2
-      b.is_broken = false
     push(b.users, KeptUser(who=who, holds=holds))
     say_kept(k, b, who, KeptKinds.came, what, holds)
 

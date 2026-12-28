@@ -16,6 +16,10 @@ record Certificate
   # Both names as they are written, so that two can be compared.
   issuer=""
   subject=""
+  # Its own number, which its authority gave it, and where both names and its key stand with what is
+  # in front of them.
+  number=""
+  places:[int]
   # "rsa", "p256", "p384" or "". For RSA, the places of both numbers, and otherwise the point.
   kind=""
   key:[int]
@@ -68,18 +72,24 @@ fn read_certificate(b: bytes) -> Certificate
   let serial = take_kind(t, 2)
   if serial[1] == serial[0] or serial[1] - serial[0] > 21
     t.wrong = true
+  c.number = text_of(b, serial[0], serial[1])
   let inner = take_kind(t, 48)
   if text_of(b, inner[0], inner[1]) != text_of(b, outer[0], outer[1])
     t.wrong = true
   read_way(c, new_der(b, inner[0], inner[1]))
+  push(c.places, t.at)
   let issuer = take_kind(t, 48)
+  push(c.places, t.at)
   c.issuer = text_of(b, issuer[0], issuer[1])
   let dates = enter(t, 48)
   c.begins = take_date(dates)
   c.ends = take_date(dates)
+  push(c.places, t.at)
   let subject = take_kind(t, 48)
   c.subject = text_of(b, subject[0], subject[1])
+  push(c.places, t.at)
   let key = enter(t, 48)
+  push(c.places, t.at)
   read_key(c, key)
   # Two numbers that nobody uses any more.
   for kind in [129, 130]
@@ -376,7 +386,18 @@ fn may_speak(by: Certificate, one: Certificate) -> bool
   return true
 
 # The authorities that count, by their names.
-record Roots all:{text: [Certificate]} count=0 limits:{text: int}
+record Roots all:{text: [Certificate]} count=0 limits:{text: int} withdrawn:{text: bool}
+
+# Whether this certificate was withdrawn before its time: by its authority and number, or by its own name and key.
+fn is_withdrawn(r: Roots, c: Certificate) -> bool
+  if length(r.withdrawn) == 0 or length(c.places) != 5
+    return false
+  let sum = hash_of(256, bytes_of("n" + text_of(c.b, c.places[0], c.places[1]) + c.number))
+  if contains(r.withdrawn, text_of(sum, 0, 16))
+    return true
+  let key = hash_of(256, bytes_of(text_of(c.b, c.places[3], c.places[4])))
+  sum = hash_of(256, bytes_of("k" + text_of(c.b, c.places[2], c.places[3]) + text_of(key, 0, 32)))
+  return contains(r.withdrawn, text_of(sum, 0, 16))
 
 fn add_root(r: Roots, c: Certificate)
   # The oldest ones can't say yet that they are authorities.
@@ -422,6 +443,8 @@ fn why_not(sent: [Certificate], roots: Roots, host: text, address: text, now: in
     return "its certificate isn't for signing"
   if own.kind == ""
     return "its certificate has a key of an unknown kind"
+  if is_withdrawn(roots, own)
+    return "its certificate was withdrawn"
   let s = Search()
   if leads_to_root(sent, roots, [0], now, s)
     return ""
@@ -432,14 +455,14 @@ fn leads_to_root(sent: [Certificate], roots: Roots, row: [int], now: int, s: Sea
   let last = sent[row[length(row) - 1]]
   if contains(roots.all, last.issuer)
     for root in roots.all[last.issuer]
-      if s.left > 0 and (root.until == 0 or sent[0].begins <= root.until) and may_sign(root, sent, row, now)
+      if s.left > 0 and (root.until == 0 or sent[0].begins <= root.until) and may_sign(roots, root, sent, row, now)
         s.left -= 1
         if is_signed(last, root)
           return true
   if length(row) >= 8
     return false
   for i, one in sent
-    if i > 0 and not contains(row, i) and one.subject == last.issuer and one.wrong == "" and one.is_authority and s.left > 0 and may_sign(one, sent, row, now)
+    if i > 0 and not contains(row, i) and one.subject == last.issuer and one.wrong == "" and one.is_authority and s.left > 0 and may_sign(roots, one, sent, row, now)
       s.left -= 1
       if is_signed(last, one)
         let longer = copy(row)
@@ -449,10 +472,12 @@ fn leads_to_root(sent: [Certificate], roots: Roots, row: [int], now: int, s: Sea
   return false
 
 # Whether an authority may stand above all in `row`.
-fn may_sign(by: Certificate, sent: [Certificate], row: [int], now: int) -> bool
+fn may_sign(roots: Roots, by: Certificate, sent: [Certificate], row: [int], now: int) -> bool
   if now < by.begins or now > by.ends or by.kind == ""
     return false
   if by.usage >= 0 and bit_and(by.usage, 4) == 0
+    return false
+  if is_withdrawn(roots, by)
     return false
   if not by.for_servers
     return false

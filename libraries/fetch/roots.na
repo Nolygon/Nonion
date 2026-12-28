@@ -20,11 +20,31 @@ fn read_limits(r: Roots)
   for line in lines(embed("limits.txt"))
     let parts = split(line, " ")
     if length(parts) > 2 and length(parts[0]) == 64
-      let sum: [int] = []
-      for i in 0..32
-        push(sum, hex_value(line[i * 2]) * 16 + hex_value(line[i * 2 + 1]))
       let until = int(parts[1]) else 1
-      add_limit(r, from_bytes(sum), until)
+      add_limit(r, bytes_in_hex(parts[0]), until)
+  for line in lines(embed("withdrawn.txt"))
+    if length(line) == 32
+      r.withdrawn[bytes_in_hex(line)] = true
+
+fn bytes_in_hex(what: text) -> text
+  let out: [int] = []
+  for i in 0..length(what) // 2
+    push(out, hex_value(what[i * 2]) * 16 + hex_value(what[i * 2 + 1]))
+  return from_bytes(out)
+
+# Whether Windows trusts one of its authorities, but only for other things than websites.
+fn w_is_for_others(one: int) -> bool
+  if platform() != "windows"
+    return false
+  let b = bytes(4096)
+  let size = bytes(4)
+  put_int32(size, 0, 4096)
+  if w_property(one, 9, b, size) == 0
+    # It says nothing, or more than fits in here.
+    return last_error() == 234
+  let list = text_of(b, 0, get_int32(size, 0))
+  # The numbers for "proves a website" and "proves everything".
+  return not contains(list, from_bytes([6, 8, 43, 6, 1, 5, 5, 7, 3, 1])) and not contains(list, from_bytes([6, 4, 85, 29, 37, 0]))
 
 # What Windows says about one of its authorities: that it doesn't count from a day on, or not for certificates after a day. Each of these can
 # be only for some purposes, as a list of their numbers.
@@ -83,9 +103,10 @@ fn read_windows_limits(r: Roots, refused: {text: bool})
     while one != 0
       let gone = w_limit(one, 104, 122)
       let until = w_limit(one, 126, 127)
-      if gone > 0 or until > 0
+      let for_others = w_is_for_others(one)
+      if gone > 0 or until > 0 or for_others
         let b = w_bytes_of(one)
-        if gone > 0 and gone <= now
+        if gone > 0 and gone <= now or for_others
           refused[text_of(b, 0, length(b))] = true
         if until > 0
           let sum = hash_of(256, b)
