@@ -1,13 +1,35 @@
 # Copies of values that go somewhere else, and the messages that bring them: https://html.spec.whatwg.org/#structured-data
 
 # Copies a value with all that is in it. `moved` is a list of what goes along instead of being copied, or `undefined`.
+# What goes along is new too, and in `e.moved_now` then.
 fn clone_value(e: Engine, p: Page, v: int, moved: int) -> int
+  clear(e.moved_now)
+  let now: [int] = []
   let seen: {int: int} = {}
+  if e.thrown
+    return undefined
+  if not is_object(moved) and moved != undefined
+    throw_type(e, "what goes along has to be a list")
+    return undefined
+  let list = undefined
   if is_object(moved)
-    let list = new_list_with(e, 2)
+    list = new_list_with(e, 2)
     spread_into(e, list, moved)
     if e.thrown
       return undefined
+    keep(e, list)
+    for one in items_of(e, list)
+      if not is_object(one)
+        throw_type(e, "only objects can go along")
+        return undefined
+      let fine = is_object(one) and not contains(seen, one)
+      if fine
+        seen[one] = one
+        fine = is_class(e, one, buffer_class) and own_cell(e, one, 0) != undefined or is_named(e, p, one, "MessagePort") and field(e, one, 3) != true_value or is_named(e, p, one, "ImageBitmap") and field(e, one, 0) != true_value and contains(e.pages[page_of(e, one)].bitmaps, one)
+      if not fine
+        throw_dom(e, p, "DataCloneError", "this can't be handed over")
+        return undefined
+    seen = {}
     for one in items_of(e, list)
       if is_class(e, one, buffer_class)
         let bytes = bytes_seen(e, one)
@@ -15,11 +37,73 @@ fn clone_value(e: Engine, p: Page, v: int, moved: int) -> int
         seen[one] = buffer_of(e, bytes)
         detach(e, one)
       else if is_named(e, p, one, "MessagePort")
-        seen[one] = one
+        seen[one] = move_port(e, p, one)
       else
-        throw_dom(e, p, "DataCloneError", "this can't be handed over")
-        return undefined
-  return clone_part(e, p, v, seen, 0)
+        let from = e.pages[page_of(e, one)]
+        seen[one] = new_bitmap(e, p, copy(from.bitmaps[one]), false)
+        remove(from.bitmaps, one)
+      keep(e, seen[one])
+      push(now, seen[one])
+  let out = clone_part(e, p, v, seen, 0)
+  e.moved_now = now
+  return out
+
+# The same as a list for scripts, for whoever hands it on.
+fn moved_list(e: Engine) -> int
+  let out = new_list_object(e, copy(e.moved_now))
+  keep(e, out)
+  return out
+
+# A port that goes somewhere else is a new object there, with the messages that nobody has read, and the old one is closed.
+fn move_port(e: Engine, p: Page, o: int) -> int
+  let out = new_thing(e, p, "MessagePort", 7)
+  keep(e, out)
+  for i in 0..7
+    set_field(e, out, i, field(e, o, i))
+  set_field(e, out, 1, false_value)
+  set_field(e, out, 2, new_list_with(e, 1))
+  let waits: [int] = []
+  for event in items_of(e, field(e, o, 2))
+    push(waits, event)
+  let q = e.pages[page_of(e, o)]
+  let i = 0
+  while i < length(q.tasks)
+    if q.tasks[i].what == Tasks.send and q.tasks[i].target == o
+      keep(e, q.tasks[i].value)
+      push(waits, q.tasks[i].value)
+      remove(q.tasks, i)
+    else
+      i += 1
+  for event in waits
+    let next = event
+    if q.number != p.number
+      # Only what the page here made may be seen by it. Ports in ports in ports end somewhere.
+      if e.moves > 50
+        break
+      e.moves += 1
+      let there = new_list_object(e, items_of(e, event_more(e, event, EventDo.ports)))
+      keep(e, there)
+      let data = clone_value(e, p, event_more(e, event, EventDo.eventData), there)
+      e.moves -= 1
+      if e.thrown
+        e.thrown = false
+        continue
+      keep(e, data)
+      next = new_event(e, p, "MessageEvent", "message", bit_trusted)
+      set_event_more(e, next, EventDo.eventData, data)
+      set_event_more(e, next, EventDo.ports, ports_in(e))
+    push_to_list(e, field(e, out, 2), next)
+  if is_object(field(e, out, 0))
+    set_field(e, field(e, out, 0), 0, out)
+  if is_string(field(e, out, 4))
+    let name = text_from(e, field(e, out, 4))
+    if get(q.far_ports, name, 0) == o
+      remove(q.far_ports, name)
+      p.far_ports[name] = out
+  set_field(e, o, 0, undefined)
+  set_field(e, o, 3, true_value)
+  set_field(e, o, 4, undefined)
+  return out
 
 fn clone_part(e: Engine, p: Page, v: int, seen: {int: int}, depth: int) -> int
   if is_symbol(v)
@@ -60,7 +144,10 @@ fn clone_part(e: Engine, p: Page, v: int, seen: {int: int}, depth: int) -> int
     let buffer = clone_part(e, p, own_cell(e, v, 0), seen, depth + 1)
     if e.thrown
       return undefined
-    out = new_object(e, plain_proto(e, v - object_0), class)
+    let kind = Built.view_proto
+    if class == typed_class
+      kind = Built(int(Built.int8_proto) + whole_of(own_cell(e, v, 3)))
+    out = new_object(e, built(e, kind), class)
     add_flag(e, out, is_strange)
     for i in 1..4
       set_own_cell(e, out, i, own_cell(e, v, i))
@@ -87,7 +174,10 @@ fn clone_part(e: Engine, p: Page, v: int, seen: {int: int}, depth: int) -> int
         return undefined
     return out
   if class == error_class
-    out = new_object(e, plain_proto(e, v - object_0), error_class)
+    let kind = max(find(["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError"], text_from(e, to_text(e, get_named_text(e, v, "name")))), 0)
+    if e.thrown
+      return undefined
+    out = new_object(e, built(e, Built(int(Built.error_proto) + kind)), error_class)
     seen[v] = out
     for name in ["name", "message", "stack", "cause"]
       let found = Found()
@@ -112,6 +202,19 @@ fn clone_part(e: Engine, p: Page, v: int, seen: {int: int}, depth: int) -> int
       seen[v] = out
       for i in 0..count
         set_field(e, out, i, clone_part(e, p, field(e, v, i), seen, depth + 1))
+      return out
+    if is_named(e, p, v, "ImageData")
+      let data = clone_part(e, p, field(e, v, 0), seen, depth + 1)
+      out = new_dots(e, p, data, field_int(e, v, 1), field_int(e, v, 2))
+      seen[v] = out
+      return out
+    if is_named(e, p, v, "ImageBitmap")
+      let from = e.pages[page_of(e, v)]
+      if not contains(from.bitmaps, v) or field(e, v, 0) == true_value
+        throw_dom(e, p, "DataCloneError", "this picture can't be copied")
+        return undefined
+      out = new_bitmap(e, p, copy(from.bitmaps[v]), false)
+      seen[v] = out
       return out
     if is_named(e, p, v, "DOMException")
       return new_mistake(e, p, text_from(e, field(e, v, 0)), text_from(e, field(e, v, 1)))
@@ -147,6 +250,9 @@ record Letter origin="/" moved=-1
 
 fn read_letter(e: Engine, p: Page, d: nonion.Document, f: int) -> Letter
   let out = Letter(moved=arg(e, f, 2))
+  if out.moved == null_value
+    throw_type(e, "what goes along has to be a list")
+    return out
   if is_object(arg(e, f, 1))
     let v = option(e, arg(e, f, 1), "targetOrigin")
     if v != undefined
@@ -182,19 +288,19 @@ fn post_message(e: Engine, p: Page, d: nonion.Document, target: int, source: int
   set_event_more(e, event, EventDo.eventData, data)
   set_event_more(e, event, EventDo.eventOrigin, text_value(e, origin_text(own_parts(from, from.documents[0]))))
   set_event_more(e, event, EventDo.eventSource, source)
-  set_event_more(e, event, EventDo.ports, ports_in(e, p, moved))
+  set_event_more(e, event, EventDo.ports, ports_in(e))
   send_later(e, p, target, event)
   return undefined
 
-fn ports_in(e: Engine, p: Page, moved: int) -> int
-  let out: [int] = []
-  if is_object(moved)
-    let list = new_list_with(e, 2)
-    spread_into(e, list, moved)
-    for one in items_of(e, list)
-      if is_named(e, p, one, "MessagePort")
-        push(out, one)
-  return new_list_object(e, out)
+# The ports that the value that was copied last brings along, as scripts see them.
+fn ports_in(e: Engine) -> int
+  let all: [int] = []
+  for one in e.moved_now
+    if is_class(e, one, page_class) and is_named(e, e.pages[page_of(e, one)], one, "MessagePort")
+      push(all, one)
+  let out = new_list_object(e, all)
+  freeze(e, out)
+  return out
 
 # Ports: 0 the other end, 1 whether it listens, 2 messages that wait until it does, and 3 whether it's closed. When the other end
 # is in another process, 4 is their name, 5 who has it, as in `Wants.message`, and 6 where that page is from. A channel has its two in 0 and 1.
@@ -219,28 +325,26 @@ fn port_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, f: in
     WindowDo.port2
       return field(e, o, 1)
     WindowDo.portPost
-      let moved = arg(e, f, 1)
-      if is_object(moved) and not is_list(e, moved)
-        moved = option(e, moved, "transfer")
-      let data = clone_value(e, p, arg(e, f, 0), moved)
+      let moved = moved_with(e, f)
       if e.thrown
         return undefined
+      if is_object(moved)
+        let list = new_list_with(e, 2)
+        spread_into(e, list, moved)
+        if e.thrown
+          return undefined
+        if find(items_of(e, list), o) >= 0
+          throw_dom(e, p, "DataCloneError", "a port can't send itself")
+          return undefined
+        moved = new_list_object(e, items_of(e, list))
+        keep(e, moved)
       let other = field(e, o, 0)
-      if field(e, o, 4) != undefined
-        if field(e, o, 3) != true_value
-          send_far(e, p, field_int(e, o, 5), text_from(e, field(e, o, 6)), text_from(e, field(e, o, 4)), data, ports_in(e, p, moved))
+      if is_object(other) and field(e, o, 3) != true_value and field(e, other, 3) != true_value and is_at_work(e, page_of(e, other))
+        hand_over(e, p, page_of(e, other), other, arg(e, f, 0), moved)
         return undefined
-      if not is_object(other)
-        return undefined
-      if field(e, o, 3) == true_value or field(e, other, 3) == true_value
-        return undefined
-      let event = new_event(e, p, "MessageEvent", "message", bit_trusted)
-      set_event_more(e, event, EventDo.eventData, data)
-      set_event_more(e, event, EventDo.ports, ports_in(e, p, moved))
-      if field(e, other, 1) == true_value
-        send_later(e, p, other, event)
-      else
-        push_to_list(e, field(e, other, 2), event)
+      let data = clone_value(e, p, arg(e, f, 0), moved)
+      if not e.thrown and field(e, o, 4) != undefined and field(e, o, 3) != true_value
+        send_far(e, p, field_int(e, o, 5), text_from(e, field(e, o, 6)), text_from(e, field(e, o, 4)), data)
       return undefined
     WindowDo.portStart
       start_port(e, p, o)

@@ -799,6 +799,48 @@ fn send_beacon(e: Engine, p: Page, f: int) -> bool
   begin_load(e, p, d, Transfer(what=Transfers.nothing, target=undefined, value=undefined), "POST", address_text(to), headers, body, "no-cors", "include", "follow")
   return true
 
+# The Blob behind an address that `createObjectURL` gave, or 0. Pages and workers of one website share them.
+fn find_blob(e: Engine, p: Page, to: text) -> int
+  let name = before_hash(to)
+  if contains(p.blobs, name)
+    return p.blobs[name]
+  let front = "blob:" + origin_text(own_parts(p, p.documents[0])) + "/"
+  if starts_with(name, front) and front != "blob:null/"
+    for q in e.pages
+      if q.in_use and not q.is_elsewhere and contains(q.blobs, name)
+        return q.blobs[name]
+  else if p.is_worker and p.owner >= 0 and not starts_with(p.documents[0].address, "data:")
+    return get(e.pages[p.owner].blobs, name, 0)
+  return 0
+
+# What stands in the address itself or in a Blob. False when it has to be loaded.
+fn local_answer(e: Engine, p: Page, to: text, out: Arrival) -> bool
+  out.address = to
+  if starts_with(to, "blob:")
+    let blob = find_blob(e, p, to)
+    if blob == 0 or not is_named(e, p, blob, "Blob")
+      out.failed = true
+      return true
+    out.headers = ["content-type", text_from(e, field(e, blob, 1)), "content-length", text(letter_count(e, field(e, blob, 0)))]
+    out.body = bytes_out(e, field(e, blob, 0))
+  else if starts_with(to, "data:")
+    let cut = find(to, ",")
+    if cut < 0
+      out.failed = true
+      return true
+    let type = slice(to, 5, cut)
+    if ends_with(type, ";base64")
+      type = slice(type, 0, length(type) - 7)
+    if type == ""
+      type = "text/plain;charset=US-ASCII"
+    out.headers = ["content-type", type]
+    out.body = nonion.data_of(to)
+  else
+    return false
+  out.status = 200
+  out.words = "OK"
+  return true
+
 # Hands a load to the program. What stands in the address itself or in a Blob needs no program.
 fn begin_load(e: Engine, p: Page, d: nonion.Document, take one: Transfer, method: text, to: text, headers: [text], body: text, mode: text, credentials: text, redirects: text) -> int
   p.last_load += 1
@@ -806,25 +848,9 @@ fn begin_load(e: Engine, p: Page, d: nonion.Document, take one: Transfer, method
   one.number = number
   one.address = to
   one.mode = mode
-  if starts_with(to, "blob:")
-    let blob = get(p.blobs, before_hash(to), 0)
-    if blob == 0 or not is_named(e, p, blob, "Blob")
-      push(p.arrivals, Arrival(number=number, failed=true))
-    else
-      push(p.arrivals, Arrival(number=number, status=200, words="OK", address=to, headers=["content-type", text_from(e, field(e, blob, 1)), "content-length", text(letter_count(e, field(e, blob, 0)))], body=bytes_out(e, field(e, blob, 0))))
-    push(p.transfers, one)
-    return number
-  if starts_with(to, "data:")
-    let cut = find(to, ",")
-    if cut < 0
-      push(p.arrivals, Arrival(number=number, failed=true))
-    else
-      let type = slice(to, 5, cut)
-      if ends_with(type, ";base64")
-        type = slice(type, 0, length(type) - 7)
-      if type == ""
-        type = "text/plain;charset=US-ASCII"
-      push(p.arrivals, Arrival(number=number, status=200, words="OK", address=to, headers=["content-type", type], body=nonion.data_of(to)))
+  let answer = Arrival(number=number)
+  if local_answer(e, p, to, answer)
+    push(p.arrivals, answer)
     push(p.transfers, one)
     return number
   let there = Address()
@@ -922,6 +948,9 @@ fn arrive(e: Engine, p: Page, d: nonion.Document, take one: Arrival)
     one.failed = true
   let t = copy(p.transfers[i])
   remove(p.transfers, i)
+  if t.what == Transfers.passed
+    passed_arrived(e, t, one)
+    return
   keep(e, t.target)
   keep(e, t.value)
   if not one.failed and one.address != "" and not starts_with(one.address, "data:") and not starts_with(one.address, "blob:")
@@ -1347,8 +1376,15 @@ fn ask_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, f: int
       if not is_header_name(method)
         throw_dom(e, p, "SyntaxError", "`" + method + "` can't be the method of a request")
         return undefined
+      let waits = false
       if arg_count(e, f) > 2 and not to_bool(e, arg(e, f, 2))
-        say(p, "warn", "Nonion can't wait for an XMLHttpRequest, so this one answers later")
+        if e.asks_now == 0
+          say(p, "warn", "Nonion can't wait for an XMLHttpRequest here, so this one answers later")
+        else
+          waits = true
+        if waits and not p.is_worker and (to_number(e, field(e, o, 10)) > 0.0 or letter_count(e, field(e, o, 9)) > 0)
+          throw_dom(e, p, "InvalidAccessError", "a request that the page waits for can't have a time limit or a type")
+          return undefined
       let old = field_int(e, o, 4)
       if old > 0
         drop_transfer(p, old)
@@ -1358,6 +1394,7 @@ fn ask_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, f: int
       clear_ask(e, o)
       set_field(e, o, 1, text_value(e, method))
       set_field(e, o, 2, text_value(e, address_text(to)))
+      set_field(e, o, 16, truth(waits))
       set_field(e, o, 3, new_list_with(e, 4))
       if field(e, o, 0) != whole_0 + 1
         ask_state(e, p, d, o, 1)
@@ -1413,6 +1450,15 @@ fn ask_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, f: int
         credentials = "include"
       let number = begin_load(e, p, d, Transfer(what=Transfers.ask, target=o, value=undefined), method, text_from(e, field(e, o, 2)), headers, body, "cors", credentials, "follow")
       set_field(e, o, 4, whole_0 + number)
+      if field(e, o, 16) == true_value
+        if not load_now(e, p, d, number)
+          drop_transfer(p, number)
+          clear_ask(e, o)
+          set_field(e, o, 0, whole_0 + 4)
+          set_field(e, o, 16, null_value)
+        if field(e, o, 16) == null_value and not e.thrown
+          throw_dom(e, p, "NetworkError", "this can't be loaded: " + text_from(e, field(e, o, 2)))
+        return undefined
       let wait = to_number(e, field(e, o, 10))
       if wait > 0.0
         add_timer(e, p, o, wait, false, [whole_0 + number])
@@ -1502,7 +1548,7 @@ fn ask_answer(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int) ->
       return undefined
     type = "document"
     let server = ask_type(e, o)
-    if not contains(server, "xml") and not contains(server, "html")
+    if not contains(server, "xml") and (not contains(server, "html") or field(e, o, 9) == letters_of_nothing(e))
       return null_value
   if type == "" or type == "text"
     if field_int(e, o, 0) < 3
@@ -1534,6 +1580,10 @@ fn ask_answer(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int) ->
       quiet_scripts(p, d, node)
     else
       read_xml(e, p, d, node, source)
+      let root = root_element(d, node)
+      if root > 0 and nonion.name_of(d, root) == "parsererror" and get(p.spaces, root, "") != ""
+        set_field(e, o, 15, null_value)
+        return null_value
     out = object_of(e, p, node)
   set_field(e, o, 15, out)
   return out
@@ -1557,18 +1607,30 @@ fn ask_arrived(e: Engine, p: Page, d: nonion.Document, t: Transfer, one: Arrival
   if field_int(e, o, 4) != t.number
     return
   set_field(e, o, 4, whole_0)
+  let waits = field(e, o, 16) == true_value
+  if one.failed and waits
+    clear_ask(e, o)
+    set_field(e, o, 0, whole_0 + 4)
+    set_field(e, o, 16, null_value)
+    return
   if one.failed
     clear_ask(e, o)
     ask_failed(e, p, d, o, "error")
     return
   let count = length(one.body)
-  if is_object(field(e, o, 12))
+  if is_object(field(e, o, 12)) and not waits
     for type in ["loadstart", "progress", "load", "loadend"]
       progress(e, p, d, field(e, o, 12), type, 0, 0)
   set_field(e, o, 5, whole_0 + one.status)
   set_field(e, o, 6, text_value(e, one.words))
   set_field(e, o, 14, text_value(e, before_hash(one.address)))
   take_headers(e, p, field(e, o, 7), one, t.is_other)
+  if waits
+    set_field(e, o, 8, byte_letters(e, one.body))
+    ask_state(e, p, d, o, 4)
+    progress(e, p, d, o, "load", count, count)
+    progress(e, p, d, o, "loadend", count, count)
+    return
   ask_state(e, p, d, o, 2)
   if field_int(e, o, 0) != 2 or e.stopped
     return

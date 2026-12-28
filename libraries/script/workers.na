@@ -1,0 +1,533 @@
+# Workers, and what they and pages tell each other: https://html.spec.whatwg.org/multipage/workers.html and
+# https://html.spec.whatwg.org/multipage/web-messaging.html#broadcasting-to-other-browsing-contexts
+#
+# A worker is a page of this engine that has an empty document and a global object with other members. It takes turns with the pages, one step
+# after the other. The program doesn't see it: what it loads and says goes through the page of the window, see `pass_wants`.
+
+enum WorkDo
+  workerPost workerEnd globalPost globalClose importScripts workerName
+  channelName channelPost channelClose
+  end_of_work
+
+# What of the interfaces a worker has too.
+const for_workers = " EventTarget Event CustomEvent MessageEvent ErrorEvent PromiseRejectionEvent ProgressEvent CloseEvent AbortController AbortSignal Blob File FileList FileReader FormData Headers Request Response URL URLSearchParams TextEncoder TextDecoder MessageChannel MessagePort BroadcastChannel DOMException Worker Crypto SubtleCrypto CryptoKey XMLHttpRequestEventTarget XMLHttpRequest XMLHttpRequestUpload DOMPointReadOnly DOMPoint DOMRectReadOnly DOMRect DOMMatrixReadOnly DOMMatrix DOMQuad DOMStringList ImageData ImageBitmap OffscreenCanvas OffscreenCanvasRenderingContext2D CanvasGradient CanvasPattern TextMetrics Path2D FontFace FontFaceSet WorkerGlobalScope DedicatedWorkerGlobalScope WorkerLocation WorkerNavigator WebSocket "
+
+fn is_worker_part(name: text) -> bool
+  return name == "WorkerGlobalScope" or name == "DedicatedWorkerGlobalScope" or name == "WorkerLocation" or name == "WorkerNavigator"
+
+fn is_for_worker(name: text) -> bool
+  return find(for_workers, " " + name + " ") >= 0 or starts_with(name, "Performance") or starts_with(name, "Readable") or starts_with(name, "Writable") or ends_with(name, "Stream") or ends_with(name, "StreamDefaultController") or ends_with(name, "QueuingStrategy")
+
+# A worker that is to begin once its script is there.
+record NewWorker object=0 owner=0 address="" words="" is_module=false name=""
+
+# Whether something runs in this place of `e.pages`, a page or a worker. `has_page` is only about pages.
+fn is_at_work(e: Engine, i: int) -> bool
+  return i >= 0 and i < length(e.pages) and e.pages[i].in_use and not e.pages[i].is_elsewhere
+
+fn work_do(e: Engine, p: Page, d: nonion.Document, what: WorkDo, o: int, f: int) -> int
+  match what
+    WorkDo.workerPost
+      post_to_worker(e, p, o, f)
+    WorkDo.workerEnd
+      set_field(e, o, 2, true_value)
+      for at, one in e.new_workers
+        if one.object == o
+          remove(e.new_workers, at)
+          break
+      let i = worker_page(e, o)
+      if i >= 0
+        end_worker(e, i)
+      forget_worker(p, o)
+      let at = 0
+      while at < length(p.tasks)
+        if p.tasks[at].target == o
+          remove(p.tasks, at)
+        else
+          at += 1
+    WorkDo.globalPost
+      let moved = moved_with(e, f)
+      if not e.thrown
+        hand_over(e, p, p.owner, p.worker_object, arg(e, f, 0), moved)
+    WorkDo.globalClose
+      p.is_closed = true
+      clear(p.tasks)
+      clear(p.timers)
+    WorkDo.importScripts
+      import_scripts(e, p, d, f)
+    WorkDo.workerName
+      return text_value(e, p.window_name)
+    WorkDo.channelName
+      return field(e, o, 0)
+    WorkDo.channelPost
+      post_to_channel(e, p, d, o, arg(e, f, 0))
+    WorkDo.channelClose
+      set_field(e, o, 1, true_value)
+      let at = find(p.channels, o)
+      if at >= 0
+        remove(p.channels, at)
+    WorkDo.end_of_work
+      return undefined
+  return undefined
+
+# `new Worker(address, options)`. The object has the number of the worker, or -1 as long as it has none, what it was sent until then, and
+# whether it was ended.
+fn make_worker(e: Engine, p: Page, d: nonion.Document, f: int) -> int
+  if e.stack[f + 6] < 1
+    throw_type(e, "`Worker` needs an address")
+    return undefined
+  let words = text_arg(e, f, 0)
+  let how = arg(e, f, 1)
+  let type = option(e, how, "type")
+  let name = option(e, how, "name")
+  let is_module = false
+  if type != undefined
+    let word = text_from(e, to_text(e, type))
+    is_module = word == "module"
+    if not is_module and word != "classic" and not e.thrown
+      throw_type(e, "`" + word + "` is no kind of worker")
+  let title = ""
+  if name != undefined and not e.thrown
+    title = text_from(e, to_text(e, name))
+  if e.thrown
+    return undefined
+  let to = Address()
+  if not address_from(words, base_of(p, d), to)
+    throw_dom(e, p, "SyntaxError", "this isn't an address: " + words)
+    return undefined
+  let address = address_text(to)
+  let out = new_thing(e, p, "Worker", 3)
+  set_field(e, out, 0, whole_0 - 1)
+  set_field(e, out, 1, new_list_with(e, 2))
+  set_field(e, out, 2, false_value)
+  push(p.workers, out)
+  let kind = "classic "
+  if is_module
+    kind = "module "
+  let mode = "same-origin"
+  begin_load(e, p, d, Transfer(what=Transfers.worker, target=out, value=undefined, words=kind + title), "GET", address, [], "", mode, "same-origin", "follow")
+  return out
+
+fn forget_worker(p: Page, o: int)
+  let at = find(p.workers, o)
+  if at >= 0
+    remove(p.workers, at)
+
+fn worker_page(e: Engine, o: int) -> int
+  let number = field_int(e, o, 0)
+  for i in 1..length(e.pages)
+    if e.pages[i].in_use and e.pages[i].is_worker and e.pages[i].worker == number
+      return i
+  return -1
+
+# The script of a worker came, or won't.
+fn worker_arrived(e: Engine, p: Page, d: nonion.Document, t: Transfer, one: Arrival)
+  if field(e, t.target, 2) == true_value
+    return
+  if one.failed or one.status < 200 or one.status >= 300 or t.is_other or not starts_with(t.address, "blob:") and not is_script_type(t.address, one)
+    say(p, "error", "the script of a worker can't be loaded: " + t.address)
+    forget_worker(p, t.target)
+    fire(e, p, d, t.target, "error", bit_cancelable)
+    return
+  let cut = find(t.words, " ")
+  push(e.new_workers, NewWorker(object=t.target, owner=p.number, address=one.address, words=script_letters(one), is_module=slice(t.words, 0, cut) == "module", name=slice(t.words, cut + 1, length(t.words))))
+
+# Between two steps: gives new workers a place. False when none is free.
+fn start_worker(e: Engine, one: NewWorker) -> bool
+  if not is_at_work(e, one.owner) or not contains(e.pages[one.owner].workers, one.object)
+    return true
+  let j = 0
+  while j < length(e.pages) and (e.pages[j].in_use or e.pages[j].is_gone)
+    j += 1
+  if j == length(e.pages)
+    return false
+  let p = e.pages[one.owner]
+  let q = e.pages[j]
+  q.in_use = true
+  q.is_worker = true
+  q.owner = one.owner
+  q.worker_object = one.object
+  e.worker_count += 1
+  q.worker = e.worker_count
+  q.window_name = one.name
+  q.documents[0].address = one.address
+  q.documents[0].stale = 0
+  q.plans = []
+  q.is_loaded = true
+  q.is_ready = true
+  q.ready_word = "complete"
+  q.languages = copy(p.languages)
+  q.agent = p.agent
+  q.cookies = copy(p.cookies)
+  q.from_address = own_address(p, p.documents[0])
+  if starts_with(one.address, "data:")
+    q.from_address = "data:,"
+  q.began = time_now()
+  enter_realm(e, one.owner)
+  set_field(e, one.object, 0, whole_0 + q.worker)
+  new_realm_at(e, j)
+  enter_realm(e, j)
+  fill_page(e, q)
+  q.is_module_worker = one.is_module
+  if one.is_module
+    let key = " " + one.address
+    q.module_words[key] = one.words
+    q.module_states[key] = module_there
+    push(q.queue, Waiting(address=one.address, how=How.any_time, is_module=true, has_file=true, is_there=true))
+  else
+    load_imports(e, q, one.words)
+    q.first_words = one.words
+    q.has_begun = false
+  enter_realm(e, one.owner)
+  let early = field(e, one.object, 1)
+  let all = items_of(e, early)
+  for i in 0..length(all) // 2
+    hand_over(e, p, j, undefined, all[i * 2], all[i * 2 + 1])
+    e.thrown = false
+  set_field(e, one.object, 1, undefined)
+  return true
+
+# A script that can't be read is a plain event for whoever began the worker. A mistake while it runs is one with a place.
+fn run_worker_script(e: Engine, p: Page, words: text, address: text)
+  e.thrown = false
+  run_source(e, words, address)
+  if e.thrown and not e.stopped
+    e.thrown = false
+    if e.is_unread and is_at_work(e, p.owner)
+      say(p, "error", "Uncaught " + mistake_line(e, e.error) + shown_stack(e, e.error))
+      let was = e.realm
+      enter_realm(e, p.owner)
+      let q = e.pages[p.owner]
+      fire_later(e, q, p.worker_object, "error")
+      enter_realm(e, was)
+    else
+      report(e, p, e.error)
+  after_callback(e, p)
+
+# Ends a worker, with those that it began.
+fn end_worker(e: Engine, i: int)
+  let q = e.pages[i]
+  for o in copy(q.workers)
+    let inner = worker_page(e, o)
+    if inner >= 0
+      end_worker(e, inner)
+  if is_at_work(e, q.owner)
+    forget_worker(e.pages[q.owner], q.worker_object)
+  q.in_use = false
+  q.is_gone = true
+  q.is_worker = false
+  q.is_closed = true
+  q.owner = -1
+  q.worker_object = 0
+  clear(q.workers)
+  clear(q.channels)
+  clear(q.timers)
+  clear(q.tasks)
+  clear(q.wants)
+  clear(q.transfers)
+  clear(q.arrivals)
+  clear(q.queue)
+  clear(q.running)
+  q.has_begun = true
+  q.first_words = ""
+
+# All workers of a page that ends.
+fn end_workers(e: Engine, p: Page)
+  for o in copy(p.workers)
+    let i = worker_page(e, o)
+    if i >= 0
+      end_worker(e, i)
+  let at = 0
+  while at < length(e.new_workers)
+    if e.new_workers[at].owner == p.number
+      remove(e.new_workers, at)
+    else
+      at += 1
+  clear(p.workers)
+  clear(p.channels)
+
+fn post_to_worker(e: Engine, p: Page, o: int, f: int)
+  let moved = moved_with(e, f)
+  if e.thrown or field(e, o, 2) == true_value
+    return
+  let i = worker_page(e, o)
+  if i >= 0
+    hand_over(e, p, i, undefined, arg(e, f, 0), moved)
+    return
+  if not is_object(field(e, o, 1))
+    # It has ended by itself.
+    clone_value(e, p, arg(e, f, 0), moved)
+    return
+  let data = clone_value(e, p, arg(e, f, 0), moved)
+  if not e.thrown
+    let ports = ports_in(e)
+    push_to_list(e, field(e, o, 1), data)
+    push_to_list(e, field(e, o, 1), ports)
+
+# Copies a message for another page or worker of this engine, and sends it. `target` is `undefined` for its global object. Getters and mistakes
+# belong to the sender, so its own realm makes a copy first, and nothing in that can run a script any more.
+fn hand_over(e: Engine, p: Page, to: int, target: int, v: int, moved: int)
+  keep(e, target)
+  let data = clone_value(e, p, v, moved)
+  if e.thrown
+    return
+  keep(e, data)
+  let there = is_at_work(e, to)
+  let ports = ports_in(e)
+  keep(e, ports)
+  if not there
+    return
+  let q = e.pages[to]
+  let was = e.realm
+  if to != p.number
+    let more = moved_list(e)
+    enter_realm(e, to)
+    data = clone_value(e, q, data, more)
+    keep(e, data)
+    ports = ports_in(e)
+    keep(e, ports)
+  if not e.thrown
+    let event = new_event(e, q, "MessageEvent", "message", bit_trusted)
+    set_event_more(e, event, EventDo.eventData, data)
+    set_event_more(e, event, EventDo.ports, ports)
+    let o = target
+    if o == undefined
+      o = e.global
+    if is_named(e, q, o, "MessagePort") and field(e, o, 1) != true_value
+      if field(e, o, 3) != true_value
+        push_to_list(e, field(e, o, 2), event)
+    else
+      send_later(e, q, o, event)
+  enter_realm(e, was)
+
+# What goes along by the second value of a `postMessage`: a list, or the options with one.
+fn moved_with(e: Engine, f: int) -> int
+  let moved = arg(e, f, 1)
+  if moved == null_value
+    return undefined
+  if is_object(moved) and not is_list(e, moved)
+    return option(e, moved, "transfer")
+  return moved
+
+# What a worker wants of the program goes to the page of the window, which gives it another number, and so does what it says.
+fn pass_wants(e: Engine, q: Page) -> bool
+  if length(q.wants) + length(q.said) == 0
+    return false
+  let root = q.owner
+  while root >= 0 and e.pages[root].is_worker
+    root = e.pages[root].owner
+  if root < 0
+    return false
+  let p = e.pages[root]
+  for one in q.wants
+    if one.what == Wants.load
+      p.last_load += 1
+      push(p.transfers, Transfer(what=Transfers.passed, number=p.last_load, target=undefined, value=undefined, words=f"{q.worker} {one.number}"))
+      let want = copy(one)
+      want.number = p.last_load
+      push(p.wants, want)
+    else if one.what == Wants.picture
+      let want = copy(one)
+      want.address = f"worker {q.worker} " + one.address
+      push(p.wants, want)
+    else if one.what == Wants.stop
+      for i, there in p.transfers
+        if there.what == Transfers.passed and there.words == f"{q.worker} {one.number}"
+          push(p.wants, Want(what=Wants.stop, number=there.number))
+          remove(p.transfers, i)
+          break
+  clear(q.wants)
+  for one in q.said
+    push(p.said, copy(one))
+  clear(q.said)
+  return true
+
+# A picture for a worker came to the page of the window.
+fn picture_for_worker(e: Engine, q: Page, to: text, w: number, h: number)
+  let d = e.pages[root_page(e, q.number)].documents[0]
+  let name = f"worker {q.worker} " + to
+  if contains(d.drawables, name)
+    let one = copy(d.drawables[name])
+    remove(d.drawables, name)
+    q.documents[0].drawables[to] = one
+  let was = e.realm
+  enter_realm(e, q.number)
+  picture_came(e, q, q.documents[0], to, w, h)
+  enter_realm(e, was)
+
+# An answer for a worker.
+fn passed_arrived(e: Engine, t: Transfer, take one: Arrival)
+  let parts = split(t.words, " ")
+  let worker = int(parts[0]) else 0
+  one.number = int(parts[1]) else 0
+  for q in e.pages
+    if q.in_use and q.is_worker and q.worker == worker
+      push(q.arrivals, one)
+      return
+
+# A mistake that nobody in a worker caught goes on to its object, and then to the console.
+fn tell_owner(e: Engine, q: Page, message: text, place: Spotted, whole: text)
+  let was = e.realm
+  let quiet = false
+  if is_at_work(e, q.owner)
+    enter_realm(e, q.owner)
+    let p = e.pages[q.owner]
+    if is_heard(e, p, "error")
+      let event = new_event(e, p, "ErrorEvent", "error", bit_cancelable + bit_trusted)
+      set_event_more(e, event, EventDo.eventMessage, text_value(e, message))
+      set_event_more(e, event, EventDo.eventError, null_value)
+      set_event_more(e, event, EventDo.filename, text_value(e, place.name))
+      set_event_more(e, event, EventDo.lineno, whole_0 + place.line)
+      set_event_more(e, event, EventDo.colno, whole_0 + place.column)
+      push(p.tasks, Task(what=Tasks.fault, target=q.worker_object, value=event, words=whole))
+      quiet = true
+    enter_realm(e, was)
+  if not quiet
+    say(q, "error", whole)
+
+# Later: the event for it. When nobody says that this is all right, the window hears it too.
+fn send_fault(e: Engine, p: Page, d: nonion.Document, one: Task)
+  if not send_event(e, p, d, one.value, one.target)
+    return
+  let place = Spotted(name=text_from(e, event_more(e, one.value, EventDo.filename)), line=whole_of(event_more(e, one.value, EventDo.lineno)), column=whole_of(event_more(e, one.value, EventDo.colno)))
+  let message = text_from(e, event_more(e, one.value, EventDo.eventMessage))
+  if p.is_worker
+    tell_owner(e, p, message, place, one.words)
+    return
+  let event = new_event(e, p, "ErrorEvent", "error", bit_cancelable + bit_trusted)
+  for what in [EventDo.eventMessage, EventDo.eventError, EventDo.filename, EventDo.lineno, EventDo.colno]
+    set_event_more(e, event, what, event_more(e, one.value, what))
+  if send_event(e, p, d, event, e.global)
+    say(p, "error", one.words)
+
+# Channels. A message goes to all others with the same name on the same website, in the order in which they were made.
+fn make_channel(e: Engine, p: Page, f: int) -> int
+  if e.stack[f + 6] < 1
+    throw_type(e, "`BroadcastChannel` needs a name")
+    return undefined
+  let name = to_text(e, arg(e, f, 0))
+  if e.thrown
+    return undefined
+  let out = new_thing(e, p, "BroadcastChannel", 3)
+  set_field(e, out, 0, name)
+  set_field(e, out, 1, false_value)
+  e.channel_count += 1
+  set_field(e, out, 2, whole_0 + e.channel_count)
+  push(p.channels, out)
+  return out
+
+record Listener object=0 page=0 number=0
+
+fn post_to_channel(e: Engine, p: Page, d: nonion.Document, o: int, v: int)
+  if field(e, o, 1) == true_value
+    throw_dom(e, p, "InvalidStateError", "this channel is closed")
+    return
+  if not is_at_work(e, p.number) or p.is_closed
+    return
+  # Getters run here and never again.
+  let whole = clone_value(e, p, v, undefined)
+  if e.thrown
+    return
+  keep(e, whole)
+  let here = origin_text(own_parts(p, d))
+  let name = text_from(e, field(e, o, 0))
+  let all: [Listener] = []
+  for i in 0..length(e.pages)
+    if not is_at_work(e, i)
+      continue
+    let q = e.pages[i]
+    if i != p.number and (here == "null" or origin_text(own_parts(q, q.documents[0])) != here)
+      continue
+    for other in q.channels
+      if other != o and text_from(e, field(e, other, 0)) == name
+        keep(e, other)
+        push(all, Listener(object=other, page=i, number=field_int(e, other, 2)))
+  sort(all, by=number)
+  for one in all
+    let q = e.pages[one.page]
+    let was = e.realm
+    enter_realm(e, one.page)
+    let data = clone_value(e, q, whole, undefined)
+    keep(e, data)
+    let event = new_event(e, q, "MessageEvent", "message", bit_trusted)
+    set_event_more(e, event, EventDo.eventData, data)
+    set_event_more(e, event, EventDo.eventOrigin, text_value(e, here))
+    push(q.tasks, Task(what=Tasks.channel, target=one.object, value=event))
+    enter_realm(e, was)
+    if e.thrown
+      return
+
+# `importScripts`. What stands at the beginning of a script as a plain text is asked for before the script runs, all at once. Anything else is
+# asked for when the script gets there, see direct.na.
+
+fn import_scripts(e: Engine, p: Page, d: nonion.Document, f: int)
+  if p.is_module_worker
+    throw_type(e, "a worker made of modules can't use `importScripts`")
+    return
+  let names: [text] = []
+  for i in 0..e.stack[f + 6]
+    let words = text_from(e, to_text(e, arg(e, f, i)))
+    if e.thrown
+      return
+    let to = Address()
+    if not address_from(words, base_of(p, d), to)
+      throw_dom(e, p, "SyntaxError", "this isn't an address: " + words)
+      return
+    push(names, address_text(to))
+  for name in names
+    let there = Imported()
+    if contains(p.imported, name)
+      there = copy(p.imported[name])
+      remove(p.imported, name)
+    else
+      let number = begin_load(e, p, d, Transfer(what=Transfers.imported, target=undefined, value=undefined, words=name), "GET", name, [], "", "no-cors", "include", "follow")
+      if not load_now(e, p, d, number)
+        drop_transfer(p, number)
+      if contains(p.imported, name)
+        there = copy(p.imported[name])
+        remove(p.imported, name)
+    if not there.fine
+      throw_dom(e, p, "NetworkError", "a script can't be loaded: " + name)
+      return
+    if there.is_other
+      p.closed_scripts[name] = true
+    run_source(e, there.words, name)
+    if e.thrown and not e.stopped and there.is_other and is_closed_mistake(e, p, e.error)
+      # What another website has in its files is nobody else's business.
+      e.thrown = false
+      throw_dom(e, p, "NetworkError", "a script of another website failed")
+    if e.thrown
+      return
+
+# Asks early for what a script names as a plain text.
+fn load_imports(e: Engine, p: Page, words: text)
+  let parts = split(words, "importScripts(")
+  for i in 1..min(length(parts), 20)
+    let part = trim(slice(parts[i], 0, min(length(parts[i]), 2000)))
+    if part == "" or part[0] != 34 and part[0] != 39
+      continue
+    let end = find(slice(part, 1, length(part)), slice(part, 0, 1))
+    let to = Address()
+    if end <= 0 or not address_from(slice(part, 1, end + 1), base_of(p, p.documents[0]), to)
+      continue
+    let name = address_text(to)
+    if contains(p.importing, name) or to.scheme != "http" and to.scheme != "https"
+      continue
+    p.importing[name] = true
+    begin_load(e, p, p.documents[0], Transfer(what=Transfers.imported, target=undefined, value=undefined, words=name), "GET", name, [], "", "no-cors", "include", "follow")
+
+fn import_arrived(e: Engine, p: Page, t: Transfer, one: Arrival)
+  if contains(p.importing, t.words)
+    remove(p.importing, t.words)
+  let there = Imported(is_other=t.is_other)
+  if not one.failed and one.status >= 200 and one.status < 300 and is_script_type(t.words, one)
+    there.fine = true
+    there.words = script_letters(one)
+  p.imported[t.words] = there
+
+# Only what is called a script counts here, or a Blob of no kind.
+fn is_script_type(address: text, one: Arrival) -> bool
+  let type = lower_ascii(arrival_header(one, "content-type"))
+  if type == "" and starts_with(address, "blob:")
+    return true
+  return contains(type, "javascript") or contains(type, "ecmascript") or contains(type, "jscript") or type == "text/livescript"

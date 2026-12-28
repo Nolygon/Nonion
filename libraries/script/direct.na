@@ -1,0 +1,169 @@
+# What a script waits for in the middle of a function: `importScripts`, an XMLHttpRequest that isn't `async`, `confirm` and `prompt`.
+#
+# A script can't be left in the middle, so the engine calls the program, which gives the answer before it comes back. Noira has no functions
+# as values, but a C library can call one by its address. `bsearch` calls it once for a list with one item, and does nothing else. Records can't
+# go along that way, so both sides write what they say into memory at an address.
+
+library "ucrtbase.dll", "libc.so.6", "libSystem.B.dylib"
+  fn call_program(place: int, same: int, count: int, size: int, order: int) -> int = "bsearch"
+  fn copy_here(to: bytes, from: int, size: int) -> int = "memcpy"
+  fn copy_there(to: int, from: bytes, size: int) -> int = "memcpy"
+  fn c_room(size: int) -> int = "malloc"
+  fn c_free(place: int) = "free"
+
+# At the place: where the question is and how long it is, what the program gave to `asks_with`, and where the answer is and how long.
+const now_room = 40
+
+fn put_wide(b: bytes, at: int, v: int)
+  put_int32(b, at, shift_right(shift_left(v, 32), 32))
+  put_int32(b, at + 4, shift_right(v, 32))
+
+fn wide_at(b: bytes, at: int) -> int
+  return bit_or(shift_left(get_int32(b, at + 4), 32), bit_and(get_int32(b, at), 4294967295))
+
+fn block_of(what: text) -> bytes
+  let out = bytes(max(length(what), 1))
+  for i in 0..length(what)
+    put_byte(out, i, what[i])
+  return out
+
+fn words_at(place: int, count: int) -> text
+  if place == 0 or count <= 0
+    return ""
+  let block = bytes(count)
+  copy_here(block, place, count)
+  let parts: [text] = []
+  let part: [int] = []
+  for i in 0..count
+    push(part, get_byte(block, i))
+    if length(part) == 4096
+      push(parts, from_bytes(part))
+      clear(part)
+  push(parts, from_bytes(part))
+  return join(parts, "")
+
+# A text goes with its length in front of it.
+fn written(parts: [text]) -> text
+  let out: [text] = []
+  for one in parts
+    push(out, f"{length(one)} ", one)
+  return join(out, "")
+
+fn read_back(what: text) -> [text]
+  let out: [text] = []
+  let at = 0
+  while at < length(what)
+    let count = 0
+    while at < length(what) and what[at] != 32
+      count = count * 10 + what[at] - 48
+      at += 1
+    push(out, slice(what, at + 1, at + 1 + count))
+    at += 1 + count
+  return out
+
+# Asks the program, and waits. False when it has no answer.
+fn ask_now(e: Engine, p: Page, want: Want, out: Arrival) -> bool
+  if e.asks_now == 0
+    return false
+  let sends = "0"
+  if want.sends_cookies
+    sends = "1"
+  let kind = "load"
+  if want.what == Wants.alert
+    kind = "alert"
+  let question = [kind, text(root_page(e, p.number)), text(want.number), want.address, want.method, want.body, want.words, sends, want.redirects]
+  push_all(question, want.headers)
+  let block = block_of(written(question))
+  let room = bytes(now_room)
+  put_wide(room, 0, copy_here(block, 0, 0))
+  put_wide(room, 8, length(block))
+  put_wide(room, 16, e.asks_with)
+  let place = copy_here(room, 0, 0)
+  let began = time_now()
+  call_program(place, place, 1, 1, e.asks_now)
+  # What the program and the person needed doesn't count as time of the script.
+  if e.until > 0.0
+    e.until += time_now() - began
+  let answer = wide_at(room, 24)
+  if answer == 0
+    return false
+  let parts = read_back(words_at(answer, wide_at(room, 32)))
+  c_free(answer)
+  out.number = want.number
+  out.failed = parts[0] == "1"
+  out.status = int(parts[1]) else 0
+  out.words = parts[2]
+  out.address = parts[3]
+  out.body = parts[4]
+  out.headers = slice(parts, 5, length(parts))
+  return true
+
+# The page of the window or of a frame that a worker belongs to.
+fn root_page(e: Engine, i: int) -> int
+  while e.pages[i].is_worker and e.pages[i].owner >= 0
+    i = e.pages[i].owner
+  return i
+
+fn read_question(place: int) -> Question
+  let room = bytes(now_room)
+  copy_here(room, place, now_room)
+  let parts = read_back(words_at(wide_at(room, 0), wide_at(room, 8)))
+  let out = Question(own=wide_at(room, 16))
+  out.page = int(parts[1]) else 0
+  if parts[0] == "alert"
+    out.what = Wants.alert
+  out.number = int(parts[2]) else 0
+  out.address = parts[3]
+  out.method = parts[4]
+  out.body = parts[5]
+  out.words = parts[6]
+  out.sends_cookies = parts[7] == "1"
+  out.redirects = parts[8]
+  out.headers = slice(parts, 9, length(parts))
+  return out
+
+fn write_answer(place: int, one: Arrival)
+  let failed = "0"
+  if one.failed
+    failed = "1"
+  let parts = [failed, text(one.status), one.words, one.address, one.body]
+  push_all(parts, one.headers)
+  let block = block_of(written(parts))
+  let answer = c_room(length(block))
+  if answer == 0
+    return
+  copy_there(answer, block, length(block))
+  let room = bytes(16)
+  put_wide(room, 0, answer)
+  put_wide(room, 8, length(block))
+  let old = bytes(8)
+  copy_here(old, place + 24, 8)
+  if wide_at(old, 0) != 0
+    c_free(wide_at(old, 0))
+  copy_there(place + 24, room, 16)
+
+# Sends a load off and stays until it's back, with what the server is asked before. False when the program can't do that. The load is on its
+# way like others then.
+fn load_now(e: Engine, p: Page, d: nonion.Document, number: int) -> bool
+  for turn in 0..4
+    for i, one in p.arrivals
+      if one.number == number
+        let there = copy(one)
+        remove(p.arrivals, i)
+        arrive(e, p, d, there)
+        return true
+    let at = -1
+    for i, want in p.wants
+      if want.what == Wants.load and want.number == number
+        at = i
+        break
+    if at < 0
+      return false
+    let answer = Arrival()
+    if not ask_now(e, p, p.wants[at], answer)
+      return false
+    remove(p.wants, at)
+    arrive(e, p, d, answer)
+    if transfer_at(p, number) < 0
+      return true
+  return false

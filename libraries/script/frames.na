@@ -24,6 +24,8 @@ fn blank_document() -> nonion.Document
     d.stale = 3
   return d
 
+const most_workers = 48
+
 fn waiting_pages(e: Engine) -> int
   let out = 0
   for p in e.pages
@@ -58,6 +60,21 @@ fn settle_frames(e: Engine)
       if not contains(p.inner, n) and is_connected(p, p.documents[0], n)
         frame_arrived(e, p, p.documents[0], n)
   enter_realm(e, 0)
+  let at_work = 0
+  for q in e.pages
+    if q.in_use and q.is_worker
+      at_work += 1
+  # One in each round, so that many of them hold up nothing.
+  if length(e.new_workers) > 0 and at_work < most_workers
+    let one = copy(e.new_workers[0])
+    keep(e, one.object)
+    if not start_worker(e, one)
+      push(e.pages, empty_page(length(e.pages)))
+      start_worker(e, one)
+    remove(e.new_workers, 0)
+    enter_realm(e, 0)
+    e.fresh_at = 0
+    there = waiting_pages(e)
   while length(e.new_frames) > 0
     if there == 0
       push(e.pages, empty_page(length(e.pages)))
@@ -502,6 +519,7 @@ fn end_page(e: Engine, i: int, tells: bool)
   q.inner = {}
   if tells
     leave_quietly(e, q)
+  end_workers(e, q)
   delete_key(e, e.global, named(e, "parent"))
   put_named(e, e.global, "parent", null_value, all_flags)
   enter_realm(e, was)

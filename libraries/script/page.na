@@ -22,7 +22,7 @@ enum Member method getter flag words whole address handler style maker constant 
 # words. `-` is null, and then setting null takes the attribute away. `*` stands for any words, and `null` for them gives "" there.
 
 # The areas. Each has an enum of what it can do.
-enum Area node element watch event window field stream shape drawing canvas motion film
+enum Area node element watch event window field stream shape drawing canvas motion film work
 
 # Gives the engine a page. The program keeps the styles and places in it up to date.
 fn set_up_page(e: Engine, take page: nonion.Document, take looks: nonion.Looks)
@@ -46,11 +46,17 @@ fn fill_page(e: Engine, q: Page)
   read_defaults(q)
   read_interfaces(e, q)
   let window = e.global
-  give_proto(e, window - object_0, q.interfaces[q.numbers["Window"]].proto)
+  let name = "Window"
+  if q.is_worker
+    name = "DedicatedWorkerGlobalScope"
+  give_proto(e, window - object_0, q.interfaces[q.numbers[name]].proto)
   set_own_cell(e, window, 0, undefined)
-  set_own_cell(e, window, 1, whole_0 + q.numbers["Window"] + q.number * pages_from)
+  set_own_cell(e, window, 1, whole_0 + q.numbers[name] + q.number * pages_from)
   q.began = time_now()
-  set_up_window(e, q)
+  if q.is_worker
+    set_up_worker(e, q)
+  else
+    set_up_window(e, q)
   set_up_streams(e, q)
   e.fresh_from = from
 
@@ -76,6 +82,7 @@ fn read_interfaces(e: Engine, p: Page)
   add_area(known, Area.canvas, int(CanvasDo.end_of_canvas))
   add_area(known, Area.motion, int(MotionDo.end_of_motion))
   add_area(known, Area.film, int(FilmDo.end_of_films))
+  add_area(known, Area.work, int(WorkDo.end_of_work))
   let all: [Line] = []
   for line in lines(embed("interfaces.txt"))
     if line == "" or line[0] == 35
@@ -120,13 +127,16 @@ fn read_interfaces(e: Engine, p: Page)
     give_proto(e, f - object_0, maker_parent)
     put(e, f, built(e, Built.key_prototype), proto, 0)
     put(e, proto, built(e, Built.key_constructor), f, hidden_flags)
-    put_named(e, e.global, line.name, f, hidden_flags)
+    if p.is_worker and is_for_worker(line.name) or not p.is_worker and not is_worker_part(line.name)
+      put_named(e, e.global, line.name, f, hidden_flags)
     one.maker = f
     for members in line.members
       read_members(e, p, known, members, number)
     e.fresh_at = e.fresh_from
   # Old names for the same: https://drafts.csswg.org/geometry-1/#DOMMatrix
   for pair in ["WebKitCSSMatrix DOMMatrix", "SVGMatrix DOMMatrix", "SVGPoint DOMPoint", "SVGRect DOMRect"]
+    if p.is_worker
+      break
     let names = split(pair)
     put_named(e, e.global, names[0], p.interfaces[p.numbers[names[1]]].maker, hidden_flags)
   let values = get_from(e, built(e, Built.list_proto), built(e, Built.sym_iterator), undefined)
@@ -192,6 +202,8 @@ fn area_word(area: Area, i: int) -> text
       return text(MotionDo(i))
     Area.film
       return text(FilmDo(i))
+    Area.work
+      return text(WorkDo(i))
 
 # Adds one to the lists of members, and gives back the number of its function.
 fn add_member(e: Engine, p: Page, one: Entry, interface: int) -> int
@@ -208,6 +220,10 @@ fn read_members(e: Engine, p: Page, known: {text: int}, line: text, interface: i
   let is_static = false
   # Members of the window belong to it, and not to its prototype.
   let is_window = p.interfaces[interface].name == "Window"
+  if p.is_worker
+    if is_window
+      return
+    is_window = p.interfaces[interface].name == "WorkerGlobalScope" or p.interfaces[interface].name == "DedicatedWorkerGlobalScope"
   for word in split(line)
     if word == "static"
       is_static = true
@@ -565,6 +581,8 @@ fn page_call(e: Engine, id: int, f: int) -> int
           window_set(e, p, d, WindowDo(bit_and(what, 1023)), o, n, v)
           return undefined
         return window_do(e, p, d, WindowDo(bit_and(what, 1023)), o, n, f)
+      Area.work
+        return work_do(e, p, d, WorkDo(bit_and(what, 1023)), o, f)
       Area.field
         if sets
           field_set(e, p, d, FieldDo(bit_and(what, 1023)), o, n, v)

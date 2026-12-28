@@ -78,7 +78,7 @@ fn cross_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, f: i
       # Nobody is from the same place as a page without one.
       if e.thrown or letter.origin == "null"
         return undefined
-      send_far(e, p, who, letter.origin, "", data, ports_in(e, p, letter.moved))
+      send_far(e, p, who, letter.origin, "", data)
       return undefined
     WindowDo.crossHref
       forbid(e, p)
@@ -119,9 +119,8 @@ fn go_far(e: Engine, p: Page, who: int, to: text, how: Want)
   push(p.wants, Want(what=Wants.frame, number=who, address=to, method=how.method, headers=copy(how.headers), body=how.body, by_person=e.by_person))
 
 # Sends a message to another process: to a window, or to the port with this name.
-fn send_far(e: Engine, p: Page, who: int, origin: text, port: text, data: int, ports: int)
+fn send_far(e: Engine, p: Page, who: int, origin: text, port: text, data: int)
   keep(e, data)
-  keep(e, ports)
   let out = Packer(to=who, origin=origin)
   if port != ""
     push(out.parts, "Q")
@@ -130,8 +129,12 @@ fn send_far(e: Engine, p: Page, who: int, origin: text, port: text, data: int, p
     push(out.parts, "W")
   pack_part(e, p, data, out)
   # The ports that go along, whether they are in the message or not.
-  push(out.parts, f"{length_of(e, ports)};")
-  for one in items_of(e, ports)
+  let ports: [int] = []
+  for one in e.moved_now
+    if is_named(e, p, one, "MessagePort")
+      push(ports, one)
+  push(out.parts, f"{length(ports)};")
+  for one in ports
     pack_part(e, p, one, out)
   if not e.thrown
     push(p.wants, Want(what=Wants.message, number=who, address=origin, body=join(out.parts, "")))

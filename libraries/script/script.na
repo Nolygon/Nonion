@@ -91,6 +91,8 @@ use crossing
 use motions
 use films
 use feeds
+use workers
+use direct
 
 # One function of a script, after `steps.na` turned it into steps. `from` is where those begin in `Engine.steps`.
 record Code
@@ -214,6 +216,9 @@ record Engine
   # How long one step of a page or `run_script` may take in milliseconds, or 0 without a limit, and when that is over.
   most_time: number64 = 0.0
   until: number64 = 0.0
+  # Set by the program, see `question_at`.
+  asks_now = 0
+  asks_with = 0
   ticks = 50000
   # Whether `Atomics.wait` may stand still.
   can_wait = true
@@ -223,6 +228,15 @@ record Engine
   realms: [Realm]
   # Pages that got nowhere to be shown any more, which can be emptied once nothing leads to them.
   gone_pages: [int]
+  # Workers that are to begin, how many there were, and how many channels, see workers.na.
+  new_workers: [NewWorker]
+  worker_count = 0
+  # Whether the last program had a mistake in its text.
+  is_unread = false
+  # What `clone_value` moved last, and how many ports deep it is.
+  moved_now: [int]
+  moves = 0
+  channel_count = 0
   # Whether a node ever went from one page to another.
   has_moved = false
   reached: [bool]
@@ -355,7 +369,7 @@ record Timer
   kind=0
 
 # Something that has to happen soon: an event, a line of a link, a step in the history, a file that was read, or a picture in one.
-enum Tasks address frame fire send run history read toggle bitmap measured film
+enum Tasks address frame fault channel fire send run history read toggle bitmap measured film
 
 # What the page wants of a program that can play films. All of it is for the film with the number `film`. Times are whole numbers of 100
 # nanoseconds.
@@ -443,7 +457,7 @@ record Said kind="log" words=""
 
 record Marked name="" kind="" at:number64=0.0 object=-1
 
-enum Transfers fetch ask script module nothing
+enum Transfers fetch ask script module nothing worker imported passed
 
 # A load that is on its way.
 record Transfer
@@ -458,6 +472,13 @@ record Transfer
   with_cookies=false
   asks_first=false
   later:[Want]
+
+# What a script asks for and waits for, see `question_at`: a file, or with `Wants.alert` something for the person. `own` is what `asks_with` was,
+# and `page` the page that wants it, the same as for `enter_page`.
+record Question what=Wants.load own=0 page=0 number=0 address="" method="GET" headers:[text] body="" words="" sends_cookies=false redirects="follow"
+
+# What came for `importScripts`.
+record Imported fine=false is_other=false words=""
 
 # What came back from one.
 record Arrival number=0 failed=false status=0 words="" address="" headers:[text] body=""
@@ -519,6 +540,20 @@ record Page
   # How much of its width the program takes for a bar.
   bar = 0.0
   is_alone = false
+  # For a worker: its number, who made it, and the object that whoever made it has. For all: the workers that it made, its open channels,
+  # scripts for `importScripts` that are there or on their way.
+  is_worker = false
+  is_module_worker = false
+  worker = 0
+  owner = -1
+  worker_object = 0
+  workers: [int]
+  channels: [int]
+  imported: {text: Imported}
+  importing: {text: bool}
+  # The script of a worker, until it runs.
+  first_words = ""
+  has_begun = true
   messages: [FarMessage]
   # Ports whose other end is in another process, by their name.
   far_ports: {text: int}
@@ -939,7 +974,7 @@ fn run_page(e: Engine, most: number64) -> bool
     settle_frames(e)
     let any = false
     for i in 0..length(e.pages)
-      if not has_page(e, i)
+      if not is_at_work(e, i)
         continue
       enter_realm(e, i)
       let p = e.pages[i]
@@ -949,6 +984,11 @@ fn run_page(e: Engine, most: number64) -> bool
       if next_step(e, p, d)
         any = true
       settle_page(e, p, d)
+      if p.is_worker
+        if pass_wants(e, p)
+          any = true
+        if p.is_closed
+          end_worker(e, i)
     enter_realm(e, 0)
     if not any
       return false
@@ -959,7 +999,7 @@ fn run_page(e: Engine, most: number64) -> bool
 # other calls are for, such as `got_load` or `press_mouse`, until `run_page` or the next `enter_page`. The page of the window is 0.
 
 fn has_page(e: Engine, i: int) -> bool
-  return i >= 0 and i < length(e.pages) and e.pages[i].in_use and not e.pages[i].is_elsewhere
+  return is_at_work(e, i) and not e.pages[i].is_worker
 
 fn enter_page(e: Engine, i: int)
   enter_realm(e, i)
@@ -998,7 +1038,7 @@ fn got_message(e: Engine, from: int, origin: text, body: text)
 fn next_time(e: Engine) -> number64
   let best: number64 = -1.0
   for i in 0..length(e.pages)
-    if has_page(e, i)
+    if is_at_work(e, i)
       let p = e.pages[i]
       let now = page_time(p)
       for one in p.timers
@@ -1107,6 +1147,28 @@ fn may_leave(e: Engine) -> bool
 fn leave_page(e: Engine)
   says_goodbye(e)
 
+# Scripts can wait for an answer in the middle of a function if the program gives `asks_now` the address of a function of its own:
+#
+#   callback fn answer(place: int, same: int) -> int32
+#     let asks = script.question_at(place)
+#     script.answer_at(place, 200, "OK", asks.address, headers, body)
+#     return 0
+#
+#   engine.asks_now = address_of(answer)
+#
+# The engine calls it in the middle of `run_page`, so it can't use the engine or a page. `asks.own` is what the program put into
+# `engine.asks_with`, such as the number of a pipe. For `Wants.alert`, `method` is "alert", "confirm" or "prompt", `words` is what to say and
+# `body` what stands in the field at first. The answer's status is 1 for OK and 0 for no, and its body is what the person wrote.
+# Without an answer, the script goes on as if there was no `asks_now`: a file fails, and a question to the person says no.
+fn question_at(place: int) -> Question
+  return read_question(place)
+
+fn answer_at(place: int, status: int, words: text, address: text, headers: [text], body: text)
+  write_answer(place, Arrival(status=status, words=words, address=address, headers=copy(headers), body=body))
+
+fn no_answer_at(place: int)
+  write_answer(place, Arrival(failed=true))
+
 fn got_load(e: Engine, number: int, status: int, words: text, address: text, headers: [text], body: text)
   push(e.pages[e.realm].arrivals, Arrival(number=number, status=status, words=words, address=address, headers=copy(headers), body=body))
 
@@ -1140,4 +1202,10 @@ fn got_sheet_from(e: Engine, name: text, words: text, address: text, headers: [t
 # The size of a picture, or less than 0 when it can't be had.
 fn got_picture(e: Engine, address: text, w: number, h: number)
   let p = e.pages[e.realm]
+  if starts_with(address, "worker ")
+    let parts = split(address, " ")
+    for q in e.pages
+      if q.in_use and q.is_worker and text(q.worker) == parts[1]
+        picture_for_worker(e, q, join(slice(parts, 2, length(parts)), " "), w, h)
+    return
   picture_came(e, p, p.documents[0], address, w, h)

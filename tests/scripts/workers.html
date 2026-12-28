@@ -1,0 +1,33 @@
+<body><script>
+// Workers: messages, `importScripts` in the middle of a script and in a callback, modules, mistakes, ends, and channels.
+const at = 'work/';
+const w = new Worker(at + 'w.js', { name: 'first' });
+const got = [];
+w.onmessage = e => got.push(JSON.stringify(e.data));
+w.onerror = e => { got.push('error ' + e.message + ' ' + e.lineno); e.preventDefault(); };
+w.postMessage({ x: 1 });
+w.postMessage({ x: 3 });
+w.postMessage({ x: 4 });
+const blob = new Worker(URL.createObjectURL(new Blob([`onmessage = e => { const a = new Uint8Array(e.data); a[0] = 9; postMessage(a, [a.buffer]); close(); postMessage(1); }`])));
+const u = new Uint8Array([1, 2, 3]);
+blob.postMessage(u.buffer, [u.buffer]);
+got.push('moved ' + u.length);
+blob.onmessage = e => got.push('blob ' + (e.data instanceof Uint8Array) + ' ' + e.data);
+const m = new Worker(at + 'm.mjs', { type: 'module' });
+m.onmessage = e => got.push('module ' + e.data);
+new Worker('missing.js').onerror = e => got.push('missing ' + e.type + ' ' + e.constructor.name);
+new Worker('data:text/javascript,(').onerror = e => { got.push('unread ' + e.constructor.name) };
+const c = new BroadcastChannel('q');
+const other = new BroadcastChannel('q');
+c.onmessage = e => got.push('channel ' + e.data);
+other.postMessage('from here');
+try { w.postMessage(() => 1); } catch (x) { got.push(x.name + ' ' + (x instanceof DOMException)); }
+const ports = new MessageChannel();
+const p = new Worker(URL.createObjectURL(new Blob([`onmessage = e => { const port = e.ports[0]; port.onmessage = f => port.postMessage(f.data + 1); port.postMessage(e.data.dots.data[4]); }`])));
+const dots = new ImageData(2, 1); dots.data[4] = 7;
+ports.port1.onmessage = e => { got.push('port ' + e.data); if (e.data < 20) ports.port1.postMessage(e.data * 2); };
+p.postMessage({ dots }, [ports.port2]);
+const ended = new Worker(URL.createObjectURL(new Blob([`postMessage(0); setInterval(() => postMessage(1), 5)`])));
+ended.onmessage = e => { got.push('ended ' + e.data); ended.terminate(); };
+setTimeout(() => { for (const one of got.sort()) console.log(one); }, 600);
+</script>

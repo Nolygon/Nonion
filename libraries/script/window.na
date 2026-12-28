@@ -241,7 +241,26 @@ fn window_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: 
       let words = ""
       if arg_count(e, f) > 0
         words = text_arg(e, f, 0)
+      let first = ""
+      if arg_count(e, f) > 1 and what == WindowDo.prompt
+        first = text_arg(e, f, 1)
+      if e.thrown
+        return undefined
       if may_do(p, "allow-modals")
+        let kind = "alert"
+        if what == WindowDo.confirm
+          kind = "confirm"
+        else if what == WindowDo.prompt
+          kind = "prompt"
+        let answer = Arrival()
+        if ask_now(e, p, Want(what=Wants.alert, words=words, method=kind, body=first), answer) and not answer.failed
+          if what == WindowDo.confirm
+            return truth(answer.status == 1)
+          if what == WindowDo.prompt and answer.status == 1
+            return text_value(e, clean_text(answer.body))
+          if what == WindowDo.prompt
+            return null_value
+          return undefined
         push(p.wants, Want(what=Wants.alert, words=words))
       if what == WindowDo.confirm
         return false_value
@@ -463,6 +482,8 @@ fn own_address(p: Page, d: nonion.Document) -> text
   if p.is_sandboxed and not has_word(p.sandbox, "allow-same-origin")
     # An origin of its own, which is the same as no other.
     return "data:,"
+  if p.is_worker
+    return p.from_address
   if p.from_address != "" and (d.address == "" or starts_with(d.address, "about:"))
     return p.from_address
   return page_address(d)
@@ -479,6 +500,11 @@ fn page_parts(d: nonion.Document) -> Address
     return Address(scheme="about", opaque=true, rest="blank")
   return out
 
+fn name_in(p: Page, name: text) -> text
+  if p.is_worker
+    return "Worker" + name
+  return name
+
 # Things of which each page has one.
 fn the_one(e: Engine, p: Page, what: WindowDo) -> int
   let there = get(p.names, int(what), 0)
@@ -487,11 +513,11 @@ fn the_one(e: Engine, p: Page, what: WindowDo) -> int
   let out = undefined
   match what
     WindowDo.windowLocation
-      out = new_thing(e, p, "Location", 1)
+      out = new_thing(e, p, name_in(p, "Location"), 1)
     WindowDo.history
       out = new_thing(e, p, "History", 1)
     WindowDo.navigator
-      out = new_thing(e, p, "Navigator", 1)
+      out = new_thing(e, p, name_in(p, "Navigator"), 1)
     WindowDo.screen
       out = new_thing(e, p, "Screen", 1)
     WindowDo.performance
@@ -582,6 +608,23 @@ fn set_up_window(e: Engine, p: Page)
   maker = new_native(e, add_member(e, p, Entry(how=Member.maker, name="Option", word="option"), p.numbers["HTMLOptionElement"]))
   add_old_maker(e, p, maker, "Option", "HTMLOptionElement")
   find_all_handlers(e, p, d)
+
+# The same for the global object of a worker.
+fn set_up_worker(e: Engine, p: Page)
+  let window = e.global
+  for name in ["error", "languagechange", "message", "messageerror", "offline", "online", "rejectionhandled", "unhandledrejection"]
+    push(p.handler_names, name)
+  put_named(e, window, "self", window, can_see)
+  put_named(e, window, "location", the_one(e, p, WindowDo.windowLocation), can_see)
+  put_named(e, window, "navigator", the_one(e, p, WindowDo.navigator), can_see)
+  put_named(e, window, "performance", the_one(e, p, WindowDo.performance), all_flags)
+  put_named(e, window, "crypto", the_one(e, p, WindowDo.crypto), all_flags)
+  put_named(e, window, "console", new_thing(e, p, "Console", 1), hidden_flags)
+  p.console = p.numbers["Console"]
+  give_proto(e, p.interfaces[p.numbers["PairIterator"]].proto - object_0, built(e, Built.iterator_proto))
+  for name in ["URLSearchParams", "FormData", "Headers"]
+    let proto = p.interfaces[p.numbers[name]].proto
+    put(e, proto, built(e, Built.sym_iterator), get_named_text(e, proto, "entries"), hidden_flags)
 
 fn add_old_maker(e: Engine, p: Page, maker: int, name: text, interface: text)
   add_flag(e, maker, can_make)
@@ -695,6 +738,10 @@ fn mark_window(e: Engine, p: Page)
     for v in one.calls
       mark_value(e, v)
   for name, v in p.awaited
+    mark_value(e, v)
+  for v in p.workers
+    mark_value(e, v)
+  for v in p.channels
     mark_value(e, v)
   for name, v in p.blobs
     mark_value(e, v)

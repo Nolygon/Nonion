@@ -350,8 +350,10 @@ fn want_picture(e: Engine, p: Page, d: nonion.Document, n: int)
   if not contains(p.pictures, to)
     p.pictures[to] = Shot(address=to)
     let asks = to
-    if starts_with(to, "blob:") and contains(p.blobs, before_hash(to)) and is_named(e, p, p.blobs[before_hash(to)], "Blob")
-      let blob = p.blobs[before_hash(to)]
+    let blob = 0
+    if starts_with(to, "blob:")
+      blob = find_blob(e, p, to)
+    if blob != 0 and is_named(e, p, blob, "Blob")
       asks = "data:" + text_from(e, field(e, blob, 1)) + ";base64," + base64_text(units_of(e, field(e, blob, 0)))
     push(p.wants, Want(what=Wants.picture, address=to, words=asks))
   let one = p.pictures[to]
@@ -528,6 +530,12 @@ fn answer_modules(e: Engine, p: Page, d: nonion.Document) -> bool
 
 # A part of the page came back: a script or a module.
 fn part_arrived(e: Engine, p: Page, d: nonion.Document, t: Transfer, one: Arrival)
+  if t.what == Transfers.worker
+    worker_arrived(e, p, d, t, one)
+    return
+  if t.what == Transfers.imported
+    import_arrived(e, p, t, one)
+    return
   let fine = not one.failed and one.status >= 200 and one.status < 300
   if t.what == Transfers.module
     if fine
@@ -592,6 +600,14 @@ fn next_step(e: Engine, p: Page, d: nonion.Document) -> bool
     remove(p.arrivals, 0)
     arrive(e, p, d, one)
     after_callback(e, p)
+    return true
+  if not p.has_begun
+    if length(p.importing) > 0
+      return false
+    p.has_begun = true
+    let words = p.first_words
+    p.first_words = ""
+    run_worker_script(e, p, words, page_address(d))
     return true
   if length(p.messages) > 0
     let one = copy(p.messages[0])
@@ -726,6 +742,11 @@ fn do_task(e: Engine, p: Page, d: nonion.Document, one: Task)
       fire(e, p, d, one.target, one.words, 0)
     Tasks.send
       send_event(e, p, d, one.value, one.target)
+    Tasks.channel
+      if field(e, one.target, 1) != true_value
+        send_event(e, p, d, one.value, one.target)
+    Tasks.fault
+      send_fault(e, p, d, one)
     Tasks.toggle
       if contains(p.toggles, one.by)
         remove(p.toggles, one.by)
