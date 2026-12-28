@@ -216,6 +216,8 @@ fn change_drawing(change: [number], thing: Drawing)
   thing.w *= across
   high *= down
   thing.radius *= min(across, down)
+  for i in 0..length(thing.corners)
+    thing.corners[i] *= min(across, down)
   thing.thick *= min(across, down)
   thing.between *= across
   thing.size *= down
@@ -227,11 +229,15 @@ fn change_drawing(change: [number], thing: Drawing)
     high = thing.w * s + high * c
     thing.w = wide
     turn = 0.0
+    thing.radius = 0.0
+    thing.corners = []
   if thing.kind == Draw.box or thing.kind == Draw.frame or thing.kind == Draw.shadow
     # Those look the same from the other side.
     if abs(abs(turn) - 180.0) < 0.05
       turn = 0.0
+      turn_corners(thing, 2)
     if abs(abs(turn) - 90.0) < 0.05
+      turn_corners(thing, pick_word(turn > 0.0, 1, 3))
       turn = 0.0
       let wide = high
       high = thing.w
@@ -338,7 +344,7 @@ fn clip_of(l: Looks, s: Style, b: Box) -> [number]
   return out
 
 # Shadows, from the last to the first, which is on top.
-fn paint_shadows(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, h: number, radius: number, back: int)
+fn paint_shadows(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, h: number, corners: [number], back: int)
   let count = length(l.rows[s.values[p_box_shadow].word - own_text].from)
   let m = measures_of(l, s)
   for k in 0..count
@@ -369,7 +375,9 @@ fn paint_shadows(l: Looks, g: Plan, s: Style, left: number, top: number, w: numb
         continue
       if x == 0.0 and y == 0.0
         if spread > 0.0
-          push(g.late, Drawing(kind=Draw.frame, left=left, top=top, w=w, h=h, radius=radius, thick=spread, color=color))
+          let line = Drawing(kind=Draw.frame, left=left, top=top, w=w, h=h, thick=spread, color=color)
+          put_corners(line, corners)
+          push(g.late, line)
       else if x == 0.0
         let high = min(abs(y), h)
         push(g.late, Drawing(kind=Draw.box, left=left, top=pick(y > 0.0, top, top + h - high), w=w, h=high, color=color))
@@ -381,18 +389,20 @@ fn paint_shadows(l: Looks, g: Plan, s: Style, left: number, top: number, w: numb
     let high = h + spread * 2.0
     if wide <= 0.0 or high <= 0.0
       continue
-    let round_by = pick(radius > 0.0, max(radius + spread, 0.0), 0.0)
+    let round_by: [number] = []
+    for one in corners
+      push(round_by, pick(one > 0.0, max(one + spread, 0.0), 0.0))
     if back // 16777216 < 255
       # The shadow isn't behind the box itself, which would show it here.
       if blur <= 2.0 and x == 0.0 and y == 0.0 and spread > 0.0
-        show(g, Drawing(kind=Draw.frame, left=left - spread, top=top - spread, w=wide, h=high, radius=round_by, thick=spread, color=color))
+        show_round(g, Drawing(kind=Draw.frame, left=left - spread, top=top - spread, w=wide, h=high, thick=spread, color=color), round_by)
       else if blur <= 2.0
         paint_around(g, left - spread + x, top - spread + y, wide, high, left, top, w, h, color)
       continue
     let kind = Draw.shadow
     if blur == 0.0
       kind = Draw.box
-    show(g, Drawing(kind=kind, left=left - spread + x, top=top - spread + y, w=wide, h=high, radius=round_by, thick=blur, color=color))
+    show_round(g, Drawing(kind=kind, left=left - spread + x, top=top - spread + y, w=wide, h=high, thick=blur, color=color), round_by)
 
 # The parts of a shadow that aren't behind its box.
 fn paint_around(g: Plan, x: number, y: number, wide: number, high: number, left: number, top: number, w: number, h: number, color: int)

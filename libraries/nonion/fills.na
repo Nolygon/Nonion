@@ -354,11 +354,11 @@ fn paint_masked(l: Looks, g: Plan, s: Style, left: number, top: number, w: numbe
       let address = picture_named(l, row.from[i])
       if address != ""
         let area = Target(left=left, top=top, right=left + w, bottom=top + h)
-        paint_tiles(l, g, s, "shape " + address, area, area, tokens_for(l, s, p_mask_size, i), tokens_for(l, s, p_mask_position, i), tokens_for(l, s, p_mask_position, i), false, tokens_for(l, s, p_mask_repeat, i), color, false, 0.0)
+        paint_tiles(l, g, s, "shape " + address, area, area, tokens_for(l, s, p_mask_size, i), tokens_for(l, s, p_mask_position, i), tokens_for(l, s, p_mask_position, i), false, tokens_for(l, s, p_mask_repeat, i), color, false, [])
         # One shape after another would show more than all of them together, so only the first counts.
         return
 
-fn paint_fills(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, h: number, radius: number, sizes: [number])
+fn paint_fills(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, h: number, corners: [number], sizes: [number])
   let row = l.rows[s.values[p_background_image].word - own_text]
   let i = length(row.from)
   # The first one is on top.
@@ -387,7 +387,7 @@ fn paint_fills(l: Looks, g: Plan, s: Style, left: number, top: number, w: number
     if address == ""
       let sized = length(tokens_for(l, s, p_background_size, i)) > 0
       if not sized
-        paint_slow_change(l, g, s, row.from[i], room, radius)
+        paint_slow_change(l, g, s, row.from[i], room, corners)
         continue
       if l.cuts[row.from[i]].sign != Sign.function
         continue
@@ -409,9 +409,9 @@ fn paint_fills(l: Looks, g: Plan, s: Style, left: number, top: number, w: number
     let down = tokens_for(l, s, p_background_position_y, i)
     let alone = s.values[p_background_position_x].word >= own_text and l.rows[s.values[p_background_position_x].word - own_text].alone
     let alone_down = s.values[p_background_position_y].word >= own_text and l.rows[s.values[p_background_position_y].word - own_text].alone
-    paint_tiles(l, g, s, address, area, room, tokens_for(l, s, p_background_size, i), across, down, alone, tokens_for(l, s, p_background_repeat, i), -1, alone_down, radius)
+    paint_tiles(l, g, s, address, area, room, tokens_for(l, s, p_background_size, i), across, down, alone, tokens_for(l, s, p_background_repeat, i), -1, alone_down, corners)
 
-fn paint_tiles(l: Looks, g: Plan, s: Style, address: text, area: Target, room: Target, size: [int], across: [int], down: [int], alone: bool, again: [int], color: int, alone_down: bool, radius: number)
+fn paint_tiles(l: Looks, g: Plan, s: Style, address: text, area: Target, room: Target, size: [int], across: [int], down: [int], alone: bool, again: [int], color: int, alone_down: bool, corners: [number])
   let which = get(g.picture_at, address, -1)
   if which < 0 or room.right <= room.left or room.bottom <= room.top
     return
@@ -458,17 +458,25 @@ fn paint_tiles(l: Looks, g: Plan, s: Style, address: text, area: Target, room: T
   if color >= 0
     kind = Draw.tinted
   let count = 0
+  # Round corners are easy when it fills the box.
+  let fills = x <= room.left and y <= room.top and x + one.w >= room.right and y + one.h >= room.bottom
+  let cuts = is_round(corners) and not fills
+  if cuts
+    show_round(g, Drawing(kind=Draw.cut, left=room.left, top=room.top, w=room.right - room.left, h=room.bottom - room.top), corners)
   let at_y = y
   while at_y < to_y and count < most_tiles
     let at_x = x
     while at_x < to_x and count < most_tiles
       if at_x < room.right and at_x + one.w > room.left and at_y < room.bottom and at_y + one.h > room.top
-        # Round corners only fit when it fills the box.
-        let fills = at_x <= room.left and at_y <= room.top and at_x + one.w >= room.right and at_y + one.h >= room.bottom
-        show_inside(g, Drawing(kind=kind, left=at_x, top=at_y, w=one.w, h=one.h, which=which, color=pick_word(color >= 0, color, 4294967295), radius=pick(fills, radius, 0.0)), room.left, room.top, room.right, room.bottom)
+        let tile = Drawing(kind=kind, left=at_x, top=at_y, w=one.w, h=one.h, which=which, color=pick_word(color >= 0, color, 4294967295))
+        if fills
+          put_corners(tile, corners)
+        show_inside(g, tile, room.left, room.top, room.right, room.bottom)
         count += 1
       at_x += one.w
     at_y += one.h
+  if cuts
+    show(g, Drawing(kind=Draw.uncut))
 
 # A color of a slow change, and where it is, from 0 to 1. Below 0 is a place that nobody said.
 record Stop color=0 at=-1.0
@@ -668,7 +676,7 @@ const most_stripes = 96
 
 # A change from one color to the next. Straight across or down it is made of stripes. At other angles, in circles and in boxes with
 # round corners it's a small picture. What neither can do gets one color, the one in the middle.
-fn paint_slow_change(l: Looks, g: Plan, s: Style, at: int, room: Target, radius: number)
+fn paint_slow_change(l: Looks, g: Plan, s: Style, at: int, room: Target, corners: [number])
   if l.cuts[at].sign != Sign.function
     return
   let w = room.right - room.left
@@ -679,16 +687,16 @@ fn paint_slow_change(l: Looks, g: Plan, s: Style, at: int, room: Target, radius:
   if length(slow.stops) == 0
     return
   let straight = slow.linear and (abs(sin(slow.turn * 0.01745329)) * min(w, h) < 0.5 or abs(cos(slow.turn * 0.01745329)) * min(w, h) < 0.5)
-  if (slow.linear or slow.round) and (radius > 0.0 or slow.repeats or not straight)
+  if (slow.linear or slow.round) and (is_round(corners) or slow.repeats or not straight)
     let which = picture_of_change(g, slow, w, h)
     if which >= 0
-      show(g, Drawing(kind=Draw.picture, left=room.left, top=room.top, w=w, h=h, radius=radius, which=which, color=4294967295))
+      show_round(g, Drawing(kind=Draw.picture, left=room.left, top=room.top, w=w, h=h, which=which, color=4294967295), corners)
       return
   if not slow.linear and slow.stops[length(slow.stops) - 1].color < 16777216
     # A light spot that ends in nothing. One color would show where it ends.
     return
-  if not slow.linear or radius > 0.0
-    show(g, Drawing(kind=Draw.box, left=room.left, top=room.top, w=w, h=h, radius=radius, color=middle_color(slow.stops)))
+  if not slow.linear or is_round(corners)
+    show_round(g, Drawing(kind=Draw.box, left=room.left, top=room.top, w=w, h=h, color=middle_color(slow.stops)), corners)
     return
   let turn = slow.turn * 0.01745329
   let x = sin(turn)

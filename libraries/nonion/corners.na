@@ -1,0 +1,276 @@
+# Round corners: https://www.w3.org/TR/css-backgrounds-3/#corners. They are lists of four sizes, from the upper left one on to the right,
+# or empty when all are square. A box that cuts off what is in it does that at its round corners too.
+
+fn is_round(corners: [number]) -> bool
+  for one in corners
+    if one >= 0.5
+      return true
+  return false
+
+# The corners of a box, made smaller together where two of them don't fit next to each other.
+fn corners_of(l: Looks, s: Style, base: number, w: number, h: number) -> [number]
+  if is_cut_round(l, s)
+    return filled(4, min(w, h) / 2.0)
+  let out: [number] = []
+  for i in 0..4
+    push(out, max(corner_size(l, s, i, base), 0.0))
+  if not is_round(out) or w <= 0.0 or h <= 0.0
+    return []
+  let much = 1.0
+  much = min(much, w / max(out[0] + out[1], 0.001))
+  much = min(much, w / max(out[2] + out[3], 0.001))
+  much = min(much, h / max(out[1] + out[2], 0.001))
+  much = min(much, h / max(out[3] + out[0], 0.001))
+  for i in 0..4
+    out[i] *= much
+  return out
+
+# The same inside of lines or room that take away so much at the top, the right, the bottom and the left.
+fn inner_corners(corners: [number], top: number, right: number, bottom: number, left: number) -> [number]
+  if length(corners) != 4
+    return []
+  return [max(corners[0] - max(top, left), 0.0), max(corners[1] - max(top, right), 0.0), max(corners[2] - max(bottom, right), 0.0), max(corners[3] - max(bottom, left), 0.0)]
+
+fn put_corners(thing: Drawing, corners: [number])
+  thing.radius = 0.0
+  thing.corners = []
+  if length(corners) != 4
+    return
+  for one in corners
+    thing.radius = max(thing.radius, one)
+  for one in corners
+    if abs(one - thing.radius) >= 0.25
+      thing.corners = copy(corners)
+
+fn own_corners(thing: Drawing) -> [number]
+  if length(thing.corners) == 4
+    return copy(thing.corners)
+  return filled(4, thing.radius)
+
+fn show_round(g: Plan, take thing: Drawing, corners: [number])
+  put_corners(thing, corners)
+  show(g, thing)
+
+# Turns the list of corners with its box, `by` quarters to the right.
+fn turn_corners(thing: Drawing, by: int)
+  if length(thing.corners) == 4
+    let old = copy(thing.corners)
+    for i in 0..4
+      thing.corners[(i + by) % 4] = old[i]
+
+# Gives something the round corners of the boxes that cut it off. False when nothing of it is left.
+fn cut_corners(g: Plan, thing: Drawing) -> bool
+  let any = false
+  for one in g.cut_rounds
+    any = any or length(one) > 0
+  if not any or thing.turn != 0.0 or length(g.frames) == 0
+    return true
+  if thing.kind != Draw.box and thing.kind != Draw.frame and thing.kind != Draw.picture and thing.kind != Draw.tinted
+    return true
+  let part = common_part(Target(left=thing.left, top=thing.top, right=thing.left + thing.w, bottom=thing.top + thing.h), g.frames[length(g.frames) - 1])
+  if part.right <= part.left or part.bottom <= part.top
+    return false
+  let corners = own_corners(thing)
+  # What is cut off has no round corner there any more.
+  let less_left = part.left > thing.left + 0.01
+  let less_top = part.top > thing.top + 0.01
+  let less_right = part.right < thing.left + thing.w - 0.01
+  let less_bottom = part.bottom < thing.top + thing.h - 0.01
+  if less_left or less_top
+    corners[0] = 0.0
+  if less_top or less_right
+    corners[1] = 0.0
+  if less_right or less_bottom
+    corners[2] = 0.0
+  if less_bottom or less_left
+    corners[3] = 0.0
+  let touched = false
+  let partly: [int] = []
+  for which, one in g.cut_rounds
+    if length(one) != 8
+      continue
+    for k in 0..4
+      let size = one[4 + k]
+      if size < 0.5
+        continue
+      # How far its corner is from the one of the box that cuts.
+      let x = pick(k == 0 or k == 3, part.left - one[0], one[2] - part.right)
+      let y = pick(k < 2, part.top - one[1], one[3] - part.bottom)
+      if x >= size or y >= size or (size - x) * (size - x) + (size - y) * (size - y) <= size * size
+        continue
+      if x < 0.6 and y < 0.6
+        corners[k] = max(corners[k], size)
+        touched = true
+      else if length(partly) == 0 or partly[length(partly) - 1] != which
+        push(partly, which)
+  if thing.kind == Draw.frame
+    if touched and not less_left and not less_top and not less_right and not less_bottom
+      put_corners(thing, corners)
+    return true
+  if not touched and length(partly) == 0
+    return true
+  if thing.kind != Draw.box
+    if touched
+      if less_left or less_top or less_right or less_bottom
+        let old = [0.0, 0.0, 1.0, 1.0]
+        if length(thing.part) == 4
+          old = copy(thing.part)
+        let wide = (old[2] - old[0]) / thing.w
+        let high = (old[3] - old[1]) / thing.h
+        thing.part = [old[0] + (part.left - thing.left) * wide, old[1] + (part.top - thing.top) * high, old[0] + (part.right - thing.left) * wide, old[1] + (part.bottom - thing.top) * high]
+      place_part(thing, part)
+      put_corners(thing, corners)
+    return true
+  place_part(thing, part)
+  put_corners(thing, corners)
+  if length(partly) == 0
+    return true
+  # It begins in the middle of a round corner, so it gets a shape of its own.
+  let points = round_line(part.left, part.top, part.right, part.bottom, corners)
+  for which in partly
+    let one = copy(g.cut_rounds[which])
+    points = common_shape(points, round_line(one[0], one[1], one[2], one[3], [one[4], one[5], one[6], one[7]]))
+  if length(points) < 6 or length(points) > 200
+    return length(points) >= 6
+  thing.kind = Draw.shape
+  thing.radius = 0.0
+  thing.corners = []
+  thing.part = []
+  for i in 0..length(points) // 2
+    push(thing.part, clamp((points[i * 2] - thing.left) / thing.w, 0.0, 1.0))
+    push(thing.part, clamp((points[i * 2 + 1] - thing.top) / thing.h, 0.0, 1.0))
+  return true
+
+fn place_part(thing: Drawing, part: Target)
+  thing.left = part.left
+  thing.top = part.top
+  thing.w = part.right - part.left
+  thing.h = part.bottom - part.top
+
+# The points around a box with round corners, from the upper left one on to the right.
+fn round_line(left: number, top: number, right: number, bottom: number, corners: [number]) -> [number]
+  let out: [number] = []
+  for k in 0..4
+    let r = corners[k]
+    let x = pick(k == 0 or k == 3, left + r, right - r)
+    let y = pick(k < 2, top + r, bottom - r)
+    let steps = 0
+    if r >= 0.5
+      steps = 8
+    for step in 0..steps + 1
+      let turn = (number(k) + number(step) / number(max(steps, 1))) * 1.5707963 + 3.1415927
+      if steps == 0
+        push(out, x)
+        push(out, y)
+      else
+        push(out, x + cos(turn) * r)
+        push(out, y + sin(turn) * r)
+  return out
+
+# What two shapes without dents have in common. Both go around to the right.
+fn common_shape(one: [number], other: [number]) -> [number]
+  let out = copy(one)
+  let count = length(other) // 2
+  for i in 0..count
+    let x = other[i * 2]
+    let y = other[i * 2 + 1]
+    let wide = other[(i + 1) % count * 2] - x
+    let high = other[(i + 1) % count * 2 + 1] - y
+    if abs(wide) + abs(high) < 0.0001
+      continue
+    let next: [number] = []
+    let all = length(out) // 2
+    for k in 0..all
+      let a = out[k * 2]
+      let b = out[k * 2 + 1]
+      let c = out[(k + 1) % all * 2]
+      let d = out[(k + 1) % all * 2 + 1]
+      let from = wide * (b - y) - high * (a - x)
+      let to = wide * (d - y) - high * (c - x)
+      if from >= 0.0
+        push(next, a)
+        push(next, b)
+      if from > 0.0 and to < 0.0 or from < 0.0 and to > 0.0
+        let share = from / (from - to)
+        push(next, a + (c - a) * share)
+        push(next, b + (d - b) * share)
+    out = next
+  return out
+
+# The lines of a box with round corners where not all four sides are the same: each side as far as the middle of its corners.
+fn paint_round_sides(g: Plan, x: number, y: number, w: number, h: number, corners: [number], sizes: [number], colors: [int])
+  let thick = 0.0
+  for one in sizes
+    thick = max(thick, one)
+  # So far, a round corner goes to the side that it belongs to.
+  let bend: [number] = []
+  for one in corners
+    push(bend, round(one * 0.293))
+  # When all lines are alike and only whole sides are missing, one frame that reaches further there is enough.
+  let alike = -1
+  let one_piece = true
+  for side in 0..4
+    if sizes[side] > 0.0
+      if alike < 0
+        alike = side
+      one_piece = one_piece and sizes[side] == sizes[alike] and colors[side] == colors[alike]
+    else
+      one_piece = one_piece and corners[side] < 0.5 and corners[(side + 1) % 4] < 0.5
+  if one_piece and alike >= 0
+    show(g, Drawing(kind=Draw.cut, left=x, top=y, w=w, h=h))
+    show_round(g, reaching(x, y, w, h, corners, sizes, thick, colors[alike]), corners)
+    show(g, Drawing(kind=Draw.uncut))
+    return
+  for side in 0..4
+    if sizes[side] <= 0.0 or colors[side] < 16777216
+      continue
+    let next = (side + 1) % 4
+    let deep = max(max(bend[side], bend[next]), sizes[side])
+    let from = bend[side]
+    let to = bend[next]
+    let before = (side + 3) % 4
+    # Straight corners belong to the lines at the top and the bottom.
+    if side == 1 or side == 3
+      if from < sizes[before] and colors[before] >= 16777216
+        from = sizes[before]
+      if to < sizes[next] and colors[next] >= 16777216
+        to = sizes[next]
+    else
+      # Both would draw what they have in common, so it belongs to this one.
+      if corners[side] >= 0.5 and from < sizes[before]
+        from = 0.0
+      if corners[next] >= 0.5 and to < sizes[next]
+        to = 0.0
+      if corners[side] < 0.5
+        from = 0.0
+      if corners[next] < 0.5
+        to = 0.0
+    let cut = Drawing(kind=Draw.cut)
+    if side == 0
+      cut = Drawing(kind=Draw.cut, left=x + from, top=y, w=w - from - to, h=deep)
+    else if side == 1
+      cut = Drawing(kind=Draw.cut, left=x + w - deep, top=y + from, w=deep, h=h - from - to)
+    else if side == 2
+      cut = Drawing(kind=Draw.cut, left=x + to, top=y + h - deep, w=w - from - to, h=deep)
+    else
+      cut = Drawing(kind=Draw.cut, left=x, top=y + to, w=deep, h=h - from - to)
+    if cut.w <= 0.0 or cut.h <= 0.0
+      continue
+    show(g, cut)
+    show_round(g, reaching(x, y, w, h, corners, sizes, sizes[side], colors[side]), corners)
+    show(g, Drawing(kind=Draw.uncut))
+
+# The frame of a box, further out where it has no line, so that nothing of it shows there.
+fn reaching(x: number, y: number, w: number, h: number, corners: [number], sizes: [number], thick: number, color: int) -> Drawing
+  let line = Drawing(kind=Draw.frame, left=x, top=y, w=w, h=h, thick=thick, color=color)
+  if sizes[0] <= 0.0 and corners[0] < 0.5 and corners[1] < 0.5
+    line.top -= thick
+    line.h += thick
+  if sizes[1] <= 0.0 and corners[1] < 0.5 and corners[2] < 0.5
+    line.w += thick
+  if sizes[2] <= 0.0 and corners[2] < 0.5 and corners[3] < 0.5
+    line.h += thick
+  if sizes[3] <= 0.0 and corners[3] < 0.5 and corners[0] < 0.5
+    line.left -= thick
+    line.w += thick
+  return line

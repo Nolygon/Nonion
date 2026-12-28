@@ -96,7 +96,7 @@ fn toned_picture(g: Plan, which: int) -> int
   if g.pictures[which].surface > 0
     # Its dots change all the time.
     return which
-  let key = "tones"
+  let key = f"tones {g.pictures[which].blur}"
   for one in g.tones
     key += f" {one}"
   key += f" {which}"
@@ -107,5 +107,90 @@ fn toned_picture(g: Plan, which: int) -> int
     g.changes += 1
     place = length(g.pictures)
     g.picture_at[key] = place
-    push(g.pictures, Picture(address=copy(g.pictures[which].address), tones=copy(g.tones)))
+    push(g.pictures, Picture(address=copy(g.pictures[which].address), w=g.pictures[which].w, h=g.pictures[which].h, blur=g.pictures[which].blur, tones=copy(g.tones)))
   return place
+
+# Puts a blurred picture in the place of this one. It reaches further than the sharp one on all sides.
+fn blur_picture(g: Plan, thing: Drawing)
+  let from = int(thing.which)
+  if g.pictures[from].surface > 0 or g.pictures[from].shape
+    return
+  let wide = thing.w
+  let parted = length(thing.part) == 4
+  if parted
+    wide /= max(abs(thing.part[2] - thing.part[0]), 0.001)
+  let much = g.blur
+  if length(g.change) == 6
+    much *= min(hypot(g.change[0], g.change[1]), hypot(g.change[2], g.change[3]))
+  # In steps, so that one that grows slowly doesn't become a new picture each time.
+  let share = max(round(min(much / wide, 0.5) * 500.0), 1.0) / 500.0
+  if parted
+    share = -share
+  let key = f"blur {share} {from}"
+  let place = get(g.picture_at, key, -1)
+  if place < 0
+    if g.changes >= most_changes
+      return
+    g.changes += 1
+    place = length(g.pictures)
+    g.picture_at[key] = place
+    push(g.pictures, Picture(address=copy(g.pictures[from].address), w=g.pictures[from].w, h=g.pictures[from].h, blur=share))
+  thing.which = place
+  if not parted
+    let around = share * wide * 3.0
+    thing.left -= around
+    thing.top -= around
+    thing.w += around * 2.0
+    thing.h += around * 2.0
+    put_corners(thing, [])
+
+fn blur_room(blur: number, w: int) -> int
+  return max(int(abs(blur) * number(w) * 3.0 + 0.5), 1)
+
+# Three times the mean of the dots around each one is nearly the same as a real blur.
+fn blur_dots(blur: number, dots: bytes, w: int, h: int) -> bytes
+  let room = 0
+  if blur > 0.0
+    room = blur_room(blur, w)
+  let wide = w + room * 2
+  let high = h + room * 2
+  let count = wide * high
+  # The colors count as much as they are solid.
+  let parts: [number] = filled(count * 4, 0.0)
+  for y in 0..h
+    for x in 0..w
+      let from = (y * w + x) * 4
+      let to = ((y + room) * wide + x + room) * 4
+      let solid = number(get_byte(dots, from + 3)) / 255.0
+      for k in 0..3
+        parts[to + k] = number(get_byte(dots, from + k)) * solid
+      parts[to + 3] = solid
+  let reach = max(int(abs(blur) * number(w) * 1.88 / 2.0 + 0.5), 1)
+  for _round in 0..3
+    for y in 0..high
+      blur_line(parts, y * wide * 4, 4, wide, reach)
+    for x in 0..wide
+      blur_line(parts, x * 4, wide * 4, high, reach)
+  let out = bytes(count * 4)
+  for i in 0..count
+    let solid = parts[i * 4 + 3]
+    if solid > 0.001
+      for k in 0..3
+        put_byte(out, i * 4 + k, int(clamp(parts[i * 4 + k] / solid + 0.5, 0.0, 255.0)))
+      put_byte(out, i * 4 + 3, int(clamp(solid * 255.0 + 0.5, 0.0, 255.0)))
+  return out
+
+# Each of `count` places gets the mean of those up to `reach` away. The ones at the ends go on beyond them.
+fn blur_line(parts: [number], from: int, step: int, count: int, reach: int)
+  let all = number(reach * 2 + 1)
+  let old: [number] = []
+  for k in 0..4
+    clear(old)
+    for i in 0..count
+      push(old, parts[from + i * step + k])
+    let sum = old[0] * number(reach)
+    for i in 0..reach + 1
+      sum += old[min(i, count - 1)]
+    for i in 0..count
+      parts[from + i * step + k] = sum / all
+      sum += old[min(i + reach + 1, count - 1)] - old[max(i - reach, 0)]

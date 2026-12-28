@@ -5,14 +5,24 @@ fn show(g: Plan, take thing: Drawing)
     change_drawing(g.change, thing)
     if thing.kind != Draw.cut and (thing.w <= 0.0 or thing.h <= 0.0 and thing.kind != Draw.word)
       return
+  if g.blur > 0.0 and (thing.kind == Draw.picture or thing.kind == Draw.tinted) and thing.w > 0.0
+    blur_picture(g, thing)
   if thing.kind == Draw.cut
     let frame = Target(left=thing.left, top=thing.top, right=thing.left + thing.w, bottom=thing.top + thing.h)
     if length(g.frames) > 0
       let outer = copy(g.frames[length(g.frames) - 1])
       frame = common_part(frame, outer)
     push(g.frames, frame)
+    let round_one: [number] = []
+    if thing.radius >= 0.5
+      round_one = [thing.left, thing.top, thing.left + thing.w, thing.top + thing.h]
+      push_all(round_one, own_corners(thing))
+    push(g.cut_rounds, round_one)
   if thing.kind == Draw.uncut
     pop(g.frames)
+    pop(g.cut_rounds)
+  if length(g.cut_rounds) > 0 and not cut_corners(g, thing)
+    return
   if thing.color >= 0
     thing.color = weaker(thing.color, g.strength)
     if length(g.tones) > 0
@@ -85,10 +95,12 @@ fn paint_page(d: Document, l: Looks, g: Plan)
   g.drawings = []
   g.targets = []
   g.frames = []
+  g.cut_rounds = []
   g.rings = []
   g.choices = []
   g.strength = 1.0
   g.tones = []
+  g.blur = 0.0
   g.change = []
   if g.root == 0
     return
@@ -108,7 +120,7 @@ fn paint_page(d: Document, l: Looks, g: Plan)
   show(g, Drawing(kind=Draw.box, w=max(g.width, l.width), h=max(g.height, l.height), color=back))
   let canvas = style_in(l, g, g.canvas)
   if canvas.values[p_background_image].word >= own_text
-    paint_fills(l, g, canvas, 0.0, 0.0, max(g.width, l.width), max(g.height, l.height), 0.0, [0.0, 0.0, 0.0, 0.0])
+    paint_fills(l, g, canvas, 0.0, 0.0, max(g.width, l.width), max(g.height, l.height), [], [0.0, 0.0, 0.0, 0.0])
   g.pin = 0
   paint_closed(d, l, g, g.root)
   paint_raised(d, l, g)
@@ -139,7 +151,9 @@ fn paint_closed(d: Document, l: Looks, g: Plan, box: int)
   let rings = length(g.rings)
   g.strength *= clamp(s.values[p_opacity].size, 0.0, 1.0)
   let outer = copy(g.tones)
+  let blur_before = g.blur
   if s.values[p_filter].word >= own_text
+    g.blur = sqrt(g.blur * g.blur + blur_of(l, s) * blur_of(l, s))
     # Its own steps come first, and then those of the boxes around.
     let tones = read_tones(l, g, s)
     push_all(tones, outer)
@@ -163,6 +177,7 @@ fn paint_closed(d: Document, l: Looks, g: Plan, box: int)
   paint_rings(l, g, rings)
   g.strength = before
   g.tones = outer
+  g.blur = blur_before
   g.change = change_before
   if clipped
     show(g, Drawing(kind=Draw.uncut))
@@ -217,7 +232,7 @@ fn paint_raised(d: Document, l: Looks, g: Plan)
       if color >= 16777216
         show(g, Drawing(kind=Draw.box, top=top, w=l.width, h=l.height, color=color))
       if s.values[p_background_image].word >= own_text
-        paint_fills(l, g, s, 0.0, top, l.width, l.height, 0.0, [0.0, 0.0, 0.0, 0.0])
+        paint_fills(l, g, s, 0.0, top, l.width, l.height, [], [0.0, 0.0, 0.0, 0.0])
       g.strength = 1.0
     if contains(d.modal, node)
       push(g.targets, Target(node=node, box=box, pin=1, top=top, right=l.width, bottom=top + l.height))
@@ -258,7 +273,8 @@ fn cut_to(l: Looks, g: Plan, box: int)
     return
   let left = round(b.left + line_wide(s, 3))
   let top = round(b.top + line_wide(s, 0))
-  show(g, Drawing(kind=Draw.cut, left=left, top=top, w=max(round(b.left + b.w - line_wide(s, 1)) - left, 0.0), h=max(round(b.top + b.h - line_wide(s, 2)) - top, 0.0)))
+  let corners = inner_corners(corners_of(l, s, b.w, b.w, b.h), line_wide(s, 0), line_wide(s, 1), line_wide(s, 2), line_wide(s, 3))
+  show_round(g, Drawing(kind=Draw.cut, left=left, top=top, w=max(round(b.left + b.w - line_wide(s, 1)) - left, 0.0), h=max(round(b.top + b.h - line_wide(s, 2)) - top, 0.0)), corners)
 
 # A box without the ones that have a place of their own: first all backgrounds, then the floats, then the lines.
 fn paint_flow(d: Document, l: Looks, g: Plan, box: int, back: bool)
@@ -473,17 +489,21 @@ fn paint_box(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, 
     sizes[3] = 0.0
   if not last
     sizes[1] = 0.0
+  let corners = corners_of(l, s, w, wide, high)
+  if length(corners) == 4 and not (first and last)
+    # Only its own end of a line is round.
+    if not first
+      corners[0] = 0.0
+      corners[3] = 0.0
+    if not last
+      corners[1] = 0.0
+      corners[2] = 0.0
   let radius = 0.0
-  if first and last
-    # One radius for all corners, the largest.
-    for i in 0..4
-      radius = max(radius, corner_size(l, s, i, w))
-    radius = min(radius, min(wide, high) / 2.0)
-  if is_cut_round(l, s)
-    radius = min(wide, high) / 2.0
-  let corners = clip_corners(l, s, wide, high)
-  if length(corners) > 0
-    show(g, Drawing(kind=Draw.shape, left=x, top=y, w=wide, h=high, color=color_in(s, p_background_color), part=corners))
+  for one in corners
+    radius = max(radius, one)
+  let shape_of = clip_corners(l, s, wide, high)
+  if length(shape_of) > 0
+    show(g, Drawing(kind=Draw.shape, left=x, top=y, w=wide, h=high, color=color_in(s, p_background_color), part=shape_of))
     return
   let back = color_in(s, p_background_color)
   let masked = has_picture(l, s, p_mask_image)
@@ -499,14 +519,14 @@ fn paint_box(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, 
           let count = length(slow.stops)
           if slow.round and count > 0 and slow.stops[count - 1].color < 16777216 and back < 16777216
             # It has soft edges already.
-            paint_slow_change(l, g, s, at, Target(left=x, top=y, right=x + wide, bottom=y + high), radius)
+            paint_slow_change(l, g, s, at, Target(left=x, top=y, right=x + wide, bottom=y + high), corners)
             return
           if count > 0
             light = middle_color(slow.stops)
       show(g, Drawing(kind=Draw.shadow, left=x, top=y, w=wide, h=high, radius=radius, thick=soft * 2.0, size=soft * 1.5, color=light))
       return
   if s.values[p_box_shadow].word >= own_text and not masked
-    paint_shadows(l, g, s, x, y, wide, high, radius, back)
+    paint_shadows(l, g, s, x, y, wide, high, corners, back)
   let colors: [int] = []
   let same = true
   for side in 0..4
@@ -517,16 +537,16 @@ fn paint_box(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, 
   if masked
     paint_masked(l, g, s, x, y, wide, high, back)
   else if radius > 0.0 and not bare
-    show(g, Drawing(kind=Draw.box, left=x, top=y, w=wide, h=high, radius=radius, color=back))
+    show_round(g, Drawing(kind=Draw.box, left=x, top=y, w=wide, h=high, color=back), corners)
   else if not bare
     show(g, Drawing(kind=Draw.box, left=x, top=y, w=wide, h=high, color=back))
   if s.values[p_background_image].word >= own_text and not masked and not bare
-    paint_fills(l, g, s, x, y, wide, high, radius, sizes)
+    paint_fills(l, g, s, x, y, wide, high, corners, sizes)
   while length(g.late) > 0
     show(g, pop(g.late))
   if radius > 0.0
     if same and sizes[0] > 0.0
-      show(g, Drawing(kind=Draw.frame, left=x, top=y, w=wide, h=high, radius=radius, thick=sizes[0], color=colors[0]))
+      show_round(g, Drawing(kind=Draw.frame, left=x, top=y, w=wide, h=high, thick=sizes[0], color=colors[0]), corners)
       return
   if same and sizes[0] > 0.0 and line == w_solid and colors[0] >= 0
     # In one piece, so that corners aren't drawn twice.
@@ -537,6 +557,9 @@ fn paint_box(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, 
     for side in 0..4
       let from = number(side) * 0.25 - 0.375
       show(g, Drawing(kind=Draw.arc, left=x, top=y, w=wide, h=high, thick=sizes[0], color=colors[side], part=[from, from + 0.25]))
+    return
+  if radius >= 2.0
+    paint_round_sides(g, x, y, wide, high, corners, sizes, colors)
     return
   if meets_slanted(s, sizes, colors)
     let a = sizes[3] / wide
@@ -723,12 +746,14 @@ fn show_picture(d: Document, l: Looks, g: Plan, s: Style, b: Box, left: number, 
       color = color_in(s, p_fill)
   let wide = round(picture.w * by)
   let high = round(picture.h * by)
+  let corners = inner_corners(corners_of(l, s, b.w, b.w, b.h), top - b.top, b.left + b.w - left - w, b.top + b.h - top - h, left - b.left)
   if fit == w_fill or abs(wide - w) <= 1.0 and abs(high - h) <= 1.0
-    let radius = min(corner_size(l, s, 0, b.w), min(w, h) / 2.0)
-    show(g, Drawing(kind=kind, color=color, left=left, top=top, w=w, h=h, which=b.from, radius=radius))
+    show_round(g, Drawing(kind=kind, color=color, left=left, top=top, w=w, h=h, which=b.from), corners)
     return
-  let radius = pick(wide >= w and high >= h, min(corner_size(l, s, 0, b.w), min(w, h) / 2.0), 0.0)
-  show_inside(g, Drawing(kind=kind, color=color, left=left + round((w - wide) / 2.0), top=top + round((h - high) / 2.0), w=wide, h=high, which=b.from, radius=radius), left, top, left + w, top + h)
+  let shown = Drawing(kind=kind, color=color, left=left + round((w - wide) / 2.0), top=top + round((h - high) / 2.0), w=wide, h=high, which=b.from)
+  if wide >= w and high >= h
+    put_corners(shown, corners)
+  show_inside(g, shown, left, top, left + w, top + h)
 
 fn paint_mark(l: Looks, g: Plan, box: int)
   if not is_seen(l, g, box)

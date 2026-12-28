@@ -19,6 +19,7 @@ use shadows
 use sheets
 use sums
 use colors
+use corners
 use read_values
 use tracks
 use styles
@@ -463,15 +464,15 @@ record Word
   spaces:int32
   w=-1.0
 
-# A picture that a page has. The program says how large it is, in px, and leaves -1 as long as it's on its way. -2 means that it won't
-# come, and then its text shows.
-# With `shape`, only how solid it is counts, and the program makes all of its colors white. With `tones`, the program gives its dots to
-# `tone_dots`.
 # One that scripts can draw. When it is `foreign`, it's from another website, and scripts may not read a canvas any more that has it.
 record Drawable dots:canvas.Dots foreign=false
 
+# A picture that a page has. The program says how large it is, in px, and leaves -1 as long as it's on its way. -2 means that it won't
+# come, and then its text shows.
+# With `shape`, only how solid it is counts, and the program makes all of its colors white. With `tones`, the program gives its dots to
+# `tone_dots`, and with `blur` to `blurred_dots` before. One that `fits` has no size of its own, only a shape, and takes the room that it gets.
 # One with a `surface` is a `<canvas>`, and that is its element.
-record Picture address="" w=-1.0 h=-1.0 shape=false fits=false tones:[number] surface:int32
+record Picture address="" w=-1.0 h=-1.0 shape=false fits=false blur=0.0 tones:[number] surface:int32
 
 # Pictures in the background, one for each part between two commas: the tokens that a property has for it, or none. `alone` is for a
 # property that is only about one direction.
@@ -593,7 +594,8 @@ record Span
 #   shadow    the soft shadow of a box that is drawn after it. `thick` says how far its edge reaches out
 #   arrow     a small triangle that points down when `which` is 1, and to the right otherwise
 #   tick      the sign in a box that is ticked, with lines `thick` px wide, and `chevron` the one that points down in a menu
-#   cut       from here on, only what is inside of this box shows, until the `uncut` that belongs to it
+#   cut       from here on, only what is inside of this box shows, until the `uncut` that belongs to it. What comes in between has the
+#             round corners already that it gets from this
 #   cursor    the line in a text box where typed letters go. It usually blinks
 #   pin       what comes until the `unpin` that belongs to it stays in sight while the page is scrolled. With the page `y` px down, all
 #             of it has to be drawn clamp(y - left, -h, w) - top further down than its places say. One inside of another counts alone
@@ -611,6 +613,8 @@ record Drawing
   w=0.0
   h=0.0
   radius=0.0
+  # The sizes of the four corners when they aren't all like `radius`, from the upper left one on to the right. For a `cut`, too.
+  corners:[number]
   thick=0.0
   size=0.0
   between=0.0
@@ -680,6 +684,8 @@ record Plan
   # Where the mouse meets what, from the back to the front, and what cuts off the rest while it is drawn.
   targets:[Target]
   frames:[Target]
+  # For each of `frames`: nothing, or its four edges and the sizes of its round corners.
+  cut_rounds:[[number]]
   rings:[Target]
   # The lines of an open menu.
   choices:[Target]
@@ -691,7 +697,8 @@ record Plan
   # The shadows on the inside of the box that is drawn right now.
   late:[Drawing]
   strength=1.0
-  # What the boxes around do to colors, see tones.na.
+  # How far the boxes around blur pictures, in px, and what they do to colors, see tones.na.
+  blur=0.0
   tones:[number]
   # How they turn and stretch what is in them, see `change_around`.
   change:[number]
@@ -1033,6 +1040,16 @@ fn font_choices(looks: Looks, plan: Plan, which: int) -> [FontChoice]
 # A plain .ttf or .otf file for a font from a website, which can be packed as WOFF2 and hold all weights from thin to bold.
 fn font_from(data: text, weight: int, slanted: bool) -> text or mistake
   return try plain_font(data, number(weight), 100.0, slanted)
+
+# Blurs a picture as `blur` of its `Picture` says, which counts in widths of the picture. The new dots have room around them for what
+# reaches further, three times as wide as the blur, or none when `blur` is below 0. `dots` has 4 bytes for each dot, and w * h of them.
+# Gives the width and the height of the new ones, which are at the beginning of what `blurred_dots` gives.
+fn blurred_size(blur: number, w: int, h: int) -> [int]
+  let added = pick_word(blur > 0.0, blur_room(blur, w) * 2, 0)
+  return [w + added, h + added]
+
+fn blurred_dots(blur: number, dots: bytes, w: int, h: int) -> bytes
+  return blur_dots(blur, dots, w, h)
 
 # Gives a picture the colors that `tones` of its `Picture` says. It has 4 bytes for each dot: red, green, blue and how solid it is.
 fn tone_dots(tones: [number], dots: bytes, count: int)
