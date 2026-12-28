@@ -1,0 +1,85 @@
+# A page as one file, as it stands right now: with what scripts made of it, the shadows in it and its style sheets, but without the
+# scripts. Pictures and fonts stay where they are. What a person typed isn't in it.
+
+const no_ends = " area base br col embed hr img input link meta source track wbr "
+
+fn frozen_page(d: Document, l: Looks) -> text
+  let parts = ["<!DOCTYPE html>\n"]
+  if d.quirks == Quirks.full
+    parts = []
+  freeze_in(d, l, 0, parts)
+  if contains(d.sheets, 0)
+    push(parts, "<style>" + harmless(d.sheets[0]) + "</style>\n")
+  return join(parts, "")
+
+fn freeze_in(d: Document, l: Looks, top: int, parts: [text])
+  let node = int(d.nodes[top].first)
+  while node > 0
+    let next = int(d.nodes[node].next)
+    if d.nodes[node].kind == Kind.words
+      let above = d.nodes[node].parent
+      if above > 0 and d.nodes[above].kind == Kind.element and d.names[d.nodes[above].name] == "style"
+        push(parts, harmless(words_of(d, node)))
+      else
+        push(parts, tag_letters(words_of(d, node)))
+    else if d.nodes[node].kind == Kind.element
+      freeze_element(d, l, node, parts)
+    node = next
+
+fn freeze_element(d: Document, l: Looks, node: int, parts: [text])
+  let name = d.names[d.nodes[node].name]
+  let is_html = d.nodes[node].space == Space.html
+  if name == "script" or is_html and (name == "noscript" or name == "base" or name == "template")
+    return
+  if is_html and name == "link" and contains(split(small_letters(attribute(d, node, "rel"))), "stylesheet")
+    let href = trim(attribute(d, node, "href"))
+    let address = whole_address(base_address(d), href)
+    let key = copy(href)
+    if not contains(l.files, key)
+      key = copy(address)
+    if contains(l.files, key) and not has_attribute(d, node, "disabled")
+      push(parts, "<style media=\"" + tag_letters(attribute(d, node, "media")) + "\" data-from=\"" + tag_letters(address) + "\">" + harmless(with_whole_addresses(l.files[key], address)) + "</style>\n")
+    return
+  push(parts, "<" + name)
+  let at = d.nodes[node].attributes
+  while at > 0
+    let what = shown_name(d, at)
+    if not starts_with(small_letters(what), "on") and small_letters(what) != "nonce"
+      push(parts, " " + what + "=\"" + tag_letters(value_of(d, at)) + "\"")
+    at = d.attributes[at].next
+  push(parts, ">")
+  if is_html and contains(no_ends, " " + name + " ")
+    return
+  if is_html and name == "head"
+    push(parts, "<meta charset=utf-8><base href=\"" + tag_letters(base_address(d)) + "\">")
+  if contains(d.shadows, node)
+    let shadow = d.shadows[node]
+    push(parts, "<template shadowrootmode=\"open\">")
+    freeze_in(d, l, shadow, parts)
+    if contains(d.sheets, shadow)
+      push(parts, "<style>" + harmless(d.sheets[shadow]) + "</style>")
+    push(parts, "</template>")
+  if is_html and name == "style"
+    push(parts, harmless(sheet_words(d, node)))
+  else
+    freeze_in(d, l, node, parts)
+  push(parts, "</" + name + ">")
+
+fn tag_letters(what: text) -> text
+  return replace(replace(replace(replace(what, "&", "&amp;"), "<", "&lt;"), ">", "&gt;"), "\"", "&quot;")
+
+# A sheet that can't end its element.
+fn harmless(sheet: text) -> text
+  return replace(sheet, "</", "<\\/")
+
+# A sheet that finds its pictures and fonts also from elsewhere.
+fn with_whole_addresses(sheet: text, base: text) -> text
+  let parts = split(sheet, "url(")
+  for i in 1..length(parts)
+    let part = copy(parts[i])
+    let close = find(part, ")")
+    # A data address in quotes can have a bracket in it, and those stay as they are.
+    let said = trim(replace(replace(slice(part, 0, max(close, 0)), "\"", ""), "'", ""))
+    if said != "" and not starts_with(said, "#") and not starts_with(small_letters(slice(said, 0, min(length(said), 5))), "data:")
+      parts[i] = "\"" + whole_address(base, said) + "\"" + slice(part, close, length(part))
+  return join(parts, "url(")
