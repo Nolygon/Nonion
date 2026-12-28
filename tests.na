@@ -397,6 +397,8 @@ fn test_fills()
   expect(drawn("<i style='background:red;transform:rotate(180deg)'>") == "box 0 0 100 20 #ffff0000")
   expect(drawn("<i style='background:red;transform:scale(0)'>") == "")
   expect(drawn("<i style='background:url(a.png) no-repeat 0/10px;transform:scaleX(-1)'>") == "picture a.png 90 5 10 10 of 1 0 0 1")
+  # A picture whose height is a part of its box makes that as wide as it gets.
+  expect(contains(drawn("<i style='width:auto;float:left;height:40px'><svg viewBox='0 0 2 1' style='height:100%;display:block'></svg></i><i style='background:red;width:auto;overflow:hidden'>"), "box 80 0 920 20 #ffff0000"))
   # Other colors for a box with all that is in it. Its own steps come before those around it.
   expect(drawn("<i style='background:red;filter:invert(1)'>") == "box 0 0 100 20 #ff00ffff")
   expect(drawn("<i style='background:#fff;filter:brightness(50%) invert(100%) opacity(50%)'>") == "box 0 0 100 20 #80808080")
@@ -474,6 +476,51 @@ fn hex_of(color: int) -> text
     out = slice(digits, left % 16, left % 16 + 1) + out
     left = left // 16
   return "#" + out
+
+# Soft hyphens only show where a line ends at them, and the narrowest box leaves room for the hyphen.
+fn test_soft_hyphens()
+  let page = nonion.parse("<!doctype html><body style='margin:0;font:10px a'><p style='margin:0;width:50px'>abc&shy;def</p><p style='margin:0;width:60px'>abc&shy;def</p><p style='margin:0;width:0'>a&#8203;b</p><p style='margin:0;width:min-content;background:red'>ab&shy;cde</p>", false)
+  let looks = nonion.new_looks(1000.0, 800.0)
+  nonion.dress(page, looks)
+  let plan = planned(page, looks)
+  nonion.paint(page, looks, plan)
+  let out: [text] = []
+  for one in plan.drawings
+    if one.kind == nonion.Draw.word
+      push(out, plan.words[one.which].what)
+    if one.kind == nonion.Draw.box
+      push(out, f"{one.w}")
+  let got = join(out, " ")
+  if got != "1000 30 abc- def abc def a b ab- cde"
+    print(got)
+  expect(got == "1000 30 abc- def abc def a b ab- cde")
+
+# Blocks as wide as their content, also as a limit.
+fn test_width_of_content()
+  let page = nonion.parse("<!doctype html><style>div{background:red;height:5px;overflow:hidden}</style><body style='margin:0;font:10px a'><div style='width:fit-content;margin:auto;padding:1px'>ab cd</div><div style='width:max-content'>ab cd</div><div style='max-width:fit-content'>abc</div><div style='width:5px;min-width:max-content'>abcd</div><section style='width:30px'><div style='width:fit-content'>ab cd</div></section>", false)
+  let looks = nonion.new_looks(1000.0, 800.0)
+  nonion.dress(page, looks)
+  let plan = planned(page, looks)
+  nonion.paint(page, looks, plan)
+  let out: [text] = []
+  for one in plan.drawings
+    if one.kind == nonion.Draw.box and one.h < 100.0
+      push(out, f"{one.left} {one.w}")
+  let got = join(out, ", ")
+  if got != "474 52, 0 50, 0 30, 0 40, 0 30"
+    print(got)
+  expect(got == "474 52, 0 50, 0 30, 0 40, 0 30")
+
+# A style sheet may ask for something that changes nothing here, and gets the same answer as in other browsers.
+fn test_quiet_properties()
+  let page = nonion.parse("<!doctype html><style>@supports not (font-variant-numeric:tabular-nums){p{width:10px}} @supports (zork:1){p{width:20px}} @supports (transition:){p{width:30px}}</style><body style='margin:0'><p style='background:red;height:5px'>", false)
+  let looks = nonion.new_looks(1000.0, 800.0)
+  nonion.dress(page, looks)
+  let plan = planned(page, looks)
+  nonion.paint(page, looks, plan)
+  for one in plan.drawings
+    if one.kind == nonion.Draw.box
+      expect(one.w == 1000.0)
 
 # Which fonts a page needs, for the letters that it has.
 fn test_web_fonts()

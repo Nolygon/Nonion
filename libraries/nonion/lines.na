@@ -309,7 +309,10 @@ fn lay_lines(d: Document, l: Looks, g: Plan, box: int, left: number, right: numb
           something = true
         wide += size + spaces
         hanging = pick(size > 0.0, spaces, hanging + spaces)
-        if bits[next].breaks
+        let fits = true
+        if bits[next].soft > 0 and good >= 0
+          fits = wide - size + word_wide(g, own_ink, bits[next].soft) <= room + 0.02
+        if bits[next].breaks and fits
           if bits[next].word > 0
             before_good = good
             before_wide = good_wide
@@ -417,6 +420,15 @@ fn lay_lines(d: Document, l: Looks, g: Plan, box: int, left: number, right: numb
       line.last = true
       wide -= hanging
     line.to = next
+    if finished and next < length(bits)
+      # A line that ends at a soft hyphen shows it.
+      let last = next - 1
+      while last > line.from and (bits[last].stuff == Stuff.close or bits[last].stuff == Stuff.open)
+        last -= 1
+      if last >= line.from and bits[last].stuff == Stuff.word and bits[last].soft > 0 and bits[last].spaces == 0
+        let own_ink = copy(ink_of(l, g, g.boxes[bits[last].box].style))
+        wide += word_wide(g, own_ink, bits[last].soft) - word_wide(g, own_ink, bits[last].word)
+        bits[last].word = bits[last].soft
     if line.last and hanging > 0.0
       # Spaces that are kept count at the end of the last line, as far as they fit.
       let last = next - 1
@@ -507,6 +519,7 @@ fn cut_word(l: Looks, g: Plan, bits: [Bit], at: int, room: number, first: bool) 
   let rest = part_word(g, ink, slice(what, end, length(what)))
   bits[at].word = one
   bits[at].spaces = 0
+  bits[at].soft = 0
   bits[at].breaks = true
   bit.word = rest
   insert(bits, at + 1, bit)

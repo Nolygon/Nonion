@@ -19,6 +19,8 @@ record Bit
   box:int32
   word:int32
   spaces:int32
+  # The word with a hyphen behind it, for a line that ends at a soft hyphen here.
+  soft:int32
 
 # While the bits of one box are made: whether a space here would be one too many.
 record Filling after_space=true bits=0 some=false
@@ -614,10 +616,18 @@ fn fill_words(l: Looks, g: Plan, box: int, source: text, f: Filling)
       if at < size and not is_space(what[at]) and (tight or every and at - from > most_uncut or can_break(what, at))
         break
     let word = 0
+    let soft = 0
     if at > from
-      word = word_id(g, slice(what, from, at), face)
-      if every
-        add_letters(g, slice(what, from, at), face)
+      let own = slice(what, from, at)
+      if not keeps and hides_letters(own)
+        let ends_soft = at - from >= 2 and what[at - 2] == 194 and what[at - 1] == 173
+        own = without_hidden(own)
+        if ends_soft and own != "" and breaks
+          soft = word_id(g, own + "-", face)
+      if own != ""
+        word = word_id(g, own, face)
+        if every
+          add_letters(g, own, face)
     let spaces = 0
     if at < size and is_space(what[at])
       if keeps
@@ -635,9 +645,27 @@ fn fill_words(l: Looks, g: Plan, box: int, source: text, f: Filling)
         if not (line and keeps_lines)
           spaces = 1
           at = end
-    push(g.bits, Bit(box=box, word=word, spaces=spaces, breaks=breaks and (spaces > 0 or at < size and not is_space(what[at]))))
+    push(g.bits, Bit(box=box, word=word, soft=soft, spaces=spaces, breaks=breaks and (spaces > 0 or at < size and not is_space(what[at]))))
     f.after_space = spaces > 0 and not keeps
     f.some = true
+
+# Whether a word has places in it where a line can end and that nobody sees: soft hyphens and spaces without a width.
+fn hides_letters(what: text) -> bool
+  for i in 0..length(what) - 1
+    if what[i] == 194 and what[i + 1] == 173 or what[i] == 226 and what[i + 1] == 128 and i + 2 < length(what) and what[i + 2] == 139
+      return true
+  return false
+
+fn without_hidden(what: text) -> text
+  let out = ""
+  let at = 0
+  while at < length(what)
+    let code = letter_code(what, at)
+    let end = at + letter_length(what, at)
+    if code != 173 and code != 8203
+      out += slice(what, at, end)
+    at = end
+  return out
 
 # Words that can be cut anywhere are cut into parts of this many bytes, so that a very long one doesn't take forever.
 const most_uncut = 250

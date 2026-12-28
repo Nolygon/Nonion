@@ -200,6 +200,31 @@ fn block_left(l: Looks, g: Plan, box: int, s: Style, left: number, base: number,
 fn edges_of_parts(l: Looks, s: Style, base: number) -> number
   return sum_edges_across(l, s, base) - sum_edges_across(l, s, 0.0)
 
+# How wide a box is whose width, or the limits of it, are words such as `fit-content`. `wide` is how wide it would be without them.
+fn sized_by_words(d: Document, l: Looks, g: Plan, box: int, s: Style, base: number, wide: number) -> number
+  let out = wide
+  let edges = sum_edges_across(l, s, base)
+  if asks_content(word_in(s, p_width))
+    out = within(l, s, content_word(d, l, g, box, s, p_width, base), p_min_width, p_max_width, base, edges)
+  if asks_content(word_in(s, p_max_width))
+    out = max(min(out, content_word(d, l, g, box, s, p_max_width, base)), said_size(l, s, p_min_width, base, edges))
+  if asks_content(word_in(s, p_min_width))
+    out = max(out, content_word(d, l, g, box, s, p_min_width, base))
+  return out
+
+fn asks_content(word: int) -> bool
+  return word == w_min_content or word == w_max_content or word == w_fit_content
+
+fn content_word(d: Document, l: Looks, g: Plan, box: int, s: Style, property: int, base: number) -> number
+  let parts = edges_of_parts(l, s, base)
+  let word = word_in(s, property)
+  if word == w_min_content
+    return narrow_of(d, l, g, box) + parts
+  let most = wide_of(d, l, g, box) + parts
+  if word == w_max_content
+    return most
+  return min(max(narrow_of(d, l, g, box) + parts, base - margin_of(l, s, 1, base) - margin_of(l, s, 3, base)), most)
+
 # Blocks can also ask for a side or for the middle: `justify-self` of their own or `justify-items` around them. 0 is none of this.
 fn stand_in_block(l: Looks, g: Plan, box: int) -> int
   if g.boxes[box].node == 0
@@ -251,6 +276,8 @@ fn lay_block(d: Document, l: Looks, g: Plan, box: int, base: number, high: numbe
       # Only as wide as its content, to stand at a side or in the middle.
       let parts = edges_of_parts(l, s, base)
       w = within(l, s, min(max(narrow_of(d, l, g, box) + parts, w), wide_of(d, l, g, box) + parts), p_min_width, p_max_width, base, sum_edges_across(l, s, base))
+    if control == 0
+      w = sized_by_words(d, l, g, box, s, base, w)
   let x = left
   if wide < 0.0
     x = block_left(l, g, box, s, left, base, w)
@@ -495,7 +522,7 @@ fn lay_beside(d: Document, l: Looks, g: Plan, box: int, left: number, wide: numb
       let before = margin_of(l, s, 3, wide)
       let x = max(left, from - before)
       let room = max(min(left + wide, to + margin_of(l, s, 1, wide)) - x, 0.0)
-      if g.boxes[box].shape == Shape.block and is_auto(s, p_width) and g.boxes[box].control == 0
+      if g.boxes[box].shape == Shape.block and is_auto(s, p_width) and not asks_content(word_in(s, p_width)) and g.boxes[box].control == 0
         let w = within(l, s, room - margins, p_min_width, p_max_width, wide, edges)
         lay_block(d, l, g, box, wide, high, x + before, top, f, w)
       else
@@ -536,6 +563,11 @@ fn lay_alone(d: Document, l: Looks, g: Plan, box: int, base: number, room: numbe
       wide = wide_of(d, l, g, box)
   if shape != Shape.table
     wide = within(l, s, wide, p_min_width, p_max_width, base, edges)
+    if g.boxes[box].control == 0
+      if asks_content(word_in(s, p_max_width))
+        wide = min(wide, content_word(d, l, g, box, s, p_max_width, base))
+      if asks_content(word_in(s, p_min_width))
+        wide = max(wide, content_word(d, l, g, box, s, p_min_width, base))
   lay_block(d, l, g, box, base, high, left, top, f, wide)
 
 # How wide the content of a box is at least and at most, with its own lines and room but without its margins.
@@ -548,6 +580,21 @@ fn wide_of(d: Document, l: Looks, g: Plan, box: int) -> number
   measure_box(d, l, g, box)
   return g.boxes[box].wide
 
+# How high the inside of the box around is when the page says that itself, or -1. The width of a picture can depend on it before anything
+# has its place.
+fn said_around(l: Looks, g: Plan, box: int) -> number
+  let around = int(g.boxes[box].parent)
+  while around > 0 and g.boxes[around].shape == Shape.inline
+    around = g.boxes[around].parent
+  if around == 0
+    return -1.0
+  let s = style_in(l, g, around)
+  let edges = sum_edges_down(l, s, 0.0)
+  let high = said_size(l, s, p_height, -1.0, edges)
+  if high < 0.0
+    return -1.0
+  return max(within(l, s, high, p_min_height, p_max_height, -1.0, edges) - edges, 0.0)
+
 fn measure_box(d: Document, l: Looks, g: Plan, box: int)
   if g.boxes[box].narrow >= 0.0
     return
@@ -556,7 +603,7 @@ fn measure_box(d: Document, l: Looks, g: Plan, box: int)
   let wide = 0.0
   let shape = g.boxes[box].shape
   if shape == Shape.picture
-    let size = picture_size(d, l, g, box, -1.0, -1.0)
+    let size = picture_size(d, l, g, box, -1.0, said_around(l, g, box))
     g.boxes[box].narrow = size.w
     g.boxes[box].wide = size.w
     # One that is told in percent can get as small as it has to.
@@ -669,6 +716,8 @@ fn measure_lines(d: Document, l: Looks, g: Plan, box: int)
         part += spaces
       else
         part_hanging = 0.0
+        if g.bits[i].soft > 0 and not breaks_all
+          narrow = max(narrow, part + word_wide(g, ink, g.bits[i].soft) - size)
     else if stuff == Stuff.open or stuff == Stuff.close
       let s = style_in(l, g, one)
       let size = edge_left(l, s, 0.0) + s.values[p_margin_left].size
