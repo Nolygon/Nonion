@@ -62,49 +62,179 @@ fn high_by_shape(s: Style, w: number, across: number, down: number) -> number
   return max(w - across, 0.0) / shape + down
 
 fn is_shifted(s: Style) -> bool
-  return s.values[p_transform].word >= own_text or s.values[p_translate].word >= own_text
+  for property in [p_transform, p_translate, p_rotate, p_scale]
+    if s.values[property].word >= own_text
+      return true
+  return false
 
-# Moves the boxes that say so. Nothing else gets out of their way, and turning or growing them isn't done.
+# Moves the boxes that say so. Nothing else gets out of their way. Turning and growing them comes when they are drawn.
 fn move_shifted(l: Looks, g: Plan)
   for box in 1..length(g.boxes)
     if g.boxes[box].shape == Shape.words or g.boxes[box].shape == Shape.inline or not is_shifted(l.styles[g.boxes[box].style])
       continue
     let s = l.styles[g.boxes[box].style]
+    let change = change_of(l, s, g.boxes[box].w, g.boxes[box].h)
+    if change[4] != 0.0 or change[5] != 0.0
+      move_box(g, box, change[4], change[5])
+
+# What `transform` and the three properties for parts of it do to a box, as if its middle was at 0 and 0: a point x, y goes to
+# x * c[0] + y * c[2] + c[4] and x * c[1] + y * c[3] + c[5].
+fn change_of(l: Looks, s: Style, w: number, h: number) -> [number]
+  let out = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+  let m = measures_of(l, s)
+  let parts = tokens_for(l, s, p_translate, 0)
+  if length(parts) > 0
+    out[4] = length_at(l, parts[0], m, w)
+  if length(parts) > 1
+    out[5] = length_at(l, parts[1], m, h)
+  parts = tokens_for(l, s, p_rotate, 0)
+  if length(parts) > 0
+    out = both_changes(out, turned_by(turn_at(l, parts[length(parts) - 1])))
+  parts = tokens_for(l, s, p_scale, 0)
+  if length(parts) > 0
+    out = both_changes(out, [times_at(l, parts[0]), 0.0, 0.0, times_at(l, parts[pick_word(length(parts) > 1, 1, 0)]), 0.0, 0.0])
+  for at in tokens_for(l, s, p_transform, 0)
+    if l.cuts[at].sign != Sign.function
+      continue
+    let name = small_letters(cut_text(l, at))
+    let sizes: [int] = []
+    let part = after_space(l, at + 1, l.cuts[at].close)
+    while part < l.cuts[at].close
+      if l.cuts[part].sign != Sign.comma
+        push(sizes, part)
+      part = after_space(l, after(l, part), l.cuts[at].close)
+    let count = length(sizes)
+    if count == 0
+      continue
+    let step = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    if name == "translate" or name == "translate3d"
+      step[4] = length_at(l, sizes[0], m, w)
+      if count > 1
+        step[5] = length_at(l, sizes[1], m, h)
+    else if name == "translatex"
+      step[4] = length_at(l, sizes[0], m, w)
+    else if name == "translatey"
+      step[5] = length_at(l, sizes[0], m, h)
+    else if name == "scale" or name == "scale3d"
+      step[0] = times_at(l, sizes[0])
+      step[3] = times_at(l, sizes[pick_word(count > 1, 1, 0)])
+    else if name == "scalex"
+      step[0] = times_at(l, sizes[0])
+    else if name == "scaley"
+      step[3] = times_at(l, sizes[0])
+    else if name == "rotate" or name == "rotatez"
+      step = turned_by(turn_at(l, sizes[0]))
+    else if name == "matrix" and count == 6
+      for i in 0..6
+        step[i] = clamp(number(l.cuts[sizes[i]].value), -100000.0, 100000.0)
+    out = both_changes(out, step)
+  for i in 0..6
+    out[i] = clamp(out[i], -1000000.0, 1000000.0)
+  return out
+
+fn turned_by(turn: number) -> [number]
+  return [cos(turn), sin(turn), -sin(turn), cos(turn), 0.0, 0.0]
+
+# An angle, in parts of a circle with a radius of 1.
+fn turn_at(l: Looks, at: int) -> number
+  let turn = color_hue(l, at, false)
+  if turn.bad
+    return 0.0
+  return clamp(number(turn.value), -1000000.0, 1000000.0) * 0.01745329
+
+fn times_at(l: Looks, at: int) -> number
+  let much = color_part(l, at, false, 1.0, 1.0)
+  if much.bad
+    return 1.0
+  return clamp(number(much.value), -10000.0, 10000.0)
+
+# First `inner` happens to a point, and then `outer`.
+fn both_changes(outer: [number], inner: [number]) -> [number]
+  let out: [number] = []
+  for i in 0..3
+    push(out, outer[0] * inner[i * 2] + outer[2] * inner[i * 2 + 1] + pick(i == 2, outer[4], 0.0))
+    push(out, outer[1] * inner[i * 2] + outer[3] * inner[i * 2 + 1] + pick(i == 2, outer[5], 0.0))
+  return out
+
+# The same for a box that has been moved already, in places of the page, or nothing when it is neither turned nor of another size.
+fn change_around(l: Looks, s: Style, b: Box) -> [number]
+  if not is_shifted(s)
+    return []
+  let change = change_of(l, s, b.w, b.h)
+  if abs(change[0] - 1.0) < 0.00001 and abs(change[3] - 1.0) < 0.00001 and abs(change[1]) < 0.00001 and abs(change[2]) < 0.00001
+    return []
+  let x = b.w / 2.0
+  let y = b.h / 2.0
+  let tokens = tokens_for(l, s, p_transform_origin, 0)
+  if length(tokens) > 0
+    # A third one would be about the depth.
+    while length(tokens) > 2
+      pop(tokens)
     let m = measures_of(l, s)
-    let w = g.boxes[box].w
-    let h = g.boxes[box].h
-    let x = 0.0
-    let y = 0.0
-    let parts = tokens_for(l, s, p_translate, 0)
-    if length(parts) > 0
-      x = length_at(l, parts[0], m, w)
-    if length(parts) > 1
-      y = length_at(l, parts[1], m, h)
-    for at in tokens_for(l, s, p_transform, 0)
-      if l.cuts[at].sign != Sign.function
-        continue
-      let name = small_letters(cut_text(l, at))
-      let sizes: [int] = []
-      let part = after_space(l, at + 1, l.cuts[at].close)
-      while part < l.cuts[at].close
-        if l.cuts[part].sign != Sign.comma
-          push(sizes, part)
-        part = after_space(l, after(l, part), l.cuts[at].close)
-      let count = length(sizes)
-      if name == "translate" or name == "translate3d"
-        if count > 0
-          x += length_at(l, sizes[0], m, w)
-        if count > 1
-          y += length_at(l, sizes[1], m, h)
-      else if name == "translatex" and count == 1
-        x += length_at(l, sizes[0], m, w)
-      else if name == "translatey" and count == 1
-        y += length_at(l, sizes[0], m, h)
-      else if name == "matrix" and count == 6
-        x += number(l.cuts[sizes[4]].value)
-        y += number(l.cuts[sizes[5]].value)
-    if x != 0.0 or y != 0.0
-      move_box(g, box, x, y)
+    x = place_said(l, tokens, false, false, m, b.w)
+    y = place_said(l, tokens, true, false, m, b.h)
+  x += b.left
+  y += b.top
+  change[4] = x - x * change[0] - y * change[2]
+  change[5] = y - x * change[1] - y * change[3]
+  return change
+
+# Gives a drawing the place, the size and the turn that the boxes around it make. What leans gets no leaner here.
+fn change_drawing(change: [number], thing: Drawing)
+  let across = hypot(change[0], change[1])
+  let down = hypot(change[2], change[3])
+  let turn = atan2(change[1], change[0]) * 57.29577951308232
+  if change[0] * change[3] - change[1] * change[2] < 0.0
+    # As in a mirror.
+    turn = atan2(-change[1], -change[0]) * 57.29577951308232
+    if thing.kind == Draw.picture or thing.kind == Draw.tinted
+      let part = [0.0, 0.0, 1.0, 1.0]
+      if length(thing.part) == 4
+        part = copy(thing.part)
+      thing.part = [part[2], part[1], part[0], part[3]]
+  if abs(turn) < 0.05
+    turn = 0.0
+  let word = thing.kind == Draw.word
+  # The middle of what is drawn stays the middle. A word stands on its line, and only its letters have a height.
+  let high = thing.h
+  let top = thing.top
+  if word
+    high = thing.size * 0.7
+    top -= high
+  let x = thing.left + thing.w / 2.0
+  let y = top + high / 2.0
+  let new_x = x * change[0] + y * change[2] + change[4]
+  let new_y = x * change[1] + y * change[3] + change[5]
+  thing.w *= across
+  high *= down
+  thing.radius *= min(across, down)
+  thing.thick *= min(across, down)
+  thing.between *= across
+  thing.size *= down
+  if thing.kind == Draw.cut and turn != 0.0
+    # Everything around what it would cut.
+    let c = abs(cos(turn * 0.01745329))
+    let s = abs(sin(turn * 0.01745329))
+    let wide = thing.w * c + high * s
+    high = thing.w * s + high * c
+    thing.w = wide
+    turn = 0.0
+  if thing.kind == Draw.box or thing.kind == Draw.frame or thing.kind == Draw.shadow
+    # Those look the same from the other side.
+    if abs(abs(turn) - 180.0) < 0.05
+      turn = 0.0
+    if abs(abs(turn) - 90.0) < 0.05
+      turn = 0.0
+      let wide = high
+      high = thing.w
+      thing.w = wide
+  thing.left = round((new_x - thing.w / 2.0) * 256.0) / 256.0
+  thing.top = round((new_y - high / 2.0) * 256.0) / 256.0
+  if word
+    thing.top += high
+  else
+    thing.h = high
+  thing.turn = turn
 
 # Whether only a part of a box shows. The older `clip` only counts for boxes with a place of their own.
 fn is_clipped(s: Style) -> bool

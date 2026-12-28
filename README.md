@@ -255,7 +255,7 @@ On Windows, put `-c core.autocrlf=false` behind the `git` words that clone, beca
 - Elements more than 512 deep go next to each other instead of into each other, as in Chrome and Safari
 - `@container` and `@scope`. Sizes that count from a container, such as `cqw`, count from the window
 - `subgrid`, and boxes with a place of their own that are placed by the lines of a grid
-- Movement, and boxes that are turned or made larger with `transform`. Moving them with `translate` works
+- Movement. Words stay level in a box that is turned with `transform`, and nothing leans or has a depth
 - Slow changes of color work as lines and circles (`linear-gradient`, `radial-gradient` and their repeating forms). `conic-gradient` shows one color from the middle of all of them
 - Masks only cut a shape out of a background, which is what websites use for icons. `clip-path` only knows `inset` without round corners, and `filter` knows no `drop-shadow`, and `blur` only for boxes with nothing in them
 - Fonts in the older WOFF form, and `font-stretch`, `size-adjust` and `ascent-override`. Fonts in WOFF2, .ttf and .otf files work

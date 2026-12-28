@@ -1,6 +1,10 @@
 # Turns boxes into a list of things to draw, from the back to the front: https://www.w3.org/TR/CSS22/zindex.html
 
 fn show(g: Plan, take thing: Drawing)
+  if length(g.change) == 6 and thing.kind != Draw.uncut
+    change_drawing(g.change, thing)
+    if thing.kind != Draw.cut and (thing.w <= 0.0 or thing.h <= 0.0 and thing.kind != Draw.word)
+      return
   if thing.kind == Draw.cut
     let frame = Target(left=thing.left, top=thing.top, right=thing.left + thing.w, bottom=thing.top + thing.h)
     if length(g.frames) > 0
@@ -38,6 +42,13 @@ fn mark_target(d: Document, l: Looks, g: Plan, box: int, words: bool, left: numb
   if node <= 0 or right <= left or bottom <= top or word_in(style_in(l, g, box), p_pointer_events) == w_none
     return
   let one = Target(node=node, box=box, text=pick_word(words, g.boxes[box].node, 0), words=words, left=floor(left), top=floor(top), right=ceiling(right), bottom=ceiling(bottom))
+  if length(g.change) == 6
+    let area = Drawing(kind=Draw.cut, left=one.left, top=one.top, w=one.right - one.left, h=one.bottom - one.top)
+    change_drawing(g.change, area)
+    one.left = area.left
+    one.top = area.top
+    one.right = area.left + area.w
+    one.bottom = area.top + area.h
   if length(g.frames) > 0
     let outer = copy(g.frames[length(g.frames) - 1])
     one = common_part(one, outer)
@@ -78,6 +89,7 @@ fn paint_page(d: Document, l: Looks, g: Plan)
   g.choices = []
   g.strength = 1.0
   g.tones = []
+  g.change = []
   if g.root == 0
     return
   # The background of the page covers the whole window. It's the one of `body` when `html` has none.
@@ -103,11 +115,21 @@ fn paint_page(d: Document, l: Looks, g: Plan)
 # A box with all that is in it, with the boxes that have a place of their own sorted by `z-index`.
 fn paint_closed(d: Document, l: Looks, g: Plan, box: int)
   let s = style_in(l, g, box)
+  let change_before = copy(g.change)
+  if g.boxes[box].shape != Shape.inline
+    let change = change_around(l, s, g.boxes[box])
+    if length(change) == 6
+      if length(g.change) == 6
+        change = both_changes(g.change, change)
+        for i in 0..6
+          change[i] = clamp(change[i], -1000000.0, 1000000.0)
+      g.change = change
   let clipped = false
   if is_clipped(s) and g.boxes[box].shape != Shape.inline
     let part = clip_of(l, s, g.boxes[box])
     if length(part) == 4
       if round(part[2]) <= round(part[0]) or round(part[3]) <= round(part[1])
+        g.change = change_before
         return
       show(g, Drawing(kind=Draw.cut, left=round(part[0]), top=round(part[1]), w=round(part[2]) - round(part[0]), h=round(part[3]) - round(part[1])))
       clipped = true
@@ -139,6 +161,7 @@ fn paint_closed(d: Document, l: Looks, g: Plan, box: int)
   paint_rings(l, g, rings)
   g.strength = before
   g.tones = outer
+  g.change = change_before
   if clipped
     show(g, Drawing(kind=Draw.uncut))
 
