@@ -5,5 +5,5 @@ for(var n of 'abs acos acosh asin asinh atan atanh cbrt ceil clz32 cos cosh exp 
 for(var i=0;i<xs.length;i++)for(var y of [2,0.5,-1,3,xs[(i*7)%xs.length],xs[(i*13+1)%xs.length]/100]){print('pow '+xs[i]+' '+y+' '+Math.pow(xs[i],y).toPrecision(13));print('atan2 '+xs[i]+' '+y+' '+Math.atan2(xs[i],y)+' '+Math.hypot(xs[i],y)+' '+xs[i]%y+' '+Math.imul(xs[i],y)+' '+Math.max(xs[i],y)+' '+Math.min(xs[i],y))}
 for(var x of xs)for(var d of [0,1,2,7,20]){print(x+' '+d+' '+x.toFixed(d)+' '+x.toExponential(d)+' '+(d?x.toPrecision(d):'')+' '+x.toString(2+d)+' '+x.toExponential())}
 for (const value of [-1234.5, 0.1, 1, 1e4])
-  print((value).toLocaleString('de'), new Intl.NumberFormat('en', {style: 'currency', currency: 'USD'}).format(value),
-    new Intl.NumberFormat('en', {style: 'unit', unit: 'bit', unitDisplay: 'long', notation: 'scientific'}).format(value))
+  print([value.toLocaleString('de'), new Intl.NumberFormat('en', {style: 'currency', currency: 'USD'}).format(value),
+    new Intl.NumberFormat('en', {style: 'unit', unit: 'bit', unitDisplay: 'long', notation: 'scientific'}).format(value)].join(' '))
