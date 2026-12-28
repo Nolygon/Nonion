@@ -226,3 +226,38 @@ fn extent_of(d: Document, l: Looks, g: Plan, node: int) -> Extent
     out.all_w += beyond.w
     out.all_h += beyond.h
   return out
+
+fn seen_now(d: Document, looks: Looks, plan: Plan, node: int) -> Place
+  let x = extent_now(d, looks, plan, node)
+  if not x.shown
+    return Place()
+  let place = Place(left=x.left, top=x.top, w=x.w, h=x.h)
+  if d.stale < 2
+    return changed_place(looks, plan, d.now_boxes[node], place)
+  let l = d.now_looks
+  let g = d.now_plan
+  if l and g
+    return changed_place(l, g, d.now_boxes[node], place)
+  return place
+
+# Follows the corners of a place through the changes of its box and of all around it.
+fn changed_place(l: Looks, g: Plan, from: int, place: Place) -> Place
+  let points = [place.left, place.top, place.left + place.w, place.top, place.left, place.top + place.h, place.left + place.w, place.top + place.h]
+  let changes = false
+  let box = from
+  while box > 0
+    if g.boxes[box].shape != Shape.words and g.boxes[box].shape != Shape.inline
+      let change = change_around(l, l.styles[g.boxes[box].style], g.boxes[box])
+      if length(change) == 6
+        changes = true
+        for i in 0..4
+          let x = points[i * 2]
+          let y = points[i * 2 + 1]
+          points[i * 2] = x * change[0] + y * change[2] + change[4]
+          points[i * 2 + 1] = x * change[1] + y * change[3] + change[5]
+    box = g.boxes[box].parent
+  if not changes
+    return copy(place)
+  let left = min(min(points[0], points[2]), min(points[4], points[6]))
+  let top = min(min(points[1], points[3]), min(points[5], points[7]))
+  return Place(left=left, top=top, w=max(max(points[0], points[2]), max(points[4], points[6])) - left, h=max(max(points[1], points[3]), max(points[5], points[7])) - top)
