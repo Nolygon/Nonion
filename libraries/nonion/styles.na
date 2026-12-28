@@ -577,9 +577,13 @@ fn turned_over(old: {int: bool}, new: {int: bool}) -> [int]
       push(out, node)
   return out
 
+# Whether a node has a shadow or stands in the slot of one. Rules in there can ask for its names too, and nobody notes which.
+fn is_at_host(d: Document, node: int) -> bool
+  return length(d.shadows) > 0 and (contains(d.shadows, node) or contains(d.shadows, d.nodes[node].parent))
+
 # The names that selectors have to look at after this change of an attribute, or false when that isn't known.
 fn changed_names(l: Looks, d: Document, node: int, name: int, names: [int]) -> bool
-  if length(d.hosts) > 0 or node >= length(l.style_of) or l.style_of[node] == 0 or l.class_from[node] < 0
+  if is_at_host(d, node) or node >= length(l.style_of) or l.style_of[node] == 0 or l.class_from[node] < 0
     return false
   let what = d.names[name]
   if what != "class"
@@ -613,9 +617,12 @@ fn gives_same(l: Looks, one: int, other: int) -> bool
   let b = l.styles[other]
   if a.handed != b.handed or a.size_word != b.size_word or a.even != b.even or a.fixed != b.fixed or a.was_block != b.was_block or a.room_w != b.room_w or a.room_h != b.room_h
     return false
+  weigh_properties(l)
   for i in 0..property_count
     if a.values[i].word != b.values[i].word or a.values[i].size != b.values[i].size or a.values[i].part != b.values[i].part
-      return false
+      # What an element moves or fades by itself says nothing about those inside, unless one of them says `inherit` for such a thing.
+      if l.weights[i] == 0 or l.kinds[i].inherited or l.takes_drawing
+        return false
   return true
 
 fn same_letters(a: Style, b: Style) -> bool
@@ -658,7 +665,8 @@ fn restyle_alone(l: Looks, d: Document, top: int, lists: Ranks, done: {int: bool
     let old = int(l.style_of[node])
     if old == 0
       return false
-    let based = contains(l.base_of, node)
+    # How it would look without what moves it, or -1.
+    let base = get(l.base_of, node, -1)
     let parts = [get(l.before, node, -1), get(l.behind, node, -1), get(l.mark_of, node, -1), get(l.hint_of, node, -1), get(l.back_of, node, -1)]
     if contains(done, node)
       # What it was before all of this is noted already.
@@ -681,18 +689,19 @@ fn restyle_alone(l: Looks, d: Document, top: int, lists: Ranks, done: {int: bool
       l.root_style = new
       if not same_letters(l.styles[old], l.styles[new])
         return false
-    if not based and not contains(l.base_of, node) and gives_same(l, old, new)
-      continue
+    if gives_same(l, old, new)
+      let base_now = get(l.base_of, node, -1)
+      if base < 0 and base_now < 0 or base >= 0 and base_now >= 0 and gives_same(l, base, base_now)
+        continue
     if has_rooms and l.styles[old].values[p_container_type].word != l.styles[new].values[p_container_type].word
       return false
     if has_rooms and l.styles[old].values[p_container_name].word != l.styles[new].values[p_container_name].word
       return false
-    # There are no shadows here, see `change_reach`.
-    let at = d.nodes[node].first
+    let at = first_seen(d, node)
     while at > 0
       if d.nodes[at].kind == Kind.element
         push(waiting, at)
-      at = d.nodes[at].next
+      at = beside_seen(d, at)
   return true
 
 # Remembers how much there is after reading the sheets. What comes later is by the elements, and `rewind` takes it away again.
@@ -1184,8 +1193,6 @@ fn restyle(l: Looks, d: Document) -> bool
           again = again or contains(l.in_has, state_key(state))
   if l.state != [d.over, d.held, d.focused, d.aimed, d.full]
     # The mouse or the keys are somewhere else now.
-    if length(d.hosts) > 0
-      return give_up(l, "mouse or keys")
     if l.state[4] != d.full
       l.roots_stay = false
     for state in [st_hover, st_active, st_focus, st_focus_visible, st_focus_within, st_target, st_fullscreen, st_popover_open]
@@ -1211,7 +1218,10 @@ fn restyle(l: Looks, d: Document) -> bool
       for node in turned
         if not is_styled(l, d, node)
           continue
-        spread_name(l, d, node, state_key(state), alone, spreads)
+        if is_at_host(d, node)
+          push(tops, node)
+        else
+          spread_name(l, d, node, state_key(state), alone, spreads)
   for edit in d.changed
     if edit.at <= l.done
       continue
@@ -1250,6 +1260,10 @@ fn restyle(l: Looks, d: Document) -> bool
         return give_up(l, "words of a field")
     if edit.what != 3 or l.asks_empty
       again = true
+    if edit.what == 5 and is_styled(l, d, node)
+      # What it hands to those inside is most often the same as before.
+      push(alone, node)
+      continue
     if (edit.what == 1 or edit.what == 3) and length(d.hosts) == 0
       if l.asks_empty and (edit.what == 3 or not was_filled(l, d, node))
         let one = node
@@ -1273,7 +1287,10 @@ fn restyle(l: Looks, d: Document) -> bool
       else if l.asks_order
         push(tops, node)
     else if edit.name == l.style_name and not l.asks_style
-      push(tops, node)
+      if is_styled(l, d, node)
+        push(alone, node)
+      else
+        push(tops, node)
     else if contains(["checked", "selected", "name", "type", "form", "value", "multiple", "required", "min", "max", "step", "pattern", "minlength", "maxlength", "readonly", "placeholder", "contenteditable"], d.names[edit.name])
       return give_up(l, "attribute " + d.names[edit.name])
     else
@@ -1710,6 +1727,9 @@ fn set_value(l: Looks, d: Document, s: Style, parent: Style, property: int, decl
   match worth
     Worth.inherit
       out = copy(parent.values[property])
+      if not kind.inherited and not l.takes_drawing
+        weigh_properties(l)
+        l.takes_drawing = l.weights[property] > 0
       if property == p_font_size
         s.values[property] = out
         s.size_word = parent.size_word
