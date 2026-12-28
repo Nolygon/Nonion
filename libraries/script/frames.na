@@ -142,7 +142,8 @@ fn take_place(e: Engine, p: Page, d: nonion.Document, n: int, q: Page)
   q.screen_w = p.screen_w
   q.screen_h = p.screen_h
   q.began = time_now()
-  q.base_from = base_of(p, d)
+  if starts_with(q.documents[0].address, "about:")
+    q.documents[0].base_from = base_of(p, d)
   q.from_address = own_address(p, d)
   fit_frame(p, d, q)
   let was = e.realm
@@ -252,6 +253,31 @@ fn frame_goes_to(e: Engine, q: Page, to: text, how: Want)
   else
     q.is_coming = true
     push(q.wants, Want(what=Wants.frame, number=q.frame, by=q.turn, address=to, method=how.method, headers=copy(how.headers), body=how.body))
+
+# Links and forms leave what they want in the page, for the program. Those that mean a frame, or the page around this one, go there here.
+fn settle_wishes(e: Engine, p: Page, d: nonion.Document)
+  let i = 0
+  while i < length(d.wishes)
+    let one = copy(d.wishes[i])
+    let place = -1
+    if one.errand == nonion.Errand.open or one.errand == nonion.Errand.send
+      place = page_named(e, p, one.window)
+    if place < 0 or place == 0 and p.number == 0
+      i += 1
+      continue
+    remove(d.wishes, i)
+    let was = e.realm
+    enter_realm(e, place)
+    let q = e.pages[place]
+    if one.errand == nonion.Errand.open
+      go_to_address(e, q, q.documents[0], one.address, "", false)
+    else if q.parent < 0
+      one.window = ""
+      push(q.documents[0].wishes, one)
+    else
+      frame_goes_to(e, q, one.address, Want(method="POST", headers=["Content-Type", one.type], body=one.body))
+    q.sent_by = before_hash(own_address(p, d))
+    enter_realm(e, was)
 
 fn reload_page(e: Engine, p: Page, d: nonion.Document)
   if p.parent < 0

@@ -1,0 +1,57 @@
+<!doctype html>
+<body>
+<iframe id=f srcdoc="<!doctype html><title>In</title><ul id=l><li id=i class=c onclick='parent.say(1, this.id, window === parent)'>one</li><li>two</li></ul><template id=t><b>tt</b></template>"></iframe>
+<p id=p>here</p>
+<script>
+var say = (...x) => console.log(...x)
+onload = () => {
+  const w = f.contentWindow, d = w.document
+  // From the frame into the page.
+  const li = d.getElementById('i')
+  li.own = 5
+  const list = li.classList, kids = li.childNodes
+  li.addEventListener('ping', e => say('ping', e.currentTarget === li, e.bubbles, e.composedPath().length))
+  document.body.addEventListener('ping', e => say('body hears it', e.target === li))
+  p.appendChild(li)
+  say(li.ownerDocument === document, li.own, li.parentNode === p, d.getElementById('l').children.length, document.getElementById('i') === li)
+  say(li instanceof HTMLElement, li instanceof w.HTMLElement, li.outerHTML)
+  list.add('more')
+  say(li.className, kids.length, kids[0].data, kids === li.childNodes)
+  li.dispatchEvent(new Event('ping', {bubbles: true}))
+  li.click()
+  li.innerHTML = '<i>x</i>'
+  say(p.innerHTML)
+  // From the page into the frame.
+  const box = document.createElement('div')
+  box.innerHTML = '<input value=a><textarea>t</textarea><span>s</span>'
+  const input = box.firstChild, span = box.lastChild
+  input.value = 'typed'
+  box.onclick = e => say('click in the frame', e.target === span, e.view === w)
+  d.body.append(box, 'words')
+  say(box.ownerDocument === d, input.ownerDocument === d, input.value, d.querySelector('input') === input, d.body.lastChild.data)
+  span.click()
+  say(d.body.contains(box), document.body.contains(box), document.contains(d.body), d.body.contains(document.body))
+  // A script that comes from here runs there.
+  const s = document.createElement('script')
+  s.textContent = 'parent.say("runs in", document.title)'
+  d.body.appendChild(s)
+  // Copies.
+  const copy = document.importNode(d.getElementById('t'), true)
+  say(copy.ownerDocument === document, copy !== d.getElementById('t'), copy.content.textContent, copy instanceof HTMLTemplateElement)
+  const t = document.adoptNode(d.getElementById('t'))
+  say(t.parentNode, t.ownerDocument === document, d.getElementById('t'), t.content.firstChild.outerHTML)
+  // A shadow root and a fragment.
+  const host = d.createElement('div')
+  const root = host.attachShadow({mode: 'open'})
+  root.innerHTML = '<slot></slot><em>e</em>'
+  document.body.append(host)
+  say(host.shadowRoot === root, root.host === host, root.querySelector('em').isConnected, root.ownerDocument === document)
+  const part = document.createDocumentFragment()
+  part.append(document.createElement('u'), 'v')
+  d.body.replaceChildren(part)
+  say(d.body.innerHTML, part.childNodes.length)
+  for (const wrong of [() => document.body.appendChild(d), () => document.importNode(d), () => p.insertBefore(d.createElement('a'), d.body)])
+    try { wrong(); say('nothing') } catch (e) { say(e.name, e instanceof DOMException) }
+  say(document.compareDocumentPosition(d) & 1, Node.prototype.contains.call(d.body, d.body.firstChild))
+}
+</script>

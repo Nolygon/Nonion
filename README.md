@@ -161,7 +161,7 @@ while script.run_page(engine, 30.0)
 
 Afterwards, `engine.pages[0]` has the page in `documents[0]`, what its scripts wrote to the console in `said`, and what they want from the program in `wants`: a file from the internet, another address, a cookie, a message on the screen. The program decides what a page gets, and answers with functions such as `got_load`. It also hands over the mouse and the keys, with functions such as `press_mouse` and `press_key`, so that the page hears of them first. The comments in `script.na` name them all, and `tests_pages.na` is a small program that does it.
 
-jQuery, React, Vue and D3 work on our test pages. Of the browsers' own tests in [web-platform-tests](https://github.com/web-platform-tests/wpt) for the tree and for addresses, 55,310 of 65,290 are right so far. Many of the rest need windows of other websites, or nodes that move from one page to another. `tests_pages.na` can also run a website that was saved to a folder.
+jQuery, React, Vue and D3 work on our test pages. Of the browsers' own tests in [web-platform-tests](https://github.com/web-platform-tests/wpt) for the tree and for addresses, 55,310 of 65,290 are right so far. Many of the rest need windows of other websites. `tests_pages.na` can also run a website that was saved to a folder.
 
 Streams work too, with 1,095 of 1,303 public tests right. Most of the others need readers that bring their own memory. Also missing are WebSocket, workers, IndexedDB, sound and video.
 
@@ -190,7 +190,7 @@ Popovers and dialogs work with their buttons, events, the Escape key and clicks 
 
 Web components work: `attachShadow`, slots, `slotchange`, templates with `shadowrootmode`, own elements with all their callbacks, also those that extend a built-in one, and own elements as fields of a form. A test page with most of that says the same as in Chromium.
 
-Pages can have other pages inside of them. An empty `iframe` has its window and document right away, and `srcdoc` and pages of the same website load into it. All of them share one engine, and each has its own built-in objects in `engine.pages`, where `has_page` and `enter_page` find them. The program sets `engine.takes_frames = true`, loads what `Wants.frame` asks for and answers with `begin_frame_page`. Frames of other websites stay empty for now, and nodes can't move from one page to another yet.
+Pages can have other pages inside of them. An empty `iframe` has its window and document right away, and `srcdoc` and pages of the same website load into it. All of them share one engine, and each has its own built-in objects in `engine.pages`, where `has_page` and `enter_page` find them. The program sets `engine.takes_frames = true`, loads what `Wants.frame` asks for and answers with `begin_frame_page`. Nodes can move from one page to another, and links and forms find a frame by its name. Frames of other websites stay empty for now.
 
 Scripts draw on a canvas with `getContext("2d")`, `OffscreenCanvas`, `Path2D`, `ImageData`, `createImageBitmap`, `toDataURL` and `toBlob`. What a picture from another website was drawn on can't be read any more. Of the 1,524 public tests for a canvas in the page, 1,051 are right. Most of the others ask for layers, colors with 16 bits and `CanvasFilter`, which few websites use. `toDataURL` always gives a .png file, `filter` and the space between words don't change the drawing yet, and there is no WebGL. Fonts from `FontFace` load like those of a style sheet, but `load()` says yes before the font is there.
 

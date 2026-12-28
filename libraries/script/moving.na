@@ -1,0 +1,142 @@
+# Nodes that go from one page of the engine to another. Each page keeps its nodes in its own list, so a node is made anew there, and the
+# object that scripts have of it goes along: https://dom.spec.whatwg.org/#concept-node-adopt
+
+# The page of a node that belongs to another page of this engine, or -1.
+fn foreign_page(e: Engine, v: int) -> int
+  if length(e.pages) < 2 or not is_object(v) or class_of(e, v) != page_class or not is_whole(own_cell(e, v, 0))
+    return -1
+  let i = page_of(e, v)
+  if i == e.realm
+    return -1
+  return i
+
+# The same as `node_arg` for functions that take a node in: one of another page comes over first.
+fn moved_arg(e: Engine, p: Page, d: nonion.Document, f: int, i: int) -> int
+  let v = arg(e, f, i)
+  if foreign_page(e, v) >= 0
+    adopt_foreign(e, p, d, v)
+    if e.thrown
+      return -1
+  return node_arg(e, p, f, i)
+
+fn adopt_foreign(e: Engine, p: Page, d: nonion.Document, v: int)
+  let from = page_of(e, v)
+  let q = e.pages[from]
+  let other = q.documents[0]
+  let n = whole_of(own_cell(e, v, 0))
+  if other.nodes[n].kind == nonion.Kind.document
+    throw_dom(e, p, "HierarchyRequestError", "a document can't be in another one")
+    return
+  if contains(q.shadow_hosts, n)
+    throw_dom(e, p, "HierarchyRequestError", "a shadow root stays with its element")
+    return
+  if other.nodes[n].parent >= 0
+    let was = e.realm
+    enter_realm(e, from)
+    remove_from(e, q, other, n)
+    enter_realm(e, was)
+  # A script that heard of it can have moved it already.
+  if page_of(e, v) != from or other.nodes[n].parent >= 0
+    return
+  for word, yes in q.heard
+    p.heard[word] = true
+  let out = bring_node(e, q, other, p, d, n, true, true)
+  note_loose(p, d, out)
+  wake_handlers(e, p, d, out)
+  push(q.dead, n)
+
+# `importNode` of a node of another page.
+fn copy_foreign(e: Engine, p: Page, d: nonion.Document, v: int, deep: bool) -> int
+  let q = e.pages[page_of(e, v)]
+  let out = bring_node(e, q, q.documents[0], p, d, whole_of(own_cell(e, v, 0)), deep, false)
+  note_loose(p, d, out)
+  wake_handlers(e, p, d, out)
+  if length(p.definitions) > 0
+    upgrade_tree(e, p, d, out)
+  return out
+
+# Makes a node of the page `q` in the page `p`, with what is in it when `deep`. `moves` takes the objects along.
+fn bring_node(e: Engine, q: Page, from: nonion.Document, p: Page, d: nonion.Document, n: int, deep: bool, moves: bool) -> int
+  let kind = from.nodes[n].kind
+  let name = from.names[from.nodes[n].name]
+  let out = 0
+  if kind == nonion.Kind.element
+    out = nonion.make_element(d, name, from.nodes[n].space)
+    let at = int(from.nodes[n].attributes)
+    while at > 0
+      nonion.put_attribute(d, out, from.names[from.attributes[at].name], from.attributes[at].space, nonion.attribute_value(from, at))
+      at = from.attributes[at].next
+  else if has_data(from, n)
+    out = nonion.make_node(d, kind, name, nonion.text_of(from, n))
+  else
+    out = nonion.make_node(d, kind, name, "")
+  if contains(q.prefixes, n)
+    p.prefixes[out] = q.prefixes[n]
+  if contains(q.spaces, n)
+    p.spaces[out] = q.spaces[n]
+  if contains(q.asked_is, n)
+    p.asked_is[out] = q.asked_is[n]
+  if contains(q.doctype_parts, n)
+    p.doctype_parts[out] = q.doctype_parts[n]
+  if contains(from.typed, n)
+    d.typed[out] = from.typed[n]
+  if contains(from.ticks, n)
+    d.ticks[out] = from.ticks[n]
+  if contains(from.picks, n)
+    d.picks[out] = from.picks[n]
+  if contains(q.script_state, n) and (moves or q.script_state[n] == script_done)
+    p.script_state[out] = q.script_state[n]
+  if moves and n < length(q.objects) and q.objects[n] != 0
+    move_object(e, q, p, n, out)
+  if not deep
+    return out
+  let child = first_child(from, n)
+  while child > 0
+    nonion.put_node(d, bring_node(e, q, from, p, d, child, true, moves), out, 0)
+    child = from.nodes[child].next
+  if kind == nonion.Kind.element
+    # What a template holds.
+    let inner = int(from.nodes[n].from)
+    if inner > 0 and from.nodes[inner].kind == nonion.Kind.fragment
+      let into = int(d.nodes[out].from)
+      if into > 0
+        let one = first_child(from, inner)
+        while one > 0
+          nonion.put_node(d, bring_node(e, q, from, p, d, one, true, moves), into, 0)
+          one = from.nodes[one].next
+        if moves and inner < length(q.objects) and q.objects[inner] != 0
+          move_object(e, q, p, inner, into)
+    if moves and contains(q.shadows, n)
+      bring_shadow(e, q, from, p, d, n, out)
+  return out
+
+fn move_object(e: Engine, q: Page, p: Page, n: int, to: int)
+  let o = q.objects[n]
+  q.objects[n] = 0
+  while length(p.objects) <= to
+    push(p.objects, 0)
+  p.objects[to] = o
+  set_own_cell(e, o, 0, whole_0 + to)
+  change_page(e, o, q, p)
+  # Lists and the like that belong to it.
+  let block = own_cell(e, o, 3)
+  if block != undefined
+    let at = block - block_0
+    let i = 1
+    while i + 1 < size_at(e, at)
+      let v = e.cells[at + i + 1]
+      if is_object(v) and (class_of(e, v) == host_class or class_of(e, v) == page_class)
+        change_page(e, v, q, p)
+      i += 2
+
+fn change_page(e: Engine, o: int, q: Page, p: Page)
+  let what = own_cell(e, o, 1)
+  if is_whole(what) and page_of(e, o) == q.number
+    set_own_cell(e, o, 1, what + (p.number - q.number) * pages_from)
+
+fn bring_shadow(e: Engine, q: Page, from: nonion.Document, p: Page, d: nonion.Document, n: int, host: int)
+  let shadow = q.shadows[n]
+  let out = bring_node(e, q, from, p, d, shadow, true, true)
+  give_shadow(p, d, host, out, q.shadow_hosts[shadow], contains(q.delegates, shadow), contains(q.by_hand, shadow), get(q.shadow_traits, shadow, 0))
+  if contains(q.adopted_in, shadow)
+    p.adopted_in[out] = copy(q.adopted_in[shadow])

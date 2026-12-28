@@ -229,6 +229,12 @@ fn node_do(e: Engine, p: Page, d: nonion.Document, what: NodeDo, o: int, n: int,
     NodeDo.isSameNode
       return truth(o == arg(e, f, 0))
     NodeDo.compareDocumentPosition
+      let other = foreign_page(e, arg(e, f, 0))
+      if other >= 0
+        # In no order with the others, but always the same one.
+        if other < p.number
+          return whole_0 + 35
+        return whole_0 + 37
       let m = node_arg(e, p, f, 0)
       if e.thrown
         return undefined
@@ -236,7 +242,7 @@ fn node_do(e: Engine, p: Page, d: nonion.Document, what: NodeDo, o: int, n: int,
     NodeDo.containsNode
       if is_nullish(arg(e, f, 0))
         return false_value
-      if is_named(e, p, arg(e, f, 0), "Attr")
+      if is_named(e, p, arg(e, f, 0), "Attr") or foreign_page(e, arg(e, f, 0)) >= 0
         return false_value
       let m = node_arg(e, p, f, 0)
       if e.thrown
@@ -249,16 +255,19 @@ fn node_do(e: Engine, p: Page, d: nonion.Document, what: NodeDo, o: int, n: int,
     NodeDo.isDefaultNamespace
       return truth(space_for(p, d, n, "") == nullable_text(e, f, 0))
     NodeDo.appendChild
-      let m = node_arg(e, p, f, 0)
+      let m = moved_arg(e, p, d, f, 0)
       if e.thrown or not can_insert(e, p, d, m, n, 0, 0)
         return undefined
       insert_nodes(e, p, d, m, n, 0)
       return arg(e, f, 0)
     NodeDo.insertBefore
-      let m = node_arg(e, p, f, 0)
+      let m = moved_arg(e, p, d, f, 0)
       if e.thrown
         return undefined
       let before = 0
+      if foreign_page(e, arg(e, f, 1)) >= 0
+        throw_dom(e, p, "NotFoundError", "the second node isn't a child of this one")
+        return undefined
       if not is_nullish(arg(e, f, 1))
         before = node_arg(e, p, f, 1)
         if e.thrown
@@ -273,7 +282,7 @@ fn node_do(e: Engine, p: Page, d: nonion.Document, what: NodeDo, o: int, n: int,
       insert_nodes(e, p, d, m, n, before)
       return arg(e, f, 0)
     NodeDo.replaceChild
-      let m = node_arg(e, p, f, 0)
+      let m = moved_arg(e, p, d, f, 0)
       let old = node_arg(e, p, f, 1)
       if e.thrown or not can_insert(e, p, d, m, n, old, old)
         return undefined
@@ -445,6 +454,15 @@ fn node_do(e: Engine, p: Page, d: nonion.Document, what: NodeDo, o: int, n: int,
     NodeDo.systemId
       return text_value(e, doctype_part(p, d, n, 1))
     NodeDo.importNode
+      let other = foreign_page(e, arg(e, f, 0))
+      if other >= 0
+        let there = whole_of(own_cell(e, arg(e, f, 0), 0))
+        if e.pages[other].documents[0].nodes[there].kind == nonion.Kind.document or contains(e.pages[other].shadow_hosts, there)
+          throw_dom(e, p, "NotSupportedError", "this node can't come into another document")
+          return undefined
+        let out = copy_foreign(e, p, d, arg(e, f, 0), to_bool(e, arg(e, f, 1)))
+        set_owner(p, out, n)
+        return object_of(e, p, out)
       let m = node_arg(e, p, f, 0)
       if e.thrown
         return undefined
@@ -453,7 +471,10 @@ fn node_do(e: Engine, p: Page, d: nonion.Document, what: NodeDo, o: int, n: int,
         return undefined
       return object_of(e, p, clone_node(e, p, d, m, to_bool(e, arg(e, f, 1)), n))
     NodeDo.adoptNode
-      let m = node_arg(e, p, f, 0)
+      if foreign_page(e, arg(e, f, 0)) >= 0 and is_a(e, p, arg(e, f, 0), p.numbers["Document"])
+        throw_dom(e, p, "NotSupportedError", "a document can't be in another one")
+        return undefined
+      let m = moved_arg(e, p, d, f, 0)
       if e.thrown
         return undefined
       if d.nodes[m].kind == nonion.Kind.document
@@ -704,6 +725,10 @@ fn nodes_from(e: Engine, p: Page, d: nonion.Document, f: int, n: int) -> int
   let count = arg_count(e, f)
   let nodes: [int] = []
   for i in 0..count
+    if foreign_page(e, arg(e, f, i)) >= 0
+      adopt_foreign(e, p, d, arg(e, f, i))
+      if e.thrown
+        return -1
     let m = node_in(e, arg(e, f, i))
     if m < 0
       let words = text_arg(e, f, i)
