@@ -1,0 +1,142 @@
+# `opacity` for a box with all that is in it, as one picture: https://www.w3.org/TR/css-color-4/#transparency
+#
+# Everything in a group is drawn as if it was solid, and weaker after that. What lies on a solid box of its own group must not let that box
+# through, so it gets the color that it has when the group is mixed with what is behind it. That is exact where one color is behind it.
+
+# How many things in a group are looked at one by one, and how far back.
+const most_faded = 400
+const most_behind = 600
+
+# A solid box of a group, and how many cuts were open around it.
+record Ground thing:Drawing cuts=0
+
+fn fade_group(g: Plan, start: int, strength: number)
+  if strength >= 1.0 or veil_group(g, start, strength)
+    return
+  let count = length(g.drawings)
+  let looks_back = count - start <= most_faded and strength > 0.0
+  let grounds: [Ground] = []
+  let cuts = 0
+  for i in start..count
+    let kind = g.drawings[i].kind
+    if kind == Draw.cut
+      cuts += 1
+    else if kind == Draw.uncut
+      cuts -= 1
+      while length(grounds) > 0
+        if grounds[length(grounds) - 1].cuts <= cuts
+          break
+        pop(grounds)
+    if kind == Draw.cut or kind == Draw.uncut or kind == Draw.pin or kind == Draw.unpin or g.drawings[i].color < 0
+      continue
+    let is_ground = kind == Draw.box and g.drawings[i].color >= 4278190080 and looks_back
+    let ground = Ground(cuts=cuts)
+    if is_ground
+      ground.thing = copy(g.drawings[i])
+    let mixed = -1
+    if looks_back and kind != Draw.picture
+      for one in grounds
+        let below = one.thing
+        if below
+          if meets(room_drawn(g.drawings[i]), room_drawn(below))
+            mixed = behind_group(g, start, room_drawn(g.drawings[i]), g.drawings[i].kind == Draw.word, g.drawings[i].radius)
+            break
+    if mixed >= 0
+      g.drawings[i].color = mixed_colors(mixed, g.drawings[i].color, strength)
+    else
+      g.drawings[i].color = weaker(g.drawings[i].color, strength)
+    if is_ground
+      push(grounds, ground)
+
+# The room of something that is drawn: left, top, right and bottom.
+fn room_drawn(thing: Drawing) -> [number]
+  if thing.kind == Draw.word
+    return [thing.left, thing.top - thing.size, thing.left + thing.w, thing.top + thing.size * 0.24]
+  if thing.kind == Draw.shadow
+    let reach = thing.thick * 1.5
+    return [thing.left - reach, thing.top - reach, thing.left + thing.w + reach, thing.top + thing.h + reach]
+  return [thing.left, thing.top, thing.left + thing.w, thing.top + thing.h]
+
+fn meets(a: [number], b: [number]) -> bool
+  return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
+
+# A picture can't be mixed ahead of time. So when a group has one on a solid box, and one color is behind the whole group, everything stays
+# solid and gets a veil of that color.
+fn veil_group(g: Plan, start: int, strength: number) -> bool
+  let count = length(g.drawings)
+  if count - start > most_faded
+    return false
+  let room: [number] = []
+  let solid = false
+  let has_picture = false
+  for i in start..count
+    let kind = g.drawings[i].kind
+    if kind == Draw.pin or kind == Draw.unpin
+      return false
+    if kind == Draw.cut or kind == Draw.uncut
+      continue
+    if kind == Draw.box and g.drawings[i].color >= 4278190080
+      solid = true
+    if kind == Draw.picture and solid
+      has_picture = true
+    let one = room_drawn(g.drawings[i])
+    if length(room) == 0
+      room = one
+    else
+      room = [min(room[0], one[0]), min(room[1], one[1]), max(room[2], one[2]), max(room[3], one[3])]
+  if not has_picture
+    return false
+  let color = behind_group(g, start, room, false, 0.0)
+  if color < 0
+    return false
+  push(g.drawings, Drawing(kind=Draw.box, left=room[0], top=room[1], w=room[2] - room[0], h=room[3] - room[1], color=weaker(color, 1.0 - strength)))
+  return true
+
+fn lies_on(room: [number], is_word: bool, radius: number, below: Drawing) -> bool
+  # The corners that are cut off don't count, unless both have the same ones.
+  let corner = 0.0
+  if below.radius > 0.0 and (is_word or radius < below.radius - 1.0)
+    corner = below.radius * 0.3
+  if room[0] < below.left - 0.5 or room[2] > below.left + below.w + 0.5 or room[1] < below.top - 0.5 or room[3] > below.top + below.h + 0.5
+    return false
+  let near_side = room[0] < below.left + corner or room[2] > below.left + below.w - corner
+  let near_top = room[1] < below.top + corner or room[3] > below.top + below.h - corner
+  return not (near_side and near_top and corner > 0.0)
+
+# The one color that is behind a thing before its group begins, or -1 when there are several.
+fn behind_group(g: Plan, start: int, room: [number], is_word: bool, radius: number) -> int
+  let veils: [int] = []
+  let closed = 0
+  let i = start - 1
+  let last = max(start - most_behind, 0)
+  while i >= last
+    let kind = g.drawings[i].kind
+    if kind == Draw.uncut
+      closed += 1
+    else if kind == Draw.cut
+      closed = max(closed - 1, 0)
+    else if kind != Draw.pin and kind != Draw.unpin and g.drawings[i].color >= 16777216
+      let other = room_drawn(g.drawings[i])
+      let line = g.drawings[i].thick
+      let inside = kind == Draw.frame and room[0] >= other[0] + line and room[2] <= other[2] - line and room[1] >= other[1] + line and room[3] <= other[3] - line
+      if meets(other, room) and not inside
+        if kind != Draw.box or closed > 0 or not lies_on(room, is_word, radius, g.drawings[i])
+          return -1
+        if g.drawings[i].color >= 4278190080
+          let out = g.drawings[i].color
+          while length(veils) > 0
+            let veil = pop(veils)
+            out = mixed_colors(out, 4278190080 + veil % 16777216, number(veil // 16777216) / 255.0)
+          return out
+        push(veils, g.drawings[i].color)
+    i -= 1
+  return -1
+
+# `top` as strong as `much` says on `low`. It stays as solid as it is.
+fn mixed_colors(low: int, top: int, much: number) -> int
+  let out = top // 16777216
+  for by in [65536, 256, 1]
+    let a = number(low // by % 256)
+    let b = number(top // by % 256)
+    out = out * 256 + int(a + (b - a) * much + 0.5)
+  return out
