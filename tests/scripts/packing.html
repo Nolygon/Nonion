@@ -4,7 +4,8 @@
 const raw = [203, 72, 205, 201, 201, 7, 0]
 const zlib = [120, 156, ...raw, 6, 44, 2, 21]
 const gzip = [31, 139, 8, 0, 0, 0, 0, 0, 0, 3, ...raw, 134, 166, 16, 54, 5, 0, 0, 0]
-const known = [['gzip', gzip], ['deflate', zlib], ['deflate-raw', raw]]
+const brotli = [11, 2, 128, 104, 101, 108, 108, 111, 3]
+const known = [['gzip', gzip], ['deflate', zlib], ['deflate-raw', raw], ['brotli', brotli]]
 
 async function through(stream, chunks) {
   const reader = stream.readable.getReader()
@@ -46,6 +47,47 @@ async function mistake(fn) {
 
 function unpack(format, data) {
   return through(new DecompressionStream(format), [new Uint8Array(data)])
+}
+
+function fromBase64(words) {
+  const raw = atob(words)
+  const out = new Uint8Array(raw.length)
+  for (let i = 0; i < raw.length; ++i) out[i] = raw.charCodeAt(i)
+  return out
+}
+
+function inPieces(data, size) {
+  if (!data.length) return []
+  const out = []
+  for (let at = 0; at < data.length; at += size) out.push(data.subarray(at, Math.min(at + size, data.length)))
+  return out
+}
+
+function sampleBytes(kind, size) {
+  const out = new Uint8Array(size)
+  if (kind === 'zeros') return out
+  if (kind === 'noise') {
+    let x = 0x12345678
+    for (let i = 0; i < size; ++i) {
+      x = (Math.imul(x, 1664525) + 1013904223) >>> 0
+      out[i] = x >>> 24
+    }
+    return out
+  }
+  const base = '<!doctype html><html><body><p>The quick brown fox jumps over the lazy dog and packs streams in pieces.</p></body></html>\n'
+  let at = 0, row = 0
+  while (at < size) {
+    const tag = '<!-- ' + (row++) + ' -->'
+    for (let i = 0; i < tag.length && at < size; ++i) out[at++] = tag.charCodeAt(i)
+    for (let i = 0; i < base.length && at < size; ++i) out[at++] = base.charCodeAt(i)
+  }
+  return out
+}
+
+function sameBytes(a, b) {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; ++i) if (a[i] !== b[i]) return false
+  return true
 }
 
 function gzipHeaderSum(header) {
@@ -143,6 +185,87 @@ async function main() {
   worker.terminate()
   URL.revokeObjectURL(workerURL)
   console.log('worker', exposed)
+
+  console.log('brotli-names',
+    await mistake(() => new CompressionStream('BROTLI')),
+    await mistake(() => new DecompressionStream('br')))
+
+  const fixed = [
+    ['CwKAaGVsbG8D', new TextEncoder().encode('hello')],
+    ['Ow==', new Uint8Array(0)],
+    ['GzIA+CXDyNz6EE6AGUaH0AIuKGnBvNBxAg==', new TextEncoder().encode('the time of the World, and of the time of the World')],
+    ['G+0AABRKq25LdbxkeeqHXxFkEywqxPKAva8LsOuyiFpEgxFOb/gcSjIRCZcYNuIQlkV7qEjnNlE+czZWDaYO5W0zAYvKq7suTBUHQH4r/kNqYPJ/ksB7UaITS7oCq/auOILgNzAlehazAw==',
+      new TextEncoder().encode('<!doctype html><html lang="en"><head><meta charset="utf-8"><title>The World</title></head><body><p>The quick brown fox jumps over the lazy dog in the middle of the afternoon, and the same words appear again in the World.</p></body></html>')],
+    ['ofhPACBQ25zWm9ePoiRNoaY84HZ9c1KtiDM7YGMMV2MFjVDPGSOaqQhh9WDUNc/DL0neClo+sVX1egEArmhdbAA=',
+      new TextEncoder().encode('alpha beta gamma delta epsilon zeta eta theta iota kappa lambda '.repeat(40))],
+    ['ix+ASbYjkP1q10SxHov4ZdI/rBmG82DNOqcUge5byDWiD3zpVsMwnQp35FG+K5gFct9MuSaTAG3aR7Qhjvto1UKvHAM=',
+      Uint8Array.from({length: 64}, (_, i) => (i * 109 + 73) & 255)]
+  ]
+  const fixedOk = []
+  for (const [b64, expected] of fixed) {
+    const bytes = fromBase64(b64)
+    let ok = true
+    for (const piece of [1, 7, 65536]) {
+      const got = join(await through(new DecompressionStream('brotli'), inPieces(bytes, piece)))
+      if (!sameBytes(got, expected)) ok = false
+    }
+    fixedOk.push(ok)
+  }
+  console.log('brotli-fixed', ...fixedOk)
+
+  let rtOk = true
+  let textRatioOk = true
+  let noiseStoredOk = true
+  let bigPiecesOk = true
+  for (const size of [0, 1, 4096, 70000, 1000000]) {
+    for (const kind of ['text', 'zeros', 'noise']) {
+      if (size <= 1 && kind !== 'text') continue
+      const src = sampleBytes(kind, size)
+      const pieces = size <= 4096 ? [1, 7, 65536] : (size <= 70000 ? [7, 65536] : [65536])
+      for (const piece of pieces) {
+        const packed = join(await through(new CompressionStream('brotli'), inPieces(src, piece)))
+        const outPieces = await through(new DecompressionStream('brotli'), inPieces(packed, piece))
+        const restored = join(outPieces)
+        if (!sameBytes(restored, src)) rtOk = false
+        if (piece === 65536 && kind === 'text' && size >= 4096) {
+          const gz = join(await through(new CompressionStream('gzip'), inPieces(src, 65536)))
+          if (packed.length > gz.length) textRatioOk = false
+        }
+        if (piece === 65536 && kind === 'noise' && size >= 4096) {
+          if (packed.length > size + 512) noiseStoredOk = false
+        }
+        if (size === 1000000 && kind === 'zeros') {
+          const oneByte = join(await through(new DecompressionStream('brotli'), inPieces(packed, 1)))
+          if (!sameBytes(oneByte, src)) rtOk = false
+          if (outPieces.length <= 10) bigPiecesOk = false
+        }
+      }
+    }
+  }
+  console.log('brotli-roundtrip', rtOk, textRatioOk, noiseStoredOk, bigPiecesOk)
+
+  const worldBr = fromBase64('GzIA+CXDyNz6EE6AGUaH0AIuKGnBvNBxAg==')
+  const htmlBr = fromBase64('G+0AABRKq25LdbxkeeqHXxFkEywqxPKAva8LsOuyiFpEgxFOb/gcSjIRCZcYNuIQlkV7qEjnNlE+czZWDaYO5W0zAYvKq7suTBUHQH4r/kNqYPJ/ksB7UaITS7oCq/auOILgNzAlehazAw==')
+  const emptyBr = fromBase64('Ow==')
+  const badWorld = worldBr.slice()
+  badWorld[4] ^= 1
+  console.log('brotli-bad',
+    await mistake(() => unpack('brotli', [])),
+    await mistake(() => unpack('brotli', brotli.slice(0, 1))),
+    await mistake(() => unpack('brotli', worldBr.subarray(0, 12))),
+    await mistake(() => unpack('brotli', worldBr.subarray(0, -1))),
+    await mistake(() => unpack('brotli', htmlBr.subarray(0, -1))),
+    await mistake(() => unpack('brotli', [134])),
+    await mistake(() => unpack('brotli', [145, 1])),
+    await mistake(() => unpack('brotli', [0, 0, 48, 97, 3])),
+    await mistake(() => unpack('brotli', [4, 0, 0, 1, 97, 3])),
+    await mistake(() => unpack('brotli', [28, 3])),
+    await mistake(() => unpack('brotli', badWorld)),
+    await mistake(() => unpack('brotli', [...emptyBr, 0])),
+    await mistake(() => through(new DecompressionStream('brotli'), [emptyBr, new Uint8Array([0])])),
+    await mistake(() => unpack('brotli', [...worldBr, 0])),
+    await mistake(() => through(new DecompressionStream('brotli'), [worldBr, new Uint8Array([0])])),
+    await mistake(() => unpack('brotli', [...worldBr, ...worldBr])))
 }
 main().then(() => console.log('end'), e => { console.log('failed', e.name, e.message); console.log('end') })
 </script>

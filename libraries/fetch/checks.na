@@ -535,3 +535,131 @@ fn repeated(one: int, count: int) -> [int]
   for i in 0..count
     push(out, one)
   return out
+
+fn repack_in_pieces(way: text, unpacks: bool, data: bytes, piece: int) -> Unpacked
+  let r = new_repacker(way, unpacks)
+  if not r
+    return Unpacked(b=bytes(0), ok=false)
+  let parts: [bytes] = []
+  let at = 0
+  let total = length(data)
+  if total == 0
+    feed(r, bytes(0), true)
+    while true
+      let part = next_part(r)
+      if r.broke or length(part) == 0
+        break
+      push(parts, part)
+  else
+    while at < total and not r.broke
+      let end = min(at + piece, total)
+      feed(r, part_of(data, at, end), false)
+      while true
+        let part = next_part(r)
+        if r.broke or length(part) == 0
+          break
+        push(parts, part)
+      at = end
+    if not r.broke
+      feed(r, bytes(0), true)
+      while true
+        let part = next_part(r)
+        if r.broke or length(part) == 0
+          break
+        push(parts, part)
+  return Unpacked(b=joined(parts), ok=not r.broke)
+
+fn brotli_sample(kind: int, size: int) -> bytes
+  let out = bytes(size)
+  if kind == 1
+    return out
+  if kind == 2
+    let x = 305419896
+    for i in 0..size
+      x = bit_and(x * 1664525 + 1013904223, 4294967295)
+      put_byte(out, i, bit_and(shift_right(x, 24), 255))
+    return out
+  let words = "<!doctype html><html><body><p>The quick brown fox jumps over the lazy dog and packs streams in pieces.</p></body></html>\n"
+  let at = 0
+  let row = 0
+  while at < size
+    let tag = f"<!-- {row} -->"
+    row += 1
+    for i in 0..length(tag)
+      if at < size
+        put_byte(out, at, tag[i])
+        at += 1
+    for i in 0..length(words)
+      if at < size
+        put_byte(out, at, words[i])
+        at += 1
+  return out
+
+fn test_brotli_repacker()
+  expect(new_repacker("BROTLI", false) == none and new_repacker("BROTLI", true) == none)
+  # Fixed Brotli streams made by Node 24 zlib.
+  let hello_br = from_letters("CwKAaGVsbG8D")
+  let empty_br = from_letters("Ow==")
+  let world_br = from_letters("GzIA+CXDyNz6EE6AGUaH0AIuKGnBvNBxAg==")
+  let html_br = from_letters("G+0AABRKq25LdbxkeeqHXxFkEywqxPKAva8LsOuyiFpEgxFOb/gcSjIRCZcYNuIQlkV7qEjnNlE+czZWDaYO5W0zAYvKq7suTBUHQH4r/kNqYPJ/ksB7UaITS7oCq/auOILgNzAlehazAw==")
+  let small_win_br = from_letters("ofhPACBQ25zWm9ePoiRNoaY84HZ9c1KtiDM7YGMMV2MFjVDPGSOaqQhh9WDUNc/DL0neClo+sVX1egEArmhdbAA=")
+  let noise_br = from_letters("ix+ASbYjkP1q10SxHov4ZdI/rBmG82DNOqcUge5byDWiD3zpVsMwnQp35FG+K5gFct9MuSaTAG3aR7Qhjvto1UKvHAM=")
+  let html_plain = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>The World</title></head><body><p>The quick brown fox jumps over the lazy dog in the middle of the afternoon, and the same words appear again in the World.</p></body></html>"
+  let small_win_plain = join(filled(40, "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda "), "")
+  let noise_plain = bytes(64)
+  for i in 0..64
+    put_byte(noise_plain, i, bit_and(i * 109 + 73, 255))
+  for piece in [1, 7, 65536]
+    let a = repack_in_pieces("brotli", true, hello_br, piece)
+    expect(a.ok and text_of(a.b, 0, length(a.b)) == "hello")
+    let e = repack_in_pieces("brotli", true, empty_br, piece)
+    expect(e.ok and length(e.b) == 0)
+    let w = repack_in_pieces("brotli", true, world_br, piece)
+    expect(w.ok and text_of(w.b, 0, length(w.b)) == "the time of the World, and of the time of the World")
+    let h = repack_in_pieces("brotli", true, html_br, piece)
+    expect(h.ok and text_of(h.b, 0, length(h.b)) == html_plain)
+    let sw = repack_in_pieces("brotli", true, small_win_br, piece)
+    expect(sw.ok and text_of(sw.b, 0, length(sw.b)) == small_win_plain)
+    let n = repack_in_pieces("brotli", true, noise_br, piece)
+    expect(n.ok and is_same(n.b, noise_plain))
+  # Round trips across sizes, kinds and piece sizes.
+  for size in [0, 1, 4096, 70000]
+    for kind in 0..3
+      if size <= 1 and kind > 0
+        continue
+      let src = brotli_sample(kind, size)
+      let pieces = [1, 7, 65536]
+      if size > 4096
+        pieces = [7, 65536]
+      for piece in pieces
+        let packed = repack_in_pieces("brotli", false, src, piece)
+        expect(packed.ok)
+        let back = repack_in_pieces("brotli", true, packed.b, piece)
+        expect(back.ok and is_same(back.b, src))
+        if kind == 0 and piece == 65536 and size >= 4096
+          let gz = repack_in_pieces("gzip", false, src, 65536)
+          expect(gz.ok and length(packed.b) <= length(gz.b))
+        if kind == 2 and piece == 65536 and size >= 4096
+          expect(length(packed.b) <= size + 16)
+  # Cut streams, trailing bytes (same and separate feed), bad padding and bit flips.
+  for size in 0..length(world_br)
+    expect(not repack_in_pieces("brotli", true, part_of(world_br, 0, size), 1).ok)
+  for extra in [copy(hello_br), copy(empty_br), copy(world_br)]
+    let with_extra = joined([copy(extra), one_byte(0)])
+    expect(not repack_in_pieces("brotli", true, with_extra, 65536).ok)
+    expect(not repack_in_pieces("brotli", true, with_extra, 1).ok)
+    let r = new_repacker("brotli", true)
+    if r
+      feed(r, copy(extra), false)
+      while length(next_part(r)) > 0
+        continue
+      expect(not r.broke)
+      feed(r, one_byte(0), false)
+      next_part(r)
+      expect(r.broke)
+  expect(not repack_in_pieces("brotli", true, one_byte(134), 1).ok)
+  expect(not repack_in_pieces("brotli", true, bytes_of(from_bytes([129, 0])), 1).ok)
+  for i in 0..length(world_br) * 8
+    let other = copy(world_br)
+    put_byte(other, i // 8, bit_xor(get_byte(world_br, i // 8), shift_left(1, i % 8)))
+    repack_in_pieces("brotli", true, other, 7)

@@ -1,0 +1,1120 @@
+# An incremental reader for RFC 7932 (Brotli) streams, plus tables shared with brotli_pack.na.
+
+record BrotliCode quick:[int32] first:[int] counts:[int] starts:[int] list:[int32] max_bits=0 single=-1
+
+record BrotliTurn kinds=1 now=0 before=1 left=16777216 types:BrotliCode sizes:BrotliCode
+
+enum BrotliStage
+  wbits1 wbits2 wbits3
+  metaLast metaEmpty metaNibbles
+  metaSkipRes metaSkipLen metaSkipBytes
+  metaLen metaUncompFlag metaUncomp
+  hdrTurnsKind hdrTurnsCountBits
+  hdrDistParams hdrLitModes
+  hdrCmapCount hdrCmapCountBits
+  cmapRleFlag cmapRleBits cmapSym cmapRleExtra cmapMtf
+  treeSkip treeSimpleCount treeSimpleSym treeSimpleSelect
+  treeCl treeSym treeSymExtra
+  turnType turnSizeCode turnSizeBits
+  cmdCode cmdInsBits cmdCpyBits
+  literals
+  distCode distBits
+  copyBytes dictBytes
+  done bad
+
+enum BrotliAfterTree turnType turnSize cmap litTree cmdTree distTree
+enum BrotliAfterTurn hdrNext cmd lit dist
+
+record BrotliUnpacker
+  stage=BrotliStage.wbits1
+  held=0
+  bits=0
+  window:bytes
+  window_cap=0
+  mask=0
+  place=0
+  history=0
+  max_back=0
+  recent:[int]
+  one=0
+  two=0
+  cases:[int]
+  words=""
+  changes:[text]
+  cl_order:[int]
+  cl_width:[int]
+  cl_size:[int]
+  turn_starts:[int]
+  turn_extra:[int]
+  ins_starts:[int]
+  ins_bits:[int]
+  cpy_starts:[int]
+  cpy_bits:[int]
+  ins_rows:[int]
+  cpy_rows:[int]
+  dist_step:[int]
+  dict_bits:[int]
+  is_last=false
+  mnibbles=0
+  skip_bytes=0
+  meta_left=0
+  turns:[BrotliTurn]
+  hdr_which=0
+  count_bits=0
+  small=0
+  direct=0
+  modes:[int]
+  lit_tree_count=0
+  dist_tree_count=0
+  lit_cases:[int]
+  dist_cases:[int]
+  lit_codes:[BrotliCode]
+  cmd_codes:[BrotliCode]
+  dist_codes:[BrotliCode]
+  after_tree=BrotliAfterTree.turnType
+  tree_letters=0
+  tree_wide=0
+  tree_simple_n=0
+  tree_simple:[int]
+  tree_cl_idx=0
+  tree_cl_room=32
+  tree_cl_used=0
+  tree_cl_one=0
+  tree_cl_sizes:[int]
+  tree_cl_code:BrotliCode
+  tree_sizes:[int]
+  tree_at=0
+  tree_before=8
+  tree_run=0
+  tree_running=0
+  tree_room=32768
+  tree_sym_val=0
+  built_code:BrotliCode
+  cmap_which=0
+  cmap_size=0
+  cmap_trees=0
+  cmap_rle_max=0
+  cmap_code:BrotliCode
+  cmap_out:[int]
+  cmap_at=0
+  cmap_sym_val=0
+  turn_which=0
+  after_turn=BrotliAfterTurn.hdrNext
+  turn_sym=0
+  cmd=0
+  ins_code=0
+  cpy_code=0
+  ins_left=0
+  cpy_left=0
+  way=0
+  dbits=0
+  drest=0
+  back=0
+  dict_buf:[int]
+  dict_at=0
+
+fn brotli_cl_order() -> [int]
+  return [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+fn brotli_ins_starts() -> [int]
+  return [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594]
+
+fn brotli_ins_bits() -> [int]
+  return [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24]
+
+fn brotli_cpy_starts() -> [int]
+  return [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118]
+
+fn brotli_cpy_bits() -> [int]
+  return [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24]
+
+fn brotli_dist_step() -> [int]
+  return [-1, 1, -2, 2, -3, 3]
+
+fn new_brotli_unpacker() -> BrotliUnpacker
+  let u = BrotliUnpacker(window=bytes(0), recent=[4, 11, 15, 16], cl_order=brotli_cl_order(), cl_width=[2, 2, 2, 3, 2, 2, 2, 4], cl_size=[0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5])
+  u.turn_starts = [1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625]
+  u.turn_extra = [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24]
+  u.ins_starts = brotli_ins_starts()
+  u.ins_bits = brotli_ins_bits()
+  u.cpy_starts = brotli_cpy_starts()
+  u.cpy_bits = brotli_cpy_bits()
+  u.ins_rows = [0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16]
+  u.cpy_rows = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16]
+  u.dist_step = brotli_dist_step()
+  u.dict_bits = [10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5]
+  u.turns = [BrotliTurn(), BrotliTurn(), BrotliTurn()]
+  return u
+
+fn br_coded(sizes: [int], one: int) -> BrotliCode
+  let out = BrotliCode(quick=filled(512, -1), first=filled(17, 0), counts=filled(17, 0), starts=filled(17, 0))
+  if one >= 0
+    out.max_bits = 0
+    out.single = one
+    return out
+  let longest = 0
+  for size in sizes
+    if size > 0
+      out.counts[size] += 1
+      longest = max(longest, size)
+  out.max_bits = longest
+  let code = 0
+  let start = 0
+  for size in 1..16
+    code = (code + out.counts[size - 1]) * 2
+    out.first[size] = code
+    out.starts[size] = start
+    start += out.counts[size]
+  let next = copy(out.starts)
+  out.list = filled(start, 0)
+  for i, size in sizes
+    if size == 0
+      continue
+    let place = next[size]
+    next[size] += 1
+    out.list[place] = i
+    if size <= 9
+      let x = out.first[size] + place - out.starts[size]
+      let turned = 0
+      for k in 0..size
+        turned = turned * 2 + bit_and(shift_right(x, k), 1)
+      while turned < 512
+        out.quick[turned] = i * 16 + size
+        turned += shift_left(1, size)
+  return out
+
+# How the two bytes before a letter say which code it has: 512 numbers for each of the 4 ways.
+fn br_cases_table() -> [int]
+  let out = filled(2048, 0)
+  let signs = [0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 12, 16, 12, 12, 20, 12, 16, 24, 28, 12, 12, 32, 12, 36, 12, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 32, 32, 24, 40, 28, 12, 12]
+  let big = [48, 52, 52, 52, 48, 52, 52, 52, 48, 52, 52, 52, 52, 52, 48, 52, 52, 52, 52, 52, 48, 52, 52, 52, 52, 52]
+  for x in 0..256
+    out[x] = x % 64
+    out[512 + x] = x // 4
+    let one = 0
+    let two = 0
+    if x < 65
+      one = signs[x]
+    else if x < 91
+      one = big[x - 65]
+    else if x == 91
+      one = 24
+    else if x == 93
+      one = 28
+    else if x < 97
+      one = 12
+    else if x < 123
+      one = big[x - 97] + 8
+    else if x == 123
+      one = 24
+    else if x == 124 or x == 126
+      one = 12
+    else if x == 125
+      one = 28
+    else if x >= 128
+      one = x % 2
+      if x >= 192
+        one += 2
+    if x >= 48 and x <= 57 or x >= 65 and x <= 90 or x >= 224
+      two = 2
+    else if x >= 97 and x <= 122
+      two = 3
+    else if x > 32 and x < 127
+      two = 1
+    out[1024 + x] = one
+    out[1280 + x] = two
+    let sign = 0
+    for from in [1, 16, 64, 128, 192, 240, 255]
+      if x >= from
+        sign += 1
+    out[1536 + x] = sign * 8
+    out[1792 + x] = sign
+  return out
+
+fn br_fill(u: BrotliUnpacker, input: DeflateInput, count: int)
+  while u.bits < count and input.at < length(input.data)
+    u.held = bit_or(u.held, shift_left(get_byte(input.data, input.at), u.bits))
+    u.bits += 8
+    input.at += 1
+
+fn br_bits(u: BrotliUnpacker, input: DeflateInput, count: int) -> int
+  if count == 0
+    return 0
+  br_fill(u, input, count)
+  if u.bits < count
+    return -1
+  let out = bit_and(u.held, shift_left(1, count) - 1)
+  u.held = shift_right(u.held, count)
+  u.bits -= count
+  return out
+
+fn br_code(u: BrotliUnpacker, input: DeflateInput, codes: BrotliCode) -> int
+  if codes.max_bits == 0
+    return codes.single
+  br_fill(u, input, codes.max_bits)
+  if u.bits == 0
+    return -1
+  let quick = codes.quick[bit_and(u.held, 511)]
+  if quick >= 0
+    let width = quick % 16
+    if u.bits < width
+      return -1
+    u.held = shift_right(u.held, width)
+    u.bits -= width
+    return quick // 16
+  let val = 0
+  let limit = min(u.bits, codes.max_bits)
+  for size in 1..limit + 1
+    val = val * 2 + bit_and(shift_right(u.held, size - 1), 1)
+    let place = val - codes.first[size]
+    if place >= 0 and place < codes.counts[size]
+      u.held = shift_right(u.held, size)
+      u.bits -= size
+      return codes.list[codes.starts[size] + place]
+  if u.bits >= codes.max_bits
+    return -2
+  return -1
+
+fn br_align_zero(u: BrotliUnpacker) -> bool
+  let pad = u.bits % 8
+  if pad > 0
+    let rem = bit_and(u.held, shift_left(1, pad) - 1)
+    u.held = shift_right(u.held, pad)
+    u.bits -= pad
+    if rem != 0
+      return false
+  return true
+
+fn br_put(u: BrotliUnpacker, out: bytes, at: int, byte: int)
+  if u.place == length(u.window)
+    let next_cap = min(u.window_cap, max(4096, length(u.window) * 2))
+    let grown = bytes(next_cap)
+    if length(u.window) > 0
+      put_bytes(grown, 0, u.window)
+    u.window = grown
+    u.mask = next_cap - 1
+  put_byte(u.window, u.place, byte)
+  u.place += 1
+  if u.place == u.window_cap
+    u.place = 0
+  if u.history < u.max_back
+    u.history += 1
+  u.two = u.one
+  u.one = byte
+  if length(out) != 0
+    put_byte(out, at, byte)
+
+fn br_start_tree(u: BrotliUnpacker, letters: int, after: BrotliAfterTree)
+  u.tree_letters = letters
+  u.after_tree = after
+  u.stage = BrotliStage.treeSkip
+
+fn br_start_turn(u: BrotliUnpacker, which: int, after: BrotliAfterTurn, need_type: bool)
+  u.turn_which = which
+  u.after_turn = after
+  if need_type
+    u.stage = BrotliStage.turnType
+  else
+    u.stage = BrotliStage.turnSizeCode
+
+fn br_finish_tree(u: BrotliUnpacker)
+  let code = take u.built_code
+  if not code
+    u.stage = BrotliStage.bad
+    return
+  match u.after_tree
+    BrotliAfterTree.turnType
+      u.turns[u.hdr_which].types = code
+      br_start_tree(u, 26, BrotliAfterTree.turnSize)
+    BrotliAfterTree.turnSize
+      u.turns[u.hdr_which].sizes = code
+      br_start_turn(u, u.hdr_which, BrotliAfterTurn.hdrNext, false)
+    BrotliAfterTree.cmap
+      u.cmap_code = code
+      u.cmap_at = 0
+      u.stage = BrotliStage.cmapSym
+    BrotliAfterTree.litTree
+      push(u.lit_codes, code)
+      if length(u.lit_codes) < u.lit_tree_count
+        br_start_tree(u, 256, BrotliAfterTree.litTree)
+      else
+        clear(u.cmd_codes)
+        br_start_tree(u, 704, BrotliAfterTree.cmdTree)
+    BrotliAfterTree.cmdTree
+      push(u.cmd_codes, code)
+      if length(u.cmd_codes) < u.turns[1].kinds
+        br_start_tree(u, 704, BrotliAfterTree.cmdTree)
+      else
+        clear(u.dist_codes)
+        br_start_tree(u, 16 + u.direct + shift_left(48, u.small), BrotliAfterTree.distTree)
+    BrotliAfterTree.distTree
+      push(u.dist_codes, code)
+      if length(u.dist_codes) < u.dist_tree_count
+        br_start_tree(u, 16 + u.direct + shift_left(48, u.small), BrotliAfterTree.distTree)
+      else
+        if length(u.cases) == 0
+          u.cases = br_cases_table()
+        u.stage = BrotliStage.cmdCode
+
+fn br_finish_turn(u: BrotliUnpacker)
+  match u.after_turn
+    BrotliAfterTurn.hdrNext
+      u.hdr_which += 1
+      if u.hdr_which < 3
+        u.stage = BrotliStage.hdrTurnsKind
+      else
+        u.stage = BrotliStage.hdrDistParams
+    BrotliAfterTurn.cmd
+      u.stage = BrotliStage.cmdCode
+    BrotliAfterTurn.lit
+      u.stage = BrotliStage.literals
+    BrotliAfterTurn.dist
+      u.stage = BrotliStage.distCode
+
+fn br_finish_cmap(u: BrotliUnpacker)
+  if u.cmap_which == 0
+    u.lit_cases = take u.cmap_out
+    u.cmap_out = []
+    u.cmap_which = 1
+    u.stage = BrotliStage.hdrCmapCount
+  else
+    u.dist_cases = take u.cmap_out
+    u.cmap_out = []
+    clear(u.lit_codes)
+    br_start_tree(u, 256, BrotliAfterTree.litTree)
+
+fn br_push_unmasked(u: BrotliUnpacker, what: text)
+  let i = 0
+  while i < length(what)
+    if what[i] == 37 and i + 2 < length(what)
+      let hi = find("0123456789abcdef", slice(what, i + 1, i + 2))
+      let lo = find("0123456789abcdef", slice(what, i + 2, i + 3))
+      push(u.dict_buf, hi * 16 + lo)
+      i += 2
+    else
+      push(u.dict_buf, what[i])
+    i += 1
+
+fn br_build_dict_word(u: BrotliUnpacker, which: int, size: int) -> bool
+  if size < 4 or size > 24
+    return false
+  if length(u.changes) == 0
+    u.words = embed("brotli.bin")
+    u.changes = lines(embed("brotli.txt"))
+  let bits = u.dict_bits[size - 4]
+  let start = 0
+  for i in 4..size
+    start += shift_left(i, u.dict_bits[i - 4])
+  let change = shift_right(which, bits)
+  if change < 0 or change > 120 or change >= length(u.changes)
+    return false
+  start += bit_and(which, shift_left(1, bits) - 1) * size
+  if start + size > length(u.words)
+    return false
+  let row = split(u.changes[change], " ")
+  if length(row) < 3
+    return false
+  let w_start = start
+  let w_end = start + size
+  let how = int(row[1]) else 0
+  if how < 0
+    w_end = start + max(size + how, 0)
+  else if how > 0 and how < 10
+    w_start = start + min(how, size)
+  clear(u.dict_buf)
+  br_push_unmasked(u, row[0])
+  let from = length(u.dict_buf)
+  for i in w_start..w_end
+    push(u.dict_buf, u.words[i])
+  let to = length(u.dict_buf)
+  br_push_unmasked(u, row[2])
+  if length(u.dict_buf) > u.meta_left
+    return false
+  if how >= 10
+    let i = from
+    while i < to
+      let c = u.dict_buf[i]
+      if c < 192
+        if c >= 97 and c <= 122
+          u.dict_buf[i] = c - 32
+        i += 1
+      else if c < 224
+        if i + 1 < to
+          u.dict_buf[i + 1] = bit_xor(u.dict_buf[i + 1], 32)
+        i += 2
+      else
+        if i + 2 < to
+          u.dict_buf[i + 2] = bit_xor(u.dict_buf[i + 2], 5)
+        i += 3
+      if how == 10
+        break
+  u.dict_at = 0
+  return true
+
+fn br_push_recent(u: BrotliUnpacker, back: int)
+  u.recent[3] = u.recent[2]
+  u.recent[2] = u.recent[1]
+  u.recent[1] = u.recent[0]
+  u.recent[0] = back
+
+fn br_apply_distance(u: BrotliUnpacker, back: int, update_recent: bool)
+  if back <= 0
+    u.stage = BrotliStage.bad
+    return
+  u.back = back
+  if back > u.history
+    if br_build_dict_word(u, back - u.history - 1, u.cpy_left)
+      u.stage = BrotliStage.dictBytes
+    else
+      u.stage = BrotliStage.bad
+  else
+    if update_recent
+      br_push_recent(u, back)
+    if u.cpy_left > u.meta_left
+      u.stage = BrotliStage.bad
+    else
+      u.stage = BrotliStage.copyBytes
+
+fn br_end_meta(u: BrotliUnpacker)
+  if u.is_last
+    if br_align_zero(u)
+      u.stage = BrotliStage.done
+    else
+      u.stage = BrotliStage.bad
+  else
+    u.stage = BrotliStage.metaLast
+
+fn unbrotli_piece(u: BrotliUnpacker, input: DeflateInput, out: bytes) -> int
+  let size = 0
+  while size < 65536
+    match u.stage
+      BrotliStage.wbits1
+        let x = br_bits(u, input, 1)
+        if x < 0
+          break
+        if x == 0
+          u.window_cap = 65536
+          u.max_back = 65520
+          u.stage = BrotliStage.metaLast
+        else
+          u.stage = BrotliStage.wbits2
+      BrotliStage.wbits2
+        let n = br_bits(u, input, 3)
+        if n < 0
+          break
+        if n > 0
+          u.window_cap = shift_left(1, 17 + n)
+          u.max_back = u.window_cap - 16
+          u.stage = BrotliStage.metaLast
+        else
+          u.stage = BrotliStage.wbits3
+      BrotliStage.wbits3
+        let n = br_bits(u, input, 3)
+        if n < 0
+          break
+        if n == 1
+          u.stage = BrotliStage.bad
+        else
+          let wb = 8 + n
+          if n == 0
+            wb = 17
+          u.window_cap = shift_left(1, wb)
+          u.max_back = u.window_cap - 16
+          u.stage = BrotliStage.metaLast
+      BrotliStage.metaLast
+        let x = br_bits(u, input, 1)
+        if x < 0
+          break
+        u.is_last = x == 1
+        if u.is_last
+          u.stage = BrotliStage.metaEmpty
+        else
+          u.stage = BrotliStage.metaNibbles
+      BrotliStage.metaEmpty
+        let x = br_bits(u, input, 1)
+        if x < 0
+          break
+        if x == 1
+          if br_align_zero(u)
+            u.stage = BrotliStage.done
+          else
+            u.stage = BrotliStage.bad
+        else
+          u.stage = BrotliStage.metaNibbles
+      BrotliStage.metaNibbles
+        let x = br_bits(u, input, 2)
+        if x < 0
+          break
+        u.mnibbles = x + 4
+        if u.mnibbles == 7
+          u.stage = BrotliStage.metaSkipRes
+        else
+          u.stage = BrotliStage.metaLen
+      BrotliStage.metaSkipRes
+        let x = br_bits(u, input, 3)
+        if x < 0
+          break
+        if bit_and(x, 1) != 0
+          u.stage = BrotliStage.bad
+        else
+          u.skip_bytes = shift_right(x, 1)
+          if u.skip_bytes == 0
+            if not br_align_zero(u)
+              u.stage = BrotliStage.bad
+            else if u.is_last
+              u.stage = BrotliStage.done
+            else
+              u.stage = BrotliStage.metaLast
+          else
+            u.stage = BrotliStage.metaSkipLen
+      BrotliStage.metaSkipLen
+        let x = br_bits(u, input, u.skip_bytes * 8)
+        if x < 0
+          break
+        if u.skip_bytes > 1 and x < shift_left(1, (u.skip_bytes - 1) * 8)
+          u.stage = BrotliStage.bad
+        else if not br_align_zero(u)
+          u.stage = BrotliStage.bad
+        else
+          u.meta_left = x + 1
+          u.stage = BrotliStage.metaSkipBytes
+      BrotliStage.metaSkipBytes
+        while u.meta_left > 0 and u.bits >= 8
+          br_bits(u, input, 8)
+          u.meta_left -= 1
+        if u.meta_left > 0
+          let avail = length(input.data) - input.at
+          if avail == 0
+            break
+          let skip = min(u.meta_left, avail)
+          input.at += skip
+          u.meta_left -= skip
+        if u.meta_left == 0
+          if u.is_last
+            u.stage = BrotliStage.done
+          else
+            u.stage = BrotliStage.metaLast
+      BrotliStage.metaLen
+        let x = br_bits(u, input, u.mnibbles * 4)
+        if x < 0
+          break
+        if u.mnibbles > 4 and x < shift_left(1, (u.mnibbles - 1) * 4)
+          u.stage = BrotliStage.bad
+        else
+          u.meta_left = x + 1
+          if not u.is_last
+            u.stage = BrotliStage.metaUncompFlag
+          else
+            u.hdr_which = 0
+            u.stage = BrotliStage.hdrTurnsKind
+      BrotliStage.metaUncompFlag
+        let x = br_bits(u, input, 1)
+        if x < 0
+          break
+        if x == 1
+          if not br_align_zero(u)
+            u.stage = BrotliStage.bad
+          else
+            u.stage = BrotliStage.metaUncomp
+        else
+          u.hdr_which = 0
+          u.stage = BrotliStage.hdrTurnsKind
+      BrotliStage.metaUncomp
+        while u.meta_left > 0 and size < 65536
+          if u.bits >= 8
+            br_put(u, out, size, br_bits(u, input, 8))
+            size += 1
+            u.meta_left -= 1
+          else
+            if input.at >= length(input.data)
+              break
+            br_put(u, out, size, get_byte(input.data, input.at))
+            input.at += 1
+            size += 1
+            u.meta_left -= 1
+        if u.meta_left == 0
+          u.stage = BrotliStage.metaLast
+        else if size < 65536
+          break
+      BrotliStage.hdrTurnsKind
+        br_fill(u, input, 1)
+        if u.bits < 1
+          break
+        if bit_and(u.held, 1) == 0
+          br_bits(u, input, 1)
+          u.turns[u.hdr_which] = BrotliTurn()
+          u.hdr_which += 1
+          if u.hdr_which < 3
+            u.stage = BrotliStage.hdrTurnsKind
+          else
+            u.stage = BrotliStage.hdrDistParams
+        else
+          let x = br_bits(u, input, 4)
+          if x < 0
+            break
+          u.count_bits = shift_right(x, 1)
+          u.stage = BrotliStage.hdrTurnsCountBits
+      BrotliStage.hdrTurnsCountBits
+        let extra = br_bits(u, input, u.count_bits)
+        if extra < 0
+          break
+        let kinds = shift_left(1, u.count_bits) + 1 + extra
+        u.turns[u.hdr_which] = BrotliTurn(kinds=kinds)
+        br_start_tree(u, kinds + 2, BrotliAfterTree.turnType)
+      BrotliStage.hdrDistParams
+        let x = br_bits(u, input, 6)
+        if x < 0
+          break
+        u.small = bit_and(x, 3)
+        u.direct = shift_left(shift_right(x, 2), u.small)
+        clear(u.modes)
+        u.stage = BrotliStage.hdrLitModes
+      BrotliStage.hdrLitModes
+        let stalled = false
+        while length(u.modes) < u.turns[0].kinds
+          let x = br_bits(u, input, 2)
+          if x < 0
+            stalled = true
+            break
+          push(u.modes, x * 512)
+        if stalled
+          break
+        u.cmap_which = 0
+        u.stage = BrotliStage.hdrCmapCount
+      BrotliStage.hdrCmapCount
+        br_fill(u, input, 1)
+        if u.bits < 1
+          break
+        if bit_and(u.held, 1) == 0
+          br_bits(u, input, 1)
+          if u.cmap_which == 0
+            u.lit_tree_count = 1
+            u.cmap_out = filled(u.turns[0].kinds * 64, 0)
+          else
+            u.dist_tree_count = 1
+            u.cmap_out = filled(u.turns[2].kinds * 4, 0)
+          br_finish_cmap(u)
+        else
+          let x = br_bits(u, input, 4)
+          if x < 0
+            break
+          u.count_bits = shift_right(x, 1)
+          u.stage = BrotliStage.hdrCmapCountBits
+      BrotliStage.hdrCmapCountBits
+        let extra = br_bits(u, input, u.count_bits)
+        if extra < 0
+          break
+        let count = shift_left(1, u.count_bits) + 1 + extra
+        if u.cmap_which == 0
+          u.lit_tree_count = count
+          u.cmap_size = u.turns[0].kinds * 64
+        else
+          u.dist_tree_count = count
+          u.cmap_size = u.turns[2].kinds * 4
+        u.cmap_trees = count
+        u.cmap_out = filled(u.cmap_size, 0)
+        u.stage = BrotliStage.cmapRleFlag
+      BrotliStage.cmapRleFlag
+        let x = br_bits(u, input, 1)
+        if x < 0
+          break
+        if x == 0
+          u.cmap_rle_max = 0
+          br_start_tree(u, u.cmap_trees, BrotliAfterTree.cmap)
+        else
+          u.stage = BrotliStage.cmapRleBits
+      BrotliStage.cmapRleBits
+        let x = br_bits(u, input, 4)
+        if x < 0
+          break
+        u.cmap_rle_max = x + 1
+        br_start_tree(u, u.cmap_trees + u.cmap_rle_max, BrotliAfterTree.cmap)
+      BrotliStage.cmapSym
+        let code = u.cmap_code
+        if not code
+          u.stage = BrotliStage.bad
+          continue
+        let stalled = false
+        while u.cmap_at < u.cmap_size
+          let x = br_code(u, input, code)
+          if x == -1
+            stalled = true
+            break
+          if x < 0
+            u.stage = BrotliStage.bad
+            break
+          if x == 0
+            u.cmap_at += 1
+          else if x <= u.cmap_rle_max
+            u.cmap_sym_val = x
+            u.stage = BrotliStage.cmapRleExtra
+            break
+          else
+            u.cmap_out[u.cmap_at] = x - u.cmap_rle_max
+            u.cmap_at += 1
+        if stalled
+          break
+        if u.stage == BrotliStage.cmapSym and u.cmap_at >= u.cmap_size
+          u.stage = BrotliStage.cmapMtf
+      BrotliStage.cmapRleExtra
+        let extra = br_bits(u, input, u.cmap_sym_val)
+        if extra < 0
+          break
+        u.cmap_at += shift_left(1, u.cmap_sym_val) + extra
+        if u.cmap_at > u.cmap_size
+          u.stage = BrotliStage.bad
+        else if u.cmap_at == u.cmap_size
+          u.stage = BrotliStage.cmapMtf
+        else
+          u.stage = BrotliStage.cmapSym
+      BrotliStage.cmapMtf
+        let x = br_bits(u, input, 1)
+        if x < 0
+          break
+        if x == 1
+          let list: [int] = []
+          for i in 0..256
+            push(list, i)
+          for i in 0..u.cmap_size
+            let place = u.cmap_out[i]
+            let val = list[place]
+            u.cmap_out[i] = val
+            while place > 0
+              list[place] = list[place - 1]
+              place -= 1
+            list[0] = val
+        br_finish_cmap(u)
+      BrotliStage.treeSkip
+        let skipped = br_bits(u, input, 2)
+        if skipped < 0
+          break
+        if skipped == 1
+          let wide = 0
+          while shift_left(1, wide) < u.tree_letters
+            wide += 1
+          u.tree_wide = wide
+          u.stage = BrotliStage.treeSimpleCount
+        else
+          u.tree_cl_idx = skipped
+          u.tree_cl_room = 32
+          u.tree_cl_used = 0
+          u.tree_cl_one = 0
+          u.tree_cl_sizes = filled(18, 0)
+          u.stage = BrotliStage.treeCl
+      BrotliStage.treeSimpleCount
+        let x = br_bits(u, input, 2)
+        if x < 0
+          break
+        u.tree_simple_n = x + 1
+        clear(u.tree_simple)
+        u.stage = BrotliStage.treeSimpleSym
+      BrotliStage.treeSimpleSym
+        let stalled = false
+        while length(u.tree_simple) < u.tree_simple_n
+          let sym = br_bits(u, input, u.tree_wide)
+          if sym < 0
+            stalled = true
+            break
+          if sym >= u.tree_letters or contains(u.tree_simple, sym)
+            u.stage = BrotliStage.bad
+            break
+          push(u.tree_simple, sym)
+        if stalled
+          break
+        if u.stage != BrotliStage.treeSimpleSym
+          continue
+        if u.tree_simple_n == 1
+          let nothing: [int] = []
+          u.built_code = br_coded(nothing, u.tree_simple[0])
+          br_finish_tree(u)
+        else if u.tree_simple_n == 4
+          u.stage = BrotliStage.treeSimpleSelect
+        else
+          let sizes = filled(u.tree_letters, 0)
+          let each = [1, 1]
+          if u.tree_simple_n == 3
+            each = [1, 2, 2]
+          for i, sym in u.tree_simple
+            sizes[sym] = each[i]
+          u.built_code = br_coded(sizes, -1)
+          br_finish_tree(u)
+      BrotliStage.treeSimpleSelect
+        let x = br_bits(u, input, 1)
+        if x < 0
+          break
+        let sizes = filled(u.tree_letters, 0)
+        let each = [2, 2, 2, 2]
+        if x == 1
+          each = [1, 2, 3, 3]
+        for i, sym in u.tree_simple
+          sizes[sym] = each[i]
+        u.built_code = br_coded(sizes, -1)
+        br_finish_tree(u)
+      BrotliStage.treeCl
+        let stalled = false
+        while u.tree_cl_idx < 18 and u.tree_cl_room > 0
+          br_fill(u, input, 4)
+          if u.bits < 2
+            stalled = true
+            break
+          let four = bit_and(u.held, 15)
+          let w = u.cl_width[four % 8]
+          if u.bits < w
+            stalled = true
+            break
+          br_bits(u, input, w)
+          let sz = u.cl_size[four]
+          let place = u.cl_order[u.tree_cl_idx]
+          u.tree_cl_idx += 1
+          u.tree_cl_sizes[place] = sz
+          if sz > 0
+            u.tree_cl_room -= shift_right(32, sz)
+            u.tree_cl_used += 1
+            u.tree_cl_one = place
+        if stalled
+          break
+        if u.tree_cl_room < 0 or (u.tree_cl_room != 0 and u.tree_cl_used != 1)
+          u.stage = BrotliStage.bad
+          continue
+        let one = -1
+        if u.tree_cl_used == 1
+          one = u.tree_cl_one
+        u.tree_cl_code = br_coded(u.tree_cl_sizes, one)
+        u.tree_sizes = filled(u.tree_letters, 0)
+        u.tree_at = 0
+        u.tree_before = 8
+        u.tree_run = 0
+        u.tree_running = 0
+        u.tree_room = 32768
+        u.stage = BrotliStage.treeSym
+      BrotliStage.treeSym
+        let cl_code = u.tree_cl_code
+        if not cl_code
+          u.stage = BrotliStage.bad
+          continue
+        let stalled = false
+        while u.tree_at < u.tree_letters and u.tree_room > 0
+          let x = br_code(u, input, cl_code)
+          if x == -1
+            stalled = true
+            break
+          if x < 0
+            u.stage = BrotliStage.bad
+            break
+          if x < 16
+            u.tree_run = 0
+            u.tree_sizes[u.tree_at] = x
+            u.tree_at += 1
+            if x > 0
+              u.tree_before = x
+              u.tree_room -= shift_right(32768, x)
+          else
+            u.tree_sym_val = x
+            u.stage = BrotliStage.treeSymExtra
+            break
+        if stalled
+          break
+        if u.stage == BrotliStage.treeSym
+          if u.tree_room != 0
+            u.stage = BrotliStage.bad
+          else
+            u.built_code = br_coded(u.tree_sizes, -1)
+            br_finish_tree(u)
+      BrotliStage.treeSymExtra
+        let extra = br_bits(u, input, u.tree_sym_val - 14)
+        if extra < 0
+          break
+        let sz = 0
+        if u.tree_sym_val == 16
+          sz = u.tree_before
+        if u.tree_running != sz
+          u.tree_run = 0
+          u.tree_running = sz
+        let had = u.tree_run
+        if u.tree_run > 0
+          u.tree_run = shift_left(u.tree_run - 2, u.tree_sym_val - 14)
+        u.tree_run += extra + 3
+        let delta = u.tree_run - had
+        if u.tree_at + delta > u.tree_letters
+          u.stage = BrotliStage.bad
+          continue
+        for i in 0..delta
+          u.tree_sizes[u.tree_at] = sz
+          u.tree_at += 1
+        if sz > 0
+          u.tree_room -= shift_left(delta, 15 - sz)
+        if u.tree_room < 0
+          u.stage = BrotliStage.bad
+        else
+          u.stage = BrotliStage.treeSym
+      BrotliStage.turnType
+        let t = u.turns[u.turn_which]
+        let types = t.types
+        if not types
+          u.stage = BrotliStage.bad
+          continue
+        let x = br_code(u, input, types)
+        if x == -1
+          break
+        if x < 0 or x >= t.kinds + 2
+          u.stage = BrotliStage.bad
+          continue
+        let now = x - 2
+        if x == 0
+          now = t.before
+        else if x == 1
+          now = (t.now + 1) % t.kinds
+        t.before = t.now
+        t.now = now
+        u.stage = BrotliStage.turnSizeCode
+      BrotliStage.turnSizeCode
+        let t = u.turns[u.turn_which]
+        let sizes = t.sizes
+        if not sizes
+          u.stage = BrotliStage.bad
+          continue
+        let x = br_code(u, input, sizes)
+        if x == -1
+          break
+        if x < 0 or x > 25
+          u.stage = BrotliStage.bad
+        else
+          u.turn_sym = x
+          u.stage = BrotliStage.turnSizeBits
+      BrotliStage.turnSizeBits
+        let extra = br_bits(u, input, u.turn_extra[u.turn_sym])
+        if extra < 0
+          break
+        u.turns[u.turn_which].left = u.turn_starts[u.turn_sym] + extra
+        br_finish_turn(u)
+      BrotliStage.cmdCode
+        if u.meta_left == 0
+          br_end_meta(u)
+          continue
+        let tc = u.turns[1]
+        if tc.left == 0
+          if tc.kinds > 1
+            br_start_turn(u, 1, BrotliAfterTurn.cmd, true)
+            continue
+          tc.left = 16777216
+        let x = br_code(u, input, u.cmd_codes[tc.now])
+        if x == -1
+          break
+        if x < 0 or x > 703
+          u.stage = BrotliStage.bad
+          continue
+        tc.left -= 1
+        u.cmd = x
+        u.ins_code = u.ins_rows[x // 64] + x // 8 % 8
+        u.cpy_code = u.cpy_rows[x // 64] + x % 8
+        u.stage = BrotliStage.cmdInsBits
+      BrotliStage.cmdInsBits
+        let extra = br_bits(u, input, u.ins_bits[u.ins_code])
+        if extra < 0
+          break
+        u.ins_left = u.ins_starts[u.ins_code] + extra
+        u.stage = BrotliStage.cmdCpyBits
+      BrotliStage.cmdCpyBits
+        let extra = br_bits(u, input, u.cpy_bits[u.cpy_code])
+        if extra < 0
+          break
+        u.cpy_left = u.cpy_starts[u.cpy_code] + extra
+        if u.ins_left > u.meta_left
+          u.stage = BrotliStage.bad
+        else
+          u.stage = BrotliStage.literals
+      BrotliStage.literals
+        let stalled = false
+        while u.ins_left > 0 and size < 65536
+          let tl = u.turns[0]
+          if tl.left == 0
+            if tl.kinds > 1
+              br_start_turn(u, 0, BrotliAfterTurn.lit, true)
+              break
+            tl.left = 16777216
+          let mode = u.modes[tl.now]
+          let ctx = bit_or(u.cases[mode + u.one], u.cases[mode + 256 + u.two])
+          let lit = br_code(u, input, u.lit_codes[u.lit_cases[tl.now * 64 + ctx]])
+          if lit == -1
+            stalled = true
+            break
+          if lit < 0 or lit > 255
+            u.stage = BrotliStage.bad
+            break
+          tl.left -= 1
+          br_put(u, out, size, lit)
+          size += 1
+          u.ins_left -= 1
+          u.meta_left -= 1
+        if stalled
+          break
+        if u.stage != BrotliStage.literals
+          continue
+        if u.ins_left > 0
+          break
+        if u.meta_left == 0
+          br_end_meta(u)
+          continue
+        if u.cmd < 128
+          u.way = 0
+          br_apply_distance(u, u.recent[0], false)
+        else
+          u.stage = BrotliStage.distCode
+      BrotliStage.distCode
+        let td = u.turns[2]
+        if td.left == 0
+          if td.kinds > 1
+            br_start_turn(u, 2, BrotliAfterTurn.dist, true)
+            continue
+          td.left = 16777216
+        let dctx = min(u.cpy_left - 2, 3)
+        let way = br_code(u, input, u.dist_codes[u.dist_cases[td.now * 4 + dctx]])
+        if way == -1
+          break
+        if way < 0
+          u.stage = BrotliStage.bad
+          continue
+        td.left -= 1
+        u.way = way
+        if way < 16 + u.direct
+          let back = 0
+          if way < 4
+            back = u.recent[way]
+          else if way < 16
+            back = u.recent[(way - 4) // 6] + u.dist_step[(way - 4) % 6]
+          else
+            back = way - 15
+          br_apply_distance(u, back, way != 0)
+        else
+          u.drest = way - u.direct - 16
+          u.dbits = 1 + shift_right(u.drest, u.small + 1)
+          u.stage = BrotliStage.distBits
+      BrotliStage.distBits
+        let extra = br_bits(u, input, u.dbits)
+        if extra < 0
+          break
+        let start = shift_left(2 + bit_and(shift_right(u.drest, u.small), 1), u.dbits) - 4
+        let back = shift_left(start + extra, u.small) + bit_and(u.drest, shift_left(1, u.small) - 1) + u.direct + 1
+        br_apply_distance(u, back, true)
+      BrotliStage.copyBytes
+        let count = min(u.cpy_left, 65536 - size)
+        for i in 0..count
+          let byte = get_byte(u.window, bit_and(u.place - u.back, u.mask))
+          br_put(u, out, size + i, byte)
+        size += count
+        u.cpy_left -= count
+        u.meta_left -= count
+        if u.cpy_left == 0
+          u.stage = BrotliStage.cmdCode
+      BrotliStage.dictBytes
+        let count = min(length(u.dict_buf) - u.dict_at, 65536 - size)
+        for i in 0..count
+          br_put(u, out, size + i, u.dict_buf[u.dict_at])
+          u.dict_at += 1
+        size += count
+        u.meta_left -= count
+        if u.dict_at == length(u.dict_buf)
+          u.stage = BrotliStage.cmdCode
+      BrotliStage.done, BrotliStage.bad
+        break
+  return size

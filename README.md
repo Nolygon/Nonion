@@ -184,7 +184,7 @@ Service workers are there but turned off, because they only do half of their wor
 
 `caches` works in pages and workers over a safe connection, with 140 of 149 public tests right. The other nine need a test server that runs Python. Each website has one file with the list of its caches, and answers above 4 KB have files of their own, so a step only reads and writes what it needs. With 15 MB in 150 answers, a search that finds nothing takes 0.1 ms, reading an answer 0.6 ms and storing a small one 0.25 ms. A tab can delete a cache that another tab still has open, and that tab then loses its large answers.
 
-`CompressionStream` and `DecompressionStream` pack and unpack `gzip`, `deflate` and `deflate-raw` in pages and workers. 233 of 320 public tests are right. Of the others, 74 are about Brotli, which these two can't do yet, 12 need shared memory, and one needs a helper file that wasn't there.
+`CompressionStream` and `DecompressionStream` pack and unpack `gzip`, `deflate`, `deflate-raw` and `brotli` in pages and workers. 302 of 320 public tests are right. Of the others, 16 need shared memory, one needs a helper file that wasn't there, and one is about Brotli's large window, which isn't in the standard.
 
 `navigator.locks` works between the page, its frames and its workers, but not yet between tabs, because each tab runs in a process of its own. `scheduler` has `postTask` and `yield`, with priorities that can change. 235 of 275 public tests for these two and for stopping things with `AbortSignal` are right. Of the other 40, 23 are about pages that are kept after leaving them, which this engine doesn't do.
 

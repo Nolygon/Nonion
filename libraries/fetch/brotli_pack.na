@@ -1,0 +1,634 @@
+# Packs RFC 7932 (Brotli) meta-blocks with a 1 MiB window and bounded hash chains.
+
+const br_win_cap = 1048576
+const br_max_back = 1048560
+const br_block_size = 65536
+const br_hash_size = 32768
+const br_link_size = 65536
+
+record BrotliCmd
+  ins_start=0
+  ins_len=0
+  cpy_len=0
+  cmd_sym=0
+  ins_code=0
+  cpy_code=0
+  has_dist=false
+  dist_way=0
+  dist_extra=0
+  dist_bits=0
+
+record BrotliOut data:bytes at=0
+
+record BrotliPacker
+  block:bytes
+  window:bytes
+  heads:[int]
+  links:[int]
+  base=0
+  size=0
+  held=0
+  bits=0
+  started=false
+  recent:[int]
+  match_len=0
+  match_back=0
+  dist_way=0
+  dist_extra=0
+  dist_bits=0
+  ins_starts:[int]
+  ins_bits:[int]
+  cpy_starts:[int]
+  cpy_bits:[int]
+  dist_step:[int]
+  cl_order:[int]
+  cmd_rows:[int]
+  cl_val:[int]
+  cl_wid:[int]
+
+fn new_brotli_packer() -> BrotliPacker
+  let s = BrotliPacker(block=bytes(br_block_size), window=bytes(0), recent=[4, 11, 15, 16])
+  s.ins_starts = brotli_ins_starts()
+  s.ins_bits = brotli_ins_bits()
+  s.cpy_starts = brotli_cpy_starts()
+  s.cpy_bits = brotli_cpy_bits()
+  s.dist_step = brotli_dist_step()
+  s.cl_order = brotli_cl_order()
+  s.cmd_rows = [2, 3, 6, 4, 5, 8, 7, 9, 10]
+  s.cl_val = [0, 7, 3, 2, 1, 15]
+  s.cl_wid = [2, 4, 3, 2, 2, 4]
+  return s
+
+fn bp_byte(s: BrotliPacker, at: int) -> int
+  if at < s.base
+    return get_byte(s.window, bit_and(at, length(s.window) - 1))
+  return get_byte(s.block, at - s.base)
+
+fn bp_hash(s: BrotliPacker, at: int) -> int
+  let h = bp_byte(s, at) * 506832829 + bp_byte(s, at + 1) * 198491317 + bp_byte(s, at + 2) * 6542989 + bp_byte(s, at + 3) * 251
+  return bit_and(shift_right(h, 17), br_hash_size - 1)
+
+fn bp_link(s: BrotliPacker, at: int, h: int)
+  s.links[bit_and(at, br_link_size - 1)] = s.heads[h]
+  s.heads[h] = at
+
+fn bp_match(s: BrotliPacker, at: int, h: int, r0: int)
+  let end = s.base + s.size
+  let most = end - at
+  if most < 4
+    s.match_len = 0
+    s.match_back = 0
+    return
+  let best = 3
+  let best_back = 0
+  let min_pos = max(0, at - br_max_back)
+  if r0 > 0 and at - r0 >= min_pos
+    let o = at - r0
+    if bp_byte(s, o) == bp_byte(s, at) and bp_byte(s, o + 1) == bp_byte(s, at + 1) and bp_byte(s, o + 2) == bp_byte(s, at + 2) and bp_byte(s, o + 3) == bp_byte(s, at + 3)
+      let n = 4
+      while n < most and bp_byte(s, o + n) == bp_byte(s, at + n)
+        n += 1
+      best = n
+      best_back = r0
+  let other = s.heads[h]
+  let steps = 0
+  while other >= min_pos and steps < 48 and best < most
+    if bp_byte(s, other + best) == bp_byte(s, at + best) and bp_byte(s, other) == bp_byte(s, at) and bp_byte(s, other + 1) == bp_byte(s, at + 1) and bp_byte(s, other + 2) == bp_byte(s, at + 2) and bp_byte(s, other + 3) == bp_byte(s, at + 3)
+      let n = 4
+      while n < most and bp_byte(s, other + n) == bp_byte(s, at + n)
+        n += 1
+      let need = best
+      if best_back == r0
+        need += 1
+      if n > need
+        best = n
+        best_back = at - other
+    if other <= at - br_link_size
+      break
+    let next_other = s.links[bit_and(other, br_link_size - 1)]
+    if next_other >= other
+      break
+    other = next_other
+    steps += 1
+  if best >= 4
+    s.match_len = best
+    s.match_back = best_back
+  else
+    s.match_len = 0
+    s.match_back = 0
+
+# Length-limited canonical Huffman sizes for alphabets up to 704.
+fn bp_huff_sizes(freq: [int], limit: int) -> [int]
+  let sizes = filled(length(freq), 0)
+  let leaves: [int] = []
+  for i, n in freq
+    if n > 0
+      push(leaves, n * 1024 + i)
+  let count = length(leaves)
+  if count == 0
+    return sizes
+  if count == 1
+    sizes[leaves[0] % 1024] = 1
+    return sizes
+  sort(leaves)
+  let weight = filled(2 * count - 1, 0)
+  let parent = filled(2 * count - 1, 0)
+  for i, leaf in leaves
+    weight[i] = leaf // 1024
+  let leaf_at = 0
+  let node_at = count
+  for node in count..2 * count - 1
+    for k in 0..2
+      let child = node_at
+      if leaf_at < count and (node_at == node or weight[leaf_at] <= weight[node_at])
+        child = leaf_at
+        leaf_at += 1
+      else
+        node_at += 1
+      weight[node] += weight[child]
+      parent[child] = node
+  weight[2 * count - 2] = 0
+  let height = 0
+  let lens = filled(count, 0)
+  for i in 1..2 * count - 1
+    let node = 2 * count - 2 - i
+    weight[node] = weight[parent[node]] + 1
+    if node < count
+      lens[node] = weight[node]
+      height = max(height, lens[node])
+  if height > limit
+    let target = shift_left(1, limit)
+    let sum = 0
+    for i in 0..count
+      if lens[i] > limit
+        lens[i] = limit
+      sum += shift_left(1, limit - lens[i])
+    while sum > target
+      let pick = -1
+      for i in 0..count
+        if lens[i] < limit and (pick < 0 or lens[i] > lens[pick])
+          pick = i
+      lens[pick] += 1
+      sum -= shift_left(1, limit - lens[pick])
+    while sum < target
+      let i = count - 1
+      while i >= 0 and sum < target
+        if lens[i] > 1
+          let add = shift_left(1, limit - lens[i])
+          if sum + add <= target
+            lens[i] -= 1
+            sum += add
+        i -= 1
+  for i, leaf in leaves
+    sizes[leaf % 1024] = lens[i]
+  return sizes
+
+fn bp_huff_codes(sizes: [int]) -> [int]
+  let counts = filled(16, 0)
+  for w in sizes
+    if w != 0
+      counts[w] += 1
+  let next = filled(16, 0)
+  for i in 1..16
+    next[i] = (next[i - 1] + counts[i - 1]) * 2
+  let out: [int] = []
+  for w in sizes
+    let bits = 0
+    if w != 0
+      let code = next[w]
+      next[w] += 1
+      for k in 0..w
+        bits = bits * 2 + bit_and(shift_right(code, k), 1)
+    push(out, bits * 16 + w)
+  return out
+
+fn bp_put_bits(out: BrotliOut, s: BrotliPacker, val: int, width: int)
+  if width == 0
+    return
+  s.held = bit_or(s.held, shift_left(val, s.bits))
+  s.bits += width
+  while s.bits >= 8
+    if out.at < length(out.data)
+      put_byte(out.data, out.at, bit_and(s.held, 255))
+    out.at += 1
+    s.held = shift_right(s.held, 8)
+    s.bits -= 8
+
+fn bp_put_code(out: BrotliOut, s: BrotliPacker, code: int)
+  bp_put_bits(out, s, code // 16, code % 16)
+
+fn bp_write_tree(out: BrotliOut, s: BrotliPacker, freq: [int], alphabet: int) -> [int]
+  let syms: [int] = []
+  for i in 0..alphabet
+    if freq[i] > 0
+      push(syms, i)
+  let wide = 0
+  while shift_left(1, wide) < alphabet
+    wide += 1
+  let codes = filled(alphabet, 0)
+  let n = length(syms)
+  if n <= 4
+    bp_put_bits(out, s, 1, 2)
+    if n == 0
+      bp_put_bits(out, s, 0, 2)
+      bp_put_bits(out, s, 0, wide)
+      return codes
+    bp_put_bits(out, s, n - 1, 2)
+    if n == 1
+      bp_put_bits(out, s, syms[0], wide)
+      return codes
+    if n == 2
+      bp_put_bits(out, s, syms[0], wide)
+      bp_put_bits(out, s, syms[1], wide)
+      codes[syms[0]] = 1
+      codes[syms[1]] = 17
+      return codes
+    if n == 3
+      let best = 0
+      if freq[syms[1]] > freq[syms[best]]
+        best = 1
+      if freq[syms[2]] > freq[syms[best]]
+        best = 2
+      let s0 = syms[best]
+      let rest: [int] = []
+      for i in 0..3
+        if i != best
+          push(rest, syms[i])
+      bp_put_bits(out, s, s0, wide)
+      bp_put_bits(out, s, rest[0], wide)
+      bp_put_bits(out, s, rest[1], wide)
+      let sizes = filled(alphabet, 0)
+      sizes[s0] = 1
+      sizes[rest[0]] = 2
+      sizes[rest[1]] = 2
+      return bp_huff_codes(sizes)
+    let order: [int] = []
+    for sym in syms
+      push(order, freq[sym] * 1024 + sym)
+    sort(order)
+    let a0 = order[3] % 1024
+    let a1 = order[2] % 1024
+    let a2 = min(order[0] % 1024, order[1] % 1024)
+    let a3 = max(order[0] % 1024, order[1] % 1024)
+    let flat = 2 * (freq[a0] + freq[a1] + freq[a2] + freq[a3])
+    let skew = freq[a0] + 2 * freq[a1] + 3 * (freq[a2] + freq[a3])
+    let sizes = filled(alphabet, 0)
+    if skew < flat
+      bp_put_bits(out, s, a0, wide)
+      bp_put_bits(out, s, a1, wide)
+      bp_put_bits(out, s, a2, wide)
+      bp_put_bits(out, s, a3, wide)
+      bp_put_bits(out, s, 1, 1)
+      sizes[a0] = 1
+      sizes[a1] = 2
+      sizes[a2] = 3
+      sizes[a3] = 3
+    else
+      for sym in syms
+        bp_put_bits(out, s, sym, wide)
+      bp_put_bits(out, s, 0, 1)
+      for sym in syms
+        sizes[sym] = 2
+    return bp_huff_codes(sizes)
+  let sizes = bp_huff_sizes(freq, 15)
+  let last = alphabet - 1
+  while last > 0 and sizes[last] == 0
+    last -= 1
+  let trim = last + 1
+  let rle_sym: [int] = []
+  let rle_extra: [int] = []
+  let prev = 8
+  let at = 0
+  while at < trim
+    let x = sizes[at]
+    let end = at + 1
+    while end < trim and sizes[end] == x
+      end += 1
+    let run = end - at
+    if x == 0
+      if run < 3
+        for k in 0..run
+          push(rle_sym, 0)
+          push(rle_extra, 0)
+      else
+        let digits: [int] = []
+        let rem = run
+        while rem > 10
+          let d = rem - 3
+          push(digits, bit_and(d, 7))
+          rem = shift_right(d, 3) + 2
+        push(digits, rem - 3)
+        let k = length(digits) - 1
+        while k >= 0
+          push(rle_sym, 17)
+          push(rle_extra, digits[k])
+          k -= 1
+    else
+      if x != prev
+        push(rle_sym, x)
+        push(rle_extra, 0)
+        prev = x
+        run -= 1
+      if run < 3
+        for k in 0..run
+          push(rle_sym, x)
+          push(rle_extra, 0)
+      else
+        let digits: [int] = []
+        let rem = run
+        while rem > 6
+          let d = rem - 3
+          push(digits, bit_and(d, 3))
+          rem = shift_right(d, 2) + 2
+        push(digits, rem - 3)
+        let k = length(digits) - 1
+        while k >= 0
+          push(rle_sym, 16)
+          push(rle_extra, digits[k])
+          k -= 1
+    at = end
+  let cl_freq = filled(18, 0)
+  let cl_used = 0
+  let cl_one = 0
+  for sym in rle_sym
+    if cl_freq[sym] == 0
+      cl_used += 1
+      cl_one = sym
+    cl_freq[sym] += 1
+  let cl_sizes = filled(18, 0)
+  let cl_codes = filled(18, 0)
+  if cl_used == 1
+    cl_sizes[cl_one] = 4
+  else
+    cl_sizes = bp_huff_sizes(cl_freq, 5)
+    cl_codes = bp_huff_codes(cl_sizes)
+  bp_put_bits(out, s, 0, 2)
+  let room = 32
+  for i in 0..18
+    if room == 0
+      break
+    let sz = cl_sizes[s.cl_order[i]]
+    bp_put_bits(out, s, s.cl_val[sz], s.cl_wid[sz])
+    if sz > 0
+      room -= shift_right(32, sz)
+  for i, sym in rle_sym
+    bp_put_code(out, s, cl_codes[sym])
+    if sym == 16
+      bp_put_bits(out, s, rle_extra[i], 2)
+    else if sym == 17
+      bp_put_bits(out, s, rle_extra[i], 3)
+  return bp_huff_codes(sizes)
+
+fn bp_range_code(starts: [int], n: int) -> int
+  let lo = 0
+  let hi = 23
+  while lo < hi
+    let mid = (lo + hi + 1) // 2
+    if starts[mid] <= n
+      lo = mid
+    else
+      hi = mid - 1
+  return lo
+
+fn bp_encode_dist(s: BrotliPacker, back: int)
+  s.dist_extra = 0
+  s.dist_bits = 0
+  if back == s.recent[0]
+    s.dist_way = 0
+    return
+  if back == s.recent[1]
+    s.dist_way = 1
+    return
+  if back == s.recent[2]
+    s.dist_way = 2
+    return
+  if back == s.recent[3]
+    s.dist_way = 3
+    return
+  for k in 0..6
+    if back == s.recent[0] + s.dist_step[k]
+      s.dist_way = 4 + k
+      return
+  for k in 0..6
+    if back == s.recent[1] + s.dist_step[k]
+      s.dist_way = 10 + k
+      return
+  let v = back + 3
+  let h = 2
+  while shift_left(1, h + 1) <= v
+    h += 1
+  let dbits = h - 1
+  let lcode = bit_and(shift_right(v, dbits), 1)
+  s.dist_extra = v - shift_left(2 + lcode, dbits)
+  s.dist_bits = dbits
+  s.dist_way = 16 + (dbits - 1) * 2 + lcode
+
+fn bp_write_stored(out: BrotliOut, s: BrotliPacker, last: bool)
+  bp_put_bits(out, s, 0, 1)
+  bp_put_bits(out, s, 0, 2)
+  bp_put_bits(out, s, s.size - 1, 16)
+  bp_put_bits(out, s, 1, 1)
+  bp_put_bits(out, s, 0, bit_and(-s.bits, 7))
+  for i in 0..s.size
+    put_byte(out.data, out.at, get_byte(s.block, i))
+    out.at += 1
+  if last
+    bp_put_bits(out, s, 3, 2)
+    bp_put_bits(out, s, 0, bit_and(-s.bits, 7))
+
+fn bp_flush_block(s: BrotliPacker, out: BrotliOut, last: bool)
+  if s.size == 0
+    if last
+      bp_put_bits(out, s, 3, 2)
+      bp_put_bits(out, s, 0, bit_and(-s.bits, 7))
+    return
+  let use_stored = s.size < 16
+  let saved_held = s.held
+  let saved_bits = s.bits
+  let saved_r0 = s.recent[0]
+  let saved_r1 = s.recent[1]
+  let saved_r2 = s.recent[2]
+  let saved_r3 = s.recent[3]
+  let stored_bytes = (s.bits + 27) // 8 + s.size
+  if last
+    stored_bytes += 1
+  if not use_stored
+    if length(s.heads) == 0
+      s.heads = filled(br_hash_size, -1)
+      s.links = filled(br_link_size, -1)
+    let end = s.base + s.size
+    let from = max(0, s.base - 3)
+    for at in from..max(from, min(s.base, end - 3))
+      bp_link(s, at, bp_hash(s, at))
+    let cmds: [BrotliCmd] = []
+    let lit_freq = filled(256, 0)
+    let cmd_freq = filled(704, 0)
+    let dist_freq = filled(64, 0)
+    let lit_start = 0
+    let at = s.base
+    while at < end
+      if at + 3 >= end
+        lit_freq[get_byte(s.block, at - s.base)] += 1
+        at += 1
+        continue
+      let h = bp_hash(s, at)
+      bp_match(s, at, h, s.recent[0])
+      let hit_len = s.match_len
+      let hit_back = s.match_back
+      bp_link(s, at, h)
+      if hit_len >= 4 and hit_len < 64 and at + 4 < end
+        bp_match(s, at + 1, bp_hash(s, at + 1), s.recent[0])
+        let need = hit_len
+        if hit_back == s.recent[0]
+          need += 1
+        if s.match_len > need
+          hit_len = 0
+      if hit_len < 4
+        lit_freq[get_byte(s.block, at - s.base)] += 1
+        at += 1
+      else
+        let ins_len = at - s.base - lit_start
+        let cpy_len = hit_len
+        let ic = bp_range_code(s.ins_starts, ins_len)
+        let cc = bp_range_code(s.cpy_starts, cpy_len)
+        bp_encode_dist(s, hit_back)
+        let ir = ic // 8
+        let cr = cc // 8
+        let implicit = s.dist_way == 0 and ir == 0 and cr <= 1
+        let row = cr
+        if not implicit
+          row = s.cmd_rows[ir * 3 + cr]
+        let cmd_sym = row * 64 + (ic % 8) * 8 + cc % 8
+        cmd_freq[cmd_sym] += 1
+        if not implicit
+          dist_freq[s.dist_way] += 1
+        if s.dist_way != 0
+          s.recent[3] = s.recent[2]
+          s.recent[2] = s.recent[1]
+          s.recent[1] = s.recent[0]
+          s.recent[0] = hit_back
+        push(cmds, BrotliCmd(ins_start=lit_start, ins_len=ins_len, cpy_len=cpy_len, cmd_sym=cmd_sym, ins_code=ic, cpy_code=cc, has_dist=not implicit, dist_way=s.dist_way, dist_extra=s.dist_extra, dist_bits=s.dist_bits))
+        let limit_end = min(at + cpy_len, end - 3)
+        if cpy_len <= 64
+          for i in at + 1..limit_end
+            bp_link(s, i, bp_hash(s, i))
+        else
+          for i in at + 1..min(at + 16, limit_end)
+            bp_link(s, i, bp_hash(s, i))
+          for i in max(at + 16, limit_end - 4)..limit_end
+            bp_link(s, i, bp_hash(s, i))
+        at += cpy_len
+        lit_start = at - s.base
+    if lit_start < s.size
+      let ins_len = s.size - lit_start
+      let ic = bp_range_code(s.ins_starts, ins_len)
+      let ir = ic // 8
+      let row = 0
+      if ir != 0
+        row = s.cmd_rows[ir * 3]
+      let cmd_sym = row * 64 + (ic % 8) * 8
+      cmd_freq[cmd_sym] += 1
+      push(cmds, BrotliCmd(ins_start=lit_start, ins_len=ins_len, cpy_len=2, cmd_sym=cmd_sym, ins_code=ic, cpy_code=0, has_dist=false))
+    let tmp = BrotliOut(data=bytes(stored_bytes))
+    if last
+      bp_put_bits(tmp, s, 1, 1)
+      bp_put_bits(tmp, s, 0, 1)
+    else
+      bp_put_bits(tmp, s, 0, 1)
+    bp_put_bits(tmp, s, 0, 2)
+    bp_put_bits(tmp, s, s.size - 1, 16)
+    if not last
+      bp_put_bits(tmp, s, 0, 1)
+    bp_put_bits(tmp, s, 0, 13)
+    let lit_codes = bp_write_tree(tmp, s, lit_freq, 256)
+    let cmd_codes = bp_write_tree(tmp, s, cmd_freq, 704)
+    let dist_codes = bp_write_tree(tmp, s, dist_freq, 64)
+    for c in cmds
+      if tmp.at >= stored_bytes
+        break
+      bp_put_code(tmp, s, cmd_codes[c.cmd_sym])
+      bp_put_bits(tmp, s, c.ins_len - s.ins_starts[c.ins_code], s.ins_bits[c.ins_code])
+      bp_put_bits(tmp, s, c.cpy_len - s.cpy_starts[c.cpy_code], s.cpy_bits[c.cpy_code])
+      for k in 0..c.ins_len
+        bp_put_code(tmp, s, lit_codes[get_byte(s.block, c.ins_start + k)])
+      if c.has_dist
+        bp_put_code(tmp, s, dist_codes[c.dist_way])
+        bp_put_bits(tmp, s, c.dist_extra, c.dist_bits)
+    if last
+      bp_put_bits(tmp, s, 0, bit_and(-s.bits, 7))
+    if tmp.at < stored_bytes
+      for i in 0..tmp.at
+        put_byte(out.data, out.at, get_byte(tmp.data, i))
+        out.at += 1
+    else
+      s.held = saved_held
+      s.bits = saved_bits
+      s.recent[0] = saved_r0
+      s.recent[1] = saved_r1
+      s.recent[2] = saved_r2
+      s.recent[3] = saved_r3
+      use_stored = true
+  if use_stored
+    bp_write_stored(out, s, last)
+  if not last
+    let need = s.base + s.size
+    if length(s.window) < br_win_cap and need > length(s.window)
+      let next_cap = max(br_block_size, length(s.window) * 2)
+      while next_cap < need and next_cap < br_win_cap
+        next_cap *= 2
+      let grown = bytes(next_cap)
+      if length(s.window) > 0
+        put_bytes(grown, 0, s.window)
+      s.window = grown
+    let off = bit_and(s.base, length(s.window) - 1)
+    if off + s.size <= length(s.window)
+      for i in 0..s.size
+        put_byte(s.window, off + i, get_byte(s.block, i))
+    else
+      let first = length(s.window) - off
+      for i in 0..first
+        put_byte(s.window, off + i, get_byte(s.block, i))
+      for i in first..s.size
+        put_byte(s.window, i - first, get_byte(s.block, i))
+    s.base += s.size
+    if s.base >= 1073741824
+      # Keep positions bounded on streams that stay open indefinitely.
+      let shift = s.base - br_win_cap
+      if length(s.heads) > 0
+        for i in 0..br_hash_size
+          if s.heads[i] >= shift
+            s.heads[i] -= shift
+          else
+            s.heads[i] = -1
+        for i in 0..br_link_size
+          if s.links[i] >= shift
+            s.links[i] -= shift
+          else
+            s.links[i] = -1
+      s.base = br_win_cap
+  else
+    s.base += s.size
+  s.size = 0
+
+# Takes at most one meta-block from the input and returns one piece of output.
+fn brotli_pack_piece(s: BrotliPacker, input: DeflateInput, finish: bool) -> bytes
+  let count = min(br_block_size - s.size, length(input.data) - input.at)
+  for i in 0..count
+    put_byte(s.block, s.size + i, get_byte(input.data, input.at + i))
+  input.at += count
+  s.size += count
+  let last = finish and input.at == length(input.data)
+  let flush = last or s.size == br_block_size
+  if not flush and s.started
+    return bytes(0)
+  let room = 8
+  if flush
+    room = s.size + 32
+  let out = BrotliOut(data=bytes(room))
+  if not s.started
+    s.started = true
+    # WBITS = 20: 1 then 3 (011), so 7 in 4 bits.
+    bp_put_bits(out, s, 7, 4)
+  if flush
+    bp_flush_block(s, out, last)
+  return part_of(out.data, 0, out.at)
