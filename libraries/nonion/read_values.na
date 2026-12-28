@@ -359,7 +359,7 @@ fn read_one(l: Looks, property: int, from: int, to: int) -> bool
       # `oblique 10deg`, and the two sizes of a round corner.
       let second = after_space(l, end, to)
       if property >= p_border_top_left_radius and property <= p_border_bottom_left_radius
-        return after(l, second) >= to and read_single(l, property, from)
+        return after(l, second) >= to and read_oval(l, property, from, second)
       if property != p_font_style or l.cuts[second].sign != Sign.measure or after(l, second) < to
         return false
     return read_single(l, property, from)
@@ -535,7 +535,7 @@ fn read_several(l: Looks, property: int, parts: [int], from: int, to: int) -> bo
     let slashes = 0
     while slashes < count and not is_mark(l, parts[slashes], to, slash)
       slashes += 1
-    return read_corners(l, property, parts, slashes)
+    return read_corners(l, property, slice(parts, 0, slashes), slice(parts, min(slashes + 1, count), count), slashes < count)
   else if property == s_border
     return read_border(l, parts, [p_border_top_width, p_border_right_width, p_border_bottom_width, p_border_left_width])
   else if property == s_border_top
@@ -553,22 +553,42 @@ fn read_several(l: Looks, property: int, parts: [int], from: int, to: int) -> bo
   else if property == s_border_block
     return read_border(l, parts, [p_border_top_width, p_border_bottom_width])
   else
-    return read_corners(l, property, parts, count)
+    return read_corners(l, property, parts, [], false)
 
 # One value for each side, or fewer: `1px 2px` is the first one for the top and the bottom, and the second one for the rest.
-fn read_corners(l: Looks, property: int, parts: [int], count: int) -> bool
+# `down` has what comes after a slash, for corners that go down as far as that.
+fn read_corners(l: Looks, property: int, parts: [int], down: [int], oval: bool) -> bool
   let sides = parts_of(property)
-  if count == 0 or count > length(sides)
+  if length(parts) == 0 or length(parts) > length(sides) or oval and (length(down) == 0 or length(down) > length(sides))
     return false
   for i, side in sides
-    let which = i
-    if which >= count
-      which -= 2
-    if which < 0 or which >= count
-      which = 0
-    if not read_single(l, side, parts[which])
+    let first = parts[corner_said(i, length(parts))]
+    if oval
+      if not read_oval(l, side, first, down[corner_said(i, length(down))])
+        return false
+    else if not read_single(l, side, first)
       return false
   return true
+
+# Which of 1 to 4 values counts for a side.
+fn corner_said(side: int, count: int) -> int
+  let which = side
+  if which >= count
+    which -= 2
+  if which < 0 or which >= count
+    return 0
+  return which
+
+# A corner that goes across as far as the token `first` says, and down as far as `second` says.
+fn read_oval(l: Looks, property: int, first: int, second: int) -> bool
+  let before = length(l.declared)
+  let fine = read_single(l, property, first) and read_single(l, property, second)
+  while length(l.declared) > before
+    pop(l.declared)
+  if not fine
+    return false
+  push(l.rows, Layers(from=[first, second], to=[after(l, first), after(l, second)]))
+  return say(l, property, Worth.plain, own_text + length(l.rows) - 1, 0.0)
 
 # The width of a line, how it looks and its color, in any order. `widths` are the properties of the sides, and those of the style
 # and the color come 4 and 8 later.

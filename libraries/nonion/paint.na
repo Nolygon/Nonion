@@ -531,8 +531,15 @@ fn show_plain(g: Plan, color: int, left: number, top: number, w: number, h: numb
   let y = round(top)
   show(g, Drawing(kind=Draw.box, left=x, top=y, w=round(left + w) - x, h=round(top + h) - y, color=color))
 
-fn corner_size(l: Looks, s: Style, which: int, w: number) -> number
-  return length_of(l, s.values[p_border_top_left_radius + which], w)
+# How far a corner goes across, and with 4 to 7 how far it goes down. Percent count from `base`.
+fn corner_size(l: Looks, s: Style, which: int, base: number) -> number
+  let property = p_border_top_left_radius + which % 4
+  if s.values[property].word < own_text
+    return length_of(l, s.values[property], base)
+  let tokens = tokens_for(l, s, property, which // 4)
+  if length(tokens) == 0
+    return 0.0
+  return length_at(l, tokens[0], measures_of(l, s), base)
 
 # How far the color of a box stays away from its four edges, or nothing when it goes up to them.
 fn color_edges(l: Looks, s: Style, wide: number, sizes: [number]) -> [number]
@@ -569,6 +576,10 @@ fn paint_box(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, 
     if not last
       corners[1] = 0.0
       corners[2] = 0.0
+  else if length(corners) == 8 and not (first and last)
+    for i in 0..8
+      if not first and (i % 4 == 0 or i % 4 == 3) or not last and (i % 4 == 1 or i % 4 == 2)
+        corners[i] = 0.0
   let radius = 0.0
   for one in corners
     radius = max(radius, one)
@@ -640,6 +651,18 @@ fn paint_box(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, 
       let from = number(side) * 0.25 - 0.375
       show(g, Drawing(kind=Draw.arc, left=x, top=y, w=wide, h=high, thick=sizes[0], color=colors[side], part=[from, from + 0.25]))
     return
+  if radius >= 2.0 and back >= 4278190080 and s.values[p_background_image].word < own_text and not masked and not bare and length(kept) == 0
+    # Lines of one color get thinner around a corner, up to a side that has none. The inner edge of all of them is an oval corner.
+    let only = -1
+    let one_color = true
+    for side in 0..4
+      if sizes[side] > 0.0
+        one_color = one_color and colors[side] >= 4278190080 and (only < 0 or colors[side] == only) and word_in(s, p_border_top_style + side) == w_solid
+        only = colors[side]
+    if only >= 0 and one_color
+      show_round(g, Drawing(kind=Draw.box, left=x, top=y, w=wide, h=high, color=only), corners)
+      show_round(g, Drawing(kind=Draw.box, left=x + sizes[3], top=y + sizes[0], w=max(wide - sizes[1] - sizes[3], 0.0), h=max(high - sizes[0] - sizes[2], 0.0), color=back), inner_corners(both_ways(corners), sizes[0], sizes[1], sizes[2], sizes[3]))
+      return
   if radius >= 2.0
     paint_round_sides(g, x, y, wide, high, corners, sizes, colors)
     return

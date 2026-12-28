@@ -7,26 +7,57 @@ fn is_round(corners: [number]) -> bool
       return true
   return false
 
-# The corners of a box, made smaller together where two of them don't fit next to each other.
+# The corners of a box, made smaller together where two of them don't fit next to each other. Oval ones have eight sizes: how far each
+# goes across, and then how far each goes down.
 fn corners_of(l: Looks, s: Style, base: number, w: number, h: number) -> [number]
   if is_cut_round(l, s)
+    if small_letters(cut_text(l, tokens_for(l, s, p_clip_path, 0)[0])) == "ellipse"
+      return simple_corners([w / 2.0, w / 2.0, w / 2.0, w / 2.0, h / 2.0, h / 2.0, h / 2.0, h / 2.0])
     return filled(4, min(w, h) / 2.0)
   let out: [number] = []
-  for i in 0..4
-    push(out, max(corner_size(l, s, i, base), 0.0))
+  for i in 0..8
+    push(out, max(corner_size(l, s, i, pick(i < 4, base, h)), 0.0))
   if not is_round(out) or w <= 0.0 or h <= 0.0
     return []
   let much = 1.0
   much = min(much, w / max(out[0] + out[1], 0.001))
   much = min(much, w / max(out[2] + out[3], 0.001))
-  much = min(much, h / max(out[1] + out[2], 0.001))
-  much = min(much, h / max(out[3] + out[0], 0.001))
-  for i in 0..4
+  much = min(much, h / max(out[5] + out[6], 0.001))
+  much = min(much, h / max(out[7] + out[4], 0.001))
+  for i in 0..8
     out[i] *= much
+  return simple_corners(out)
+
+# Four sizes in place of eight when no corner is oval, and nothing where none is round.
+fn simple_corners(sizes: [number]) -> [number]
+  let out = copy(sizes)
+  let oval = false
+  for i in 0..4
+    if out[i] < 0.5 or out[i + 4] < 0.5
+      out[i] = 0.0
+      out[i + 4] = 0.0
+    oval = oval or abs(out[i] - out[i + 4]) >= 0.25
+  if not is_round(out)
+    return []
+  if not oval
+    return slice(out, 0, 4)
+  return out
+
+# Eight sizes in any case.
+fn both_ways(corners: [number]) -> [number]
+  let out = copy(corners)
+  if length(out) == 4
+    push_all(out, corners)
   return out
 
 # The same inside of lines or room that take away so much at the top, the right, the bottom and the left.
 fn inner_corners(corners: [number], top: number, right: number, bottom: number, left: number) -> [number]
+  if length(corners) == 8
+    let away = [left, right, right, left, top, top, bottom, bottom]
+    let out: [number] = []
+    for i in 0..8
+      push(out, max(corners[i] - away[i], 0.0))
+    return simple_corners(out)
   if length(corners) != 4
     return []
   return [max(corners[0] - max(top, left), 0.0), max(corners[1] - max(top, right), 0.0), max(corners[2] - max(bottom, right), 0.0), max(corners[3] - max(bottom, left), 0.0)]
@@ -34,6 +65,11 @@ fn inner_corners(corners: [number], top: number, right: number, bottom: number, 
 fn put_corners(thing: Drawing, corners: [number])
   thing.radius = 0.0
   thing.corners = []
+  if length(corners) == 8
+    for i in 0..4
+      thing.radius = max(thing.radius, min(corners[i], corners[i + 4]))
+    thing.corners = copy(corners)
+    return
   if length(corners) != 4
     return
   for one in corners
@@ -43,7 +79,7 @@ fn put_corners(thing: Drawing, corners: [number])
       thing.corners = copy(corners)
 
 fn own_corners(thing: Drawing) -> [number]
-  if length(thing.corners) == 4
+  if length(thing.corners) > 0
     return copy(thing.corners)
   return filled(4, thing.radius)
 
@@ -53,10 +89,14 @@ fn show_round(g: Plan, take thing: Drawing, corners: [number])
 
 # Turns the list of corners with its box, `by` quarters to the right.
 fn turn_corners(thing: Drawing, by: int)
-  if length(thing.corners) == 4
-    let old = copy(thing.corners)
-    for i in 0..4
-      thing.corners[(i + by) % 4] = old[i]
+  let count = length(thing.corners)
+  let old = copy(thing.corners)
+  for i in 0..count
+    let from = i
+    if count == 8 and by % 2 == 1
+      # What went across goes down now.
+      from = (i + 4) % 8
+    thing.corners[i // 4 * 4 + (i + by) % 4] = old[from]
 
 # Gives something the round corners of the boxes that cut it off. False when nothing of it is left.
 fn cut_corners(g: Plan, thing: Drawing) -> bool
@@ -70,6 +110,11 @@ fn cut_corners(g: Plan, thing: Drawing) -> bool
   let part = common_part(Target(left=thing.left, top=thing.top, right=thing.left + thing.w, bottom=thing.top + thing.h), g.frames[length(g.frames) - 1])
   if part.right <= part.left or part.bottom <= part.top
     return false
+  for one in g.cut_rounds
+    if length(one) == 12
+      return cut_oval(g, thing, part)
+  if length(thing.corners) == 8
+    return cut_oval(g, thing, part)
   let corners = own_corners(thing)
   # What is cut off has no round corner there any more.
   let less_left = part.left > thing.left + 0.01
@@ -112,12 +157,7 @@ fn cut_corners(g: Plan, thing: Drawing) -> bool
   if thing.kind != Draw.box
     if touched
       if less_left or less_top or less_right or less_bottom
-        let old = [0.0, 0.0, 1.0, 1.0]
-        if length(thing.part) == 4
-          old = copy(thing.part)
-        let wide = (old[2] - old[0]) / thing.w
-        let high = (old[3] - old[1]) / thing.h
-        thing.part = [old[0] + (part.left - thing.left) * wide, old[1] + (part.top - thing.top) * high, old[0] + (part.right - thing.left) * wide, old[1] + (part.bottom - thing.top) * high]
+        cut_picture(thing, part)
       place_part(thing, part)
       put_corners(thing, corners)
     return true
@@ -136,10 +176,61 @@ fn cut_corners(g: Plan, thing: Drawing) -> bool
   thing.radius = 0.0
   thing.corners = []
   thing.part = []
+  give_points(thing, points)
+  return true
+
+fn give_points(thing: Drawing, points: [number])
   for i in 0..length(points) // 2
     push(thing.part, clamp((points[i * 2] - thing.left) / thing.w, 0.0, 1.0))
     push(thing.part, clamp((points[i * 2 + 1] - thing.top) / thing.h, 0.0, 1.0))
+
+# The same where a corner is oval: a box gets a shape of its own, and what fills the whole box that cuts gets the corners of that.
+fn cut_oval(g: Plan, thing: Drawing, part: Target) -> bool
+  let points: [number] = []
+  for one in g.cut_rounds
+    if length(one) < 8 or not reaches_corner(one, part)
+      continue
+    if thing.kind != Draw.box
+      if abs(one[0] - part.left) < 0.6 and abs(one[1] - part.top) < 0.6 and abs(one[2] - part.right) < 0.6 and abs(one[3] - part.bottom) < 0.6 and thing.kind != Draw.frame
+        cut_picture(thing, part)
+        put_corners(thing, slice(one, 4, length(one)))
+      continue
+    if length(points) == 0
+      points = common_shape(round_line(thing.left, thing.top, thing.left + thing.w, thing.top + thing.h, own_corners(thing)), round_line(part.left, part.top, part.right, part.bottom, filled(4, 0.0)))
+    points = common_shape(points, round_line(one[0], one[1], one[2], one[3], slice(one, 4, length(one))))
+    if length(points) < 6
+      return false
+  if length(points) < 6 or length(points) > 200
+    return true
+  place_part(thing, part)
+  thing.kind = Draw.shape
+  thing.radius = 0.0
+  thing.corners = []
+  thing.part = []
+  give_points(thing, points)
   return true
+
+# Whether a round box with these edges and corners cuts something off this part.
+fn reaches_corner(one: [number], part: Target) -> bool
+  let sizes = both_ways(slice(one, 4, length(one)))
+  for k in 0..4
+    if sizes[k] < 0.5 or sizes[k + 4] < 0.5
+      continue
+    let x = max(1.0 - pick(k == 0 or k == 3, part.left - one[0], one[2] - part.right) / sizes[k], 0.0)
+    let y = max(1.0 - pick(k < 2, part.top - one[1], one[3] - part.bottom) / sizes[k + 4], 0.0)
+    if x > 0.0 and y > 0.0 and x * x + y * y > 1.0
+      return true
+  return false
+
+# Leaves only this part of a picture.
+fn cut_picture(thing: Drawing, part: Target)
+  let old = [0.0, 0.0, 1.0, 1.0]
+  if length(thing.part) == 4
+    old = copy(thing.part)
+  let wide = (old[2] - old[0]) / thing.w
+  let high = (old[3] - old[1]) / thing.h
+  thing.part = [old[0] + (part.left - thing.left) * wide, old[1] + (part.top - thing.top) * high, old[0] + (part.right - thing.left) * wide, old[1] + (part.bottom - thing.top) * high]
+  place_part(thing, part)
 
 fn place_part(thing: Drawing, part: Target)
   thing.left = part.left
@@ -150,13 +241,17 @@ fn place_part(thing: Drawing, part: Target)
 # The points around a box with round corners, from the upper left one on to the right.
 fn round_line(left: number, top: number, right: number, bottom: number, corners: [number]) -> [number]
   let out: [number] = []
+  let sizes = both_ways(corners)
   for k in 0..4
-    let r = corners[k]
+    let r = sizes[k]
+    let high = sizes[k + 4]
     let x = pick(k == 0 or k == 3, left + r, right - r)
-    let y = pick(k < 2, top + r, bottom - r)
+    let y = pick(k < 2, top + high, bottom - high)
     let steps = 0
     if r >= 0.5
       steps = 8
+      if max(r, high) > 100.0
+        steps = 20
     for step in 0..steps + 1
       let turn = (number(k) + number(step) / number(max(steps, 1))) * 1.5707963 + 3.1415927
       if steps == 0
@@ -164,7 +259,7 @@ fn round_line(left: number, top: number, right: number, bottom: number, corners:
         push(out, y)
       else
         push(out, x + cos(turn) * r)
-        push(out, y + sin(turn) * r)
+        push(out, y + sin(turn) * high)
   return out
 
 # What two shapes without dents have in common. Both go around to the right.
@@ -203,9 +298,9 @@ fn paint_round_sides(g: Plan, x: number, y: number, w: number, h: number, corner
   for one in sizes
     thick = max(thick, one)
   # So far, a round corner goes to the side that it belongs to.
-  let bend: [number] = []
-  for one in corners
-    push(bend, round(one * 0.293))
+  let bends: [number] = []
+  for one in both_ways(corners)
+    push(bends, round(one * 0.293))
   # When all lines are alike and only whole sides are missing, one frame that reaches further there is enough.
   let alike = -1
   let one_piece = true
@@ -225,9 +320,11 @@ fn paint_round_sides(g: Plan, x: number, y: number, w: number, h: number, corner
     if sizes[side] <= 0.0 or colors[side] < 16777216
       continue
     let next = (side + 1) % 4
-    let deep = max(max(bend[side], bend[next]), sizes[side])
-    let from = bend[side]
-    let to = bend[next]
+    # The sizes along this side, and those away from it.
+    let along = side % 2 * 4
+    let deep = max(max(bends[side + 4 - along], bends[next + 4 - along]), sizes[side])
+    let from = bends[side + along]
+    let to = bends[next + along]
     let before = (side + 3) % 4
     # Straight corners belong to the lines at the top and the bottom.
     if side == 1 or side == 3
