@@ -51,7 +51,9 @@ const m_part = 22
 const m_phase = 23
 const m_round = 24
 const m_place = 25
-const m_fields = 26
+# 1 while it is in `motions` of its page.
+const m_seen = 26
+const m_fields = 27
 
 const kind_script = 0
 const kind_animation = 1
@@ -190,17 +192,20 @@ fn set_effect(e: Engine, p: Page, m: int, effect: int)
     return
   if is_object(old)
     set_field(e, old, k_motion, undefined)
+    if contains(p.motion_work, old)
+      remove(p.motion_work, old)
   if is_object(effect)
     take_effect(e, m, effect)
   else
     set_field(e, m, m_effect, null_value)
   settle_finish(e, p, m, false, false)
-  watch_motion(p, m)
+  watch_motion(e, p, m)
 
 # Notes one that counts for an element, or could soon.
-fn watch_motion(p: Page, m: int)
+fn watch_motion(e: Engine, p: Page, m: int)
   p.motions_new = true
-  if not contains(p.motions, m)
+  if field(e, m, m_seen) != whole_0 + 1
+    set_field(e, m, m_seen, whole_0 + 1)
     push(p.motions, m)
 
 fn motion_now(e: Engine, p: Page, m: int) -> number64
@@ -291,7 +296,7 @@ fn starts_playing(e: Engine, p: Page, m: int, rewinds: bool) -> bool
     new_ready(e, m)
   set_field(e, m, m_waits, whole_0 + waits_play)
   settle_finish(e, p, m, false, false)
-  watch_motion(p, m)
+  watch_motion(e, p, m)
   return true
 
 fn pause_motion(e: Engine, p: Page, m: int)
@@ -313,7 +318,7 @@ fn stops_playing(e: Engine, p: Page, m: int) -> bool
     new_ready(e, m)
   set_field(e, m, m_waits, whole_0 + waits_pause)
   settle_finish(e, p, m, false, false)
-  watch_motion(p, m)
+  watch_motion(e, p, m)
   return true
 
 # Does what an animation waited for, at the first picture after it was asked.
@@ -444,7 +449,7 @@ fn seek_motion(e: Engine, p: Page, m: int, seek: number64)
     set_field(e, m, m_waits, whole_0)
     say_ready(e, m)
   settle_finish(e, p, m, true, false)
-  watch_motion(p, m)
+  watch_motion(e, p, m)
 
 fn set_start(e: Engine, p: Page, m: int, start: number64)
   if not is_known(clock_of(e, p, m)) and is_known(start)
@@ -461,7 +466,7 @@ fn set_start(e: Engine, p: Page, m: int, start: number64)
     set_field(e, m, m_waits, whole_0)
     say_ready(e, m)
   settle_finish(e, p, m, true, false)
-  watch_motion(p, m)
+  watch_motion(e, p, m)
 
 fn new_rate(e: Engine, p: Page, m: int, rate: number64)
   let state = motion_state(e, p, m)
@@ -481,7 +486,7 @@ fn new_rate(e: Engine, p: Page, m: int, rate: number64)
     settle_finish(e, p, m, false, false)
   else
     play_motion(e, p, m, false)
-  watch_motion(p, m)
+  watch_motion(e, p, m)
 
 fn finish_motion(e: Engine, p: Page, m: int)
   let rate = next_rate(e, m)
@@ -503,7 +508,7 @@ fn finish_motion(e: Engine, p: Page, m: int)
     set_field(e, m, m_waits, whole_0)
     say_ready(e, m)
   settle_finish(e, p, m, true, true)
-  watch_motion(p, m)
+  watch_motion(e, p, m)
 
 fn cancel_motion(e: Engine, p: Page, m: int)
   if motion_state(e, p, m) != "idle"
@@ -523,7 +528,7 @@ fn cancel_motion(e: Engine, p: Page, m: int)
   tell_cancelled(e, p, m)
   set_field(e, m, m_hold, null_value)
   set_field(e, m, m_start, null_value)
-  watch_motion(p, m)
+  watch_motion(e, p, m)
 
 fn break_promise(e: Engine, p: Page, promise: int)
   if own_cell(e, promise, 0) != whole_0
@@ -952,14 +957,18 @@ fn read_frames(e: Engine, p: Page, d: nonion.Document, given: int) -> int
       if e.thrown
         return undefined
       let count = length(values)
+      let place = 0
       for i, one in values
+        if i % 256 == 255
+          look_at_clock(e)
+          if e.thrown
+            return undefined
         let words = text_from(e, to_text(e, one))
         if e.thrown
           return undefined
         let at: number64 = 1.0
         if count > 1
           at = number64(i) / number64(count - 1)
-        let place = 0
         while place < length(places)
           if places[place] >= at
             break
@@ -1273,16 +1282,32 @@ fn motion_rank(e: Engine, m: int) -> int
     return 0
   return 1
 
+# `time` counts in millionths of a second. Those without one come first, as they came.
+record Ranked at=0 place=0 number=0 which=0 time=-2000000000000000000
+
 fn put_in_order(e: Engine, all: [int])
-  for i in 1..length(all)
-    let k = i
-    while k > 0
-      if not comes_first(e, all[k], all[k - 1])
-        break
-      let other = all[k - 1]
-      all[k - 1] = all[k]
-      all[k] = other
-      k -= 1
+  if length(all) < 2
+    return
+  let order: [Ranked] = []
+  for i, m in all
+    push(order, rank_of(e, m, i))
+  sort_ranked(order)
+  let old = copy(all)
+  for i, one in order
+    all[i] = old[one.which]
+
+fn rank_of(e: Engine, m: int, which: int) -> Ranked
+  let rank = motion_rank(e, m)
+  let place = 0
+  if rank == 1
+    place = field_int(e, m, m_place)
+  return Ranked(at=rank, place=place, number=field_int(e, m, m_order), which=which)
+
+# By each of the numbers in turn. The last one goes first, because sorting keeps the order of what is the same.
+fn sort_ranked(all: [Ranked])
+  sort(all, by=number)
+  sort(all, by=place)
+  sort(all, by=at)
 
 # What all animations of an element do to it now. `last` ends with that one, for `commitStyles`.
 record Moved names:[text] values:[text] turned:[bool]
@@ -1341,16 +1366,18 @@ fn apply_motions(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks)
     let now = moved_values(e, p, d, l, key, order, 0)
     let words = ""
     let turns = ""
+    let moved = "|"
     for i, name in now.names
       if now.turned[i]
         turns += name + ": " + now.values[i] + ";"
       else
         words += name + ": " + now.values[i] + ";"
+        moved += name + "|"
     nonion.move_element(d, key, words)
     nonion.turn_element(d, key, turns)
-    p.moved_keys[key] = true
+    p.moved_keys[key] = moved
   let gone: [int] = []
-  for key, yes in p.moved_keys
+  for key, _names in p.moved_keys
     if not contains(by_key, key)
       push(gone, key)
   for key in gone
@@ -1383,6 +1410,7 @@ fn drop_motions(e: Engine, p: Page)
     if field_int(e, m, m_waits) != 0 or is_relevant(e, p, m)
       push(left, m)
     else
+      set_field(e, m, m_seen, whole_0)
       let effect = field(e, m, m_effect)
       if is_object(effect) and contains(p.motion_work, effect)
         remove(p.motion_work, effect)
@@ -1401,17 +1429,18 @@ fn send_motion_events(e: Engine, p: Page, d: nonion.Document)
   let count = length(p.motion_events)
   if count == 0
     return
-  let order: [int] = []
+  let ranked: [Ranked] = []
   for i in 0..count
-    let k = 0
-    while k < length(order)
-      let other = order[k]
-      let sooner = p.motion_events_at[i] < p.motion_events_at[other] or not is_known(p.motion_events_at[i]) and is_known(p.motion_events_at[other])
-      let same = p.motion_events_at[i] == p.motion_events_at[other]
-      if sooner or same and p.motion_events_by[i] != p.motion_events_by[other] and comes_first(e, p.motion_events_by[i], p.motion_events_by[other])
-        break
-      k += 1
-    insert(order, k, i)
+    let one = Ranked(which=i)
+    if is_known(p.motion_events_at[i])
+      one = rank_of(e, p.motion_events_by[i], i)
+      one.time = int(clamp(p.motion_events_at[i] * 1000.0, -1000000000000000.0, 1000000000000000.0))
+    push(ranked, one)
+  sort_ranked(ranked)
+  sort(ranked, by=time)
+  let order: [int] = []
+  for one in ranked
+    push(order, one.which)
   let events = copy(p.motion_events)
   let from = copy(p.motion_events_by)
   clear(p.motion_events)
@@ -1615,7 +1644,7 @@ fn time_word(word: text) -> number64
 fn see_animations(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks)
   let keys = nonion.movers_in(l)
   for key, all in p.sheet_motions
-    if not contains(keys, key)
+    if not nonion.is_mover(l, key)
       push(keys, key)
   for key in keys
     let n = nonion.node_of_key(key)
@@ -1626,6 +1655,12 @@ fn see_animations(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks)
     let style = -1
     if is_connected(p, d, n)
       style = nonion.still_style(l, key)
+    if nonion.is_new_here(l, key)
+      # It was taken out and put in again, so everything begins anew.
+      for m in old
+        set_field(e, m, m_from, field(e, m, m_owner))
+        push(p.ending, m)
+      clear(old)
     if style >= 0 and nonion.is_shown_style(l, style) and nonion.has_content(l, style, nonion.pseudo_of_key(key))
       names = nonion.motion_list(l, style, "animation-name")
     if length(old) == 0 and (length(names) == 0 or length(names) == 1 and names[0] == "none")
@@ -1692,7 +1727,7 @@ fn style_motion(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks, m: int,
         now += cell_text(e, field(e, effect, k)) + " "
       if was != now and not begins
         settle_finish(e, p, m, false, false)
-        watch_motion(p, m)
+        watch_motion(e, p, m)
     let mix = list_item(nonion.motion_list(l, style, "animation-composition"), i)
     if bit_and(own, own_frames) == 0
       set_field(e, effect, k_mix, text_value(e, mix))
@@ -1710,7 +1745,7 @@ fn style_motion(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks, m: int,
         if contains(p.motion_work, effect)
           remove(p.motion_work, effect)
         if not begins
-          watch_motion(p, m)
+          watch_motion(e, p, m)
   if bit_and(own, own_play) != 0
     return
   let paused = list_item(nonion.motion_list(l, style, "animation-play-state"), i) == "paused"
@@ -1775,6 +1810,8 @@ fn value_set(p: Page, l: nonion.Looks, style: int) -> int
   if p.sets_batch != batch
     p.sets_batch = batch
     p.set_of = {}
+    p.sets_apart = {}
+    p.turns_of = {}
   let there = get(p.set_of, style, -1)
   if there >= 0
     return there
@@ -1797,14 +1834,13 @@ fn drop_sets(p: Page)
     one.set = new_at[one.set]
   p.value_sets = left
   p.set_of = {}
+  p.sets_apart = {}
 
 fn see_transitions(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks)
   drop_sets(p)
-  let keys: [int] = []
-  for key in nonion.movers_in(l)
-    push(keys, key)
+  let keys = nonion.movers_in(l)
   for key, one in p.still
-    if not contains(keys, key)
+    if not nonion.is_mover(l, key)
       push(keys, key)
   let gone: [int] = []
   for key in keys
@@ -1815,17 +1851,17 @@ fn see_transitions(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks)
     if style < 0 or not nonion.is_shown_style(l, style)
       push(gone, key)
       continue
-    let times = nonion.motion_list(l, style, "transition-duration")
-    let delays = nonion.motion_list(l, style, "transition-delay")
-    let some = length(times) > 1 or length(delays) > 1 or time_word(times[0]) + time_word(delays[0]) > 0.0
-    if not some and not contains(p.turns, key)
+    let set = value_set(p, l, style)
+    if not turns_said(p, l, style).some and not contains(p.turns, key)
       push(gone, key)
       continue
-    let set = value_set(p, l, style)
     let was = -1
     if nonion.is_new_here(l, key)
       # It came into the page only now, so nobody saw what it was before.
       was = -1
+      if contains(p.turns, key)
+        for m in copy(p.turns[key])
+          end_turn(e, p, key, m)
     else if contains(p.still, key)
       was = p.still[key].set
     else
@@ -1857,19 +1893,62 @@ fn lose_turn(p: Page, key: int, m: int)
     if at >= 0
       remove(p.turns[key], at)
 
-fn turn_values(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks, key: int, style: int, was: int, set: int)
-  let names = nonion.motion_list(l, style, "transition-property")
-  # Which of the items counts for each property. The last one does.
-  let which: {text: int} = {}
-  for i, name in names
+# What a style says about transitions, which many elements can share: whether anything takes time, and which of the items of
+# `transition-property` counts for each property. The last one does.
+record TurnsSaid some=false which:{text: int}
+
+fn turns_said(p: Page, l: nonion.Looks, style: int) -> TurnsSaid
+  if contains(p.turns_of, style)
+    return p.turns_of[style]
+  let out = TurnsSaid()
+  let times = nonion.motion_list(l, style, "transition-duration")
+  let delays = nonion.motion_list(l, style, "transition-delay")
+  out.some = length(times) > 1 or length(delays) > 1 or time_word(times[0]) + time_word(delays[0]) > 0.0
+  for i, name in nonion.motion_list(l, style, "transition-property")
     if name == "none"
       continue
     if name == "all"
       for one in p.motion_names
-        which[one] = i
+        out.which[one] = i
     else
       for one in nonion.long_names(l, name)
-        which[one] = i
+        out.which[one] = i
+  p.turns_of[style] = out
+  return out
+
+# The places of the properties that differ between two sets of values.
+fn apart_in(p: Page, was: int, set: int) -> [int]
+  let key = was * 4294967296 + set
+  if contains(p.sets_apart, key)
+    return copy(p.sets_apart[key])
+  let out: [int] = []
+  for k in 0..length(p.motion_names)
+    if p.value_sets[was].values[k] != p.value_sets[set].values[k]
+      push(out, k)
+  p.sets_apart[key] = copy(out)
+  return out
+
+# Whether an animation of the element says what a property is, so that a change below it doesn't show and begins no transition.
+fn is_moved_by(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks, key: int, name: text) -> bool
+  if not contains(p.moved_keys, key) and not contains(p.sheet_motions, key)
+    return false
+  if find(get(p.moved_keys, key, ""), "|" + name + "|") >= 0
+    return true
+  # Those that only began are not in the styles yet.
+  if not contains(p.sheet_motions, key)
+    return false
+  for m in copy(p.sheet_motions[key])
+    let effect = field(e, m, m_effect)
+    if not is_object(effect) or effect_key(e, p, effect) != key or not is_known(instant_now(e, p, m).progress)
+      continue
+    worked_out(e, p, d, l, effect, key)
+    for one in p.motion_work[effect].tracks
+      if one.name == name
+        return true
+  return false
+
+fn turn_values(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks, key: int, style: int, was: int, set: int)
+  let which = turns_said(p, l, style).which
   let running: {text: int} = {}
   if contains(p.turns, key)
     for m in copy(p.turns[key])
@@ -1885,9 +1964,16 @@ fn turn_values(e: Engine, p: Page, d: nonion.Document, l: nonion.Looks, key: int
         running[name] = m
   if not contains(p.turned, key)
     p.turned[key] = {}
-  for k, name in copy(p.motion_names)
+  let places = apart_in(p, was, set)
+  for name, _m in running
+    let k = find(p.motion_names, name)
+    if k >= 0 and not contains(places, k)
+      push(places, k)
+  sort(places)
+  for k in places
+    let name = copy(p.motion_names[k])
     let i = get(which, name, -1)
-    if i < 0
+    if i < 0 or not contains(running, name) and is_moved_by(e, p, d, l, key, name)
       continue
     let a = p.value_sets[was].values[k]
     let b = p.value_sets[set].values[k]
@@ -2057,7 +2143,7 @@ fn effect_changed(e: Engine, effect: int)
   if is_object(m)
     let q = e.pages[page_of(e, m)]
     settle_finish(e, q, m, false, false)
-    watch_motion(q, m)
+    watch_motion(e, q, m)
 
 # What scripts made themselves doesn't depend on the styles.
 fn see_for(e: Engine, p: Page, d: nonion.Document, o: int)
@@ -2183,7 +2269,7 @@ fn motion_do(e: Engine, p: Page, d: nonion.Document, what: MotionDo, o: int, n: 
       return undefined
     MotionDo.motionPersist
       set_field(e, o, m_replaced, text_value(e, "persisted"))
-      watch_motion(p, o)
+      watch_motion(e, p, o)
       return undefined
     MotionDo.motionCommit
       commit_motion(e, p, d, o)
@@ -2254,7 +2340,7 @@ fn motion_set(e: Engine, p: Page, d: nonion.Document, what: MotionDo, o: int, v:
       if is_known(time_in(e, o, m_start))
         set_field(e, o, m_hold, null_value)
       settle_finish(e, p, o, false, false)
-      watch_motion(p, o)
+      watch_motion(e, p, o)
     MotionDo.motionStart, MotionDo.motionNow
       let t = nan()
       if not is_nullish(v)
@@ -2285,7 +2371,7 @@ fn motion_set(e: Engine, p: Page, d: nonion.Document, what: MotionDo, o: int, v:
       set_field(e, o, m_rate, number_value(rate))
       if is_known(before) and is_object(field(e, o, m_clock))
         seek_motion(e, p, o, before)
-      watch_motion(p, o)
+      watch_motion(e, p, o)
     MotionDo.motionTarget
       if v != null_value and (interface_of(e, v) < 0 or not is_named(e, p, v, "Element"))
         throw_type(e, "only elements can move")
@@ -2370,6 +2456,8 @@ fn commit_motion(e: Engine, p: Page, d: nonion.Document, m: int)
   worked_out(e, p, d, l, effect, n)
   for one in p.motion_work[effect].tracks
     own[one.name] = true
+  if field(e, m, m_seen) != whole_0 + 1
+    remove(p.motion_work, effect)
   let words = declarations(nonion.attribute(d, n, "style"))
   words = long_words(words)
   for i, name in now.names

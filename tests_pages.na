@@ -153,8 +153,48 @@ fn local_sheet(root: text, base: text, name: text) -> text
     return "\n"
   return read_file(root + "/" + slice(to, length(server) + 1, length(to))) else "\n"
 
+# Says where a plan whose places were kept draws something else than one that was made anew. The variable NONION_COMPARES asks for it.
+fn compare_plans(kept: nonion.Plan, new: nonion.Plan)
+  if length(kept.drawings) != length(new.drawings) or abs(kept.width - new.width) > 0.001 or abs(kept.height - new.height) > 0.001
+    print(f"KEPT {length(kept.drawings)} drawings, {kept.width} {kept.height}, and new {length(new.drawings)}, {new.width} {new.height}")
+    return
+  for i in 0..length(new.drawings)
+    let a = drawing_text(kept, i)
+    let b = drawing_text(new, i)
+    if a != b
+      print(f"KEPT {a}, and new {b}")
+      return
+  if length(kept.targets) != length(new.targets)
+    print("KEPT other targets")
+    return
+  for i in 0..length(new.targets)
+    let a = kept.targets[i]
+    let b = new.targets[i]
+    if a.node != b.node or abs(a.left - b.left) + abs(a.top - b.top) + abs(a.right - b.right) + abs(a.bottom - b.bottom) > 0.001
+      print(f"KEPT {a.node} {a.left} {a.top}, and new {b.node} {b.left} {b.top}")
+      return
+  print("KEPT right")
+
+fn drawing_text(plan: nonion.Plan, at: int) -> text
+  let one = plan.drawings[at]
+  let out = f"{int(one.kind)} {round(one.left * 100.0)} {round(one.top * 100.0)} {round(one.w * 100.0)} {round(one.h * 100.0)} {round(one.radius * 100.0)} {round(one.thick * 100.0)} {round(one.size * 100.0)} {round(one.turn * 100.0)} {one.color}"
+  if one.kind == nonion.Draw.word
+    out += " " + plan.words[one.which].what
+  for part in one.part
+    out += " " + f"{round(part * 1000.0)}"
+  return out
+
 fn dress(p: script.Page)
   let d = p.documents[0]
+  let compares = false
+  if length(p.plans) > 0 and nonion.still_fits(d, p.looks[0])
+    nonion.dress(d, p.looks[0])
+    if nonion.keep_places(d, p.looks[0], p.plans[0])
+      nonion.paint(d, p.looks[0], p.plans[0])
+      d.stale = 0
+      compares = environment("NONION_COMPARES") != ""
+      if not compares
+        return
   let looks = nonion.new_looks(p.looks[0].width, p.looks[0].height)
   looks.files = copy(p.looks[0].files)
   nonion.dress(d, looks)
@@ -167,6 +207,10 @@ fn dress(p: script.Page)
       picture.h = 50.0
   nonion.lay_out(d, looks, plan)
   nonion.paint(d, looks, plan)
+  if compares
+    compare_plans(p.plans[0], plan)
+    d.stale = 0
+    return
   p.looks = [take looks]
   p.plans = [take plan]
   d.stale = 0
@@ -705,6 +749,8 @@ fn run_public(root: text, list: text, known: text) -> int or mistake
           count += 1
           if starts_with(line, "TEST 0")
             good += 1
+        else if starts_with(line, "KEPT ")
+          print(one.path + " " + line)
         else if starts_with(line, "DONE ")
           done = starts_with(line, "DONE 0")
         else if trim(line) != ""
@@ -748,6 +794,19 @@ fn run_own(folder: text) -> int or mistake
       sleep(1000)
     if try read_file(file) != should
       print(name + " says something else than before")
+      let old = lines(should)
+      let new = lines(try read_file(file))
+      for i in 0..max(length(old), length(new))
+        let a = "nothing"
+        let b = "nothing"
+        if i < length(old)
+          a = old[i]
+        if i < length(new)
+          b = new[i]
+        if a != b
+          print(f"  line {i + 1} should be " + a)
+          print("  and is " + b)
+          break
       wrong += 1
   print(f"{wrong} pages are wrong")
   return wrong

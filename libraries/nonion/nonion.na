@@ -53,6 +53,7 @@ use sources
 use frozen
 use fades
 use motion
+use keep
 
 enum Kind document element words comment instruction doctype fragment
 enum Space html svg math xlink xml xmlns plain
@@ -184,6 +185,8 @@ record Document
   lit=0
   # What has to be done again: 1 only the drawing, 2 the places too, 3 everything from the styles on.
   stale=0
+  # Whether more changed than the styles of elements since everything got its place, so that it all needs a new one.
+  uproots=false
   # What the page wants of the program, and what was copied.
   wishes:[Wish]
   copied=""
@@ -474,6 +477,10 @@ record Looks
   first_cuts=0
   # Whether the last `dress` only did a part.
   partial=false
+  # What `restyle` did again the last time, what `done` was before, and what each property counts for, see keep.na.
+  formers:[Former]
+  done_before=-1
+  weights:[int32]
 
 record WebFamily fonts:[int]
 
@@ -706,6 +713,11 @@ record Plan
   # How large the page is with all that sticks out of it.
   width=0.0
   height=0.0
+  # The same without what sticks out, for which `edits` of the page the styles in it are, and how often it was moved on, see keep.na.
+  bottom=0.0
+  done=-1
+  steps=0
+  owed:{int: Owed}
 
   bits:[Bit]
   marks:[Mark]
@@ -869,6 +881,12 @@ fn dress(page: Document, looks: Looks)
     looks.sign = sign
   style_all(looks, page)
 
+# After `dress` with the looks that a plan was laid out with: whether everything stays in its place, except for what `transform` moves. Then
+# the plan has the new styles, and only `paint` is due. A program that wants new places for a reason of its own, such as a font that came,
+# sets `uproots` of the page. It makes a plan as usual when this is false.
+fn keep_places(page: Document, looks: Looks, plan: Plan) -> bool
+  return keep_plan(page, looks, plan)
+
 # Whether `dress` can use these looks again: the sheets and the window are the same as the last time.
 fn still_fits(page: Document, looks: Looks) -> bool
   return looks.sign != "" and looks.sign == sheets_sign(looks, page) and (length(page.shadows) == 0 or not settle_sheets(looks, page))
@@ -969,6 +987,7 @@ fn make_plan(page: Document, looks: Looks) -> Plan
 # to know what only the letters show, such as how wide 60 of them are. Then `page.stale` is 3 or 2 afterwards, once for each page or a few
 # times, and `dress` or `make_plan` is due again.
 fn lay_out(page: Document, looks: Looks, plan: Plan)
+  page.uproots = false
   if page.scripted
     forget_now(page)
     remember_sizes(page, plan)
@@ -1429,6 +1448,7 @@ fn read_on(page: Document) -> int
     clear(page.readers)
   page.edits += 1
   page.stale = 3
+  page.uproots = true
   return out
 
 fn is_read(page: Document) -> bool
@@ -1540,6 +1560,9 @@ fn movers_in(looks: Looks) -> [int]
     push(out, key)
   sort(out)
   return out
+
+fn is_mover(looks: Looks, key: int) -> bool
+  return contains(looks.movers, key)
 
 # A number for the style that an element has without what moves it. It means the same as long as `styles_batch` does. -1 is no style.
 fn still_style(looks: Looks, key: int) -> int

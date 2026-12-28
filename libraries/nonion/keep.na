@@ -1,0 +1,201 @@
+# Uses the places of a page again. Most changes of a page that moves only turn, shift or color something, and nothing else gets out of its
+# way then. So when the new styles differ from the old ones in nothing that places depend on, the boxes get their new styles, what
+# `transform` moved is moved on, and only the drawing is made anew.
+
+# How an element looked before `restyle`: its style, and those of `::before`, `::after`, its sign in a list and its hint, or -1.
+record Former
+  node:int32
+  style:int32
+  before:int32=-1
+  behind:int32=-1
+  mark:int32=-1
+  hint:int32=-1
+
+# How far a box still has to go because its places couldn't say it.
+record Owed across:number64 down:number64
+
+# After this many steps, everything gets its place once more, so that tiny errors of adding don't grow.
+const most_moves = 1000
+
+fn note_former(l: Looks, node: int)
+  push(l.formers, Former(node=node, style=l.style_of[node], before=get(l.before, node, -1), behind=get(l.behind, node, -1), mark=get(l.mark_of, node, -1), hint=get(l.hint_of, node, -1)))
+
+# These styles by a number: 0 for its own, and then in the order of `Former`.
+fn former_of(one: Former, k: int) -> int
+  if k == 0
+    return one.style
+  if k == 1
+    return one.before
+  if k == 2
+    return one.behind
+  if k == 3
+    return one.mark
+  return one.hint
+
+fn style_part(l: Looks, node: int, k: int) -> int
+  if k == 0
+    return l.style_of[node]
+  if k == 1
+    return get(l.before, node, -1)
+  if k == 2
+    return get(l.behind, node, -1)
+  if k == 3
+    return get(l.mark_of, node, -1)
+  return get(l.hint_of, node, -1)
+
+# What a property counts for: 0 for places, 1 for the drawing, and 2 for the drawing of anything, also of pictures and fields.
+fn weight_of(name: text) -> int
+  if contains(["opacity", "transform", "translate", "rotate", "scale", "transform-origin", "z-index", "cursor", "pointer-events"], name)
+    return 2
+  if starts_with(name, "animation-") or starts_with(name, "transition-")
+    return 2
+  if starts_with(name, "border-") and (ends_with(name, "-color") or ends_with(name, "-radius"))
+    return 1
+  if starts_with(name, "outline-")
+    return 1
+  if contains(["color", "background-color", "text-decoration-line", "text-decoration-color", "text-decoration-style", "text-decoration-thickness", "text-underline-offset", "box-shadow", "text-shadow", "clip-path", "clip"], name)
+    return 1
+  return 0
+
+# The least that the properties count for in which two styles differ, or 3 when they are the same.
+fn told_apart(l: Looks, one: int, other: int) -> int
+  if one == other
+    return 3
+  if one < 0 or other < 0
+    return 0
+  if length(l.weights) == 0
+    for kind in l.kinds
+      push(l.weights, weight_of(kind.name))
+  let a = l.styles[one]
+  let b = l.styles[other]
+  if a.dressed != b.dressed or a.was_block != b.was_block or a.even != b.even or is_shifted(a) != is_shifted(b)
+    return 0
+  let out = 3
+  for i in 0..property_count
+    if a.values[i].word != b.values[i].word or a.values[i].size != b.values[i].size or a.values[i].part != b.values[i].part
+      out = min(out, int(l.weights[i]))
+      if out == 0
+        return 0
+  return out
+
+# After a `dress` that only did some elements again: whether the plan can stay, and if so, everything for it. Only the drawing is due then.
+fn keep_plan(d: Document, l: Looks, g: Plan) -> bool
+  if d.uproots or not l.partial or g.root == 0 or g.done != l.done_before or g.steps >= most_moves
+    return false
+  let new_of: {int: int} = {}
+  let old_of: {int: int} = {}
+  # Which elements changed, and whether that is only what counts for pictures and fields too.
+  let turned: {int: int} = {}
+  for one in l.formers
+    let node = int(one.node)
+    if bit_and(d.nodes[node].flags, flag_inside) == 0 or one.style == 0
+      return false
+    let least = 3
+    for k in 0..5
+      let old = former_of(one, k)
+      let new = style_part(l, node, k)
+      if old == new
+        continue
+      least = min(least, told_apart(l, old, new))
+      if least == 0
+        return false
+      new_of[node * 8 + k] = new
+      old_of[node * 8 + k] = old
+    if least < 3
+      if d.nodes[node].space != Space.html and not (d.nodes[node].name == n_svg and least == 2)
+        return false
+      turned[node] = least
+  g.done = l.done
+  if length(turned) == 0
+    return true
+  # First whether all of it can be done.
+  let moved: [int] = []
+  let across: [number] = []
+  let down: [number] = []
+  let styles = filled(length(g.boxes), -1)
+  for box in 1..length(g.boxes)
+    let owner = int(g.boxes[box].node)
+    let at = box
+    while owner <= 0 and at > 0
+      at = int(g.boxes[at].parent)
+      owner = int(g.boxes[at].node)
+    let least = get(turned, owner, 3)
+    if least == 3
+      continue
+    let shape = g.boxes[box].shape
+    if least < 2 and (shape == Shape.picture or g.boxes[box].control > 0)
+      return false
+    let old = int(g.boxes[box].style)
+    let new = style_after(l, d, old, owner, old_of, new_of)
+    if new < 0
+      return false
+    styles[box] = new
+    if new == old or shape == Shape.words or shape == Shape.inline or not is_shifted(l.styles[old])
+      continue
+    let was = change_of(l, l.styles[old], g.boxes[box].w, g.boxes[box].h)
+    let is = change_of(l, l.styles[new], g.boxes[box].w, g.boxes[box].h)
+    if was[4] != is[4] or was[5] != is[5]
+      push(moved, box)
+      push(across, is[4] - was[4])
+      push(down, is[5] - was[5])
+  if length(moved) > 0 and length(g.pins) > 2
+    # How long something sticks to the window hangs on where the boxes around it are.
+    let moves = filled(length(g.boxes), false)
+    for box in moved
+      moves[box] = true
+    for i in 2..length(g.pins)
+      let at = int(g.pins[i].box)
+      if g.pins[i].high == most_shift and g.pins[i].start == 0.0
+        at = int(g.boxes[at].parent)
+      while at > 0
+        if moves[at]
+          return false
+        at = int(g.boxes[at].parent)
+  for box in 1..length(g.boxes)
+    let style = styles[box]
+    if style < 0
+      continue
+    g.boxes[box].style = style
+    let mark = int(g.boxes[box].mark)
+    if mark > 0
+      let new = get(new_of, g.boxes[box].node * 8 + 3, -1)
+      if new >= 0
+        g.marks[mark].style = new
+      else if not contains(l.mark_of, g.boxes[box].node)
+        g.marks[mark].style = style
+  # Places have 32 bits. What a move loses far down a page comes with a later one, or something slow would stand still.
+  for i, box in moved
+    let x = number64(across[i])
+    let y = number64(down[i])
+    if contains(g.owed, box)
+      x += g.owed[box].across
+      y += g.owed[box].down
+    let left = g.boxes[box].left + number(x)
+    let top = g.boxes[box].top + number(y)
+    let step_x = left - g.boxes[box].left
+    let step_y = top - g.boxes[box].top
+    g.owed[box] = Owed(across=x - number64(step_x), down=y - number64(step_y))
+    move_box(g, box, step_x, step_y)
+  if length(moved) > 0
+    g.steps += 1
+    measure_page(l, g)
+  forget_now(d)
+  return true
+
+# The new style of a box, or -1 when nobody knows. Boxes that no element stands for only have what is inherited.
+fn style_after(l: Looks, d: Document, style: int, node: int, old_of: {int: int}, new_of: {int: int}) -> int
+  for k in 0..5
+    let key = node * 8 + k
+    if contains(old_of, key) and old_of[key] == style
+      return new_of[key]
+  if style == l.style_of[node] or style == get(l.before, node, -1) or style == get(l.behind, node, -1)
+    return style
+  if length(l.styles[style].keys) > 0 or l.styles[style].above <= 0
+    return -1
+  let above = style_after(l, d, int(l.styles[style].above), node, old_of, new_of)
+  if above < 0
+    return -1
+  let new = plain_style(l, d, above)
+  if told_apart(l, style, new) == 0
+    return -1
+  return new
