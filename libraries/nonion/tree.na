@@ -3,6 +3,7 @@
 
 fn new_document(source: text) -> Document
   let d = Document(source=source, names=known_names())
+  d.fixed_names = length(d.names)
   # The replacement for letters that aren't allowed is always at -1.
   d.made = from_bytes([239, 191, 189])
   for i, name in d.names
@@ -36,7 +37,24 @@ fn make_text(d: Document, what: text) -> int
   return from
 
 fn add_node(d: Document, kind: Kind, name: int, space: Space) -> int
-  push(d.nodes, Node(kind=kind, name=name, space=space))
+  if length(d.spare_nodes) > 0
+    let at = pop(d.spare_nodes)
+    let node = d.nodes[at]
+    node.kind = kind
+    node.space = space
+    node.name = name
+    node.parent = -1
+    node.first = 0
+    node.last = 0
+    node.previous = 0
+    node.next = 0
+    node.from = 0
+    node.size = 0
+    node.attributes = 0
+    node.flags = 0
+    node.version = 0
+    return at
+  push(d.nodes, Node(kind=kind, name=name, space=space, parent=-1))
   return length(d.nodes) - 1
 
 # Puts a node without a parent in front of `before`, or at the end when that is 0.
@@ -54,12 +72,24 @@ fn insert_node(d: Document, node: int, parent: int, before: int)
   d.nodes[node].parent = parent
   d.nodes[node].previous = previous
   d.nodes[node].next = before
+  d.version += 1
+  d.nodes[parent].version = d.version
+  note_edit(d, 1, parent, 0)
+  if parent == 0 or bit_and(d.nodes[parent].flags, flag_inside) != 0
+    enter_page(d, node)
 
 # Takes a node with everything in it out of its parent.
 fn remove_node(d: Document, node: int)
   let previous = d.nodes[node].previous
   let next = d.nodes[node].next
   let parent = d.nodes[node].parent
+  if parent < 0
+    return
+  if bit_and(d.nodes[node].flags, flag_inside) != 0
+    leave_page(d, node)
+  d.version += 1
+  d.nodes[parent].version = d.version
+  note_edit(d, 1, parent, 0)
   if previous > 0
     d.nodes[previous].next = next
   else if d.nodes[parent].first == node
@@ -68,7 +98,7 @@ fn remove_node(d: Document, node: int)
     d.nodes[next].previous = previous
   else if d.nodes[parent].last == node
     d.nodes[parent].last = previous
-  d.nodes[node].parent = 0
+  d.nodes[node].parent = -1
   d.nodes[node].previous = 0
   d.nodes[node].next = 0
 

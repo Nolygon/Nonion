@@ -6,6 +6,7 @@
 
 use names
 use tree
+use edit
 use reader
 use builder
 use decode
@@ -53,7 +54,10 @@ enum Quirks standards limited full
 #
 # `from` and `size` say where the text of a node is: from 0 on in the document's `source`, and below 0 in its `made`, where -1 is
 # the first byte. A node of words can have more pieces, which begin at `first` in the document's `pieces` and end at `last`.
-# For a `template`, `from` is the fragment with its content.
+# For a `template`, `from` is the fragment with its content. A node that is in nothing has -1 as its `parent`.
+#
+# `flags` has a bit for each of these: `flag_inside` when the node is in the page itself, `flag_seen` when a script knows it, `flag_own` when no
+# other element shares its attributes, and `flag_free` when nobody uses it any more. `version` says when its children changed the last time.
 record Node
   kind=Kind.document
   space=Space.html
@@ -66,6 +70,13 @@ record Node
   from:int32
   size:int32
   attributes:int32
+  flags:int32
+  version:int32
+
+const flag_inside = 1
+const flag_seen = 2
+const flag_own = 4
+const flag_free = 8
 
 # An attribute of an element. The next one of the same element is at `next`, and 0 is none.
 record Attribute
@@ -98,6 +109,16 @@ record Wish
 record Change node=0 at=0 old="" new="" cursor=0 mark=0 run=false
 
 record Choices nodes:[int] said=0 needs=false
+
+# Something that a script, or the reading of a page, changed. `what` is 1 for the children of `node`, 2 for its attribute `name`, and 3 for
+# its text.
+record Edit what=0 node=0 name=0
+
+# What reading a part of a page needs, kept for the next time.
+record Desk page:Document parser:Parser
+
+# For looking elements up by a selector: the ones that were read, by their text, and what the page was like then.
+record Finder known:{text: int} tree=-1 traits=-1 names=0
 
 record Document
   source=""
@@ -159,6 +180,19 @@ record Document
   judged=false
   places:{text: int}
   placed=false
+  # How many elements in the page have each id, once `placed` is true.
+  same_id:{text: int}
+  # Goes up with each change of the tree, and `traits` with each one of an attribute or a text.
+  version=0
+  traits=0
+  # What changed since the last styles, up to `most_edits`. The program or `dress` empties it.
+  changed:[Edit]
+  # Places that can be used again. Those in `resting` are still in the plan, so they have to wait for the next one.
+  # How many names every page has, from the rules of HTML.
+  fixed_names=0
+  spare_nodes:[int]
+  resting:[int]
+  desk:Desk
   # Where the mouse went down in a text, until the text has its places.
   waits=false
   drags=false
@@ -553,6 +587,8 @@ fn parse(source: text, scripts: bool) -> Document
   let d = new_document(clean_source(source))
   let p = new_parser(d, scripts)
   build(p, d)
+  clear(d.changed)
+  d.stale = 0
   return d
 
 # Reads a part of a page, as `innerHTML` does. `around` is the element that it will be in, such as `div`, `svg path` or `math mi`.
@@ -568,24 +604,7 @@ fn parse_part(source: text, around: text, scripts: bool) -> Document
   else if starts_with(around, "math ")
     space = Space.math
     name = slice(around, 5, length(around))
-  let id = name_id(d, name)
-  p.context = add_node(d, Kind.element, id, space)
-  if space == Space.html
-    if id == n_title or id == n_textarea
-      read_as(p, Reading.references)
-    else if id == n_style or id == n_xmp or id == n_iframe or id == n_noembed or id == n_noframes or (id == n_noscript and scripts)
-      read_as(p, Reading.raw)
-    else if id == n_script
-      read_as(p, Reading.script)
-    else if id == n_plaintext
-      read_as(p, Reading.plain)
-    else if id == n_template
-      push(p.template_modes, Mode.template)
-    else if id == n_form
-      p.form = p.context
-  open_root(p, d, 0)
-  reset_mode(p, d)
-  build(p, d)
+  parse_inside(d, p, name, space)
   return d
 
 # The tree with a node on each line, in the form of the public tests for HTML parsers.
@@ -656,6 +675,7 @@ fn new_looks(width: number, height: number) -> Looks
 # Those that weren't are in `missing` then, and the program can get them and begin again with new looks. The same looks can be used
 # again after a change of the page as long as `still_fits` says so, which is much faster because the sheets aren't read again.
 fn dress(page: Document, looks: Looks)
+  clear(page.changed)
   let sign = sheets_sign(looks, page)
   if looks.sign != "" and looks.sign == sign
     settle_radios(page)
@@ -713,6 +733,7 @@ fn elements(page: Document) -> [int]
 # Makes the boxes of a page, and finds out which letters, words and pictures it needs. The program has to fill in what it knows of
 # them before `lay_out`.
 fn make_plan(page: Document, looks: Looks) -> Plan
+  rested(page)
   let plan = grow_plan(page, looks)
   if page.scripted
     ask_letters(plan)
@@ -867,3 +888,105 @@ fn title(page: Document) -> text
     if page.nodes[i].kind == Kind.element and page.nodes[i].name == n_title and page.nodes[i].space == Space.html
       return trim(inner_text(page, i))
   return ""
+
+# Changing the page, for scripts. A node is its place in `nodes`, and stays the same until `free_nodes` gets it.
+
+fn make_element(page: Document, name: text, space: Space) -> int
+  let node = add_node(page, Kind.element, name_id(page, name), space)
+  if name == "template" and space == Space.html
+    page.nodes[node].from = add_node(page, Kind.fragment, 0, Space.html)
+  return node
+
+# A node of words, a comment, an instruction with a `name`, a doctype with one, a fragment, or another document.
+fn make_node(page: Document, kind: Kind, name: text, what: text) -> int
+  let id = 0
+  if name != ""
+    id = name_id(page, name)
+  let node = add_node(page, kind, id, Space.html)
+  if what != ""
+    page.nodes[node].from = make_text(page, what)
+    page.nodes[node].size = length(what)
+  return node
+
+# Puts a node that is in nothing into `parent`, in front of `before` or at the end when that is 0.
+fn put_node(page: Document, node: int, parent: int, before: int)
+  insert_node(page, node, parent, before)
+
+fn take_out(page: Document, node: int)
+  remove_node(page, node)
+
+fn copy_node(page: Document, node: int, deep: bool) -> int
+  return copy_tree(page, node, deep)
+
+# Whether a node is in the page itself, and not in something that a script made and keeps aside.
+fn is_there(page: Document, node: int) -> bool
+  return is_in_page(page, node)
+
+# Gives nodes back that nobody uses any more, each with all that is in it.
+fn free_node(page: Document, node: int)
+  free_tree(page, node)
+
+fn put_attribute(page: Document, node: int, name: text, space: Space, value: text)
+  set_trait(page, node, name_id(page, name), space, value)
+
+fn drop_attribute(page: Document, node: int, name: text, space: Space)
+  let id = get(page.ids, name, -1)
+  if id >= 0
+    drop_trait(page, node, id, space)
+
+# The first attribute with this name and space, as a place in `attributes`, or 0.
+fn attribute_at(page: Document, node: int, name: text, space: Space) -> int
+  let id = get(page.ids, name, -1)
+  let at = page.nodes[node].attributes
+  while at > 0 and (page.attributes[at].name != id or page.attributes[at].space != space)
+    at = page.attributes[at].next
+  return at
+
+fn attribute_value(page: Document, at: int) -> text
+  return value_of(page, at)
+
+# Its name as it is written, such as `xlink:href`.
+fn attribute_name(page: Document, at: int) -> text
+  return shown_name(page, at)
+
+fn put_text(page: Document, node: int, what: text)
+  change_words(page, node, what)
+
+# All words in a node, also deep in it.
+fn text_inside(page: Document, node: int) -> text
+  return all_words(page, node)
+
+# A new fragment with what `source` has, read as if it were in the element `around`.
+fn read_part(page: Document, around: int, source: text, scripts: bool) -> int
+  return read_part_into(page, around, source, scripts)
+
+# What is in a node, as HTML, and the node itself with it.
+fn html_of(page: Document, node: int, scripts: bool) -> text
+  return html_inside(page, node, scripts)
+
+fn whole_html_of(page: Document, node: int, scripts: bool) -> text
+  let out = html_start(page, node, scripts)
+  if page.nodes[node].kind == Kind.words
+    return out
+  if page.nodes[node].kind == Kind.element and is_void(page, node)
+    return out
+  return out + html_inside(page, node, scripts) + html_end(page, node)
+
+# The node behind this one in the order of the page, or 0 behind all that is in `top`.
+fn following(page: Document, node: int, top: int) -> int
+  return next_node(page, node, top)
+
+fn following_behind(page: Document, node: int, top: int) -> int
+  return node_behind(page, node, top)
+
+# The element with an id, or 0.
+fn by_id(page: Document, id: text) -> int
+  return find_id(page, id)
+
+# Reads selectors and gives a number for `fits_selectors`, or -1 when they are wrong. `looks` are only for this and stay the same for the
+# whole life of the page. Ask again after each change of the page: that costs nothing when it is known already.
+fn read_selectors_of(page: Document, looks: Looks, finder: Finder, selectors: text) -> int
+  return known_selectors(page, looks, finder, selectors)
+
+fn fits_selectors(page: Document, looks: Looks, selectors: int, node: int) -> bool
+  return fits_known(page, looks, selectors, node)

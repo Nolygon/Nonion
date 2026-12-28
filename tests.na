@@ -721,6 +721,46 @@ fn element_named(page: nonion.Document, name: text) -> int
       return one
   return 0
 
+# What scripts will do to a page: they add, copy, move and remove parts of it.
+fn test_changed_page()
+  let d = nonion.parse("<!doctype html><body><p id=a class='x y'>one <b>two</b></p><ul><li>1<li class=y>2</ul>", true)
+  let looks = nonion.new_looks(800.0, 600.0)
+  let finder = nonion.Finder()
+  let p = nonion.by_id(d, "a")
+  let e = nonion.make_element(d, "em", nonion.Space.html)
+  nonion.put_attribute(d, e, "title", nonion.Space.plain, "a\"<b")
+  nonion.put_node(d, nonion.make_node(d, nonion.Kind.words, "", "new & old"), e, 0)
+  nonion.put_node(d, e, p, int(d.nodes[p].first))
+  let twin = nonion.copy_node(d, p, true)
+  nonion.put_attribute(d, twin, "id", nonion.Space.plain, "b")
+  nonion.put_node(d, twin, int(d.nodes[p].parent), 0)
+  expect(nonion.by_id(d, "a") == p)
+  expect(nonion.by_id(d, "b") == twin)
+  nonion.take_out(d, p)
+  expect(nonion.by_id(d, "a") == 0)
+  expect(not nonion.is_there(d, p))
+  expect(nonion.whole_html_of(d, twin, true) == "<p id=\"b\" class=\"x y\"><em title=\"a&quot;&lt;b\">new &amp; old</em>one <b>two</b></p>")
+  let part = nonion.read_part(d, twin, "<li>x<tr><td>y</td></tr><b>é&amp;</b><template><q>1</q></template>", true)
+  expect(nonion.html_of(d, part, true) == "<li>xy<b>é&amp;</b><template><q>1</q></template></li>")
+  let wanted = {"p": 1, ".y": 2, "li:first-child": 1, "ul > li:nth-child(2)": 1, "p:has(b)": 1, "::before": 0, "#b em[title]": 1}
+  for selector, count in wanted
+    let which = nonion.read_selectors_of(d, looks, finder, selector)
+    let found = 0
+    for node in nonion.elements(d)
+      if nonion.fits_selectors(d, looks, which, node)
+        found += 1
+    expect(found == count)
+  expect(nonion.read_selectors_of(d, looks, finder, "p:") == -1)
+  # Places are used again, but only after the next plan.
+  let count = length(d.nodes)
+  nonion.free_node(d, p)
+  nonion.make_element(d, "i", nonion.Space.html)
+  expect(length(d.nodes) == count + 1)
+  nonion.dress(d, looks)
+  nonion.make_plan(d, looks)
+  nonion.make_element(d, "i", nonion.Space.html)
+  expect(length(d.nodes) == count + 1)
+
 fn test_linked_sheets()
   let page = nonion.parse("<!doctype html><link rel=stylesheet href=a.css><p>x", false)
   let looks = nonion.new_looks(1000.0, 800.0)

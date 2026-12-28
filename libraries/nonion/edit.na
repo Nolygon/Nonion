@@ -1,0 +1,565 @@
+# Changes the page after it was read, for scripts: https://dom.spec.whatwg.org/
+#
+# Every change of the tree goes through `insert_node` and `remove_node` in tree.na, and every other one is here, so nothing that others keep
+# about the nodes gets old. `Document.changed` says what changed since the last styles, `version` and `traits` that something did.
+
+const most_edits = 1000
+
+fn note_edit(d: Document, what: int, node: int, name: int)
+  if what != 1
+    d.traits += 1
+  if node != 0 and bit_and(d.nodes[node].flags, flag_inside) == 0
+    return
+  if length(d.changed) <= most_edits
+    push(d.changed, Edit(what=what, node=node, name=name))
+  if what == 1 or what == 2 and contains(["type", "name", "form", "id"], d.names[name])
+    d.grouped = false
+  d.judged = false
+  d.stale = 3
+  d.edits += 1
+
+fn is_in_page(d: Document, node: int) -> bool
+  return node == 0 or bit_and(d.nodes[node].flags, flag_inside) != 0
+
+# Marks a node and all in it when it comes into the page, and looks at the ids.
+fn enter_page(d: Document, top: int)
+  let node = top
+  while node > 0
+    d.nodes[node].flags = bit_or(d.nodes[node].flags, flag_inside)
+    if d.placed and d.nodes[node].attributes > 0 and d.nodes[node].kind == Kind.element
+      let id = attribute(d, node, "id")
+      if id != ""
+        add_id(d, node, id)
+    node = next_node(d, node, top)
+
+fn leave_page(d: Document, top: int)
+  let node = top
+  while node > 0
+    d.nodes[node].flags -= flag_inside
+    if d.placed and d.nodes[node].attributes > 0 and d.nodes[node].kind == Kind.element
+      let id = attribute(d, node, "id")
+      if id != ""
+        lose_id(d, id)
+    if d.nodes[node].kind == Kind.element
+      forget_state(d, node, false)
+    node = next_node(d, node, top)
+
+# With several of the same id, the first one in the page counts. That one is only looked for when somebody asks.
+fn add_id(d: Document, node: int, id: text)
+  let count = get(d.same_id, id, 0)
+  d.same_id[id] = count + 1
+  if count == 0
+    d.places[id] = node
+  else
+    d.placed = false
+
+fn lose_id(d: Document, id: text)
+  let count = get(d.same_id, id, 0)
+  if count == 1
+    remove(d.same_id, id)
+    if contains(d.places, id)
+      remove(d.places, id)
+  else
+    d.placed = false
+
+# What a person does with an element ends when it leaves the page. What is in a field stays, until the element is `gone` for good.
+fn forget_state(d: Document, node: int, gone: bool)
+  if d.focused == node
+    d.focused = 0
+    d.cursor = 0
+    d.mark = 0
+    d.steps = []
+    d.undone = []
+    d.near = {}
+    d.before = ""
+  if d.over == node
+    d.over = 0
+    d.warm = {}
+  if d.held == node
+    d.held = 0
+    d.hot = {}
+    d.drags = false
+    d.waits = false
+  if d.aimed == node
+    d.aimed = 0
+  if d.begin == node
+    d.begin = 0
+  if d.opened == node or d.lit == node
+    d.opened = 0
+    d.lit = 0
+  if gone
+    drop(d.typed, node)
+    drop_bool(d.ticks, node)
+    drop_bool(d.picks, node)
+    drop_number(d.aside, node)
+    drop_number(d.down, node)
+    drop_number(d.down, -node)
+    drop_int(d.kept, node)
+    drop_int(d.kept_mark, node)
+    drop_int(d.chosen, node)
+    drop_int(d.sought, node)
+    drop_int(d.anchors, node)
+    drop_bool(d.warm, node)
+    drop_bool(d.hot, node)
+    drop_bool(d.near, node)
+    for wish in d.wishes
+      if wish.node == node
+        wish.node = 0
+
+fn drop(from: {int: text}, key: int)
+  if contains(from, key)
+    remove(from, key)
+
+fn drop_int(from: {int: int}, key: int)
+  if contains(from, key)
+    remove(from, key)
+
+fn drop_bool(from: {int: bool}, key: int)
+  if contains(from, key)
+    remove(from, key)
+
+fn drop_number(from: {int: number}, key: int)
+  if contains(from, key)
+    remove(from, key)
+
+# Gives a node, with all that is in it, back for others to use. It has to be out of the page, and nobody may know it any more.
+fn free_tree(d: Document, top: int)
+  let left = [top]
+  while length(left) > 0
+    let from = pop(left)
+    let node = from
+    while node > 0
+      let next = next_node(d, node, from)
+      if bit_and(d.nodes[node].flags, flag_free) == 0
+        if d.nodes[node].kind == Kind.element
+          forget_state(d, node, true)
+          if d.nodes[node].name == n_template and d.nodes[node].space == Space.html and d.nodes[node].from > 0
+            push(left, int(d.nodes[node].from))
+        d.nodes[node].flags = flag_free
+        push(d.resting, node)
+      node = next
+
+# The next plan begins, so nothing knows the places any more that were freed before.
+fn rested(d: Document)
+  push_all(d.spare_nodes, d.resting)
+  clear(d.resting)
+
+# Attributes.
+
+# Elements that were made from the same tag share a list. The first change gives an element one of its own.
+fn own_attributes(d: Document, node: int)
+  if bit_and(d.nodes[node].flags, flag_own) != 0
+    return
+  d.nodes[node].flags += flag_own
+  d.nodes[node].attributes = copied_attributes(d, d.nodes[node].attributes)
+
+fn copied_attributes(d: Document, first: int) -> int
+  let out = 0
+  let last = 0
+  let at = first
+  while at > 0
+    let one = copy(d.attributes[at])
+    let next = one.next
+    one.next = 0
+    push(d.attributes, one)
+    let place = length(d.attributes) - 1
+    if last == 0
+      out = place
+    else
+      d.attributes[last].next = place
+    last = place
+    at = next
+  return out
+
+fn set_trait(d: Document, node: int, name: int, space: Space, value: text)
+  own_attributes(d, node)
+  let inside = is_in_page(d, node)
+  let is_id = inside and d.placed and space == Space.plain and d.names[name] == "id"
+  let last = 0
+  let at = d.nodes[node].attributes
+  while at > 0 and (d.attributes[at].name != name or d.attributes[at].space != space)
+    last = at
+    at = d.attributes[at].next
+  if at > 0
+    if is_id and value_of(d, at) != ""
+      lose_id(d, value_of(d, at))
+  else
+    push(d.attributes, Attribute(name=name, space=space))
+    at = length(d.attributes) - 1
+    if last == 0
+      d.nodes[node].attributes = at
+    else
+      d.attributes[last].next = at
+  d.attributes[at].from = make_text(d, value)
+  d.attributes[at].size = length(value)
+  if is_id and value != ""
+    add_id(d, node, value)
+  note_edit(d, 2, node, name)
+
+fn drop_trait(d: Document, node: int, name: int, space: Space)
+  own_attributes(d, node)
+  let last = 0
+  let at = d.nodes[node].attributes
+  while at > 0 and (d.attributes[at].name != name or d.attributes[at].space != space)
+    last = at
+    at = d.attributes[at].next
+  if at == 0
+    return
+  if is_in_page(d, node) and d.placed and space == Space.plain and d.names[name] == "id" and value_of(d, at) != ""
+    lose_id(d, value_of(d, at))
+  if last == 0
+    d.nodes[node].attributes = d.attributes[at].next
+  else
+    d.attributes[last].next = d.attributes[at].next
+  note_edit(d, 2, node, name)
+
+# The text of a node of words, a comment or an instruction becomes another one.
+fn change_words(d: Document, node: int, what: text)
+  d.nodes[node].from = make_text(d, what)
+  d.nodes[node].size = length(what)
+  if d.nodes[node].kind == Kind.words
+    d.nodes[node].first = 0
+    d.nodes[node].last = 0
+  note_edit(d, 3, node, 0)
+
+# A copy that is in nothing, with all that is in it when it's `deep`.
+fn copy_tree(d: Document, top: int, deep: bool) -> int
+  let out = copy_one(d, top)
+  if not deep
+    return out
+  # Pairs of a node and its copy, whose children still have to come.
+  let left = [top, out]
+  while length(left) > 0
+    let to = pop(left)
+    let from = pop(left)
+    if d.nodes[from].kind == Kind.element and d.nodes[from].name == n_template and d.nodes[from].space == Space.html and d.nodes[from].from > 0
+      push(left, int(d.nodes[from].from), int(d.nodes[to].from))
+    if d.nodes[from].kind == Kind.words
+      continue
+    let at = d.nodes[from].first
+    while at > 0
+      let one = copy_one(d, at)
+      insert_node(d, one, to, 0)
+      if d.nodes[at].kind == Kind.element
+        push(left, at, one)
+      at = d.nodes[at].next
+  return out
+
+fn copy_one(d: Document, node: int) -> int
+  let kind = d.nodes[node].kind
+  let out = add_node(d, kind, d.nodes[node].name, d.nodes[node].space)
+  if kind == Kind.element
+    # Both share the attributes now, so neither has its own.
+    d.nodes[node].flags = d.nodes[node].flags - bit_and(d.nodes[node].flags, flag_own)
+    d.nodes[out].attributes = d.nodes[node].attributes
+    if d.nodes[node].name == n_template and d.nodes[node].space == Space.html
+      d.nodes[out].from = add_node(d, Kind.fragment, 0, Space.html)
+    if contains(d.typed, node)
+      d.typed[out] = d.typed[node]
+    if contains(d.ticks, node)
+      d.ticks[out] = d.ticks[node]
+  else if kind == Kind.words and d.nodes[node].first > 0
+    let what = words_of(d, node)
+    d.nodes[out].from = make_text(d, what)
+    d.nodes[out].size = length(what)
+  else
+    d.nodes[out].from = d.nodes[node].from
+    d.nodes[out].size = d.nodes[node].size
+  return out
+
+# Reads a part of a page as if it were in the element `around`, and gives a new fragment with what was in it.
+fn read_part_into(d: Document, around: int, source: text, scripts: bool) -> int
+  let out = add_node(d, Kind.fragment, 0, Space.html)
+  let clean = clean_source(source)
+  if not contains_markup(clean)
+    if clean != ""
+      insert_node(d, new_words(d, clean), out, 0)
+    return out
+  if not d.desk
+    let page = new_document("")
+    let parser = new_parser(page, scripts)
+    d.desk = Desk(page=page, parser=parser)
+  let desk = d.desk
+  if desk
+    let page = desk.page
+    let old = desk.parser
+    if page and old
+      clear_page(page, clean)
+      let parser = Parser(source=clean, scripts=scripts, flags=copy(old.flags), open=filled32(length(old.flags)))
+      page.quirks = d.quirks
+      parse_inside(page, parser, d.names[d.nodes[around].name], d.nodes[around].space)
+      bring_children(d, page, page.nodes[0].first, out)
+  return out
+
+fn filled32(count: int) -> [int32]
+  let out: [int32] = []
+  for _i in 0..count
+    push(out, 0)
+  return out
+
+fn contains_markup(what: text) -> bool
+  return contains(what, "<") or contains(what, "&") or contains(what, from_bytes([0]))
+
+fn new_words(d: Document, what: text) -> int
+  let node = add_node(d, Kind.words, 0, Space.html)
+  d.nodes[node].from = make_text(d, what)
+  d.nodes[node].size = length(what)
+  return node
+
+fn clear_page(d: Document, source: text)
+  d.source = source
+  d.made = from_bytes([239, 191, 189])
+  clear(d.nodes)
+  push(d.nodes, Node())
+  clear(d.attributes)
+  push(d.attributes, Attribute())
+  clear(d.pieces)
+  push(d.pieces, Piece())
+  d.quirks = Quirks.standards
+
+# Brings all that is in a node of another page into `to`. The texts come as a whole, and what names them only has to be moved.
+fn bring_children(d: Document, other: Document, from: int, to: int)
+  let source_at = length(d.made)
+  d.made += other.source
+  let made_at = length(d.made)
+  d.made += other.made
+  # The names that the rules of HTML mention have the same numbers in all pages.
+  let names: {int: int} = {}
+  let left = [from, to]
+  while length(left) > 0
+    let into = pop(left)
+    let at = int(other.nodes[pop(left)].first)
+    while at > 0
+      let one = other.nodes[at]
+      let node = add_node(d, one.kind, brought_name(d, other, names, one.name), one.space)
+      if one.kind == Kind.element
+        let last = 0
+        let a = int(one.attributes)
+        while a > 0
+          let trait = copy(other.attributes[a])
+          a = trait.next
+          trait.next = 0
+          trait.name = brought_name(d, other, names, trait.name)
+          trait.from = brought_text(trait.from, source_at, made_at)
+          push(d.attributes, trait)
+          let place = length(d.attributes) - 1
+          if last == 0
+            d.nodes[node].attributes = place
+          else
+            d.attributes[last].next = place
+          last = place
+        d.nodes[node].flags = flag_own
+        if one.name == n_template and one.space == Space.html
+          let content = add_node(d, Kind.fragment, 0, Space.html)
+          d.nodes[node].from = content
+          push(left, int(one.from), content)
+        if one.first > 0
+          push(left, at, node)
+      else if one.kind == Kind.words and one.first > 0
+        let what = words_of(other, at)
+        d.nodes[node].from = make_text(d, what)
+        d.nodes[node].size = length(what)
+      else
+        d.nodes[node].from = brought_text(one.from, source_at, made_at)
+        d.nodes[node].size = one.size
+      insert_node(d, node, into, 0)
+      at = one.next
+
+fn brought_text(from: int, source_at: int, made_at: int) -> int
+  if from >= 0
+    return -1 - (source_at + from)
+  return -1 - (made_at - 1 - from)
+
+fn brought_name(d: Document, other: Document, names: {int: int}, name: int) -> int
+  if name < d.fixed_names
+    return name
+  let known = get(names, name, -1)
+  if known >= 0
+    return known
+  let id = name_id(d, other.names[name])
+  names[name] = id
+  return id
+
+# Writes what is in a node as HTML: https://html.spec.whatwg.org/multipage/parsing.html#serialising-html-fragments
+fn html_inside(d: Document, top: int, scripts: bool) -> text
+  let out = ""
+  let from = top
+  if is_template(d, top)
+    from = d.nodes[top].from
+  let node = 0
+  if d.nodes[from].kind != Kind.words
+    node = d.nodes[from].first
+  # The templates whose content is being written.
+  let templates: [int] = []
+  let bounds = [from]
+  while node > 0
+    out += html_start(d, node, scripts)
+    let next = 0
+    if d.nodes[node].kind == Kind.element and not is_void(d, node)
+      if is_template(d, node)
+        next = d.nodes[d.nodes[node].from].first
+        if next > 0
+          push(templates, node)
+          push(bounds, int(d.nodes[node].from))
+      else
+        next = d.nodes[node].first
+    if next > 0
+      node = next
+      continue
+    out += html_end(d, node)
+    while d.nodes[node].next == 0
+      node = d.nodes[node].parent
+      if node == bounds[length(bounds) - 1]
+        pop(bounds)
+        if length(templates) == 0
+          return out
+        node = pop(templates)
+      out += html_end(d, node)
+    node = d.nodes[node].next
+  return out
+
+fn is_template(d: Document, node: int) -> bool
+  return d.nodes[node].kind == Kind.element and d.nodes[node].name == n_template and d.nodes[node].space == Space.html and d.nodes[node].from > 0
+
+const void_names = " area base basefont bgsound br col embed frame hr img input keygen link meta param source track wbr "
+
+fn is_void(d: Document, node: int) -> bool
+  return d.nodes[node].space == Space.html and contains(void_names, " " + d.names[d.nodes[node].name] + " ")
+
+fn html_start(d: Document, node: int, scripts: bool) -> text
+  match d.nodes[node].kind
+    Kind.words
+      let what = words_of(d, node)
+      let parent = d.nodes[node].parent
+      if parent > 0 and d.nodes[parent].kind == Kind.element and d.nodes[parent].space == Space.html
+        let name = d.nodes[parent].name
+        if name == n_style or name == n_script or name == n_xmp or name == n_iframe or name == n_noembed or name == n_noframes or name == n_plaintext or name == n_noscript and scripts
+          return what
+      return html_text(what)
+    Kind.comment
+      return "<!--" + words_of(d, node) + "-->"
+    Kind.instruction
+      return "<?" + d.names[d.nodes[node].name] + " " + words_of(d, node) + ">"
+    Kind.doctype
+      return "<!DOCTYPE " + d.names[d.nodes[node].name] + ">"
+    Kind.element
+      let out = "<" + d.names[d.nodes[node].name]
+      let at = d.nodes[node].attributes
+      while at > 0
+        out += " " + shown_name(d, at) + "=\"" + html_value(value_of(d, at)) + "\""
+        at = d.attributes[at].next
+      return out + ">"
+    Kind.document, Kind.fragment
+      return ""
+
+fn html_end(d: Document, node: int) -> text
+  if d.nodes[node].kind != Kind.element or is_void(d, node)
+    return ""
+  return "</" + d.names[d.nodes[node].name] + ">"
+
+# The name of an attribute with its prefix, such as `xlink:href`.
+fn shown_name(d: Document, at: int) -> text
+  let name = d.names[d.attributes[at].name]
+  match d.attributes[at].space
+    Space.xlink
+      return "xlink:" + name
+    Space.xml
+      return "xml:" + name
+    Space.xmlns
+      if name == "xmlns"
+        return name
+      return "xmlns:" + name
+    else
+      return name
+
+fn html_text(what: text) -> text
+  let out = what
+  if contains(out, "&")
+    out = replace(out, "&", "&amp;")
+  if contains(out, from_bytes([194, 160]))
+    out = replace(out, from_bytes([194, 160]), "&nbsp;")
+  if contains(out, "<")
+    out = replace(out, "<", "&lt;")
+  if contains(out, ">")
+    out = replace(out, ">", "&gt;")
+  return out
+
+fn html_value(what: text) -> text
+  let out = html_text(what)
+  if contains(out, "\"")
+    out = replace(out, "\"", "&quot;")
+  return out
+
+# All words in a node, also deep in it.
+fn all_words(d: Document, top: int) -> text
+  if d.nodes[top].kind == Kind.words or d.nodes[top].kind == Kind.comment or d.nodes[top].kind == Kind.instruction
+    return words_of(d, top)
+  let out = ""
+  let node = next_node(d, top, top)
+  while node > 0
+    if d.nodes[node].kind == Kind.words
+      out += words_of(d, node)
+    node = next_node(d, node, top)
+  return out
+
+# Selectors.
+
+# The place of the selectors in `l.sets`, or -1 when they can't be read.
+fn known_selectors(d: Document, l: Looks, finder: Finder, selectors: text) -> int
+  let known = get(finder.known, selectors, -2)
+  if known == -2
+    if length(finder.known) == 0
+      l.id_name = name_id(d, "id")
+      l.class_name = name_id(d, "class")
+    let from = cut_css(l, selectors)
+    let how = Selecting()
+    known = read_selectors(l, d, from, length(l.cuts) - 1, how, false, false)
+    # An element before or after another one, such as `::before`, can't be found.
+    if known >= 0
+      for i in l.sets[known].from..l.sets[known].to
+        if l.selectors[l.members[i]].pseudo != 0
+          l.selectors[l.members[i]].to = l.selectors[l.members[i]].from
+          push(l.parts, Part(check=Check.never))
+          l.selectors[l.members[i]].from = length(l.parts) - 1
+          l.selectors[l.members[i]].to = length(l.parts)
+    finder.known[selectors] = known
+  if finder.tree != d.version or finder.traits != d.traits or finder.names != length(d.names)
+    finder.tree = d.version
+    finder.traits = d.traits
+    finder.names = length(d.names)
+    let count = length(d.nodes)
+    clear(l.classes)
+    l.class_from = filled(count, -1)
+    l.class_count = filled(count, 0)
+    l.id_of = filled(count, -1)
+    l.nth = filled(count, 0)
+    l.nth_last = filled(count, 0)
+    l.type_nth = filled(count, 0)
+    l.type_last = filled(count, 0)
+    l.has_marks = {}
+    l.counted = {}
+  return known
+
+fn fits_known(d: Document, l: Looks, set: int, node: int) -> bool
+  return fits_set(l, d, set, node)
+
+# Reads the source of the parser as if it were in such an element. What was in it is in the document's only child.
+fn parse_inside(d: Document, p: Parser, name: text, space: Space)
+  let id = name_id(d, name)
+  p.context = add_node(d, Kind.element, id, space)
+  if space == Space.html
+    if id == n_title or id == n_textarea
+      read_as(p, Reading.references)
+    else if id == n_style or id == n_xmp or id == n_iframe or id == n_noembed or id == n_noframes or (id == n_noscript and p.scripts)
+      read_as(p, Reading.raw)
+    else if id == n_script
+      read_as(p, Reading.script)
+    else if id == n_plaintext
+      read_as(p, Reading.plain)
+    else if id == n_template
+      push(p.template_modes, Mode.template)
+    else if id == n_form
+      p.form = p.context
+  open_root(p, d, 0)
+  reset_mode(p, d)
+  build(p, d)
