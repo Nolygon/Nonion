@@ -20,7 +20,7 @@ fn read_loosely(l: Looks, property: int, from: int, to: int) -> bool
   if property != p_box_shadow and length(row.from) > 1
     return false
   let sign = l.cuts[from].sign
-  if (property == p_transform or property == p_filter) and sign != Sign.function
+  if (property == p_transform or property == p_filter or property == p_clip) and sign != Sign.function
     return false
   if (property == p_counter_reset or property == p_counter_increment or property == p_counter_set) and sign != Sign.ident
     return false
@@ -105,6 +105,56 @@ fn move_shifted(l: Looks, g: Plan)
         y += number(l.cuts[sizes[5]].value)
     if x != 0.0 or y != 0.0
       move_box(g, box, x, y)
+
+# Whether only a part of a box shows. The older `clip` only counts for boxes with a place of their own.
+fn is_clipped(s: Style) -> bool
+  return s.values[p_clip_path].word >= own_text or s.values[p_clip].word >= own_text and (word_in(s, p_position) == w_absolute or word_in(s, p_position) == w_fixed)
+
+# The left, top, right and bottom of the part that shows, or nothing for a shape that isn't a rectangle.
+fn clip_of(l: Looks, s: Style, b: Box) -> [number]
+  let property = p_clip_path
+  if s.values[p_clip_path].word < own_text
+    property = p_clip
+  let out: [number] = []
+  for at in tokens_for(l, s, property, 0)
+    if l.cuts[at].sign != Sign.function
+      continue
+    let name = small_letters(cut_text(l, at))
+    if name != "inset" and name != "rect"
+      return []
+    let sizes: [int] = []
+    let part = after_space(l, at + 1, l.cuts[at].close)
+    while part < l.cuts[at].close and length(sizes) < 4
+      if plain_word(l, part) == "round"
+        break
+      if l.cuts[part].sign != Sign.comma
+        push(sizes, part)
+      part = after_space(l, after(l, part), l.cuts[at].close)
+    let count = length(sizes)
+    if count == 0 or name == "rect" and count < 4
+      return []
+    let m = measures_of(l, s)
+    let top = sizes[0]
+    let right = sizes[pick_word(count > 1, 1, 0)]
+    let bottom = sizes[pick_word(count > 2, 2, 0)]
+    let left = right
+    if count > 3
+      left = sizes[3]
+    out = [b.left, b.top, b.left + b.w, b.top + b.h]
+    if plain_word(l, left) != "auto"
+      out[0] = b.left + length_at(l, left, m, b.w)
+    if plain_word(l, top) != "auto"
+      out[1] = b.top + length_at(l, top, m, b.h)
+    if name == "inset"
+      out[2] = b.left + b.w - length_at(l, right, m, b.w)
+      out[3] = b.top + b.h - length_at(l, bottom, m, b.h)
+    else
+      # The numbers of `rect` are all counted from the left and the top.
+      if plain_word(l, right) != "auto"
+        out[2] = b.left + length_at(l, right, m, b.w)
+      if plain_word(l, bottom) != "auto"
+        out[3] = b.top + length_at(l, bottom, m, b.h)
+  return out
 
 # Shadows, from the last to the first, which is on top.
 fn paint_shadows(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, h: number, radius: number, back: int)

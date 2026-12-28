@@ -56,12 +56,12 @@ fn is_placed(l: Looks, g: Plan, box: int) -> bool
   if shape == Shape.words or g.boxes[box].count == 0 and g.boxes[box].node == 0
     return false
   let s = style_in(l, g, box)
-  return word_in(s, p_position) != w_static or is_shifted(s) or s.values[p_opacity].size < 1.0 or g.boxes[box].item > 0 and s.values[p_z_index].word != w_auto
+  return word_in(s, p_position) != w_static or is_shifted(s) or is_clipped(s) or s.values[p_opacity].size < 1.0 or g.boxes[box].item > 0 and s.values[p_z_index].word != w_auto
 
 # Whether everything in a box is drawn together, so that nothing from outside comes between.
 fn is_closed(l: Looks, g: Plan, box: int) -> bool
   let s = style_in(l, g, box)
-  return s.values[p_z_index].word != w_auto or is_shifted(s) or word_in(s, p_position) == w_fixed or s.values[p_opacity].size < 1.0
+  return s.values[p_z_index].word != w_auto or is_shifted(s) or word_in(s, p_position) == w_fixed or s.values[p_opacity].size < 1.0 or is_clipped(s)
 
 record Layer box:int32 z:int32
 
@@ -97,6 +97,14 @@ fn paint_page(d: Document, l: Looks, g: Plan)
 # A box with all that is in it, with the boxes that have a place of their own sorted by `z-index`.
 fn paint_closed(d: Document, l: Looks, g: Plan, box: int)
   let s = style_in(l, g, box)
+  let clipped = false
+  if is_clipped(s) and g.boxes[box].shape != Shape.inline
+    let part = clip_of(l, s, g.boxes[box])
+    if length(part) == 4
+      if round(part[2]) <= round(part[0]) or round(part[3]) <= round(part[1])
+        return
+      show(g, Drawing(kind=Draw.cut, left=round(part[0]), top=round(part[1]), w=round(part[2]) - round(part[0]), h=round(part[3]) - round(part[1])))
+      clipped = true
   let before = g.strength
   let rings = length(g.rings)
   g.strength *= clamp(s.values[p_opacity].size, 0.0, 1.0)
@@ -117,6 +125,8 @@ fn paint_closed(d: Document, l: Looks, g: Plan, box: int)
     i += 1
   paint_rings(l, g, rings)
   g.strength = before
+  if clipped
+    show(g, Drawing(kind=Draw.uncut))
 
 fn paint_layer(d: Document, l: Looks, g: Plan, box: int, outer: int)
   # What cuts off the boxes around it cuts it off too.
@@ -521,7 +531,6 @@ fn paint_picture(d: Document, l: Looks, g: Plan, box: int)
   if right > left and bottom > top
     show_picture(d, l, g, s, b, left, top, right - left, bottom - top)
 
-# A picture in the room for it, which can have another shape.
 # Draws as much of a picture as is inside of these edges.
 fn show_inside(g: Plan, one: Drawing, left: number, top: number, right: number, bottom: number)
   let a = max(one.left, left)
@@ -539,6 +548,7 @@ fn show_inside(g: Plan, one: Drawing, left: number, top: number, right: number, 
     out.h = d - b
   show(g, out)
 
+# A picture in the room for it, which can have another shape.
 fn show_picture(d: Document, l: Looks, g: Plan, s: Style, b: Box, left: number, top: number, w: number, h: number)
   let picture = g.pictures[b.from]
   if picture.w == -2.0 and b.label > 0
