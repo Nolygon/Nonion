@@ -22,7 +22,7 @@ enum Member method getter flag words whole address handler style maker constant 
 # words. `-` is null, and then setting null takes the attribute away. `*` stands for any words, and `null` for them gives "" there.
 
 # The areas. Each has an enum of what it can do.
-enum Area node element watch event window field stream shape drawing canvas motion film work base
+enum Area node element watch event window field stream shape drawing canvas motion film work base hand
 
 # Gives the engine a page. The program keeps the styles and places in it up to date.
 fn set_up_page(e: Engine, take page: nonion.Document, take looks: nonion.Looks)
@@ -64,7 +64,7 @@ fn fill_page(e: Engine, q: Page)
 record Line name="" parent="" tags:[text] members:[text] number=-1
 
 # What a member is while the table is read.
-record Entry how=Member.method does=0 count=0 name="" word="" sets=false
+record Entry how=Member.method does=0 count=0 name="" word="" sets=false alone=false
 
 fn read_interfaces(e: Engine, p: Page)
   for line in split(embed("choices.txt"), "\n")
@@ -85,6 +85,7 @@ fn read_interfaces(e: Engine, p: Page)
   add_area(known, Area.film, int(FilmDo.end_of_films))
   add_area(known, Area.work, int(WorkDo.end_of_work))
   add_area(known, Area.base, int(BaseDo.end_of_bases))
+  add_area(known, Area.hand, int(HandDo.end_of_hands))
   let all: [Line] = []
   for line in lines(embed("interfaces.txt"))
     if line == "" or line[0] == 35
@@ -144,7 +145,7 @@ fn read_interfaces(e: Engine, p: Page)
   let values = get_from(e, built(e, Built.list_proto), built(e, Built.sym_iterator), undefined)
   let faces = p.interfaces[p.numbers["FontFaceSet"]].proto
   put(e, faces, built(e, Built.sym_iterator), get_named_text(e, faces, "values"), hidden_flags)
-  for name in ["NodeList", "HTMLCollection", "HTMLAllCollection", "NamedNodeMap", "DOMTokenList", "DOMRectList", "DOMStringList", "FileList", "StyleSheetList", "CSSRuleList", "TextTrackList", "TextTrackCueList", "SourceBufferList", "CSSStyleDeclaration"]
+  for name in ["NodeList", "HTMLCollection", "HTMLAllCollection", "NamedNodeMap", "DOMTokenList", "DOMRectList", "DOMStringList", "FileList", "StyleSheetList", "CSSRuleList", "TextTrackList", "TextTrackCueList", "SourceBufferList", "CSSStyleDeclaration", "DataTransferItemList"]
     if contains(p.numbers, name)
       let proto = p.interfaces[p.numbers[name]].proto
       put(e, proto, built(e, Built.sym_iterator), values, hidden_flags)
@@ -208,6 +209,8 @@ fn area_word(area: Area, i: int) -> text
       return text(WorkDo(i))
     Area.base
       return text(BaseDo(i))
+    Area.hand
+      return text(HandDo(i))
 
 # Adds one to the lists of members, and gives back the number of its function.
 fn add_member(e: Engine, p: Page, one: Entry, interface: int) -> int
@@ -215,6 +218,7 @@ fn add_member(e: Engine, p: Page, one: Entry, interface: int) -> int
   push(p.does, one.does)
   push(p.whose, interface)
   push(p.counts, one.count)
+  push(p.alone, one.alone)
   push(p.shown, one.name)
   push(p.words, one.word)
   return page_first + (length(p.how) - 1) * 2
@@ -241,7 +245,7 @@ fn read_members(e: Engine, p: Page, known: {text: int}, line: text, interface: i
       for name in event_names(slice(word, 1, length(word)))
         add_pair(e, p, to, Entry(how=Member.handler, name="on" + name, word=name, sets=true), interface)
       continue
-    let one = Entry()
+    let one = Entry(alone=is_static)
     let mark = mark_in(word)
     if mark > 0
       one.name = slice(word, 0, mark)
@@ -553,7 +557,9 @@ fn page_call_now(e: Engine, id: int, f: int) -> int
     enter_realm(e, was)
     return out
   # The functions of the console work without it, as in `const {log} = console`.
-  if interface != p.console and not is_a(e, p, o, interface)
+  if p.alone[i]
+    is_static = true
+  else if interface != p.console and not is_a(e, p, o, interface)
     is_static = o == p.interfaces[interface].maker
     if not is_static
       throw_type(e, "`" + p.shown[i] + "` only works for a " + p.interfaces[interface].name)
@@ -613,6 +619,11 @@ fn page_call_now(e: Engine, id: int, f: int) -> int
           base_set(e, p, BaseDo(bit_and(what, 1023)), o, v)
           return undefined
         return base_do(e, p, d, BaseDo(bit_and(what, 1023)), o, f)
+      Area.hand
+        if sets
+          hand_set(e, p, HandDo(bit_and(what, 1023)), o, v)
+          return undefined
+        return hand_do(e, p, d, HandDo(bit_and(what, 1023)), o, f)
       Area.field
         if sets
           field_set(e, p, d, FieldDo(bit_and(what, 1023)), o, n, v)

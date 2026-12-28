@@ -1,0 +1,626 @@
+# What people hand to a page and take from it: the clipboard and dragging.
+# https://w3c.github.io/clipboard-apis/ and https://html.spec.whatwg.org/multipage/dnd.html
+#
+# A page never reads the clipboard by itself. It only gets what somebody pastes, and it can put something there for a few seconds after a
+# click or a key.
+
+enum HandDo
+  dropEffect effectAllowed transferTypes transferItems transferFiles getData setData clearData setDragImage
+  itemKind itemType itemText itemFile itemsAdd itemsRemove itemsClear
+  clipRead clipReadText clipWrite clipWriteText clipTypes clipGet clipStyle clipKnows
+  end_of_hands
+
+enum HandCall put give_up
+
+# A `DataTransfer`: its items, what happens at a drop, what the source allows, whether somebody may look inside, its files, and its types.
+const dt_items = 0
+const dt_effect = 1
+const dt_allowed = 2
+const dt_mode = 3
+const dt_files = 4
+const dt_types = 5
+const dt_image = 6
+
+# While something is dragged over a page, that page only learns its types. After the event, nothing.
+const closed_hand = 0
+const types_only = 1
+const can_look = 2
+const can_fill = 3
+
+# An item: its kind, its type, a text or a file, and what it is in.
+const di_kind = 0
+const di_type = 1
+const di_value = 2
+const di_in = 3
+
+fn new_transfer(e: Engine, p: Page, mode: int) -> int
+  let out = new_thing(e, p, "DataTransfer", 7)
+  keep(e, out)
+  let items = new_host(e, p, "DataTransferItemList", list_fields + 1)
+  keep(e, items)
+  fix_list(e, items, [])
+  set_field(e, items, list_fields, out)
+  set_field(e, out, dt_items, items)
+  set_field(e, out, dt_effect, text_value(e, "none"))
+  set_field(e, out, dt_allowed, text_value(e, "none"))
+  set_field(e, out, dt_mode, whole_0 + mode)
+  return out
+
+fn mode_of(e: Engine, t: int) -> int
+  return whole_of(field(e, t, dt_mode))
+
+fn things_in(e: Engine, t: int) -> [int]
+  return files_in(e, field(e, t, dt_items))
+
+fn put_things(e: Engine, t: int, all: [int])
+  fix_list(e, field(e, t, dt_items), all)
+  set_field(e, t, dt_files, undefined)
+  set_field(e, t, dt_types, undefined)
+
+fn add_thing(e: Engine, p: Page, t: int, kind: text, type: text, v: int) -> int
+  let one = new_thing(e, p, "DataTransferItem", 4)
+  keep(e, one)
+  set_field(e, one, di_kind, text_value(e, kind))
+  set_field(e, one, di_type, text_value(e, type))
+  set_field(e, one, di_value, v)
+  set_field(e, one, di_in, t)
+  let all = things_in(e, t)
+  push(all, one)
+  put_things(e, t, all)
+  return one
+
+fn is_thing(e: Engine, one: int, kind: text, type: text) -> bool
+  return text_from(e, field(e, one, di_kind)) == kind and (type == "" or text_from(e, field(e, one, di_type)) == type)
+
+# The name of a type as the standard reads it.
+fn type_named(what: text) -> text
+  let name = lower_ascii(what)
+  if name == "text"
+    return "text/plain"
+  if name == "url"
+    return "text/uri-list"
+  return name
+
+fn words_in(e: Engine, t: int, type: text) -> text
+  for one in things_in(e, t)
+    if is_thing(e, one, "string", type)
+      return text_from(e, field(e, one, di_value))
+  return ""
+
+# Replaces what is there of the same type.
+fn put_words_in(e: Engine, p: Page, t: int, type: text, v: int)
+  let left: [int] = []
+  for one in things_in(e, t)
+    if not is_thing(e, one, "string", type)
+      push(left, one)
+  put_things(e, t, left)
+  add_thing(e, p, t, "string", type, v)
+
+fn make_transfer(e: Engine, p: Page) -> int
+  return new_transfer(e, p, can_fill)
+
+fn hand_do(e: Engine, p: Page, d: nonion.Document, what: HandDo, o: int, f: int) -> int
+  match what
+    HandDo.dropEffect
+      return field(e, o, dt_effect)
+    HandDo.effectAllowed
+      return field(e, o, dt_allowed)
+    HandDo.transferItems
+      return field(e, o, dt_items)
+    HandDo.transferTypes
+      if field(e, o, dt_types) == undefined
+        let names: [int] = []
+        let has_files = false
+        if mode_of(e, o) != closed_hand
+          for one in things_in(e, o)
+            if is_thing(e, one, "string", "")
+              push(names, field(e, one, di_type))
+            else
+              has_files = true
+          if has_files
+            push(names, text_value(e, "Files"))
+        let list = new_list_object(e, names)
+        keep(e, list)
+        freeze(e, list)
+        set_field(e, o, dt_types, list)
+      return field(e, o, dt_types)
+    HandDo.transferFiles
+      if field(e, o, dt_files) == undefined
+        let files: [int] = []
+        if mode_of(e, o) >= can_look
+          for one in things_in(e, o)
+            if is_thing(e, one, "file", "")
+              push(files, field(e, one, di_value))
+        let list = new_host(e, p, "FileList", list_fields)
+        keep(e, list)
+        fix_list(e, list, files)
+        set_field(e, o, dt_files, list)
+      return field(e, o, dt_files)
+    HandDo.getData
+      let name = lower_ascii(text_arg(e, f, 0))
+      if e.thrown or mode_of(e, o) < can_look
+        return letters_of_nothing(e)
+      let words = words_in(e, o, type_named(name))
+      if name == "url"
+        # Only the first address. Lines with # are notes.
+        for line in lines(words)
+          if trim(line) != "" and line[0] != 35
+            return text_value(e, trim(line))
+        return letters_of_nothing(e)
+      return text_value(e, words)
+    HandDo.setData
+      let name = text_arg(e, f, 0)
+      let v = to_text(e, arg(e, f, 1))
+      if not e.thrown and mode_of(e, o) == can_fill
+        keep(e, v)
+        put_words_in(e, p, o, type_named(name), v)
+      return undefined
+    HandDo.clearData
+      let name = ""
+      if arg(e, f, 0) != undefined
+        name = type_named(text_arg(e, f, 0))
+      if e.thrown or mode_of(e, o) != can_fill
+        return undefined
+      let left: [int] = []
+      for one in things_in(e, o)
+        if not is_thing(e, one, "string", name)
+          push(left, one)
+      put_things(e, o, left)
+      return undefined
+    HandDo.setDragImage
+      if not is_a(e, p, arg(e, f, 0), p.numbers["Element"])
+        throw_type(e, "`setDragImage` needs an element")
+      return undefined
+    HandDo.itemKind, HandDo.itemType
+      if mode_of(e, field(e, o, di_in)) == closed_hand
+        return letters_of_nothing(e)
+      if what == HandDo.itemKind
+        return field(e, o, di_kind)
+      return field(e, o, di_type)
+    HandDo.itemText
+      let then = arg(e, f, 0)
+      if is_nullish(then)
+        return undefined
+      if not need_function(e, then, "getAsString")
+        return undefined
+      if mode_of(e, field(e, o, di_in)) >= can_look and is_thing(e, o, "string", "")
+        # Later, as the standard wants it.
+        push(p.tasks, Task(what=Tasks.hand, target=then, value=field(e, o, di_value)))
+      return undefined
+    HandDo.itemFile
+      if mode_of(e, field(e, o, di_in)) >= can_look and is_thing(e, o, "file", "")
+        return field(e, o, di_value)
+      return null_value
+    HandDo.itemsAdd
+      let t = field(e, o, list_fields)
+      let v = arg(e, f, 0)
+      if is_named(e, p, v, "File")
+        if mode_of(e, t) != can_fill
+          return null_value
+        return add_thing(e, p, t, "file", text_from(e, field(e, v, 1)), v)
+      if arg_count(e, f) < 2
+        throw_type(e, "this needs a file, or a text and its type")
+        return undefined
+      v = to_text(e, v)
+      if e.thrown
+        return undefined
+      keep(e, v)
+      let type = lower_ascii(text_arg(e, f, 1))
+      if e.thrown or mode_of(e, t) != can_fill
+        return null_value
+      for one in things_in(e, t)
+        if is_thing(e, one, "string", type)
+          throw_dom(e, p, "NotSupportedError", "there is a text of this type already")
+          return undefined
+      return add_thing(e, p, t, "string", type, v)
+    HandDo.itemsRemove
+      let t = field(e, o, list_fields)
+      let i = to_int(e, arg(e, f, 0))
+      if e.thrown
+        return undefined
+      if mode_of(e, t) != can_fill
+        throw_dom(e, p, "InvalidStateError", "this can't change now")
+        return undefined
+      let left: [int] = []
+      for k, one in things_in(e, t)
+        if k != i
+          push(left, one)
+      put_things(e, t, left)
+      return undefined
+    HandDo.itemsClear
+      if mode_of(e, field(e, o, list_fields)) == can_fill
+        put_things(e, field(e, o, list_fields), [])
+      return undefined
+    HandDo.clipRead, HandDo.clipReadText
+      throw_dom(e, p, "NotAllowedError", "a page can't read the clipboard by itself")
+      return as_promise(e)
+    HandDo.clipWriteText
+      let words = to_text(e, arg(e, f, 0))
+      if e.thrown
+        return as_promise(e)
+      if not may_copy(e, p)
+        return as_promise(e)
+      d.copied = text_from(e, words)
+      let done = new_promise(e)
+      keep(e, done)
+      resolve_promise(e, done, undefined)
+      return done
+    HandDo.clipWrite
+      return write_items(e, p, f)
+    HandDo.clipTypes
+      let names: [int] = []
+      for key in own_keys(e, field(e, o, 0))
+        push(names, key_value(e, key))
+      let list = new_list_object(e, names)
+      keep(e, list)
+      freeze(e, list)
+      return list
+    HandDo.clipGet
+      let v = get_from_item(e, o, text_arg(e, f, 0))
+      if e.thrown
+        return as_promise(e)
+      if v == undefined
+        throw_dom(e, p, "NotFoundError", "there is nothing of this type")
+        return as_promise(e)
+      let done = new_promise(e)
+      keep(e, done)
+      if is_string(v)
+        v = new_blob(e, p, byte_letters(e, text_from(e, v)), text_from(e, to_text(e, arg(e, f, 0))))
+        keep(e, v)
+      resolve_promise(e, done, v)
+      return done
+    HandDo.clipStyle
+      return field(e, o, 1)
+    HandDo.clipKnows
+      return truth(contains(["text/plain", "text/html", "image/png"], text_arg(e, f, 0)))
+    else
+      return undefined
+
+fn hand_set(e: Engine, p: Page, what: HandDo, o: int, v: int)
+  let word = text_from(e, to_text(e, v))
+  if e.thrown
+    return
+  if what == HandDo.dropEffect
+    if contains(["none", "copy", "link", "move"], word)
+      set_field(e, o, dt_effect, text_value(e, word))
+  else if mode_of(e, o) == can_fill and contains(["none", "copy", "copyLink", "copyMove", "link", "linkMove", "move", "all", "uninitialized"], word)
+    set_field(e, o, dt_allowed, text_value(e, word))
+
+# Copying.
+
+fn may_copy(e: Engine, p: Page) -> bool
+  if person_acted(e)
+    return true
+  throw_dom(e, p, "NotAllowedError", "a page can only copy something soon after a click or a key")
+  return false
+
+fn get_from_item(e: Engine, o: int, type: text) -> int
+  if e.thrown
+    return undefined
+  let found = Found()
+  if not find_own(e, field(e, o, 0), named(e, type), found)
+    return undefined
+  return found.value
+
+fn make_clip_item(e: Engine, p: Page, f: int) -> int
+  let from = arg(e, f, 0)
+  if not is_object(from)
+    throw_type(e, "`ClipboardItem` needs an object with types")
+    return undefined
+  let all = plain_object(e)
+  keep(e, all)
+  let count = 0
+  for key in own_keys(e, from)
+    if is_symbol(key_value(e, key))
+      continue
+    put(e, all, key, get_any(e, from, key), all_flags)
+    count += 1
+    if e.thrown
+      return undefined
+  if count == 0
+    throw_type(e, "`ClipboardItem` needs at least one type")
+    return undefined
+  let style = option(e, arg(e, f, 1), "presentationStyle")
+  if style == undefined
+    style = text_value(e, "unspecified")
+  let out = new_thing(e, p, "ClipboardItem", 2)
+  set_field(e, out, 0, all)
+  set_field(e, out, 1, style)
+  return out
+
+# `navigator.clipboard.write`: the text of the first item, which may still be on its way.
+fn write_items(e: Engine, p: Page, f: int) -> int
+  let list = list_from_walk(e, arg(e, f, 0))
+  if e.thrown or not may_copy(e, p)
+    return as_promise(e)
+  keep(e, list)
+  for one in items_of(e, list)
+    if not is_named(e, p, one, "ClipboardItem")
+      throw_type(e, "this isn't a `ClipboardItem`")
+      return as_promise(e)
+    let v = get_from_item(e, one, "text/plain")
+    if v == undefined
+      continue
+    let done = new_promise(e)
+    keep(e, done)
+    let from = new_promise(e)
+    keep(e, from)
+    resolve_promise(e, from, v)
+    let next = native_with(e, Group.hand, int(HandCall.put), done, undefined, undefined)
+    keep(e, next)
+    call(e, built(e, Built.promise_then), from, [next, native_with(e, Group.hand, int(HandCall.give_up), done, undefined, undefined)])
+    return done
+  throw_dom(e, p, "NotAllowedError", "only texts can be copied")
+  return as_promise(e)
+
+fn hand_call(e: Engine, id: int, f: int) -> int
+  let done = kept_value(e, f, 1)
+  let v = arg(e, f, 0)
+  if HandCall(id) == HandCall.give_up
+    reject_promise(e, done, v)
+    return undefined
+  let p = e.pages[e.realm]
+  let words = ""
+  if is_object(v) and is_named(e, p, v, "Blob")
+    words = text_from(e, letters_in_bytes(e, field(e, v, 0)))
+  else
+    words = text_from(e, to_text(e, v))
+  if not e.thrown and may_copy(e, p)
+    p.documents[0].copied = words
+    resolve_promise(e, done, undefined)
+    return undefined
+  e.thrown = false
+  reject_promise(e, done, e.error)
+  return undefined
+
+# The element that hears of `copy`, `cut` and `paste`: the field with the keys, or where the marked text is.
+fn hand_target(e: Engine, p: Page, d: nonion.Document) -> int
+  let n = d.focused
+  if n <= 0 or not nonion.is_there(d, n)
+    n = d.marks_node
+  while n > 0 and nonion.is_there(d, n) and not is_element(d, n)
+    n = d.nodes[n].parent
+  if n <= 0 or not nonion.is_there(d, n)
+    n = body_of(d, 0)
+  if n <= 0
+    return 0
+  return object_of(e, p, n)
+
+# False when a script did it by itself.
+fn tell_hand(e: Engine, p: Page, d: nonion.Document, name: text, t: int) -> bool
+  let to = hand_target(e, p, d)
+  if to == 0
+    return true
+  let event = new_event(e, p, "ClipboardEvent", name, bit_bubbles + bit_cancelable + bit_composed + bit_trusted)
+  set_event_more(e, event, EventDo.clipboardData, t)
+  keep(e, event)
+  let fine = send_event(e, p, d, event, to)
+  after_callback(e, p)
+  return fine
+
+# `copy` or `cut`. A script that says no has put in what it wants to copy.
+fn tell_copy(e: Engine, p: Page, d: nonion.Document, name: text) -> bool
+  if not is_heard(e, p, name)
+    return true
+  let t = new_transfer(e, p, can_fill)
+  let fine = tell_hand(e, p, d, name, t)
+  if not fine
+    let words = words_in(e, t, "text/plain")
+    if words != ""
+      d.copied = words
+  close_transfer(e, t)
+  return fine
+
+fn tell_paste(e: Engine, p: Page, d: nonion.Document, words: text, html: text, files: [int]) -> bool
+  if not is_heard(e, p, "paste")
+    return true
+  let t = new_transfer(e, p, can_look)
+  fill_transfer(e, p, t, words, html, files)
+  let fine = tell_hand(e, p, d, "paste", t)
+  close_transfer(e, t)
+  return fine
+
+fn fill_transfer(e: Engine, p: Page, t: int, words: text, html: text, files: [int])
+  if words != ""
+    add_thing(e, p, t, "string", "text/plain", text_value(e, words))
+  if html != ""
+    add_thing(e, p, t, "string", "text/html", text_value(e, html))
+  for file in files
+    add_thing(e, p, t, "file", text_from(e, field(e, file, 1)), file)
+
+fn close_transfer(e: Engine, t: int)
+  set_field(e, t, dt_mode, whole_0 + closed_hand)
+  put_things(e, t, [])
+
+fn files_from(e: Engine, p: Page, names: [text], types: [text], times: [number64], bodies: [text]) -> [int]
+  let files: [int] = []
+  for i in 0..length(names)
+    let file = chosen_file(e, p, names[i], types[i], times[i], bodies[i])
+    keep(e, file)
+    push(files, file)
+  return files
+
+fn things_pasted(e: Engine, words: text, html: text, names: [text], types: [text], times: [number64], bodies: [text])
+  let p = e.pages[e.realm]
+  let d = p.documents[0]
+  if length(p.looks) == 0
+    return
+  begin_input(e)
+  let fine = tell_paste(e, p, d, words, html, files_from(e, p, names, types, times, bodies))
+  end_input(e, p)
+  if fine and words != ""
+    letters_go_in(e, words, true)
+
+# Dragging. `Page.drag` has the `DataTransfer` while something is dragged: 0 it, 1 the node that it comes from or undefined, 2 the node that
+# it is over, and 3 whether that takes it.
+
+fn drag_event(e: Engine, p: Page, d: nonion.Document, name: text, n: int, other: int, keys: Keys, bits: int) -> bool
+  if n <= 0 or not nonion.is_there(d, n) or not is_heard(e, p, name)
+    return true
+  let event = mouse_event(e, p, d, "DragEvent", name, keys, 0, 0, bits)
+  set_event_more(e, event, EventDo.dataTransfer, field(e, p.drag, 0))
+  if other > 0 and nonion.is_there(d, other)
+    set_event_more(e, event, EventDo.relatedTarget, object_of(e, p, other))
+  keep(e, event)
+  let fine = send_event(e, p, d, event, object_of(e, p, n))
+  after_callback(e, p)
+  return fine
+
+fn begin_drag(e: Engine, p: Page, d: nonion.Document, n: int, t: int)
+  p.drag = new_thing(e, p, "DataTransfer", 7)
+  set_field(e, p.drag, 0, t)
+  if n > 0
+    set_field(e, p.drag, 1, object_of(e, p, n))
+  set_field(e, p.drag, 3, false_value)
+
+fn drag_node(e: Engine, p: Page, d: nonion.Document, i: int) -> int
+  let o = field(e, p.drag, i)
+  if not is_object(o)
+    return 0
+  let n = node_in(e, o)
+  if n > 0 and nonion.is_there(d, n)
+    return n
+  return 0
+
+# What a drop would do: what the page chose, if the source lets it.
+fn allowed_effect(e: Engine, t: int) -> text
+  let effect = text_from(e, field(e, t, dt_effect))
+  let allowed = text_from(e, field(e, t, dt_allowed))
+  if allowed == "all" or allowed == "uninitialized" or effect == "none" or find(lower_ascii(allowed), effect) >= 0
+    return effect
+  return "none"
+
+fn usual_effect(e: Engine, t: int, keys: Keys) -> text
+  let allowed = text_from(e, field(e, t, dt_allowed))
+  if keys.ctrl and (allowed == "all" or allowed == "uninitialized" or find(allowed, "opy") >= 0)
+    return "copy"
+  if allowed == "none"
+    return "none"
+  if starts_with(allowed, "copy") or allowed == "all" or allowed == "uninitialized" and field(e, t, dt_image) == true_value
+    return "copy"
+  if starts_with(allowed, "link")
+    return "link"
+  return "move"
+
+fn go_on_dragging(e: Engine, p: Page, d: nonion.Document, x: number, y: number, keys: Keys)
+  let t = field(e, p.drag, 0)
+  let from = drag_node(e, p, d, 1)
+  set_field(e, t, dt_mode, whole_0 + types_only)
+  set_field(e, t, dt_files, undefined)
+  drag_event(e, p, d, "drag", from, 0, keys, bit_bubbles + bit_cancelable)
+  if p.drag == undefined
+    return
+  let n = under_mouse(p, d, x, y)
+  let old = drag_node(e, p, d, 2)
+  if n != old
+    set_field(e, t, dt_effect, text_value(e, usual_effect(e, t, keys)))
+    drag_event(e, p, d, "dragenter", n, old, keys, bit_bubbles + bit_cancelable)
+    drag_event(e, p, d, "dragleave", old, n, keys, bit_bubbles)
+    if n > 0 and nonion.is_there(d, n)
+      set_field(e, p.drag, 2, object_of(e, p, n))
+    else
+      set_field(e, p.drag, 2, undefined)
+  set_field(e, t, dt_effect, text_value(e, usual_effect(e, t, keys)))
+  let takes = not drag_event(e, p, d, "dragover", n, 0, keys, bit_bubbles + bit_cancelable)
+  set_field(e, p.drag, 3, truth(takes and allowed_effect(e, t) != "none"))
+
+fn finish_drag(e: Engine, p: Page, d: nonion.Document, keys: Keys, drops: bool) -> bool
+  let t = field(e, p.drag, 0)
+  let from = drag_node(e, p, d, 1)
+  let n = drag_node(e, p, d, 2)
+  let effect = "none"
+  let taken = false
+  if drops and field(e, p.drag, 3) == true_value and n > 0
+    effect = allowed_effect(e, t)
+    set_field(e, t, dt_mode, whole_0 + can_look)
+    set_field(e, t, dt_types, undefined)
+    set_field(e, t, dt_files, undefined)
+    taken = not drag_event(e, p, d, "drop", n, 0, keys, bit_bubbles + bit_cancelable)
+  else
+    drag_event(e, p, d, "dragleave", n, 0, keys, bit_bubbles)
+  set_field(e, t, dt_mode, whole_0 + types_only)
+  set_field(e, t, dt_effect, text_value(e, effect))
+  drag_event(e, p, d, "dragend", from, 0, keys, bit_bubbles)
+  close_transfer(e, t)
+  p.drag = undefined
+  p.drag_from = 0
+  return taken
+
+# When the mouse moves with its button down on something that can be dragged. True while the page has a drag of its own.
+fn drags_now(e: Engine, p: Page, d: nonion.Document, x: number, y: number, keys: Keys) -> bool
+  if p.drag != undefined
+    if drag_node(e, p, d, 1) == 0 and field(e, p.drag, 1) == undefined
+      return false
+    go_on_dragging(e, p, d, x, y, keys)
+    return true
+  if p.drag_from <= 0 or bit_and(p.mouse_buttons, 1) == 0 or abs(x - p.drag_x) + abs(y - p.drag_y) <= 4.0
+    return false
+  let n = p.drag_from
+  p.drag_from = 0
+  if not nonion.is_there(d, n) or not is_heard(e, p, "dragstart")
+    return false
+  let t = new_transfer(e, p, can_fill)
+  set_field(e, t, dt_allowed, text_value(e, "uninitialized"))
+  begin_drag(e, p, d, n, t)
+  if not drag_event(e, p, d, "dragstart", n, 0, keys, bit_bubbles + bit_cancelable)
+    close_transfer(e, t)
+    p.drag = undefined
+    return false
+  d.marking = false
+  d.held = 0
+  let event = mouse_event(e, p, d, "PointerEvent", "pointercancel", keys, 0, 0, bit_bubbles)
+  send_event(e, p, d, event, object_of(e, p, n))
+  after_callback(e, p)
+  go_on_dragging(e, p, d, x, y, keys)
+  return true
+
+# What the mouse could drag from here.
+fn draggable_around(d: nonion.Document, n: int) -> int
+  let at = n
+  while at > 0
+    if is_element(d, at) and lower_ascii(nonion.attribute(d, at, "draggable")) == "true"
+      return at
+    at = d.nodes[at].parent
+  return 0
+
+fn files_over(e: Engine, x: number, y: number, types: [text], keys: Keys) -> bool
+  let p = e.pages[e.realm]
+  let d = p.documents[0]
+  if length(p.plans) == 0
+    return false
+  begin_input(e)
+  p.mouse_x = x
+  p.mouse_y = y
+  if p.drag == undefined
+    let t = new_transfer(e, p, types_only)
+    set_field(e, t, dt_allowed, text_value(e, "all"))
+    for type in types
+      add_thing(e, p, t, "file", lower_ascii(type), undefined)
+    begin_drag(e, p, d, 0, t)
+  go_on_dragging(e, p, d, x, y, keys)
+  let takes = p.drag != undefined and field(e, p.drag, 3) == true_value
+  end_input(e, p)
+  return takes
+
+fn files_dropped(e: Engine, x: number, y: number, names: [text], types: [text], times: [number64], bodies: [text], keys: Keys) -> bool
+  files_over(e, x, y, types, keys)
+  let p = e.pages[e.realm]
+  let d = p.documents[0]
+  if length(p.plans) == 0 or p.drag == undefined
+    return false
+  begin_input(e)
+  person_acts(e)
+  let t = field(e, p.drag, 0)
+  put_things(e, t, [])
+  fill_transfer(e, p, t, "", "", files_from(e, p, names, types, times, bodies))
+  let taken = finish_drag(e, p, d, keys, true)
+  end_input(e, p)
+  return taken
+
+fn drag_away(e: Engine)
+  let p = e.pages[e.realm]
+  if p.drag == undefined
+    return
+  begin_input(e)
+  finish_drag(e, p, p.documents[0], Keys(), false)
+  end_input(e, p)

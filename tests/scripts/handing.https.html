@@ -1,0 +1,69 @@
+<!doctype html>
+<script src=/resources/testdriver-vendor.js></script>
+<style>body{margin:0;font:16px/20px monospace}div,p,textarea{margin:0;height:40px;width:300px}</style>
+<p id=text>Some words to copy</p>
+<textarea id=field>old</textarea>
+<div id=from draggable=true>drag me</div>
+<div id=to>to here</div>
+<div id=no>not here</div>
+<script>
+const say = (...all) => console.log(...all);
+const byId = id => document.getElementById(id);
+const shown = t => t ? `[${[...t.types]}] ${t.dropEffect}/${t.effectAllowed} ${JSON.stringify(t.getData('text/plain'))} files ${t.files.length} items ${[...t.items].map(i => i.kind + ':' + i.type)}` : 'null';
+const t = new DataTransfer();
+t.setData('Text', 'plain'); t.setData('text/html', '<b>x</b>'); t.setData('URL', '# note\r\nhttps://a.example/\r\nhttps://b.example/');
+say(shown(t), t.getData('url'), t.getData('text'), t.types === t.types, Object.isFrozen(t.types));
+t.items.add(new File(['abc'], 'a.txt', { type: 'text/plain' }));
+say(shown(t), t.files[0].name, t.items[3].getAsFile() === t.files[0], t.items[0].getAsFile());
+try { t.items.add('again', 'text/plain'); } catch (e) { say(e.name); }
+t.clearData('text/html'); t.items.remove(0); say(shown(t)); t.clearData(); say(shown(t)); t.items.clear(); say(shown(t));
+t.effectAllowed = 'wrong'; t.effectAllowed = 'copyMove'; t.dropEffect = 'move'; say(shown(t));
+say(new ClipboardEvent('paste').clipboardData, new ClipboardEvent('paste', { clipboardData: t }).clipboardData === t, new DragEvent('drop', { dataTransfer: t }).dataTransfer === t);
+say('ontouchstart' in window, 'oncopy' in document, navigator.clipboard instanceof EventTarget, ClipboardItem.supports('text/plain'), ClipboardItem.supports('a/b'));
+
+const wait = () => new Promise(done => setTimeout(done, 30));
+(async () => {
+  await navigator.clipboard.writeText('too soon').then(() => say('copied'), e => say('without a click', e.name));
+  const log = e => say(e.type, e.target.id || e.target.nodeName, e.isTrusted, e.bubbles, e.cancelable, shown(e.clipboardData || e.dataTransfer));
+  for (const name of ['copy', 'cut', 'paste']) document.addEventListener(name, log);
+  byId('text').onclick = async () => {
+    await navigator.clipboard.writeText('from the button').then(() => say('copied'), e => say(e.name));
+    await navigator.clipboard.readText().then(() => say('read'), e => say('reading', e.name));
+  };
+  await hand.click(byId('text')); await wait();
+  await hand.send_keys(byId('field'), '\uE009v'); await wait();
+  say(JSON.stringify(field.value));
+  field.select();
+  await hand.send_keys(field, '\uE009c'); await hand.send_keys(field, '\uE009x'); await wait();
+  say(JSON.stringify(field.value));
+  document.addEventListener('copy', e => { e.clipboardData.setData('text/plain', 'changed'); e.preventDefault(); }, { once: true });
+  say('command', document.execCommand('copy'));
+  await hand.send_keys(field, '\uE009v'); await wait();
+  say(JSON.stringify(field.value));
+  document.addEventListener('paste', e => { e.preventDefault(); }, { once: true });
+  await hand.send_keys(field, '\uE009v'); await wait();
+  say(JSON.stringify(field.value));
+  await navigator.clipboard.write([new ClipboardItem({ 'text/plain': Promise.resolve(new Blob(['later'], { type: 'text/plain' })) })]).then(() => say('wrote'), e => say(e.name));
+  field.value = ''; await hand.send_keys(field, '\uE009v'); await wait();
+  say(JSON.stringify(field.value));
+
+  let kept, last = '';
+  for (const name of ['dragstart', 'dragenter', 'dragover', 'dragleave', 'drop', 'dragend', 'pointercancel'])
+    document.addEventListener(name, e => { const line = e.type + e.target.id; if (line != last || e.type != 'dragover') if (e.dataTransfer) log(e); else say(e.type); last = line; });
+  document.addEventListener('dragstart', e => { kept = e.dataTransfer; kept.setData('text/plain', 'what is dragged'); kept.effectAllowed = 'move'; });
+  for (const name of ['dragenter', 'dragover', 'drop']) to.addEventListener(name, e => { e.preventDefault(); });
+  const go = async (...ids) => {
+    const at = id => { const b = byId(id).getBoundingClientRect(); return [Math.round(b.left + 20), Math.round(b.top + 10)]; };
+    const actions = [{ type: 'pointerMove', x: at(ids[0])[0], y: at(ids[0])[1] }, { type: 'pointerDown', button: 0 }];
+    for (const id of ids.slice(1)) actions.push({ type: 'pointerMove', x: at(id)[0], y: at(id)[1] });
+    actions.push({ type: 'pointerUp', button: 0 });
+    await hand.action_sequence([{ actions }]); await wait();
+  };
+  await go('from', 'to'); say('afterwards', shown(kept));
+  await go('from', 'to', 'no');
+  document.addEventListener('dragstart', e => e.preventDefault(), { once: true });
+  await go('from', 'to');
+  await go('to', 'no');
+  say('end');
+})();
+</script>

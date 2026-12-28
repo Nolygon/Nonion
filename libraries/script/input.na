@@ -126,6 +126,9 @@ fn mouse_went(e: Engine, x: number, y: number, keys: Keys)
     return
   if moved
     p.moved_at = page_time(p)
+  if moved and drags_now(e, p, d, x, y, keys)
+    end_input(e, p)
+    return
   if d.opened == 0
     let n = under_mouse(p, d, x, y)
     mouse_crosses(e, p, d, n, keys)
@@ -166,6 +169,11 @@ fn button_down(e: Engine, x: number, y: number, button: int, clicks: int, keys: 
     mouse_crosses(e, p, d, n, keys)
     fine = tell_mouse(e, p, d, n, "down", keys, button, clicks)
   p.mouse_down_at = n
+  p.drag_from = 0
+  if button == 0 and fine
+    p.drag_from = draggable_around(d, n)
+    p.drag_x = x
+    p.drag_y = y
   # A script may have taken away what was under the mouse.
   let is_gone = n > 0 and not nonion.is_there(d, n)
   if button == 0 and not is_gone
@@ -203,6 +211,12 @@ fn button_up(e: Engine, x: number, y: number, button: int, clicks: int, keys: Ke
   if p.held_player > 0
     if button == 0
       release_player(e, p, d)
+    end_input(e, p)
+    return true
+  p.drag_from = 0
+  if p.drag != undefined and button == 0
+    finish_drag(e, p, d, keys, true)
+    d.held = 0
     end_input(e, p)
     return true
   let n = under_mouse(p, d, x, y)
@@ -388,6 +402,13 @@ fn key_down(e: Engine, key: text, letter: text, keys: Keys, repeats: bool) -> bo
     used = not tell_key(e, p, d, "keypress", key, letter, keys, repeats)
   if not used and not keys.ctrl and not keys.alt and not keys.meta and key_to_player(e, p, d, key)
     used = true
+  if key == "Escape" and p.drag != undefined
+    finish_drag(e, p, d, keys, false)
+    used = true
+  if not used
+    let how = copy_key(key, keys)
+    if how != "" and (how == "copy" or writes_in_field(d)) and not tell_copy(e, p, d, how)
+      used = true
   if not used and key == "Escape" and escape_popups(e, p, d)
     used = true
   if not used and (key == "Space" and not writes_in_field(d) or letter == "" or keys.ctrl or key == "Return" or key == "Tab")
@@ -451,7 +472,21 @@ fn kind_of_change(key: text, keys: Keys) -> text
     return "historyUndo"
   return ""
 
+# "copy", "cut" or "", for a key.
+fn copy_key(key: text, keys: Keys) -> text
+  if keys.ctrl and not keys.alt and (key == "C" or key == "Insert")
+    return "copy"
+  if keys.ctrl and not keys.alt and key == "X" or keys.shift and key == "Delete"
+    return "cut"
+  return ""
+
 fn letters_typed(e: Engine, what: text, is_pasted: bool)
+  if is_pasted
+    things_pasted(e, what, "", [], [], [], [])
+  else
+    letters_go_in(e, what, false)
+
+fn letters_go_in(e: Engine, what: text, is_pasted: bool)
   let p = e.pages[e.realm]
   let d = p.documents[0]
   if length(p.looks) == 0 or d.focused <= 0
