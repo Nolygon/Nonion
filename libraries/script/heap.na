@@ -373,3 +373,38 @@ fn follow_weak(e: Engine)
         e.cells[k] = nothing
         e.cells[k + 1] = undefined
       k += 2
+
+# What `heap_weight` in `script.na` says.
+fn weigh_cells(e: Engine) -> text
+  let runs: {int: bool} = {}
+  let free = 0
+  let back = 0
+  for i in e.run_at // 2..length(e.runs) // 2
+    let from = e.runs[i * 2]
+    let end = e.runs[i * 2 + 1]
+    runs[from] = true
+    free += end - from
+    back += max(end * 8 // 4096 - (from * 8 + 8 + 4095) // 4096, 0) * 512
+  if e.next < e.end
+    e.cells[e.next] = e.end - e.next
+    runs[e.next] = true
+    free += e.end - e.next
+  let sizes = filled(6, 0)
+  let counts = filled(6, 0)
+  let at = 1
+  while at < length(e.cells)
+    let size = size_at(e, at)
+    if not contains(runs, at)
+      let kind = min(kind_at(e, at), 5)
+      sizes[kind] += size
+      counts[kind] += 1
+    at += size
+  let out = [f"all {megabytes(length(e.cells))}, free {megabytes(free + sizes[0])}, of that given back up to {megabytes(back)}"]
+  for i, name in ["", "texts and bytes", "values", "objects", "joined texts", "weak"]
+    if counts[i] > 0 and i > 0
+      push(out, f"{name} {megabytes(sizes[i])} in {counts[i]}")
+  return join(out, ", ")
+
+fn megabytes(cells: int) -> text
+  let tenths = (cells * 8 + 50000) // 100000
+  return f"{tenths // 10}.{tenths % 10}"
