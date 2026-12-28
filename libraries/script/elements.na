@@ -175,6 +175,12 @@ fn element_do(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, n
       return text_value(e, nonion.whole_html_of(d, n, true))
     ElementDo.setHTMLUnsafe
       element_set(e, p, d, ElementDo.innerHTML, o, n, arg(e, f, 0))
+      let at = nonion.following(d, n, n)
+      while at > 0
+        let next = int(nonion.following(d, at, n))
+        if is_html(d, at, "template") and nonion.has_attribute(d, at, "shadowrootmode")
+          take_shadow(p, d, at)
+        at = next
       return undefined
     ElementDo.getBoundingClientRect
       let x = extent_of(p, d, n)
@@ -568,13 +574,14 @@ fn change_attribute(e: Engine, p: Page, d: nonion.Document, n: int, name: text, 
   let at = nonion.attribute_at(d, n, name, space)
   let old = undefined
   let tells = p.watchers > 0 or length(p.definitions) > 0
+  let was_there = at > 0
   if tells
     old = null_value
     if at > 0
       old = text_value(e, nonion.attribute_value(d, at))
     note_change(e, p, d, "attributes", n, name, uri_of(space, ""), old)
   nonion.put_attribute(d, n, name, space, value)
-  attribute_changed(e, p, d, n, name, value, true)
+  attribute_changed(e, p, d, n, name, value, true, was_there)
   if tells
     tell_custom(e, p, d, n, name, old, text_value(e, value), space)
 
@@ -589,11 +596,11 @@ fn lose_attribute(e: Engine, p: Page, d: nonion.Document, n: int, name: text, sp
       loosen_attr(e, traits, name, space, old)
   note_change(e, p, d, "attributes", n, name, uri_of(space, ""), old)
   nonion.drop_attribute(d, n, name, space)
-  attribute_changed(e, p, d, n, name, "", false)
+  attribute_changed(e, p, d, n, name, "", false, true)
   tell_custom(e, p, d, n, name, old, null_value, space)
 
 # What a new value of some attributes means at once.
-fn attribute_changed(e: Engine, p: Page, d: nonion.Document, n: int, name: text, value: text, there: bool)
+fn attribute_changed(e: Engine, p: Page, d: nonion.Document, n: int, name: text, value: text, there: bool, was_there: bool)
   if length(name) > 2 and name[0] == 111 and name[1] == 110
     if there
       handler_from_attribute(e, p, d, n, slice(name, 2, length(name)), value)
@@ -601,6 +608,20 @@ fn attribute_changed(e: Engine, p: Page, d: nonion.Document, n: int, name: text,
       drop_handler(e, p, n, slice(name, 2, length(name)))
   else if name == "src" or name == "href" or name == "srcset" or name == "data"
     source_changed(e, p, d, n)
+  else if name == "open"
+    if is_html(d, n, "details")
+      details_changed(e, p, d, n, there, was_there)
+  else if name == "name" and there and is_html(d, n, "details")
+    details_arrived(e, p, d, [n], false)
+  else if name == "popover"
+    if contains(d.raised, n) and popup_at(p, n) >= 0 and (not there or popover_kind(d, n) != p.popups[popup_at(p, n)].kind)
+      hide_popover(e, p, d, n, true, true, 0)
+  else if name == "popovertarget" or name == "commandfor"
+    let at = n * 2
+    if name == "commandfor"
+      at += 1
+    if contains(p.button_targets, at)
+      remove(p.button_targets, at)
   else if name == "value" and there and is_html(d, n, "option")
     d.judged = false
 
@@ -935,15 +956,36 @@ fn attach_shadow(e: Engine, p: Page, d: nonion.Document, n: int, how: int) -> in
   if mode != "open" and mode != "closed"
     throw_type(e, "`mode` has to be `open` or `closed`")
     return undefined
-  let name = d.names[d.nodes[n].name]
-  if d.nodes[n].space != nonion.Space.html or not is_custom_name(name) and not contains(["article", "aside", "blockquote", "body", "div", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "main", "nav", "p", "section", "span"], name) or contains(p.shadows, n)
+  if not can_have_shadow(d, n) or contains(p.shadows, n)
     throw_dom(e, p, "NotSupportedError", "this element can't get a shadow root")
     return undefined
   let shadow = nonion.make_node(d, nonion.Kind.fragment, "", "")
   p.shadows[n] = shadow
   p.hosts[shadow] = n
   p.shadow_hosts[shadow] = mode == "open"
+  if option_on(e, how, "delegatesFocus")
+    p.delegates[shadow] = true
   return object_of(e, p, shadow)
+
+# `<template shadowrootmode>` makes a shadow root out of what is in it: https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inhead
+fn take_shadow(p: Page, d: nonion.Document, n: int)
+  let mode = lower_ascii(nonion.attribute(d, n, "shadowrootmode"))
+  let host = int(d.nodes[n].parent)
+  let shadow = int(d.nodes[n].from)
+  if mode != "open" and mode != "closed" or host <= 0 or shadow <= 0 or contains(p.shadows, host) or not can_have_shadow(d, host)
+    return
+  p.shadows[host] = shadow
+  p.hosts[shadow] = host
+  p.shadow_hosts[shadow] = mode == "open"
+  if nonion.has_attribute(d, n, "shadowrootdelegatesfocus")
+    p.delegates[shadow] = true
+  nonion.take_out(d, n)
+
+fn can_have_shadow(d: nonion.Document, n: int) -> bool
+  if d.nodes[n].kind != nonion.Kind.element or d.nodes[n].space != nonion.Space.html
+    return false
+  let name = d.names[d.nodes[n].name]
+  return is_custom_name(name) or contains(["article", "aside", "blockquote", "body", "div", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "main", "nav", "p", "section", "span"], name)
 
 # What a `slot` in a shadow shows: the children of the host that ask for it by name.
 fn assigned(e: Engine, p: Page, d: nonion.Document, n: int, only_elements: bool, flatten: bool) -> int

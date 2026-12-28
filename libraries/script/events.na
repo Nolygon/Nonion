@@ -10,7 +10,7 @@ enum EventDo
   eventKey eventCode eventLocation repeat isComposing charCode keyCode eventData eventInputType dataTransfer submitter
   eventOrigin lastEventId eventSource ports eventMessage filename lineno colno eventError promise reason lengthComputable loaded total
   oldURL newURL eventState persisted oldValue newValue eventUrl storageArea propertyName elapsedTime pseudoElement animationName
-  eventMedia eventMatches wasClean
+  eventMedia eventMatches wasClean oldState newState toggleSource commandWord
   end_of_events
 
 # What an event remembers in its fields.
@@ -52,7 +52,7 @@ const window_events = " blur error focus load resize scroll afterprint beforepri
 
 fn event_names(which: text) -> [text]
   if which == "*"
-    let out = split("abort auxclick beforeinput beforematch beforetoggle blur cancel canplay canplaythrough change click close contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select slotchange stalled submit suspend timeupdate toggle volumechange waiting wheel")
+    let out = split("abort auxclick beforeinput beforematch beforetoggle blur cancel canplay canplaythrough change click close command contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select slotchange stalled submit suspend timeupdate toggle volumechange waiting wheel")
     push_all(out, split("animationstart animationend animationiteration animationcancel transitionrun transitionstart transitionend transitioncancel pointerover pointerenter pointerdown pointermove pointerup pointercancel pointerout pointerleave gotpointercapture lostpointercapture touchstart touchend touchmove touchcancel selectstart selectionchange webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend"))
     return out
   if which == "window"
@@ -96,6 +96,10 @@ fn set_event_more(e: Engine, event: int, what: EventDo, v: int)
 
 # `key` for `eventKey`: what scripts call it.
 fn event_word(what: EventDo) -> text
+  if what == EventDo.toggleSource
+    return "source"
+  if what == EventDo.commandWord
+    return "command"
   let name = text(what)
   if starts_with(name, "event") and name != "eventPhase"
     return script_first(slice(name, 5, length(name)))
@@ -119,7 +123,7 @@ fn event_default(e: Engine, what: EventDo, interface: text) -> int
     return undefined
   if what == EventDo.eventData and interface == "CompositionEvent"
     return letters_of_nothing(e)
-  if contains([EventDo.eventDetail, EventDo.view, EventDo.relatedTarget, EventDo.eventData, EventDo.dataTransfer, EventDo.submitter, EventDo.eventSource, EventDo.eventState, EventDo.oldValue, EventDo.newValue, EventDo.storageArea], what)
+  if contains([EventDo.eventDetail, EventDo.view, EventDo.relatedTarget, EventDo.eventData, EventDo.dataTransfer, EventDo.submitter, EventDo.eventSource, EventDo.eventState, EventDo.oldValue, EventDo.newValue, EventDo.storageArea, EventDo.toggleSource], what)
     return null_value
   if what == EventDo.eventKey and interface == "StorageEvent"
     return null_value
@@ -166,8 +170,8 @@ fn fill_event(e: Engine, p: Page, event: int, how: int)
         v = to_text(e, v)
       else if what == EventDo.view and v != null_value and v != e.global
         throw_type(e, "`view` has to be a window")
-      else if what == EventDo.relatedTarget and v != null_value and interface_of(e, v) < 0
-        throw_type(e, "`relatedTarget` can't be this")
+      else if (what == EventDo.relatedTarget or what == EventDo.toggleSource) and v != null_value and interface_of(e, v) < 0
+        throw_type(e, "`" + event_word(what) + "` can't be this")
       if e.thrown
         return
       set_event_more(e, event, what, v)
@@ -763,6 +767,12 @@ fn event_do(e: Engine, p: Page, d: nonion.Document, what: EventDo, o: int, n: in
       return v
     else
       let v = event_more(e, o, what)
+      # Nobody outside of a shadow sees what is in it.
+      if (what == EventDo.toggleSource or what == EventDo.relatedTarget) and v != absent and length(p.shadow_hosts) > 0 and node_in(e, v) > 0
+        let from = field(e, o, ev_current)
+        if is_nullish(from)
+          from = field(e, o, ev_target)
+        return retarget(e, p, d, node_in(e, v), max(node_in(e, from), 0))
       if v != absent
         return v
       return event_default(e, what, p.interfaces[interface_of(e, o)].name)

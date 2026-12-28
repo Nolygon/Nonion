@@ -155,6 +155,7 @@ fn run_plain(e: Engine, p: Page, words: text, address: text)
 # What the parser just made, from the node `from` on.
 fn see_new_nodes(e: Engine, p: Page, d: nonion.Document, from: int)
   let own: [int] = []
+  let details: [int] = []
   let n = from
   while n < length(d.nodes)
     if d.nodes[n].kind == nonion.Kind.element
@@ -164,6 +165,10 @@ fn see_new_nodes(e: Engine, p: Page, d: nonion.Document, from: int)
           p.script_state[n] = script_from_page
       else if name == "link" or name == "style" or name == "img" or name == "iframe"
         element_arrived(e, p, d, n)
+      else if name == "template" and d.nodes[n].attributes > 0 and nonion.has_attribute(d, n, "shadowrootmode")
+        take_shadow(p, d, n)
+      else if name == "details" and d.nodes[n].attributes > 0 and nonion.is_there(d, n)
+        push(details, n)
       if not p.has_named and d.nodes[n].attributes > 0 and is_named_kind(d, n) and nonion.has_attribute(d, n, "name")
         p.has_named = true
         add_flag(e, object_of(e, p, 0), is_strange)
@@ -172,6 +177,8 @@ fn see_new_nodes(e: Engine, p: Page, d: nonion.Document, from: int)
       if length(p.definitions) > 0 and definition_for(p, d, n) >= 0
         push(own, n)
     n += 1
+  if length(details) > 0
+    details_arrived(e, p, d, details, true)
   for one in own
     if not contains(p.custom, one) and is_connected(p, d, one)
       upgrade(e, p, d, one, definition_for(p, d, one))
@@ -650,6 +657,8 @@ fn begin_step(e: Engine, p: Page, d: nonion.Document) -> bool
     p.is_ready = true
     fire(e, p, d, object_of(e, p, 0), "DOMContentLoaded", bit_bubbles)
     after_callback(e, p)
+    focus_first(e, p, d)
+    after_callback(e, p)
     return true
   if length(p.queue) > 0 or length(p.picture_nodes) > 0 or waits_for_sheets(p, d) or length(p.tasks) > 0
     return false
@@ -674,6 +683,10 @@ fn do_task(e: Engine, p: Page, d: nonion.Document, one: Task)
     Tasks.fire
       fire(e, p, d, one.target, one.words, 0)
     Tasks.send
+      send_event(e, p, d, one.value, one.target)
+    Tasks.toggle
+      if contains(p.toggles, one.by)
+        remove(p.toggles, one.by)
       send_event(e, p, d, one.value, one.target)
     Tasks.run
       run_plain(e, p, one.words, page_address(d))

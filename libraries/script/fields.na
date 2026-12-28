@@ -17,6 +17,7 @@ enum FieldDo
   valueMissing typeMismatch patternMismatch tooLong tooShort rangeUnderflow rangeOverflow stepMismatch badInput customError valid
   sheet sheetType sheetHref ownerNode sheetTitle sheetMedia sheetDisabled cssRules insertRule deleteSheetRule replaceSync replaceSheet ruleText ruleType
   parentStyleSheet selectorText ruleStyle ruleCondition cssEscape cssSupports popover showPopover hidePopover togglePopover
+  requestClose closedBy buttonPopover buttonCommandFor popoverAction buttonCommand
   end_of_fields
 
 fn field_do(e: Engine, p: Page, d: nonion.Document, what: FieldDo, o: int, n: int, f: int) -> int
@@ -396,20 +397,26 @@ fn field_do(e: Engine, p: Page, d: nonion.Document, what: FieldDo, o: int, n: in
           return number_value(clamp(size_said(d, n, "value", 0.0), least, most))
     FieldDo.returnValue
       return text_value(e, get(p.dialog_words, n, ""))
-    FieldDo.showDialog, FieldDo.showModal
-      if what == FieldDo.showModal and nonion.has_attribute(d, n, "open")
-        throw_dom(e, p, "InvalidStateError", "this dialog is open already")
-        return undefined
-      if not nonion.has_attribute(d, n, "open")
-        change_attribute(e, p, d, n, "open", nonion.Space.plain, "")
-      return undefined
-    FieldDo.closeDialog
-      if nonion.has_attribute(d, n, "open")
-        lose_attribute(e, p, d, n, "open", nonion.Space.plain)
-        if arg(e, f, 0) != undefined
-          p.dialog_words[n] = text_arg(e, f, 0)
-        fire_later(e, p, o, "close")
-      return undefined
+    FieldDo.showDialog, FieldDo.showModal, FieldDo.closeDialog, FieldDo.requestClose, FieldDo.showPopover, FieldDo.hidePopover, FieldDo.togglePopover
+      return popup_do(e, p, d, what, o, n, f)
+    FieldDo.closedBy
+      return text_value(e, dialog_closes_by(d, n))
+    FieldDo.buttonPopover
+      return object_or_null(e, p, popover_target(p, d, n))
+    FieldDo.buttonCommandFor
+      return object_or_null(e, p, command_target(p, d, n))
+    FieldDo.popoverAction
+      let word = lower_ascii(nonion.attribute(d, n, "popovertargetaction"))
+      if word != "show" and word != "hide"
+        word = "toggle"
+      return text_value(e, word)
+    FieldDo.buttonCommand
+      let word = nonion.attribute(d, n, "command")
+      if not starts_with(word, "--")
+        word = lower_ascii(word)
+        if not contains(["show-modal", "close", "request-close", "show-popover", "hide-popover", "toggle-popover"], word)
+          word = ""
+      return text_value(e, word)
     FieldDo.scriptAsync
       return truth(not contains(p.script_state, n) or nonion.has_attribute(d, n, "async"))
     FieldDo.getContext
@@ -421,12 +428,7 @@ fn field_do(e: Engine, p: Page, d: nonion.Document, what: FieldDo, o: int, n: in
     FieldDo.popover
       if not nonion.has_attribute(d, n, "popover")
         return null_value
-      let v = lower_ascii(nonion.attribute(d, n, "popover"))
-      if v == "" or v == "auto"
-        return text_value(e, "auto")
-      return text_value(e, "manual")
-    FieldDo.showPopover, FieldDo.hidePopover, FieldDo.togglePopover
-      return undefined
+      return text_value(e, popover_kind(d, n))
     else
       return undefined
 
@@ -531,6 +533,28 @@ fn field_set(e: Engine, p: Page, d: nonion.Document, what: FieldDo, o: int, n: i
       set_from(e, p, d, n, "high", to_number_value(e, v))
     FieldDo.meterOptimum
       set_from(e, p, d, n, "optimum", to_number_value(e, v))
+    FieldDo.buttonPopover, FieldDo.buttonCommandFor
+      let at = n * 2
+      let name = "popovertarget"
+      if what == FieldDo.buttonCommandFor
+        at += 1
+        name = "commandfor"
+      if v != null_value and node_in(e, v) <= 0
+        throw_type(e, "a button needs an element here")
+        return
+      if v == null_value
+        lose_attribute(e, p, d, n, name, nonion.Space.plain)
+        if contains(p.button_targets, at)
+          remove(p.button_targets, at)
+      else
+        change_attribute(e, p, d, n, name, nonion.Space.plain, "")
+        p.button_targets[at] = node_in(e, v)
+    FieldDo.closedBy
+      set_from(e, p, d, n, "closedby", v)
+    FieldDo.popoverAction
+      set_from(e, p, d, n, "popovertargetaction", v)
+    FieldDo.buttonCommand
+      set_from(e, p, d, n, "command", v)
     FieldDo.returnValue
       p.dialog_words[n] = text_from(e, to_text(e, v))
     FieldDo.scriptAsync
@@ -541,7 +565,7 @@ fn field_set(e: Engine, p: Page, d: nonion.Document, what: FieldDo, o: int, n: i
         if not contains(p.script_state, n)
           p.script_state[n] = script_in_order
     FieldDo.popover
-      if v == null_value
+      if is_nullish(v)
         lose_attribute(e, p, d, n, "popover", nonion.Space.plain)
       else
         set_from(e, p, d, n, "popover", v)
@@ -952,15 +976,22 @@ fn send_click(e: Engine, p: Page, d: nonion.Document, event: int, n: int) -> boo
       fire(e, p, d, o, "input", bit_bubbles + bit_composed)
       fire(e, p, d, o, "change", bit_bubbles)
     return true
+  let form = nonion.form_around(d, found)
+  if form > 0 and is_html(d, found, "button") and (nonion.has_attribute(d, found, "commandfor") or nonion.has_attribute(d, found, "command"))
+    let kind = lower_ascii(nonion.attribute(d, found, "type"))
+    if kind != "submit" and kind != "reset" and kind != "button"
+      return true
+  if form <= 0 and is_html(d, found, "button") and nonion.has_attribute(d, found, "commandfor") and button_commands(e, p, d, found, n)
+    return true
   if is_submit(d, found)
-    let form = nonion.form_around(d, found)
     if form > 0
       submit_form(e, p, d, form, found)
-    return true
+      return true
   if type == "reset" or is_html(d, found, "button") and lower_ascii(nonion.attribute(d, found, "type")) == "reset"
-    let form = nonion.form_around(d, found)
     if form > 0
       reset_fields(e, p, d, form)
+      return true
+  if (type != "" or is_html(d, found, "button")) and (nonion.has_attribute(d, found, "popovertarget") or nonion.has_attribute(d, found, "commandfor")) and button_commands(e, p, d, found, n)
     return true
   if is_html(d, found, "label")
     let one = nonion.field_of_label(d, found)
@@ -976,7 +1007,6 @@ fn send_click(e: Engine, p: Page, d: nonion.Document, event: int, n: int) -> boo
       lose_attribute(e, p, d, details, "open", nonion.Space.plain)
     else
       change_attribute(e, p, d, details, "open", nonion.Space.plain, "")
-    fire_later(e, p, object_of(e, p, details), "toggle")
     return true
   if not is_html(d, found, "input") and not is_html(d, found, "button")
     follow(e, p, d, found, event)
@@ -1028,10 +1058,7 @@ fn submit_now(e: Engine, p: Page, d: nonion.Document, form: int, button: int)
     let at = int(d.nodes[form].parent)
     while at > 0
       if is_html(d, at, "dialog") and nonion.has_attribute(d, at, "open")
-        lose_attribute(e, p, d, at, "open", nonion.Space.plain)
-        if button > 0
-          p.dialog_words[at] = nonion.attribute(d, button, "value")
-        fire_later(e, p, object_of(e, p, at), "close")
+        close_dialog(e, p, d, at, button > 0 and nonion.has_attribute(d, button, "value"), nonion.attribute(d, max(button, 0), "value"), 0)
         return
       at = d.nodes[at].parent
     return
@@ -1049,7 +1076,63 @@ fn reset_fields(e: Engine, p: Page, d: nonion.Document, form: int)
 
 # Gives the keys to an element, or takes them away with 0, and tells everybody.
 fn focus_element(e: Engine, p: Page, d: nonion.Document, n: int)
-  if n > 0 and (not nonion.is_there(d, n) or not nonion.can_have_keys(d, n) or d.focused == n)
+  let to = n
+  if n > 0
+    if not nonion.is_there(d, n) or is_inert(p, d, n)
+      return
+    if contains(p.shadows, n) and contains(p.delegates, p.shadows[n])
+      let first = first_with_keys(p, d, p.shadows[n], false)
+      if first > 0
+        to = first
+    if to == n and not (nonion.can_have_keys(d, n) and is_shown(p, d, n))
+      return
+  give_focus(e, p, d, to)
+
+# Nothing in a shadow has a place yet, so it counts as shown.
+fn is_shown(p: Page, d: nonion.Document, n: int) -> bool
+  return d.nodes[n].space != nonion.Space.html or in_shadow(p, d, n) or extent_of(p, d, n).shown
+
+# The element in `top` that gets the keys first: the one with `autofocus`, or else the first that can have them. 0 without any.
+fn first_with_keys(p: Page, d: nonion.Document, top: int, only_wanted: bool) -> int
+  let first = 0
+  let at = nonion.following(d, top, top)
+  while at > 0
+    if is_element(d, at)
+      let own = at
+      if contains(p.shadows, at) and contains(p.delegates, p.shadows[at])
+        own = first_with_keys(p, d, p.shadows[at], false)
+      if own > 0 and nonion.can_have_keys(d, own) and is_shown(p, d, own)
+        if nonion.has_attribute(d, at, "autofocus")
+          return own
+        if first == 0 and lower_ascii(nonion.attribute(d, own, "tabindex")) != "-1"
+          first = own
+    at = nonion.following(d, at, top)
+  if only_wanted
+    return 0
+  return first
+
+# True for what is in something `inert`, or behind a modal dialog.
+fn is_inert(p: Page, d: nonion.Document, n: int) -> bool
+  let top = 0
+  if length(d.modal) > 0
+    for one in d.raised
+      if contains(d.modal, one)
+        top = one
+  let at = n
+  while at > 0
+    if is_element(d, at) and nonion.has_attribute(d, at, "inert")
+      return true
+    if at == top
+      return false
+    if d.nodes[at].parent > 0
+      at = d.nodes[at].parent
+    else
+      at = get(p.hosts, at, 0)
+  return top > 0
+
+# Also for a dialog, which can't get the keys any other way.
+fn give_focus(e: Engine, p: Page, d: nonion.Document, n: int)
+  if d.focused == n
     return
   let old = d.focused
   if old > 0

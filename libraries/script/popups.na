@@ -1,0 +1,556 @@
+# Popovers and dialogs: https://html.spec.whatwg.org/multipage/popover.html and https://html.spec.whatwg.org/multipage/interactive-elements.html
+# What is above the rest of the page is in `Document.raised`, and `Page.popups` knows more about each: who opened it, and where the keys were.
+
+record Popup node=0 invoker=0 before=0 kind="auto" parent=0
+
+const toggle_open = 1
+const toggle_closed = 2
+
+fn popup_at(p: Page, n: int) -> int
+  for i, one in p.popups
+    if one.node == n
+      return i
+  return -1
+
+fn is_popover_open(d: nonion.Document, n: int) -> bool
+  return contains(d.raised, n) and not contains(d.modal, n)
+
+fn popover_kind(d: nonion.Document, n: int) -> text
+  if d.nodes[n].space != nonion.Space.html or not nonion.has_attribute(d, n, "popover")
+    return ""
+  let what = lower_ascii(nonion.attribute(d, n, "popover"))
+  if what == "" or what == "auto"
+    return "auto"
+  if what == "hint"
+    return what
+  return "manual"
+
+# Forgets those that left the page some other way.
+fn tidy_popups(p: Page, d: nonion.Document)
+  let i = 0
+  while i < length(p.popups)
+    if contains(d.raised, p.popups[i].node)
+      i += 1
+    else
+      remove(p.popups, i)
+
+# `beforetoggle` comes at once, and `toggle` later: one for all that happened until then.
+fn before_toggle(e: Engine, p: Page, d: nonion.Document, n: int, opens: bool, source: int) -> bool
+  if not is_heard(e, p, "beforetoggle")
+    return true
+  let bits = bit_trusted
+  if opens
+    bits += bit_cancelable
+  return send_event(e, p, d, toggle_event(e, p, "beforetoggle", not opens, opens, source, bits), object_of(e, p, n)) and not e.stopped
+
+fn toggle_event(e: Engine, p: Page, type: text, was: bool, opens: bool, source: int, bits: int) -> int
+  let event = new_event(e, p, "ToggleEvent", type, bits)
+  set_event_more(e, event, EventDo.oldState, text_value(e, state_word(was)))
+  set_event_more(e, event, EventDo.newState, text_value(e, state_word(opens)))
+  set_event_more(e, event, EventDo.toggleSource, object_or_null(e, p, source))
+  return event
+
+fn state_word(opens: bool) -> text
+  if opens
+    return "open"
+  return "closed"
+
+fn toggle_later(e: Engine, p: Page, n: int, opens: bool, source: int)
+  let was = not opens
+  if contains(p.toggles, n)
+    was = p.toggles[n] == toggle_open
+    let left: [Task] = []
+    for one in p.tasks
+      if one.what != Tasks.toggle or one.by != n
+        push(left, copy(one))
+    p.tasks = left
+  if was
+    p.toggles[n] = toggle_open
+  else
+    p.toggles[n] = toggle_closed
+  push(p.tasks, Task(what=Tasks.toggle, target=object_of(e, p, n), value=toggle_event(e, p, "toggle", was, opens, source, bit_trusted), by=n))
+
+fn show_popover(e: Engine, p: Page, d: nonion.Document, n: int, invoker: int, says: bool) -> bool
+  if not may_show_popover(e, p, d, n, says)
+    return false
+  tidy_popups(p, d)
+  let kind = popover_kind(d, n)
+  if not before_toggle(e, p, d, n, true, invoker) or e.thrown or not may_show_popover(e, p, d, n, says)
+    return false
+  let before = 0
+  let parent = 0
+  if kind != "manual"
+    parent = popover_around(p, d, n, invoker)
+    if kind == popover_kind(d, n)
+      hide_popovers(e, p, d, parent, kind == "hint", false, true)
+    if e.stopped or not may_show_popover(e, p, d, n, says)
+      return false
+  if kind != popover_kind(d, n)
+    if says
+      throw_dom(e, p, "InvalidStateError", "the kind of this popover changed while it was opened")
+    return false
+  # Only the first one gives the keys back when it closes.
+  if kind != "manual" and count_closing(p) == 0
+    before = d.focused
+  nonion.raise_node(d, n, false)
+  push(p.popups, Popup(node=n, invoker=invoker, before=before, kind=kind, parent=parent))
+  focus_inside(e, p, d, n, is_html(d, n, "dialog"))
+  toggle_later(e, p, n, true, invoker)
+  return true
+
+fn may_show_popover(e: Engine, p: Page, d: nonion.Document, n: int, says: bool) -> bool
+  if popover_kind(d, n) == ""
+    if says
+      throw_dom(e, p, "NotSupportedError", "this element has no `popover`")
+    return false
+  if is_popover_open(d, n)
+    return false
+  if length(p.hiding) > 0 or not is_connected(p, d, n) or contains(d.modal, n) or is_html(d, n, "dialog") and nonion.has_attribute(d, n, "open")
+    if says
+      throw_dom(e, p, "InvalidStateError", "this element can't be shown as a popover now")
+    return false
+  return true
+
+# The open popover that a new one belongs to: one that has it or its button in it.
+fn popover_around(p: Page, d: nonion.Document, n: int, invoker: int) -> int
+  let i = length(p.popups) - 1
+  while i >= 0
+    let one = p.popups[i]
+    if one.kind != "manual" and one.node != n and (is_inside(d, n, one.node) or invoker > 0 and is_inside(d, invoker, one.node))
+      return one.node
+    i -= 1
+  return 0
+
+# How many are open that close by themselves.
+fn count_closing(p: Page) -> int
+  let out = 0
+  for one in p.popups
+    if one.kind != "manual"
+      out += 1
+  return out
+
+# True when `n` is `from` or one of those that it was opened in.
+fn popover_holds(p: Page, n: int, from: int) -> bool
+  let at = from
+  for i in 0..length(p.popups) + 1
+    if at == n
+      return at > 0
+    let k = popup_at(p, at)
+    if k < 0
+      return false
+    at = p.popups[k].parent
+  return false
+
+# Hides all but `last` and those around it, or everything with 0.
+fn hide_popovers(e: Engine, p: Page, d: nonion.Document, last: int, only_hints: bool, takes_keys: bool, tells: bool)
+  tidy_popups(p, d)
+  let gone: [int] = []
+  for one in p.popups
+    if one.kind != "manual" and (not only_hints or one.kind == "hint") and not popover_holds(p, one.node, last)
+      push(gone, one.node)
+  hide_each(e, p, d, gone, takes_keys, tells)
+
+fn hide_each(e: Engine, p: Page, d: nonion.Document, gone: [int], takes_keys: bool, tells: bool)
+  let i = length(gone) - 1
+  while i >= 0 and not e.stopped
+    hide_popover(e, p, d, gone[i], takes_keys, tells, 0)
+    i -= 1
+
+# While a popover is being hidden, none can be shown, and hiding it again tells nobody.
+fn hide_popover(e: Engine, p: Page, d: nonion.Document, n: int, takes_keys: bool, tells: bool, source: int)
+  if not is_popover_open(d, n)
+    return
+  tidy_popups(p, d)
+  let at = popup_at(p, n)
+  if at < 0
+    nonion.lower_node(d, n)
+    return
+  let says = tells and not contains(p.hiding, n)
+  push(p.hiding, n)
+  if p.popups[at].kind != "manual"
+    let inner: [int] = []
+    for one in p.popups
+      if one.node != n and popover_holds(p, n, one.node)
+        push(inner, one.node)
+    hide_each(e, p, d, inner, takes_keys, says)
+  if says and is_popover_open(d, n)
+    before_toggle(e, p, d, n, false, source)
+  remove(p.hiding, length(p.hiding) - 1)
+  at = popup_at(p, n)
+  if at < 0
+    return
+  let before = p.popups[at].before
+  remove(p.popups, at)
+  nonion.lower_node(d, n)
+  if says
+    toggle_later(e, p, n, false, source)
+  let had = d.focused > 0 and is_inside(d, d.focused, n)
+  if takes_keys and before > 0 and before < length(d.nodes) and nonion.is_there(d, before) and (d.focused <= 0 or had)
+    focus_element(e, p, d, before)
+  else if had
+    give_focus(e, p, d, 0)
+
+# Popovers inside of what leaves the page close without a word, and those that they opened too.
+fn popups_leave(e: Engine, p: Page, d: nonion.Document, top: int)
+  for one in copy(p.popups)
+    if is_inside(d, one.node, top)
+      hide_popover(e, p, d, one.node, false, false, 0)
+
+# Gives the keys to the element with `autofocus`. A dialog gives them to its first field or button when there is none.
+fn focus_inside(e: Engine, p: Page, d: nonion.Document, n: int, is_dialog: bool)
+  if nonion.has_attribute(d, n, "autofocus") and (is_dialog or nonion.can_have_keys(d, n))
+    give_focus(e, p, d, n)
+    return
+  let first = first_with_keys(p, d, n, not is_dialog)
+  if first > 0
+    focus_element(e, p, d, first)
+  else if is_dialog
+    give_focus(e, p, d, n)
+
+# What the page itself wants to have the keys at the start, when nothing has them yet.
+fn focus_first(e: Engine, p: Page, d: nonion.Document)
+  let at = nonion.following(d, 0, 0)
+  while at > 0 and d.focused <= 0
+    if is_element(d, at) and nonion.has_attribute(d, at, "autofocus") and nonion.can_have_keys(d, at) and is_shown(p, d, at)
+      focus_element(e, p, d, at)
+      return
+    at = nonion.following(d, at, 0)
+
+# Dialogs.
+
+fn open_dialog(e: Engine, p: Page, d: nonion.Document, n: int, modal: bool, invoker: int)
+  if nonion.has_attribute(d, n, "open")
+    if contains(d.modal, n) != modal
+      throw_dom(e, p, "InvalidStateError", "this dialog is open already")
+    return
+  if modal and not is_connected(p, d, n)
+    throw_dom(e, p, "InvalidStateError", "this dialog isn't in the page")
+    return
+  if is_popover_open(d, n)
+    throw_dom(e, p, "InvalidStateError", "this dialog is open as a popover")
+    return
+  if not before_toggle(e, p, d, n, true, invoker) or e.thrown or nonion.has_attribute(d, n, "open") or modal and not is_connected(p, d, n) or is_popover_open(d, n)
+    return
+  toggle_later(e, p, n, true, invoker)
+  let before = d.focused
+  change_attribute(e, p, d, n, "open", nonion.Space.plain, "")
+  if modal
+    nonion.raise_node(d, n, true)
+  p.dialogs[n] = before
+  hide_popovers(e, p, d, popover_around(p, d, n, 0), false, false, true)
+  focus_inside(e, p, d, n, true)
+
+fn close_dialog(e: Engine, p: Page, d: nonion.Document, n: int, says: bool, words: text, source: int)
+  if not nonion.has_attribute(d, n, "open")
+    return
+  before_toggle(e, p, d, n, false, source)
+  if not nonion.has_attribute(d, n, "open")
+    return
+  lose_attribute(e, p, d, n, "open", nonion.Space.plain)
+  let was_modal = contains(d.modal, n)
+  nonion.lower_node(d, n)
+  if says
+    p.dialog_words[n] = words
+  let before = get(p.dialogs, n, 0)
+  if contains(p.dialogs, n)
+    remove(p.dialogs, n)
+  if before > 0 and before < length(d.nodes) and nonion.is_there(d, before) and (was_modal or d.focused <= 0 or is_inside(d, d.focused, n))
+    focus_element(e, p, d, before)
+  fire_later(e, p, object_of(e, p, n), "close")
+  toggle_later(e, p, n, false, source)
+
+# The person, or `requestClose`, wants to close a dialog. A script can keep it open.
+fn ask_to_close(e: Engine, p: Page, d: nonion.Document, n: int, says: bool, words: text, source: int)
+  if not nonion.has_attribute(d, n, "open")
+    return
+  if send_event(e, p, d, new_event(e, p, "Event", "cancel", bit_cancelable + bit_trusted), object_of(e, p, n)) and not e.stopped
+    close_dialog(e, p, d, n, says, words, source)
+
+# How a person may close a dialog: "any" is a click outside too, "closerequest" only the Escape key, and "none" neither.
+fn dialog_closes_by(d: nonion.Document, n: int) -> text
+  let how = lower_ascii(nonion.attribute(d, n, "closedby"))
+  if how == "any" or how == "closerequest" or how == "none"
+    return how
+  if contains(d.modal, n)
+    return "closerequest"
+  return "none"
+
+# The Escape key closes what is on top. True when there was something.
+fn escape_popups(e: Engine, p: Page, d: nonion.Document) -> bool
+  tidy_popups(p, d)
+  let i = length(d.raised) - 1
+  while i >= 0
+    let n = d.raised[i]
+    if contains(d.modal, n)
+      if dialog_closes_by(d, n) != "none"
+        ask_to_close(e, p, d, n, false, "", 0)
+      return true
+    let at = popup_at(p, n)
+    if at >= 0 and p.popups[at].kind != "manual"
+      hide_popover(e, p, d, n, true, true, 0)
+      return true
+    i -= 1
+  for n in open_dialogs(p, d)
+    if dialog_closes_by(d, n) != "none"
+      ask_to_close(e, p, d, n, false, "", 0)
+      return true
+  return false
+
+# The open popover that a click is for: the one around it, or the one that its button shows.
+fn popover_clicked(p: Page, d: nonion.Document, n: int) -> int
+  let best = -1
+  let at = n
+  while at > 0
+    if is_element(d, at)
+      let i = popup_at(p, at)
+      if i < 0
+        i = popup_at(p, popover_of_button(p, d, at))
+      if i >= 0 and p.popups[i].kind != "manual"
+        best = max(best, i)
+    at = d.nodes[at].parent
+  if best < 0
+    return 0
+  return p.popups[best].node
+
+# The popover that a click on this button opens or closes, or 0.
+fn popover_of_button(p: Page, d: nonion.Document, n: int) -> int
+  let is_button = is_html(d, n, "button")
+  if not is_button and (not is_html(d, n, "input") or not contains(["button", "submit", "reset", "image"], nonion.field_type(d, n))) or nonion.is_off(d, n)
+    return 0
+  if nonion.form_around(d, n) > 0
+    let kind = lower_ascii(nonion.attribute(d, n, "type"))
+    if kind != "button"
+      return 0
+  if is_button and ends_with(lower_ascii(nonion.attribute(d, n, "command")), "-popover") and not starts_with(nonion.attribute(d, n, "command"), "--")
+    let one = command_target(p, d, n)
+    if one > 0
+      return one
+  return popover_target(p, d, n)
+
+# A click outside. It counts when the mouse went down and up in the same place, seen this way.
+fn dismiss_popups(e: Engine, p: Page, d: nonion.Document, down: int, up: int)
+  tidy_popups(p, d)
+  if length(p.popups) > 0
+    let there = popover_clicked(p, d, up)
+    if there == popover_clicked(p, d, down)
+      hide_popovers(e, p, d, there, false, false, true)
+  let open = open_dialogs(p, d)
+  if e.stopped or length(open) == 0
+    return
+  # Only the one on top closes, and only when the mouse went down and up outside of it.
+  let n = open[0]
+  if dialog_closes_by(d, n) == "any" and not is_on_dialog(p, d, n, down) and not is_on_dialog(p, d, n, up)
+    ask_to_close(e, p, d, n, false, "", 0)
+
+# Those that scripts opened, the last one first, and then those that the page began with.
+fn open_dialogs(p: Page, d: nonion.Document) -> [int]
+  let out: [int] = []
+  for n, before in p.dialogs
+    if nonion.is_there(d, n) and nonion.has_attribute(d, n, "open")
+      push(out, n)
+  reverse(out)
+  let at = nonion.following(d, 0, 0)
+  while at > 0
+    if is_element(d, at) and nonion.has_attribute(d, at, "closedby") and nonion.has_attribute(d, at, "open") and is_html(d, at, "dialog") and not contains(out, at)
+      push(out, at)
+    at = nonion.following(d, at, 0)
+  return out
+
+# A click behind a modal dialog counts as one on the dialog itself, so only its place tells them apart.
+fn is_on_dialog(p: Page, d: nonion.Document, n: int, at: int) -> bool
+  if at <= 0 or not is_inside(d, at, n)
+    return false
+  if at != n
+    return true
+  let x = extent_of(p, d, n)
+  return p.mouse_x >= x.left and p.mouse_x < x.left + x.w and p.mouse_y >= x.top - d.top and p.mouse_y < x.top - d.top + x.h
+
+# Buttons that open and close.
+
+fn popover_target(p: Page, d: nonion.Document, button: int) -> int
+  let made = get(p.button_targets, button * 2, 0)
+  if made > 0 and nonion.is_there(d, made)
+    return made
+  let name = nonion.attribute(d, button, "popovertarget")
+  if name == ""
+    return 0
+  let n = node_named(p, d, button, name)
+  if n > 0 and popover_kind(d, n) != ""
+    return n
+  return 0
+
+fn command_target(p: Page, d: nonion.Document, button: int) -> int
+  let made = get(p.button_targets, button * 2 + 1, 0)
+  if made > 0 and nonion.is_there(d, made)
+    return made
+  let name = nonion.attribute(d, button, "commandfor")
+  if name == ""
+    return 0
+  return node_named(p, d, button, name)
+
+fn node_named(p: Page, d: nonion.Document, from: int, name: text) -> int
+  let top = from
+  while d.nodes[top].parent > 0
+    top = d.nodes[top].parent
+  if d.nodes[top].kind != nonion.Kind.fragment
+    top = 0
+  if top == 0
+    return nonion.by_id(d, name)
+  let at = nonion.following(d, top, top)
+  while at > 0
+    if is_element(d, at) and nonion.attribute(d, at, "id") == name
+      return at
+    at = nonion.following(d, at, top)
+  return 0
+
+# What a button does with a popover or a dialog. True when it has something to do with one.
+# `from` is what was clicked in it. A click in the popover itself does nothing when the popover is in its own button.
+fn button_commands(e: Engine, p: Page, d: nonion.Document, button: int, from: int) -> bool
+  let n = 0
+  if is_html(d, button, "button")
+    n = command_target(p, d, button)
+  if n > 0 and is_inside(d, n, button) and is_inside(d, from, n)
+    return true
+  if n > 0
+    let how = nonion.attribute(d, button, "command")
+    let small = lower_ascii(how)
+    if not starts_with(how, "--") and not contains(["show-modal", "close", "request-close", "show-popover", "hide-popover", "toggle-popover"], small)
+      return true
+    if not starts_with(how, "--")
+      how = small
+      if not ends_with(how, "-popover") and not is_html(d, n, "dialog")
+        return true
+    let event = new_event(e, p, "CommandEvent", "command", bit_cancelable + bit_trusted + bit_composed)
+    set_event_more(e, event, EventDo.commandWord, text_value(e, how))
+    set_event_more(e, event, EventDo.toggleSource, object_of(e, p, button))
+    if not send_event(e, p, d, event, object_of(e, p, n)) or e.stopped or not is_connected(p, d, n)
+      return true
+    if ends_with(how, "-popover")
+      popover_by_button(e, p, d, n, button, slice(how, 0, length(how) - 8))
+    else if is_html(d, n, "dialog")
+      if how == "show-modal" and not nonion.has_attribute(d, n, "open")
+        open_dialog(e, p, d, n, true, button)
+      else if how == "close"
+        close_dialog(e, p, d, n, nonion.has_attribute(d, button, "value"), nonion.attribute(d, button, "value"), button)
+      else if how == "request-close"
+        ask_to_close(e, p, d, n, nonion.has_attribute(d, button, "value"), nonion.attribute(d, button, "value"), button)
+    e.thrown = false
+    return true
+  n = popover_target(p, d, button)
+  if n <= 0
+    return false
+  if is_inside(d, n, button) and is_inside(d, from, n)
+    return true
+  popover_by_button(e, p, d, n, button, lower_ascii(nonion.attribute(d, button, "popovertargetaction")))
+  e.thrown = false
+  return true
+
+fn popover_by_button(e: Engine, p: Page, d: nonion.Document, n: int, button: int, how: text)
+  if is_popover_open(d, n)
+    if how != "show"
+      hide_popover(e, p, d, n, true, true, button)
+  else if how != "hide"
+    show_popover(e, p, d, n, button, false)
+
+# The button that `source` names, or 0. It has to be an element when it's there.
+fn source_option(e: Engine, options: int) -> int
+  let v = option(e, options, "source")
+  if v != undefined and not e.thrown and node_in(e, v) <= 0
+    throw_type(e, "`source` has to be an element")
+  return v
+
+# What scripts call.
+fn popup_do(e: Engine, p: Page, d: nonion.Document, what: FieldDo, o: int, n: int, f: int) -> int
+  let v = arg(e, f, 0)
+  match what
+    FieldDo.showDialog, FieldDo.showModal
+      let source = undefined
+      if is_object(v)
+        source = source_option(e, v)
+      if not e.thrown
+        open_dialog(e, p, d, n, what == FieldDo.showModal, max(node_in(e, source), 0))
+    FieldDo.closeDialog, FieldDo.requestClose
+      let words = ""
+      if v != undefined
+        words = text_arg(e, f, 0)
+      if e.thrown
+        return undefined
+      if what == FieldDo.closeDialog
+        close_dialog(e, p, d, n, v != undefined, words, 0)
+      else
+        ask_to_close(e, p, d, n, v != undefined, words, 0)
+    FieldDo.showPopover
+      let source = undefined
+      if is_object(v)
+        source = source_option(e, v)
+      if not e.thrown
+        show_popover(e, p, d, n, max(node_in(e, source), 0), true)
+    FieldDo.hidePopover
+      if popover_kind(d, n) == ""
+        throw_dom(e, p, "NotSupportedError", "this element has no `popover`")
+        return undefined
+      hide_popover(e, p, d, n, true, true, 0)
+    else
+      let wanted = not is_popover_open(d, n)
+      let source = undefined
+      if is_object(v)
+        let force = option(e, v, "force")
+        if force != undefined
+          wanted = to_bool(e, force)
+        source = source_option(e, v)
+      else if v != undefined
+        wanted = to_bool(e, v)
+      if e.thrown
+        return undefined
+      if popover_kind(d, n) == ""
+        throw_dom(e, p, "NotSupportedError", "this element has no `popover`")
+        return undefined
+      if not wanted and not is_connected(p, d, n)
+        throw_dom(e, p, "InvalidStateError", "this element isn't in the page")
+      else if wanted and not is_popover_open(d, n)
+        show_popover(e, p, d, n, max(node_in(e, source), 0), true)
+      else if not wanted
+        hide_popover(e, p, d, n, true, true, 0)
+      return truth(is_popover_open(d, n))
+  return undefined
+
+# `open` came to a `details` or went. Others with the same `name` close.
+fn details_changed(e: Engine, p: Page, d: nonion.Document, n: int, opens: bool, was: bool)
+  if opens == was
+    return
+  toggle_later(e, p, n, opens, 0)
+  if opens
+    let other = other_details(d, n, [])
+    if other > 0
+      lose_attribute(e, p, d, other, "open", nonion.Space.plain)
+
+# The open `details` with the same `name` in the same tree, or 0. Those in `later` don't count.
+fn other_details(d: nonion.Document, n: int, later: [int]) -> int
+  let name = nonion.attribute(d, n, "name")
+  if name == ""
+    return 0
+  let top = n
+  while d.nodes[top].parent > 0
+    top = d.nodes[top].parent
+  if top != n and d.nodes[top].parent == 0 and nonion.is_there(d, n)
+    top = 0
+  let at = top
+  if top == 0
+    at = nonion.following(d, 0, 0)
+  while at > 0
+    if at != n and is_html(d, at, "details") and nonion.has_attribute(d, at, "open") and nonion.attribute(d, at, "name") == name and not contains(later, at)
+      return at
+    at = nonion.following(d, at, top)
+  return 0
+
+# Those that come into a tree, or get a `name`, close when another one is open there already.
+fn details_arrived(e: Engine, p: Page, d: nonion.Document, nodes: [int], are_new: bool)
+  let later = copy(nodes)
+  for n in nodes
+    remove(later, 0)
+    if not nonion.has_attribute(d, n, "open")
+      continue
+    if are_new
+      toggle_later(e, p, n, true, 0)
+    if other_details(d, n, later) > 0
+      lose_attribute(e, p, d, n, "open", nonion.Space.plain)

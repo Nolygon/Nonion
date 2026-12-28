@@ -182,6 +182,8 @@ This is how fast the engine is in Octane, an old collection of speed tests from 
 | TypeScript | 9,452 | 19,022 | 65,220 |
 | RegExp | 420 | 2,852 | 8,158 |
 
+Popovers and dialogs work with their buttons, events, the Escape key and clicks outside. Of the browsers' own 3,942 checks for them, 3,530 pass. Most of the others need pages inside of pages, shadow trees or full screen.
+
 `Intl` writes numbers, dates and lists in 398 languages and regions, with the data of Unicode's CLDR 49.1. `locales.bin` and `zones.bin` hold that data and the time zones of the world. Two Python scripts packed them. The engine counts in UTC and writes in English until the program sets `engine.zone_name = script.system_time_zone()` and `engine.language = "vi"`.
 
 What is missing: `Temporal`, `Intl.DurationFormat`, tail calls, several global objects in one engine, and threads for `Atomics.wait`. The last digit of `Math.pow` can differ from Chrome's.
@@ -325,7 +327,7 @@ On Windows, put `-c core.autocrlf=false` behind the `git` words that clone, beca
 
 - Pages in other encodings than UTF-8
 - Pages that arrive bit by bit. The parser wants the whole source at once
-- `template` elements that make a shadow tree (`shadowrootmode`) or change another part of the page (`for`)
+- Shadow trees aren't drawn yet, although scripts can make and use them. `template` elements that change another part of the page (`for`) do nothing
 - Elements more than 512 deep go next to each other instead of into each other, as in Chrome and Safari
 - `@container` and `@scope`. Sizes that count from a container, such as `cqw`, count from the window
 - `subgrid`, and boxes with a place of their own that are placed by the lines of a grid
