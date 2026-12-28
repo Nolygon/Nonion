@@ -1,0 +1,196 @@
+# What a form sends: https://html.spec.whatwg.org/multipage/form-control-infrastructure.html
+
+record Pair name="" value="" file=false
+
+# The names and values that a form sends when `button` was pressed. `x` and `y` say where, for a picture.
+fn entries_of(d: Document, form: int, button: int, x: number, y: number) -> [Pair]
+  let out: [Pair] = []
+  for node in fields_of(d, form)
+    if is_disabled(d, node) or is_in_list(d, node)
+      continue
+    let name = attribute(d, node, "name")
+    let kind = d.nodes[node].name
+    let type = type_in(d, node)
+    if type == "image"
+      if node == button
+        let before = name
+        if before != ""
+          before += "."
+        push(out, Pair(name=before + "x", value=number_words(floor(x))))
+        push(out, Pair(name=before + "y", value=number_words(floor(y))))
+      continue
+    let presses = kind == n_button or type == "submit" or type == "reset" or type == "button"
+    if presses and node != button or name == ""
+      continue
+    if kind == n_select
+      for option in options_of(d, node)
+        if is_picked(d, option) and not is_option_off(d, option)
+          push(out, Pair(name=name, value=option_value(d, option)))
+    else if type == "checkbox" or type == "radio"
+      if is_ticked(d, node)
+        let value = "on"
+        if has_attribute(d, node, "value")
+          value = attribute(d, node, "value")
+        push(out, Pair(name=name, value=value))
+    else if type == "file"
+      push(out, Pair(name=name, file=true))
+    else if type == "hidden" and small_letters(name) == "_charset_"
+      push(out, Pair(name=name, value="UTF-8"))
+    else
+      push(out, Pair(name=name, value=value_told(d, node)))
+      if has_attribute(d, node, "dirname") and attribute(d, node, "dirname") != "" and (kind == n_textarea or takes_letters(type) and type != "number" or type == "hidden" or type == "submit")
+        push(out, Pair(name=attribute(d, node, "dirname"), value="ltr"))
+  return out
+
+# What a script or a server gets of a field: nothing for a number that is none.
+fn value_told(d: Document, node: int) -> text
+  let value = value_now(d, node)
+  let type = type_in(d, node)
+  if type == "number" and value != "" and not is_number(value)
+    return ""
+  if (type == "email" or type == "url") and not contains(d.typed, node)
+    return trim(value)
+  if (type == "checkbox" or type == "radio") and not has_attribute(d, node, "value")
+    return "on"
+  if type == "color" and value == ""
+    return "#000000"
+  if type == "color"
+    return small_letters(value)
+  return value
+
+fn is_in_list(d: Document, node: int) -> bool
+  let at = d.nodes[node].parent
+  while at > 0
+    if d.nodes[at].name > n_none and d.names[d.nodes[at].name] == "datalist"
+      return true
+    at = d.nodes[at].parent
+  return false
+
+# New lines as they are sent, with two signs.
+fn sent_lines(what: text) -> text
+  return replace(replace(replace(what, "\r\n", "\n"), "\r", "\n"), "\n", "\r\n")
+
+fn sent_letters(what: text) -> text
+  let out: [text] = []
+  let from = 0
+  for i in 0..length(what)
+    let c = what[i]
+    if is_digit(c) or is_plain_letter(c) or c == 42 or c == 45 or c == 46 or c == 95
+      continue
+    push(out, slice(what, from, i))
+    if c == 32
+      push(out, "+")
+    else
+      push(out, percent(c))
+    from = i + 1
+  push(out, slice(what, from, length(what)))
+  return join(out, "")
+
+fn sent_pairs(pairs: [Pair]) -> text
+  let out: [text] = []
+  for one in pairs
+    push(out, sent_letters(sent_lines(one.name)) + "=" + sent_letters(sent_lines(one.value)))
+  return join(out, "&")
+
+# Parts with a line between them that isn't in any of them.
+fn sent_parts(pairs: [Pair], line: text) -> text
+  let out = ""
+  for one in pairs
+    let name = replace(replace(replace(sent_lines(one.name), "\r", "%0D"), "\n", "%0A"), "\"", "%22")
+    out += "--" + line + "\r\nContent-Disposition: form-data; name=\"" + name + "\""
+    if one.file
+      out += "; filename=\"\"\r\nContent-Type: application/octet-stream"
+    out += "\r\n\r\n" + sent_lines(one.value) + "\r\n"
+  return out + "--" + line + "--\r\n"
+
+fn part_line(pairs: [Pair]) -> text
+  let count = 0
+  while true
+    let line = f"----NonionFormBoundary{count}"
+    let free = true
+    for one in pairs
+      if contains(one.value, line) or contains(one.name, line)
+        free = false
+    if free
+      return line
+    count += 1
+  return ""
+
+# What the button says, or else the form.
+fn form_says(d: Document, form: int, button: int, name: text) -> text
+  if button > 0 and has_attribute(d, button, "form" + name)
+    return trim(attribute(d, button, "form" + name))
+  return trim(attribute(d, form, name))
+
+# Sends a form, when all that is in it can be sent.
+fn send_form(d: Document, form: int, button: int, x: number, y: number)
+  if not has_attribute(d, form, "novalidate") and not (button > 0 and has_attribute(d, button, "formnovalidate"))
+    for node in fields_of(d, form)
+      if is_judged(d, node)
+        let why = complaint(d, node)
+        if why != ""
+          if d.nodes[node].name != n_button
+            focus_on(d, node, true)
+          push(d.wishes, Wish(errand=Errand.warn, words=why, node=node))
+          return
+  let method = small_letters(form_says(d, form, button, "method"))
+  if method == "dialog"
+    return
+  let pairs = entries_of(d, form, button, x, y)
+  let said = form_says(d, form, button, "action")
+  let address = d.address
+  if said != ""
+    address = whole_address(base_address(d), said)
+  if address == ""
+    return
+  let wish = Wish(errand=Errand.open, window=form_says(d, form, button, "target"))
+  let scheme = slice(address, 0, scheme_end(address))
+  if scheme == "javascript"
+    return
+  if method != "post"
+    let end = find_letter(address, 63)
+    let plain = without_fragment(address)
+    if end >= 0
+      plain = slice(plain, 0, min(end, length(plain)))
+    wish.address = plain + "?" + sent_pairs(pairs)
+    push(d.wishes, wish)
+    return
+  wish.errand = Errand.send
+  wish.address = address
+  let type = small_letters(form_says(d, form, button, "enctype"))
+  if type == "multipart/form-data"
+    let line = part_line(pairs)
+    wish.type = "multipart/form-data; boundary=" + line
+    wish.body = sent_parts(pairs, line)
+  else if type == "text/plain"
+    wish.type = "text/plain"
+    for one in pairs
+      wish.body += sent_lines(one.name) + "=" + sent_lines(one.value) + "\r\n"
+  else
+    wish.type = "application/x-www-form-urlencoded"
+    wish.body = sent_pairs(pairs)
+  push(d.wishes, wish)
+
+# Puts everything in a form back as the page has it.
+fn reset_form(d: Document, form: int)
+  for node in fields_of(d, form)
+    if contains(d.typed, node)
+      remove(d.typed, node)
+    if contains(d.ticks, node)
+      remove(d.ticks, node)
+    if contains(d.chosen, node)
+      remove(d.chosen, node)
+    if contains(d.aside, node)
+      remove(d.aside, node)
+    if contains(d.down, node)
+      remove(d.down, node)
+    if d.nodes[node].name == n_select
+      for option in options_of(d, node)
+        if contains(d.picks, option)
+          remove(d.picks, option)
+    if node == d.focused
+      begin_typing(d, node)
+  d.settled = false
+  d.judged = false
+  settle_radios(d)
+  d.stale = 3

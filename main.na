@@ -1,5 +1,6 @@
 # Shows how Nonion reads a page: `nonion page.html` prints its tree, `nonion --styles page.html` the values of CSS for each element,
-# and `nonion --places page.html` where each one is. With `--time` in front, it says how long that takes instead.
+# and `nonion --places page.html` where each one is. `nonion --do steps.txt page.html` uses the page like a person: it does what each line
+# of a file says, and prints what the page wants then and what is in its fields. With `--time` in front, it says how long that takes instead.
 use nonion
 
 fn main()
@@ -13,15 +14,25 @@ fn main()
   let placed = length(words) > 0 and words[0] == "--places"
   if placed
     remove(words, 0)
+  let used = length(words) == 3 and words[0] == "--do"
+  let steps = ""
+  if used
+    steps = read_file(words[1]) else problem
+      print_error(problem.message)
+      exit(1)
+    remove(words, 0)
+    remove(words, 0)
   if length(words) != 1
-    print_error("usage: nonion [--time] [--styles | --places] PAGE.html")
+    print_error("usage: nonion [--time] [--styles | --places | --do STEPS.txt] PAGE.html")
     exit(2)
   let source = read_file(words[0]) else problem
     print_error(problem.message)
     exit(1)
   if not timed
     let page = nonion.parse(source, false)
-    if placed
+    if used
+      write(done(page, words[0], steps))
+    else if placed
       let looks = dressed(page, words[0])
       write(nonion.outline_places(page, looks, planned(page, looks)))
     else if styled
@@ -78,3 +89,125 @@ fn planned(page: nonion.Document, looks: nonion.Looks) -> nonion.Plan
     word.w = number(word.letters)
   nonion.lay_out(page, looks, plan)
   return plan
+
+# Does the steps of a script, one in each line:
+#   click X Y, double X Y, triple X Y, press X Y, move X Y, release X Y, wheel X Y DOWN
+#   type LETTERS
+#   key NAME, with `ctrl`, `shift` or `alt` behind it
+#   at X Y     prints the element there
+#   state      prints the element with the keys, what is selected in it, and all fields
+fn done(page: nonion.Document, path: text, steps: text) -> text
+  page.address = "file://" + path
+  # Clicks are the button going down and coming up.
+  let small: [text] = []
+  for step in lines(steps)
+    let words = split(step)
+    if length(words) == 0
+      continue
+    let times = 0
+    for i, name in ["click", "double", "triple"]
+      if words[0] == name
+        times = i + 1
+    for i in 0..times
+      let rest = join(copy_from(words, 1), " ")
+      push(small, f"press {rest} times {i + 1}")
+      push(small, f"release {rest}")
+    if times == 0
+      push(small, step)
+  let out = ""
+  let looks = dressed(page, path)
+  let plan = planned(page, looks)
+  nonion.paint(page, looks, plan)
+  for step in small
+    let words = split(step)
+    let what = words[0]
+    let x = 0.0
+    let y = 0.0
+    if length(words) > 2 and what != "type" and what != "key"
+      x = number(words[1]) else 0.0
+      y = number(words[2]) else 0.0
+    let ctrl = contains(words, "ctrl")
+    let shift = contains(words, "shift")
+    if what == "press"
+      let times = 1
+      if length(words) > 4 and words[length(words) - 2] == "times"
+        times = int(words[length(words) - 1]) else 1
+      nonion.press_mouse(page, looks, plan, x, y, times, shift, ctrl)
+    else if what == "move"
+      nonion.move_mouse(page, looks, plan, x, y)
+    else if what == "release"
+      nonion.release_mouse(page, looks, plan, x, y, ctrl)
+    else if what == "wheel"
+      let down = number(words[3]) else 0.0
+      nonion.turn_wheel(page, looks, plan, x, y, 0.0, down)
+    else if what == "type"
+      nonion.type_text(page, looks, slice(step, 5, length(step)))
+    else if what == "key"
+      nonion.press_key(page, looks, plan, words[1], ctrl, shift, contains(words, "alt"))
+    else if what == "at"
+      let node = nonion.element_at(looks, plan, x, y)
+      out += f"{place_among(page, node)} {nonion.name_of(page, node)} {nonion.pointer_at(page, looks, plan, x, y)}\n"
+    else if what == "state"
+      out += told(page)
+    # What changed is done again before the next step.
+    if page.stale >= 3
+      looks = dressed(page, path)
+    if page.stale >= 2
+      plan = planned(page, looks)
+    if page.stale >= 1
+      nonion.paint(page, looks, plan)
+    page.stale = 0
+    for wish in page.wishes
+      out += f"wish {wish.errand} {place_among(page, wish.node)} {wish.address} {wish.window} {wish.type} {wish.words}\n"
+      if wish.body != ""
+        out += wish.body + "\n"
+    page.wishes = []
+  return out
+
+fn copy_from(words: [text], from: int) -> [text]
+  let out: [text] = []
+  for i in from..length(words)
+    push(out, words[i])
+  return out
+
+# How many elements come before one, from 1 on.
+fn place_among(page: nonion.Document, node: int) -> int
+  for i, one in nonion.elements(page)
+    if one == node
+      return i + 1
+  return 0
+
+fn is_in(page: nonion.Document, node: int, outer: int) -> bool
+  let at = node
+  while at > 0 and at != outer
+    at = int(page.nodes[at].parent)
+  return at == outer
+
+# Whether a script could ask where the cursor is. It can't for numbers and mail addresses.
+fn shows_cursor(page: nonion.Document, node: int) -> bool
+  if node == 0 or nonion.name_of(page, node) != "input"
+    return node > 0 and nonion.name_of(page, node) == "textarea"
+  return contains(["", "text", "search", "tel", "url", "password"], lower(nonion.attribute(page, node, "type")))
+
+fn told(page: nonion.Document) -> text
+  let out = f"focus {place_among(page, page.focused)}"
+  if shows_cursor(page, page.focused)
+    out += f" {page.cursor} {page.mark}"
+  out += "\n"
+  for node in nonion.elements(page)
+    let name = nonion.name_of(page, node)
+    if name == "input" or name == "textarea" or name == "select"
+      out += f"{name} [{replace(nonion.field_value(page, node), "\n", "|")}] {nonion.is_checked(page, node)}"
+      if nonion.has_attribute(page, node, "multiple") and name == "select"
+        let chosen: [text] = []
+        let count = 0
+        for option in nonion.elements(page)
+          if nonion.name_of(page, option) == "option" and is_in(page, option, node)
+            if nonion.is_checked(page, option)
+              push(chosen, f"{count}")
+            count += 1
+        out += " " + join(chosen, ",")
+      out += "\n"
+    if name == "details"
+      out += f"details {nonion.has_attribute(page, node, "open")}\n"
+  return out

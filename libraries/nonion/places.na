@@ -1,0 +1,358 @@
+# Where the letters in a text box stand, for the cursor, for what is selected in it and for the mouse.
+
+# The place in front of every letter of a text, and the one behind the last: `at` counts its bytes, and `line` its lines from 0 on.
+record Stops
+  at:[int]
+  x:[number]
+  line:[int]
+  # The top of the first line, how high each one is, and the letters in it.
+  top=0.0
+  high=0.0
+  up=0.0
+  down=0.0
+  # Where each line ends that goes on in the next one, or -1.
+  ends:[number]
+
+# Up to this many letters, a program measures every beginning of a word, because letters stand closer together in some pairs.
+const most_starts = 300
+
+# Lets the program measure how far the letters of a text reach.
+fn add_starts(g: Plan, what: text, face: int)
+  for line in split(what, "\n")
+    for part in split(line, "\t")
+      add_letters(g, part, face)
+      # In one line, spaces belong to the word. In several, they stand between words.
+      if count_letters(part) <= most_starts
+        add_beginnings(g, part, face)
+      for word in split(part, " ")
+        if count_letters(word) <= most_starts
+          add_beginnings(g, word, face)
+
+fn add_beginnings(g: Plan, what: text, face: int)
+  let at = 0
+  while at < length(what)
+    at += letter_length(what, at)
+    word_id(g, slice(what, 0, at), face)
+
+# How far the first `size` bytes of a word reach.
+fn start_wide(g: Plan, ink: Ink, word: int, size: int) -> number
+  let what = g.words[word].what
+  if size >= length(what)
+    return word_wide(g, ink, word)
+  let known = get(g.shelves[ink.face].places, slice(what, 0, size), 0)
+  if size == 0
+    return 0.0
+  if known > 0 and g.words[known].w >= 0.0
+    return word_wide(g, ink, known)
+  let part = 0.0
+  let all = 0.0
+  let at = 0
+  while at < length(what)
+    let end = at + letter_length(what, at)
+    let letter = get(g.shelves[ink.face].places, slice(what, at, end), 0)
+    if letter > 0
+      all += g.words[letter].w
+      if end <= size
+        part += g.words[letter].w
+    at = end
+  if all <= 0.0
+    return 0.0
+  return word_wide(g, ink, word) * part / all
+
+# The text box of an element, as a place in `controls`, or 0.
+fn control_of(g: Plan, node: int) -> int
+  for i in 1..length(g.controls)
+    if g.controls[i].node == node
+      return i
+  return 0
+
+# `aside` and `down` say how far the text is scrolled where it stands now.
+fn stops_of(d: Document, l: Looks, g: Plan, control: int, aside: number, down: number) -> Stops
+  let box = int(g.controls[control].box)
+  let s = style_in(l, g, box)
+  let ink = copy(ink_of(l, g, g.boxes[box].style))
+  let b = copy(g.boxes[box])
+  let node = g.controls[control].node
+  let left = b.left + edge_left(l, s, b.w) - aside
+  let right = b.left + b.w - edge_right(l, s, b.w)
+  let out = Stops(high=ink.line_up + ink.line_down, up=ink.up, down=ink.down)
+  let what = shown_text(d, node)
+  out.top = b.top + edge_top(l, s, b.w) - down
+  if g.controls[control].field == Field.text
+    # One line stands in the middle.
+    let room = b.h - edge_top(l, s, b.w) - edge_bottom(l, s, b.w)
+    out.top += (room - out.high) / 2.0
+  let x = left
+  let align = word_in(s, p_text_align)
+  if what == "" and align == w_center
+    x = (left + right) / 2.0
+  if what == "" and (align == w_right or align == w_end)
+    x = right
+  let line = 0
+  let piece = int(b.pieces)
+  let to = int(b.pieces_to)
+  if what == ""
+    to = piece
+  let base = out.top + ink.line_up
+  let at = 0
+  while at < length(what)
+    let c = what[at]
+    if piece < to and starts_here(g, what, at, int(g.pieces[piece].word))
+      let one = copy(g.pieces[piece])
+      let word = g.words[one.word].what
+      let there = max(line, int(round((one.base - base) / out.high)))
+      while line < there
+        push(out.ends, min(x, max(right, left)))
+        line += 1
+      x = one.left
+      let from = 0
+      while from < length(word)
+        push(out.at, at + from)
+        push(out.x, x + start_wide(g, ink, one.word, from))
+        push(out.line, line)
+        from += letter_length(word, from)
+      x += one.w
+      at += length(word)
+      piece += 1
+      continue
+    push(out.at, at)
+    push(out.x, min(x, max(right, left)))
+    if g.controls[control].field == Field.text
+      out.x[length(out.x) - 1] = x
+    push(out.line, line)
+    if c == line_feed
+      line += 1
+      push(out.ends, -1.0)
+      x = left
+    else if c == tab
+      let stop = ink.space * 8.0
+      if stop > 0.0
+        x = left + stop * (floor((x - left) / stop + 0.0001) + 1.0)
+    else
+      x += ink.space
+    at += letter_length(what, at)
+  push(out.at, length(what))
+  push(out.x, x)
+  if g.controls[control].field == Field.area
+    out.x[length(out.x) - 1] = min(x, max(right, left))
+  push(out.line, line)
+  push(out.ends, -1.0)
+  return out
+
+fn starts_here(g: Plan, what: text, at: int, word: int) -> bool
+  let size = length(g.words[word].what)
+  return at + size <= length(what) and slice(what, at, at + size) == g.words[word].what
+
+# What a text box shows of its text: signs instead of the letters of a password.
+fn shown_text(d: Document, node: int) -> text
+  let what = value_now(d, node)
+  if type_in(d, node) != "password"
+    return what
+  let out = ""
+  for i in 0..min(count_letters(what), 1000)
+    out += from_bytes([226, 128, 162])
+  return out
+
+# The place in `at` of the stops for a place in the text. Both have the same letters, but those of a password have other sizes.
+fn stop_at(d: Document, node: int, place: int) -> int
+  return count_letters(slice(value_now(d, node), 0, place))
+
+fn place_at(d: Document, node: int, stop: int) -> int
+  let what = value_now(d, node)
+  let at = 0
+  for i in 0..stop
+    if at < length(what)
+      at += letter_length(what, at)
+  return at
+
+# The line that the cursor is shown in.
+fn cursor_line(d: Document, stops: Stops, stop: int) -> int
+  let line = stops.line[stop]
+  if d.early and stop > 0 and stops.line[stop - 1] == line - 1 and stops.ends[line - 1] >= 0.0
+    return line - 1
+  return line
+
+# The last stop of a line. For one that goes on in the next, that is the first one there.
+fn line_end(stops: Stops, line: int) -> int
+  let out = 0
+  for i, one in stops.line
+    if one == line
+      out = i
+  if stops.ends[line] >= 0.0
+    out += 1
+  return out
+
+fn stop_in_line(stops: Stops, line: int, x: number) -> int
+  let best = -1
+  let far = 0.0
+  for i, one in stops.line
+    if one == line
+      let away = abs(stops.x[i] - x)
+      if best < 0 or away < far
+        best = i
+        far = away
+  return max(best, 0)
+
+# What comes after the layout: a click into a text gets its place, the cursor comes into sight, and everything that is scrolled moves.
+fn settle_scrolling(d: Document, l: Looks, g: Plan)
+  for i in 1..length(g.controls)
+    let node = int(g.controls[i].node)
+    if not has_text(d, node)
+      continue
+    let one_line = g.controls[i].field == Field.text
+    if node != d.focused
+      if one_line
+        if contains(d.aside, node)
+          remove(d.aside, node)
+      continue
+    let box = int(g.controls[i].box)
+    let s = style_in(l, g, box)
+    let b = copy(g.boxes[box])
+    let stops = stops_of(d, l, g, i, 0.0, 0.0)
+    let aside = get(d.aside, node, 0.0)
+    if d.waits
+      d.waits = false
+      put_cursor(d, node, stops, d.drag_x + aside, d.drag_y + get(d.down, node, 0.0), d.extends)
+    let cursor = min(stop_at(d, node, d.cursor), length(stops.at) - 1)
+    if one_line
+      let start = b.left + edge_left(l, s, b.w)
+      let room = b.w - edge_left(l, s, b.w) - edge_right(l, s, b.w)
+      let from = stops.x[cursor] - start
+      if d.seeks
+        aside = min(aside, from)
+        aside = max(aside, from - room + 1.0)
+      aside = clamp(aside, 0.0, max(stops.x[length(stops.x) - 1] - start - room + 1.0, 0.0))
+      if aside > 0.0
+        d.aside[node] = aside
+      else
+        if contains(d.aside, node)
+          remove(d.aside, node)
+    else if d.seeks
+      let room = b.h - line_wide(s, 0) - line_wide(s, 2)
+      let top = stops.top + number(cursor_line(d, stops, cursor)) * stops.high - b.top - line_wide(s, 0)
+      let down = get(d.down, node, 0.0)
+      if top < 0.0
+        down += top
+      if top + stops.high > room
+        down += top + stops.high - room
+      d.down[node] = max(down, 0.0)
+  d.seeks = false
+  for i in 1..length(g.controls)
+    if g.controls[i].field == Field.list
+      show_option(d, l, g, i)
+  if length(d.aside) == 0 and length(d.down) == 0
+    return
+  for box in 1..length(g.boxes)
+    let node = int(g.boxes[box].node)
+    if node == 0 or not contains(d.aside, node) and not contains(d.down, node) or not scrolls(d, l, g, box)
+      continue
+    let most = reach_of(l, g, box)
+    if contains(d.down, node)
+      d.down[node] = clamp(d.down[node], 0.0, most.h)
+    let field = g.boxes[box].control > 0
+    if contains(d.aside, node) and not field
+      d.aside[node] = clamp(d.aside[node], 0.0, most.w)
+    move_inside(l, g, box, -get(d.aside, node, 0.0), -get(d.down, node, 0.0))
+
+# Scrolls a list so far that the chosen option is in sight.
+fn show_option(d: Document, l: Looks, g: Plan, control: int)
+  let node = int(g.controls[control].node)
+  let option = get(d.sought, node, 0)
+  if contains(d.sought, node)
+    remove(d.sought, node)
+  else if contains(d.down, node)
+    return
+  else
+    for one in options_of(d, node)
+      if is_picked(d, one)
+        option = one
+  let down = get(d.down, node, 0.0)
+  let list = int(g.controls[control].box)
+  let s = style_in(l, g, list)
+  let top = g.boxes[list].top + line_wide(s, 0)
+  let room = g.boxes[list].h - line_wide(s, 0) - line_wide(s, 2)
+  for box in g.boxes
+    if option > 0 and box.node == option and box.shape != Shape.words
+      down = min(down, box.top - top)
+      down = max(down, box.top + box.h - top - room)
+      break
+  if down > 0.0 or contains(d.down, node)
+    d.down[node] = max(down, 0.0)
+
+# Whether a box can be scrolled at all.
+fn scrolls(d: Document, l: Looks, g: Plan, box: int) -> bool
+  let shape = g.boxes[box].shape
+  if shape == Shape.words or shape == Shape.inline or shape == Shape.picture or box == g.root or box == g.canvas
+    return false
+  let across = word_in(style_in(l, g, box), p_overflow_x)
+  return across == w_auto or across == w_scroll or across == w_hidden or g.boxes[box].control > 0 and is_list(g, box) or has_text(d, g.boxes[box].node)
+
+# How much further what is in a box reaches than the box does, to the right and down.
+fn reach_of(l: Looks, g: Plan, box: int) -> Size
+  let s = style_in(l, g, box)
+  let b = copy(g.boxes[box])
+  let far = Gap(up=b.left, down=b.top)
+  add_reach(l, g, box, box, far)
+  let right = far.up + length_of(l, s.values[p_padding_right], b.w)
+  let bottom = far.down + length_of(l, s.values[p_padding_bottom], b.w)
+  return Size(w=max(right - (b.left + b.w - line_wide(s, 1)), 0.0), h=max(bottom - (b.top + b.h - line_wide(s, 2)), 0.0))
+
+fn add_reach(l: Looks, g: Plan, box: int, outer: int, far: Gap)
+  if g.boxes[box].lines
+    for i in g.boxes[box].pieces..g.boxes[box].pieces_to
+      far.up = max(far.up, g.pieces[i].left + g.pieces[i].w)
+    if g.boxes[box].base > no_base
+      let ink = copy(ink_of(l, g, g.boxes[box].style))
+      far.down = max(far.down, g.boxes[box].base + ink.line_down)
+  let child = g.boxes[box].first
+  while child > 0
+    let shape = g.boxes[child].shape
+    if shape == Shape.inline
+      add_reach(l, g, child, outer, far)
+    else if shape != Shape.words and stays_with(l, g, child, outer)
+      far.up = max(far.up, g.boxes[child].left + g.boxes[child].w)
+      far.down = max(far.down, g.boxes[child].top + g.boxes[child].h)
+      if word_in(style_in(l, g, child), p_overflow_x) == w_visible
+        add_reach(l, g, child, outer, far)
+    child = g.boxes[child].next
+
+# Whether a box moves with one around it. One with a place of its own can belong to something further out.
+fn stays_with(l: Looks, g: Plan, box: int, outer: int) -> bool
+  if not g.boxes[box].apart
+    return true
+  let around = around_of(l, g, box)
+  return around > 0 and is_inside(g, around, outer)
+
+fn move_inside(l: Looks, g: Plan, box: int, across: number, down: number)
+  if across == 0.0 and down == 0.0
+    return
+  if g.boxes[box].lines
+    for i in g.boxes[box].pieces..g.boxes[box].pieces_to
+      g.pieces[i].left += across
+      g.pieces[i].base += down
+    for i in g.boxes[box].spans..g.boxes[box].spans_to
+      g.spans[i].left += across
+      g.spans[i].right += across
+      g.spans[i].top += down
+      g.spans[i].bottom += down
+  let child = g.boxes[box].first
+  while child > 0
+    if stays_with(l, g, child, box)
+      move_parts(g, child, across, down, g.boxes[box].lines and not g.boxes[child].apart)
+    child = g.boxes[child].next
+
+# Puts the cursor where the mouse is. `extends` leaves the other end of what is selected where it was.
+fn put_cursor(d: Document, node: int, stops: Stops, x: number, y: number, extends: bool)
+  let last = length(stops.at) - 1
+  let line = min(int(max(floor((y - stops.top) / max(stops.high, 1.0)), 0.0)), stops.line[last] + 1)
+  let stop = last
+  d.early = false
+  if line <= stops.line[last]
+    stop = stop_in_line(stops, line, x)
+    if stops.ends[line] >= 0.0 and abs(stops.ends[line] - x) < abs(stops.x[stop] - x)
+      stop = line_end(stops, line)
+      d.early = true
+  d.cursor = place_at(d, node, stop)
+  d.column = -1.0
+  if not extends
+    d.mark = d.cursor

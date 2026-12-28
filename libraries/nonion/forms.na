@@ -22,6 +22,46 @@ record Control
   shaped=false
   native=false
   words:[int]
+  # The element, and its box.
+  node=0
+  box=0
+  # A field for numbers that is as wide as they can get.
+  counted=false
+  # What an open menu shows, line by line: an option, or a group with its name.
+  entries:[Entry]
+
+record Entry node=0 word=0
+
+# How wide the two arrows of a field for numbers are.
+const spin_wide = 15.0
+
+# Whether a field for numbers has them, which a page can turn off with `appearance`.
+fn has_spin(g: Plan, control: int) -> bool
+  return g.controls[control].shaped
+
+# How many letters fit into a field for numbers that says from where to where they go, or 0.
+fn number_letters(d: Document, node: int) -> int
+  let step = small_letters(trim(attribute(d, node, "step")))
+  let least = trim(attribute(d, node, "min"))
+  let most = trim(attribute(d, node, "max"))
+  if step == "any" or not is_number(least) or not is_number(most)
+    return 0
+  if not is_number(step)
+    step = "1"
+  let before = 0
+  let behind = 0
+  for one in [least, most, step]
+    let size = number(one) else 0.0
+    let what = number_words(size)
+    let point = find_letter(what, 46)
+    if point < 0
+      before = max(before, length(what))
+    else
+      before = max(before, point)
+      behind = max(behind, length(what) - point - 1)
+  if behind > 0
+    return before + 1 + behind
+  return before
 
 fn field_of(d: Document, node: int) -> Field
   if d.nodes[node].space != Space.html
@@ -68,7 +108,7 @@ fn number_said(d: Document, node: int, name: text, other: number) -> number
 fn grow_field(d: Document, l: Looks, g: Plan, box: int, node: int, field: Field)
   let style = int(g.boxes[box].style)
   let s = l.styles[style]
-  let one = Control(field=field, disabled=is_disabled(d, node))
+  let one = Control(field=field, node=node, box=box, disabled=is_disabled(d, node))
   let shape = word_in(s, p_appearance)
   one.shaped = shape != w_none
   one.native = one.shaped and (not s.dressed or field == Field.check or field == Field.radio or field == Field.range or field == Field.progress or field == Field.meter)
@@ -80,6 +120,9 @@ fn grow_field(d: Document, l: Looks, g: Plan, box: int, node: int, field: Field)
     Field.text
       one.letters = clamp(count_said(d, node, "size", 20), 1, 100000)
       what = shown_value(d, node)
+      if type_in(d, node) == "number" and number_letters(d, node) > 0
+        one.letters = number_letters(d, node)
+        one.counted = true
       let type = small_letters(attribute(d, node, "type"))
       if type == "date" or type == "time" or type == "datetime-local" or type == "month" or type == "week"
         one.least = 17.328125
@@ -95,7 +138,7 @@ fn grow_field(d: Document, l: Looks, g: Plan, box: int, node: int, field: Field)
     Field.area
       one.letters = clamp(count_said(d, node, "cols", 20), 1, 100000)
       one.rows = clamp(count_said(d, node, "rows", 2), 1, 100000)
-      what = replace(inner_text(d, node), "\r", "")
+      what = value_now(d, node)
       if what == ""
         what = attribute(d, node, "placeholder")
         hint = true
@@ -110,7 +153,7 @@ fn grow_field(d: Document, l: Looks, g: Plan, box: int, node: int, field: Field)
             what = "Reset"
     Field.choice
       let face = face_of(l, g, style)
-      let first = true
+      let chosen = chosen_option(d, node)
       for option in options_of(d, node)
         let label = option_label(d, option)
         if d.nodes[d.nodes[option].parent].name == n_optgroup
@@ -118,10 +161,16 @@ fn grow_field(d: Document, l: Looks, g: Plan, box: int, node: int, field: Field)
           push(one.words, word_id(g, "    " + label, face))
         else
           push(one.words, word_id(g, label, face))
-        let selected = has_attribute(d, option, "selected")
-        if first and not has_attribute(d, option, "disabled") or selected
+        if option == chosen
           what = label
-          first = false
+      if d.opened == node
+        for option in rows_of(d, node)
+          let label = option_label(d, option)
+          if d.nodes[option].name == n_optgroup
+            label = attribute(d, option, "label")
+          else if d.nodes[d.nodes[option].parent].name == n_optgroup
+            label = "    " + label
+          push(one.entries, Entry(node=option, word=word_id(g, label, face)))
     Field.list
       one.rows = clamp(count_said(d, node, "size", 4), 1, 100000)
     Field.file
@@ -131,13 +180,13 @@ fn grow_field(d: Document, l: Looks, g: Plan, box: int, node: int, field: Field)
         one.words = [word_id(g, "Choose Files", face), word_id(g, "No file chosen", face)]
       push(one.words, word_id(g, "0", face))
     Field.check
-      one.checked = has_attribute(d, node, "checked")
+      one.checked = is_ticked(d, node)
     Field.radio
-      one.checked = has_attribute(d, node, "checked")
+      one.checked = is_ticked(d, node)
     Field.range
       let least = number_said(d, node, "min", 0.0)
       let most = max(number_said(d, node, "max", 100.0), least)
-      let value = clamp(number_said(d, node, "value", (least + most) / 2.0), least, most)
+      let value = clamp(range_value(d, node), least, most)
       if most > least
         one.part = (value - least) / (most - least)
     Field.progress
@@ -166,6 +215,8 @@ fn grow_field(d: Document, l: Looks, g: Plan, box: int, node: int, field: Field)
   if field == Field.progress or field == Field.meter or what == ""
     return
   let look = style
+  if node == d.focused and not hint
+    add_starts(g, what, face_of(l, g, style))
   if hint
     look = get(l.hint_of, node, style)
   let words = add_box(g, Shape.words, node, look)
@@ -173,6 +224,16 @@ fn grow_field(d: Document, l: Looks, g: Plan, box: int, node: int, field: Field)
   push(g.texts, what)
   join_box(g, box, words)
   make_lines(d, l, g, box)
+
+# The options of a menu with the groups that they are in.
+fn rows_of(d: Document, node: int) -> [int]
+  let out: [int] = []
+  let at = next_node(d, node, node)
+  while at > 0
+    if d.nodes[at].kind == Kind.element and (d.nodes[at].name == n_option or d.nodes[at].name == n_optgroup)
+      push(out, at)
+    at = next_node(d, at, node)
+  return out
 
 fn hex_dots(what: text) -> int
   let out = 255
@@ -190,18 +251,17 @@ fn hex_dots(what: text) -> int
 
 # The text in a field of one line.
 fn shown_value(d: Document, node: int) -> text
-  let type = small_letters(attribute(d, node, "type"))
+  let type = type_in(d, node)
   let value = attribute(d, node, "value")
+  if takes_letters(type)
+    value = value_now(d, node)
   if type == "password"
     let out = ""
     for i in 0..min(count_letters(value), 1000)
       out += from_bytes([226, 128, 162])
     return out
   if type == "number"
-    let digits = number(trim(value)) else no_base
-    if digits == no_base
-      return ""
-    return trim(value)
+    return value
   if type == "date"
     let parts = split(value, "-")
     if length(parts) == 3
@@ -256,7 +316,10 @@ fn field_size(l: Looks, g: Plan, box: int) -> Size
     Field.text
       if length(one.words) > 0
         return Size(w=word_wide(g, ink, one.words[0]) + one.behind, h=max(line, one.least))
-      return Size(w=ceiling(average * number(one.letters) + max(round(face.widest * ink.size) - average, 0.0)), h=line)
+      let more_wide = 0.0
+      if one.counted
+        more_wide = spin_wide
+      return Size(w=more_wide + ceiling(average * number(one.letters) + max(round(face.widest * ink.size) - average, 0.0)), h=line)
     Field.area
       return Size(w=ceiling(average * number(one.letters)) + 15.0, h=line * number(one.rows))
     Field.button
@@ -396,7 +459,7 @@ fn paint_bar(g: Plan, x: number, y: number, w: number, h: number, filled: number
     show(g, Drawing(kind=Draw.uncut))
 
 # What stands on a field besides its text.
-fn paint_over_field(l: Looks, g: Plan, box: int)
+fn paint_over_field(d: Document, l: Looks, g: Plan, box: int)
   let one = g.controls[g.boxes[box].control]
   let b = copy(g.boxes[box])
   let s = style_in(l, g, box)
@@ -404,6 +467,14 @@ fn paint_over_field(l: Looks, g: Plan, box: int)
   if one.field == Field.choice and one.shaped
     let right = b.left + b.w - edge_right(l, s, b.w)
     show(g, Drawing(kind=Draw.chevron, left=round(right - 12.0), top=round(b.top + b.h / 2.0 - 2.0), w=8.0, h=4.0, thick=2.0, color=word_in(s, p_color)))
+  else if one.field == Field.text and one.shaped and type_in(d, b.node) == "number" and can_write(d, b.node) and (d.focused == b.node or contains(d.warm, b.node))
+    let left = round(b.left + b.w - edge_right(l, s, b.w) - spin_wide) + 4.0
+    let middle = round(b.top + b.h / 2.0)
+    let color = 4284506208
+    show(g, Drawing(kind=Draw.box, left=left - 4.0, top=round(b.top + edge_top(l, s, b.w)), w=spin_wide, h=round(b.h - edge_top(l, s, b.w) - edge_bottom(l, s, b.w)), color=4293914607))
+    for i in 0..4
+      show(g, Drawing(kind=Draw.box, left=left + 3.0 - number(i), top=middle - 6.0 + number(i), w=1.0 + 2.0 * number(i), h=1.0, color=color))
+      show(g, Drawing(kind=Draw.box, left=left + number(i), top=middle + 3.0 + number(i), w=7.0 - 2.0 * number(i), h=1.0, color=color))
   else if one.field == Field.text and length(one.words) > 0 and one.shaped
     # A sheet of a calendar, or a clock.
     let left = round(b.left + b.w - edge_right(l, s, b.w) - 17.0)

@@ -1,0 +1,211 @@
+# Addresses: how one on a page becomes a whole one, after https://url.spec.whatwg.org but without names of hosts in other letters.
+
+# The place of the `:` behind `https` and the like, or 0.
+fn scheme_end(what: text) -> int
+  for i in 0..length(what)
+    if what[i] == 58
+      return i
+    let c = what[i]
+    if not (is_plain_letter(c) or i > 0 and (is_digit(c) or c == 43 or c == 45 or c == 46))
+      return 0
+  return 0
+
+record Parts scheme="" host="" path="" query="" fragment="" has_host=false has_query=false has_fragment=false plain=false
+
+fn cut_address(what: text) -> Parts
+  let out = Parts()
+  let rest = what
+  let end = scheme_end(rest)
+  if end > 0
+    out.scheme = small_letters(slice(rest, 0, end))
+    rest = slice(rest, end + 1, length(rest))
+  let at = find_letter(rest, 35)
+  if at >= 0
+    out.has_fragment = true
+    out.fragment = slice(rest, at + 1, length(rest))
+    rest = slice(rest, 0, at)
+  at = find_letter(rest, 63)
+  if at >= 0
+    out.has_query = true
+    out.query = slice(rest, at + 1, length(rest))
+    rest = slice(rest, 0, at)
+  out.path = rest
+  return out
+
+fn find_letter(what: text, letter: int) -> int
+  for i in 0..length(what)
+    if what[i] == letter
+      return i
+  return -1
+
+# The schemes whose addresses have a host and a path, and where `\` is the same as `/`.
+fn is_common(scheme: text) -> bool
+  return scheme == "http" or scheme == "https" or scheme == "file" or scheme == "ftp" or scheme == "ws" or scheme == "wss"
+
+# Takes the host out of the path.
+fn cut_host(one: Parts, lax: bool)
+  if starts_with(one.path, "//")
+    let from = 2
+    # `http:///a` has the host `a`.
+    while lax and one.scheme != "file" and from < length(one.path) and one.path[from] == 47
+      from += 1
+    let to = from
+    while to < length(one.path) and one.path[to] != 47
+      to += 1
+    one.has_host = true
+    one.host = slice(one.path, from, to)
+    one.path = slice(one.path, to, length(one.path))
+
+# The whole address of `what` on a page with the address `base`. "" when there is none.
+fn whole_address(base: text, what: text) -> text
+  let clean = replace(replace(replace(trim(what), "\t", ""), "\n", ""), "\r", "")
+  let one = cut_address(clean)
+  let from = cut_address(base)
+  let scheme = one.scheme
+  if scheme == ""
+    scheme = from.scheme
+  if scheme == ""
+    return ""
+  if not is_common(scheme)
+    if one.scheme == ""
+      if clean == "" or clean[0] == 35
+        let end = find_letter(base, 35)
+        if end >= 0
+          return slice(base, 0, end) + clean
+        return base + clean
+      return ""
+    return one.scheme + slice(clean, length(one.scheme), length(clean))
+  one.path = replace(one.path, "\\", "/")
+  let same = one.scheme == "" or one.scheme == from.scheme and not starts_with(one.path, "/")
+  if one.scheme != "" and not same and one.scheme != "file" and not starts_with(one.path, "//")
+    # `http:a.com` with another scheme than the page.
+    one.path = "//" + one.path
+  one.scheme = scheme
+  cut_host(one, true)
+  cut_host(from, true)
+  if not one.has_host and from.scheme == scheme
+    one.host = from.host
+    if not starts_with(one.path, "/")
+      if one.path == ""
+        one.path = from.path
+        if not one.has_query
+          one.query = from.query
+          one.has_query = from.has_query
+      else
+        let end = length(from.path)
+        while end > 0 and from.path[end - 1] != 47
+          end -= 1
+        one.path = slice(from.path, 0, end) + one.path
+  let host = small_host(scheme, one.host)
+  if host == "" and scheme != "file"
+    return ""
+  let out = scheme + "://" + host + safe_letters(without_dots(one.path), " \"#<>?`{}^")
+  if one.has_query
+    out += "?" + safe_letters(one.query, " \"#<>'")
+  if one.has_fragment
+    out += "#" + safe_letters(one.fragment, " \"<>`")
+  return out
+
+fn small_host(scheme: text, host: text) -> text
+  let start = 0
+  for i in 0..length(host)
+    if host[i] == 64
+      start = i + 1
+  let name = small_letters(slice(host, start, length(host)))
+  let ports = [["http", ":80"], ["https", ":443"], ["ws", ":80"], ["wss", ":443"], ["ftp", ":21"]]
+  for one in ports
+    if one[0] == scheme and ends_with(name, one[1])
+      name = slice(name, 0, length(name) - length(one[1]))
+  if ends_with(name, ":")
+    name = slice(name, 0, length(name) - 1)
+  if scheme == "file" and name == "localhost"
+    name = ""
+  return slice(host, 0, start) + name
+
+# A path without `.` and `..`.
+fn without_dots(path: text) -> text
+  let out: [text] = []
+  let parts = split(path, "/")
+  let first = 0
+  if starts_with(path, "/")
+    first = 1
+  for i in first..length(parts)
+    let part = replace(small_letters(parts[i]), "%2e", ".")
+    let last = i == length(parts) - 1
+    if part == ".."
+      if length(out) > 0
+        pop(out)
+      if last
+        push(out, "")
+    else if part == "."
+      if last
+        push(out, "")
+    else
+      push(out, parts[i])
+  return "/" + join(out, "/")
+
+const hex_letters = "0123456789ABCDEF"
+
+fn percent(c: int) -> text
+  return "%" + slice(hex_letters, c // 16, c // 16 + 1) + slice(hex_letters, c % 16, c % 16 + 1)
+
+# Letters that can't stand in an address, as `%20` and the like.
+fn safe_letters(what: text, unsafe: text) -> text
+  let out: [text] = []
+  let from = 0
+  for i in 0..length(what)
+    let c = what[i]
+    if c < 32 or c >= 127 or find_letter(unsafe, c) >= 0
+      push(out, slice(what, from, i))
+      push(out, percent(c))
+      from = i + 1
+  push(out, slice(what, from, length(what)))
+  return join(out, "")
+
+# The address that the ones on a page are told from.
+fn base_address(d: Document) -> text
+  let at = next_node(d, 0, 0)
+  while at > 0
+    if d.nodes[at].kind == Kind.element and d.nodes[at].name == n_base and has_attribute(d, at, "href")
+      let out = whole_address(d.address, attribute(d, at, "href"))
+      if out != ""
+        return out
+      return d.address
+    at = next_node(d, at, 0)
+  return d.address
+
+fn without_fragment(address: text) -> text
+  let at = find_letter(address, 35)
+  if at < 0
+    return address
+  return slice(address, 0, at)
+
+# The letters behind `%`, back as they were.
+fn plain_letters(what: text) -> text
+  let out = ""
+  let i = 0
+  let from = 0
+  while i < length(what)
+    if what[i] == 37 and i + 2 < length(what)
+      let high = find_letter(hex_letters, capital(what[i + 1]))
+      let low = find_letter(hex_letters, capital(what[i + 2]))
+      if high >= 0 and low >= 0
+        out += slice(what, from, i) + from_bytes([high * 16 + low])
+        i += 3
+        from = i
+        continue
+    i += 1
+  return out + slice(what, from, length(what))
+
+# The last icon that the page names, which is the one that Chrome takes.
+fn icon_address(d: Document) -> text
+  let out = ""
+  let at = next_node(d, 0, 0)
+  while at > 0
+    if d.nodes[at].kind == Kind.element and d.names[d.nodes[at].name] == "link" and attribute(d, at, "href") != ""
+      if contains(split(lower(attribute(d, at, "rel"))), "icon")
+        out = attribute(d, at, "href")
+    at = next_node(d, at, 0)
+  if out == ""
+    return ""
+  return whole_address(base_address(d), out)

@@ -1,96 +1,459 @@
-# Shows a saved page in a window: `view page.html`. It needs Noice for the window and the letters, which `noi add noice` puts into
-# `libraries/noice`.
+# Shows a saved page in a window: `view page.html`. Links to other saved pages work, and so do forms, Alt with the arrows left and right
+# for back and forward, and F5. It needs Noice for the window and the letters, which `noi add noice` puts into `libraries/noice`.
 use nonion
 use noice
+
+library "kernel32.dll"
+  fn w_folder(room: int32, out: bytes) -> int32 = "GetCurrentDirectoryW"
+  fn w_from_wide(kind: int32, how: int32, what: bytes, count: int32, out: bytes, room: int32, other: int, used: int) -> int32 = "WideCharToMultiByte"
 
 record Fonts
   # Every font file of the system, by its name without the ending, in small letters and without signs.
   files:{text: text}
   loaded:{text: noice.Shapes}
+  # What `read_sizes` found, by the file.
+  sizes:{text: nonion.Face}
 
 record Page
-  path=""
-  folder=""
+  # The file, with its whole address.
+  address=""
+  document:nonion.Document
+  looks:nonion.Looks
+  plan:nonion.Plan
   sheets:{text: text}
-  shown:[nonion.Drawing]
-  words:[nonion.Word]
   faces:[text]
-  pictures:[nonion.Picture]
   width=0
   height=0
-  long=0.0
-  offset=0.0
+
+# A place that the person was at: a page, how far it was scrolled, and the end of its address after `#`.
+record Visit page=0 offset=0.0 address=""
+
+record Viewer
+  # A page stays as it was left, with all that is in its fields, so that going back finds it that way.
+  pages:[Page]
+  visits:[Visit]
+  at=0
+  # Whether the button of the mouse went down on the page, where the mouse was last, and how far the page was scrolled then.
+  held=false
+  x=-1.0
+  y=-1.0
+  down=0.0
+  # Whether the cursor shows right now.
+  blinks=false
+  # What the page or the viewer has to say, and the element that it's about.
+  said=""
+  about=0
+  wishes:[nonion.Wish]
+
+# The most pages that are kept.
+const most_pages = 20
 
 fn main()
   if length(args()) != 1
     print_error("usage: view PAGE.html")
     exit(2)
-  let page = Page(path=args()[0])
-  page.folder = folder_of(page.path)
-  let source = read_file(page.path) else problem
-    print_error(problem.message)
-    exit(1)
-  let document = nonion.parse(source, false)
+  let viewer = Viewer()
   let fonts = Fonts()
   find_fonts(fonts)
-  let title = nonion.title(document)
-  if title == ""
-    title = page.path
-  let window = noice.open_app(title, 1000, 800)
+  let address = file_address(args()[0])
+  if not visit(viewer, address)
+    print_error(viewer.said)
+    exit(1)
+  let window = noice.open_app(page_title(viewer), 1000, 800)
   let ui = noice.Ui()
   while noice.next_frame(window, ui, [])
-    let left = 0.0
-    let top = 0.0
-    let w = number(window.w)
-    let h = number(window.h)
-    if page.width != window.w or page.height != window.h
-      arrange(window, fonts, page, document, w, h)
-    page.offset = noice.start_scroll(ui, page.offset, left, top, w, h, page.long)
-    draw(window, ui, fonts, page, h)
-    noice.end_scroll(ui)
+    show_visit(window, ui, fonts, viewer)
+    if length(viewer.wishes) > 0
+      let wishes = copy(viewer.wishes)
+      viewer.wishes = []
+      for wish in wishes
+        follow(window, viewer, wish)
+      ui.soon = 1
 
-fn folder_of(path: text) -> text
-  let end = length(path)
-  while end > 0 and path[end - 1] != 47 and path[end - 1] != 92
-    end -= 1
-  return slice(path, 0, end)
+fn show_visit(window: noice.Window, ui: noice.Ui, fonts: Fonts, viewer: Viewer)
+  let page = viewer.pages[viewer.visits[viewer.at].page]
+  let visit = viewer.visits[viewer.at]
+  if not page.document or not page.looks or not page.plan
+    return
+  let w = number(window.w)
+  let h = number(window.h)
+  if page.width != window.w or page.height != window.h
+    page.width = window.w
+    page.height = window.h
+    page.document.stale = 3
+  work_again(window, fonts, page, w, h)
+  if page.document and page.looks and page.plan
+    take_input(window, ui, viewer, page.document, page.looks, page.plan, w, h)
+  if viewer.visits[viewer.at].page != visit.page
+    # Another page is there now, and it comes in the next frame.
+    ui.soon = 1
+    return
+  if page.document
+    viewer.wishes = copy(page.document.wishes)
+    page.document.wishes = []
+  let now = viewer.visits[viewer.at]
+  if page.document
+    page.document.top = now.offset
+  work_again(window, fonts, page, w, h)
+  if page.plan
+    show_page(window, ui, fonts, viewer, page, page.plan, now, w, h)
 
-# Gives everything on the page its place, for a window of this size.
-fn arrange(window: noice.Window, fonts: Fonts, page: Page, document: nonion.Document, w: number, h: number)
-  page.width = int(w)
-  page.height = int(h)
-  let looks = nonion.new_looks(w, h)
+fn show_page(window: noice.Window, ui: noice.Ui, fonts: Fonts, viewer: Viewer, page: Page, plan: nonion.Plan, now: Visit, w: number, h: number)
+  now.offset = noice.start_scroll(ui, now.offset, 0.0, 0.0, w, h, plan.height)
+  draw(window, ui, fonts, viewer, page, plan, now.offset, h)
+  noice.end_scroll(ui)
+  if viewer.said != ""
+    say(ui, viewer, plan, now.offset, w, h)
+
+# How far to scroll for an element to be at the top of the window.
+fn top_of(document: nonion.Document, looks: nonion.Looks, plan: nonion.Plan, node: int, h: number) -> number
+  if node <= 0
+    return 0.0
+  let all = nonion.places(document, looks, plan)
+  return clamp(all[node].top, 0.0, max(plan.height - h, 0.0))
+
+# Gives the page what the person did in this frame.
+fn take_input(window: noice.Window, ui: noice.Ui, viewer: Viewer, document: nonion.Document, looks: nonion.Looks, plan: nonion.Plan, w: number, h: number)
+  let visit = viewer.visits[viewer.at]
+  let x = ui.mouse_x
+  if visit.offset < 0.0
+    # The page is new, so it begins at its top or at what the address names.
+    visit.offset = top_of(document, looks, plan, nonion.aim(document, after_sign(visit.address)), h)
+  let y = ui.mouse_y + round(visit.offset)
+  document.top = visit.offset
+  # The bar at the right scrolls the page and isn't a part of it.
+  let on_page = ui.mouse_x >= 0.0 and ui.mouse_y >= 0.0 and ui.mouse_y < h and (ui.mouse_x < w - 8.0 or plan.height <= h and ui.mouse_x < w)
+  if ui.click or ui.typed != "" or ui.key != ""
+    viewer.said = ""
+    viewer.blinks = true
+  if viewer.x != ui.mouse_x or viewer.y != ui.mouse_y or viewer.down != visit.offset
+    viewer.x = ui.mouse_x
+    viewer.y = ui.mouse_y
+    viewer.down = visit.offset
+    if on_page or viewer.held
+      nonion.move_mouse(document, looks, plan, x, y)
+    else
+      nonion.leave_mouse(document, looks)
+  if viewer.held and not ui.down
+    viewer.held = false
+    nonion.release_mouse(document, looks, plan, x, y, ui.ctrl)
+  else if ui.click and on_page
+    viewer.held = true
+    nonion.press_mouse(document, looks, plan, x, y, larger(ui.clicks, 1), ui.shift, ui.ctrl)
+    if not ui.down
+      # A quick click comes up in the next frame.
+      ui.soon = 1
+  if on_page
+    ui.pointer = pointer(nonion.pointer_at(document, looks, plan, x, y))
+    if (ui.wheel != 0.0 or ui.wheel_x != 0.0) and nonion.turn_wheel(document, looks, plan, x, y, ui.wheel_x * 48.0, -ui.wheel * 48.0)
+      # It moved a part of the page and not the page.
+      ui.wheel = 0.0
+  let node = document.focused
+  let types = takes_text(document, node)
+  if types
+    ui.types = true
+    for one in plan.drawings
+      if one.kind == nonion.Draw.cursor
+        ui.line = [one.left, one.top - visit.offset, 1.0, one.h, one.left]
+  if ui.typed != "" and not ui.alt
+    nonion.type_text(document, looks, ui.typed)
+  if ui.key != ""
+    press(window, ui, viewer, document, looks, plan, h, types)
+  if document.copied != ""
+    noice.copy_text(document.copied)
+    document.copied = ""
+  if node > 0 and types and noice.every(window, 0.53)
+    viewer.blinks = not viewer.blinks
+
+fn press(window: noice.Window, ui: noice.Ui, viewer: Viewer, document: nonion.Document, looks: nonion.Looks, plan: nonion.Plan, h: number, types: bool)
+  let visit = viewer.visits[viewer.at]
+  if ui.alt and (ui.key == "Left" or ui.key == "Right")
+    let next = viewer.at - 1
+    if ui.key == "Right"
+      next = viewer.at + 1
+    if next >= 0 and next < length(viewer.visits)
+      go_to(window, viewer, next)
+    return
+  if types and (ui.ctrl and ui.key == "V" or ui.shift and ui.key == "Insert")
+    nonion.type_text(document, looks, noice.copied_text())
+    return
+  if ui.key == "F5"
+    push(document.wishes, nonion.Wish(address=document.address, window="_self"))
+    return
+  if nonion.press_key(document, looks, plan, ui.key, ui.ctrl, ui.shift, ui.alt) or ui.alt
+    return
+  # What the page has no use for scrolls it.
+  if ui.key == "Down"
+    visit.offset += 40.0
+  else if ui.key == "Up"
+    visit.offset -= 40.0
+  else if ui.key == "PageDown" or ui.key == "Space" and not ui.shift
+    visit.offset += h * 0.875
+  else if ui.key == "PageUp" or ui.key == "Space"
+    visit.offset -= h * 0.875
+  else if ui.key == "Home"
+    visit.offset = 0.0
+  else if ui.key == "End"
+    visit.offset = plan.height
+  visit.offset = clamp(visit.offset, 0.0, max(plan.height - h, 0.0))
+
+fn takes_text(document: nonion.Document, node: int) -> bool
+  if node == 0
+    return false
+  let name = nonion.name_of(document, node)
+  if name == "textarea"
+    return true
+  return name == "input" and not contains(["checkbox", "radio", "range", "submit", "reset", "button", "image", "file", "color", "hidden"], lower(nonion.attribute(document, node, "type")))
+
+fn pointer(word: text) -> noice.Pointer
+  if word == "pointer"
+    return noice.Pointer.hand
+  if word == "text"
+    return noice.Pointer.text
+  if word == "wait" or word == "progress"
+    return noice.Pointer.wait
+  if word == "crosshair"
+    return noice.Pointer.cross
+  if word == "move" or word == "all-scroll"
+    return noice.Pointer.move
+  if word == "not-allowed" or word == "no-drop"
+    return noice.Pointer.refused
+  if word == "ew-resize" or word == "col-resize" or word == "e-resize" or word == "w-resize"
+    return noice.Pointer.wide
+  if word == "ns-resize" or word == "row-resize" or word == "n-resize" or word == "s-resize"
+    return noice.Pointer.high
+  return noice.Pointer.arrow
+
+# Does what the page wants.
+fn follow(window: noice.Window, viewer: Viewer, wish: nonion.Wish)
+  match wish.errand
+    nonion.Errand.warn
+      viewer.said = wish.words
+      viewer.about = int(wish.node)
+    nonion.Errand.scroll
+      if wish.address == ""
+        viewer.visits[viewer.at].offset = wish.top
+        return
+      # A place on the same page is a step for going back too.
+      leave_later(viewer)
+      push(viewer.visits, Visit(page=viewer.visits[viewer.at].page, offset=viewer.visits[viewer.at].offset, address=copy(wish.address)))
+      viewer.at += 1
+      if wish.node >= 0
+        viewer.visits[viewer.at].offset = -1.0
+    nonion.Errand.send
+      viewer.about = 0
+      viewer.said = "This form sends its data to a server, and a saved page has none."
+    nonion.Errand.open
+      viewer.about = 0
+      if starts_with(wish.address, "file:")
+        let from = viewer.at
+        let offset = viewer.visits[from].offset
+        if visit(viewer, wish.address)
+          if wish.window == "_self" and viewer.at == from + 1
+            # The page was only loaded again.
+            viewer.visits[viewer.at].offset = offset
+            remove(viewer.visits, from)
+            viewer.at = from
+          noice.set_title(window, page_title(viewer))
+      else if not noice.open_link(wish.address)
+        viewer.said = "Nonion can't open " + wish.address
+
+fn go_to(window: noice.Window, viewer: Viewer, at: int)
+  viewer.at = at
+  viewer.said = ""
+  viewer.x = -2.0
+  viewer.held = false
+  let page = viewer.pages[viewer.visits[at].page]
+  if page.document
+    page.document.address = copy(viewer.visits[at].address)
+    nonion.aim(page.document, after_sign(viewer.visits[at].address))
+  noice.set_title(window, page_title(viewer))
+
+fn larger(a: int, b: int) -> int
+  if a > b
+    return a
+  return b
+
+# Forgets the steps after this one, which "forward" went to, and the pages that nothing leads to any more.
+fn leave_later(viewer: Viewer)
+  while length(viewer.visits) > viewer.at + 1
+    pop(viewer.visits)
+  let last = 0
+  for one in viewer.visits
+    last = larger(last, one.page)
+  while length(viewer.pages) > last + 1
+    pop(viewer.pages)
+
+# Opens a page. False, with the reason in `said`, when that doesn't work.
+fn visit(viewer: Viewer, address: text) -> bool
+  let file = local_file(address)
+  let source = read_file(file) else problem
+    viewer.said = problem.message
+    return false
+  let page = Page(address=address, document=nonion.parse(source, false), looks=nonion.new_looks(1.0, 1.0), plan=nonion.Plan())
+  if page.document
+    page.document.address = address
+    nonion.aim(page.document, after_sign(address))
+  if length(viewer.visits) > 0
+    leave_later(viewer)
+  while length(viewer.pages) >= most_pages
+    # The oldest page goes, and all steps on it.
+    remove(viewer.pages, 0)
+    let kept: [Visit] = []
+    for one in viewer.visits
+      if one.page > 0
+        one.page -= 1
+        push(kept, copy(one))
+    viewer.visits = kept
+  push(viewer.pages, page)
+  push(viewer.visits, Visit(page=length(viewer.pages) - 1, address=address, offset=-1.0))
+  viewer.at = length(viewer.visits) - 1
+  viewer.x = -2.0
+  viewer.held = false
+  viewer.said = ""
+  return true
+
+fn page_title(viewer: Viewer) -> text
+  let page = viewer.pages[viewer.visits[viewer.at].page]
+  let out = ""
+  if page.document
+    out = nonion.title(page.document)
+  if out == ""
+    return local_file(page.address)
+  return out
+
+# Addresses.
+
+# The address of a file that the person named.
+fn file_address(path: text) -> text
+  let whole = replace(path, "\\", "/")
+  if not starts_with(whole, "/") and find(whole, ":") != 1
+    let here = environment("PWD")
+    if here == "" and platform() == "windows"
+      let wide = bytes(65536)
+      let count = w_folder(32768, wide)
+      let out = bytes(count * 3 + 1)
+      let letters: [int] = []
+      for i in 0..int(w_from_wide(65001, 0, wide, count, out, count * 3, 0, 0))
+        push(letters, get_byte(out, i))
+      here = from_bytes(letters)
+    whole = replace(here, "\\", "/") + "/" + whole
+  whole = replace(replace(replace(whole, "%", "%25"), "#", "%23"), "?", "%3F")
+  if not starts_with(whole, "/")
+    whole = "/" + whole
+  return nonion.resolve("file:///", "file://" + whole)
+
+# The file that an address is for, or "" when it isn't one here.
+fn local_file(address: text) -> text
+  if not starts_with(address, "file:///")
+    return ""
+  let out = slice(address, 7, length(address))
+  for sign in ["#", "?"]
+    let at = find(out, sign)
+    if at >= 0
+      out = slice(out, 0, at)
+  out = plain_letters(out)
+  if length(out) > 2 and out[2] == 58
+    # `/C:/pages`
+    out = slice(out, 1, length(out))
+  return out
+
+fn after_sign(address: text) -> text
+  let at = find(address, "#")
+  if at < 0
+    return ""
+  return slice(address, at + 1, length(address))
+
+# Takes away the `%20` and such.
+fn plain_letters(what: text) -> text
+  let out = ""
+  let parts = split(what, "%")
+  for i, part in parts
+    if i == 0
+      out += part
+      continue
+    let high = -1
+    let low = -1
+    if length(part) >= 2
+      high = find("0123456789abcdef", lower(slice(part, 0, 1)))
+      low = find("0123456789abcdef", lower(slice(part, 1, 2)))
+    if high >= 0 and low >= 0
+      out += from_bytes([high * 16 + low]) + slice(part, 2, length(part))
+    else
+      out += "%" + part
+  return out
+
+# From the styles to the drawing.
+
+# Does again what has to be: everything, or only the places, or only the drawing.
+fn work_again(window: noice.Window, fonts: Fonts, page: Page, w: number, h: number)
+  if not page.document
+    return
+  let document = page.document
+  if document.stale >= 3
+    page.looks = dressed(page, document, w, h)
+  if not page.looks
+    return
+  if document.stale >= 2
+    page.plan = placed(window, fonts, page, document, page.looks)
+  if not page.plan
+    return
+  if page.looks and document.stale >= 1
+    nonion.paint(document, page.looks, page.plan)
+  document.stale = 0
+
+fn dressed(page: Page, document: nonion.Document, w: number, h: number) -> nonion.Looks
   while true
+    let looks = nonion.new_looks(w, h)
     looks.files = copy(page.sheets)
     nonion.dress(document, looks)
     if length(looks.missing) == 0
-      break
+      return looks
     for name in looks.missing
       # What isn't there counts as empty, as in a browser.
-      page.sheets[name] = read_file(page.folder + name) else ""
-    looks = nonion.new_looks(w, h)
+      let sheet = read_file(local_file(nonion.resolve(page.address, name))) else ""
+      page.sheets[name] = sheet
+
+# Gives everything on the page its place.
+fn placed(window: noice.Window, fonts: Fonts, page: Page, document: nonion.Document, looks: nonion.Looks) -> nonion.Plan
   let plan = nonion.make_plan(document, looks)
   page.faces = []
   for face in plan.faces
     let file = font_file(fonts, face)
     push(page.faces, file)
-    read_sizes(file, face)
+    read_sizes(fonts, file, face)
   for word in plan.words
     if word.what != ""
       word.w = noice.width_of(letters(window, fonts, page.faces[word.face]), word.what) / 16.0
   for picture in plan.pictures
-    let size = noice.picture_size(page.folder + picture.address) else [-1, -1]
+    # From here on, the picture has the name of its file.
+    picture.address = local_file(nonion.resolve(page.address, picture.address))
+    let size = noice.picture_size(picture.address) else [-1, -1]
     picture.w = number(size[0])
     picture.h = number(size[1])
   nonion.lay_out(document, looks, plan)
-  page.shown = copy(nonion.paint(document, looks, plan))
-  page.words = copy(plan.words)
-  page.pictures = copy(plan.pictures)
-  page.long = plan.height
+  return plan
 
-fn draw(window: noice.Window, ui: noice.Ui, fonts: Fonts, page: Page, h: number)
-  let down = round(page.offset)
-  for one in page.shown
+# A few words in a box, below the element that they are about or at the bottom of the window.
+fn say(ui: noice.Ui, viewer: Viewer, plan: nonion.Plan, offset: number, w: number, h: number)
+  let font = ui.font
+  if not font
+    return
+  let wide = noice.width_of(font, viewer.said) + 20.0
+  let left = 12.0
+  let top = h - 40.0
+  for one in plan.targets
+    if viewer.about > 0 and one.node == viewer.about
+      left = one.left
+      top = min(one.bottom - offset + 6.0, h - 40.0)
+      break
+  left = max(min(left, w - wide - 12.0), 4.0)
+  noice.round_box(ui, left, top, wide, 28.0, 5.0, noice.rgb(40, 40, 44))
+  noice.write(ui, font, viewer.said, left + 10.0, top + 5.0, 1.0, noice.rgb(255, 255, 255))
+
+fn draw(window: noice.Window, ui: noice.Ui, fonts: Fonts, viewer: Viewer, page: Page, plan: nonion.Plan, offset: number, h: number)
+  let down = round(offset)
+  for one in plan.drawings
     let top = one.top - down
     let kind = one.kind
     # What nobody can see right now costs nothing.
@@ -112,7 +475,7 @@ fn draw(window: noice.Window, ui: noice.Ui, fonts: Fonts, page: Page, h: number)
           noice.box(ui, one.left, top + one.thick, one.thick, one.h - one.thick * 2.0, color)
           noice.box(ui, one.left + one.w - one.thick, top + one.thick, one.thick, one.h - one.thick * 2.0, color)
       nonion.Draw.word
-        let word = page.words[one.which]
+        let word = plan.words[one.which]
         let font = letters(window, fonts, page.faces[word.face])
         let scale = one.size / 16.0
         if one.between == 0.0
@@ -127,7 +490,7 @@ fn draw(window: noice.Window, ui: noice.Ui, fonts: Fonts, page: Page, h: number)
             x += noice.width_of(font, letter) * scale + one.between
             at = end
       nonion.Draw.picture
-        let picture = noice.photo(window, ui, page.folder + page.pictures[one.which].address)
+        let picture = noice.photo(window, ui, plan.pictures[one.which].address)
         if picture > 0
           noice.picture(ui, picture, one.left, top, one.w, one.h)
       nonion.Draw.arrow
@@ -141,6 +504,9 @@ fn draw(window: noice.Window, ui: noice.Ui, fonts: Fonts, page: Page, h: number)
       nonion.Draw.chevron
         stroke(ui, one.left, top, one.left + one.w / 2.0, top + one.h, one.thick, color)
         stroke(ui, one.left + one.w / 2.0, top + one.h, one.left + one.w, top, one.thick, color)
+      nonion.Draw.cursor
+        if viewer.blinks
+          noice.box(ui, one.left, top, one.w, one.h, color)
       nonion.Draw.cut
         noice.start_clip(ui, one.left, top, one.w, one.h)
       nonion.Draw.uncut
@@ -228,7 +594,20 @@ fn font_file(fonts: Fonts, face: nonion.Face) -> text
   return ""
 
 # How far the letters of a font reach up and down, from the tables `head`, `hhea` and `OS/2` in its file.
-fn read_sizes(file: text, face: nonion.Face)
+fn read_sizes(fonts: Fonts, file: text, face: nonion.Face)
+  if not contains(fonts.sizes, file)
+    let one = nonion.Face()
+    find_sizes(file, one)
+    fonts.sizes[file] = one
+  let known = fonts.sizes[file]
+  face.up = known.up
+  face.down = known.down
+  face.gap = known.gap
+  face.low = known.low
+  face.average = known.average
+  face.widest = known.widest
+
+fn find_sizes(file: text, face: nonion.Face)
   let what = read_file(file) else ""
   if length(what) < 12 or slice(what, 0, 4) == "ttcf"
     return

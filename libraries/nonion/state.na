@@ -1,0 +1,467 @@
+# What the elements of a page are right now, after what a person did: what is in the fields, what is ticked, and the states that sheets
+# can ask for: https://html.spec.whatwg.org/multipage/semantics-other.html#pseudo-classes
+
+const known_states = "hover active focus focus-visible focus-within target indeterminate valid invalid in-range out-of-range required optional read-only read-write placeholder-shown open"
+const st_hover = 0
+const st_active = 1
+const st_focus = 2
+const st_focus_visible = 3
+const st_focus_within = 4
+const st_target = 5
+const st_indeterminate = 6
+const st_valid = 7
+const st_invalid = 8
+const st_in_range = 9
+const st_out_of_range = 10
+const st_required = 11
+const st_optional = 12
+const st_read_only = 13
+const st_read_write = 14
+const st_placeholder_shown = 15
+const st_open = 16
+# The states that change with what is in a field, and with what is ticked or chosen.
+const value_states = 34688
+const tick_states = 448
+
+fn state_number(name: text) -> int
+  for i, one in split(known_states)
+    if one == name
+      return i
+  return -1
+
+fn fits_state(d: Document, which: int, node: int) -> bool
+  if which == st_hover
+    return contains(d.warm, node)
+  if which == st_active
+    return contains(d.hot, node)
+  if which == st_focus
+    return d.focused == node
+  if which == st_focus_visible
+    return d.focused == node and (d.by_keys or can_type(d, node))
+  if which == st_focus_within
+    return contains(d.near, node)
+  if which == st_target
+    return d.aimed == node
+  if d.nodes[node].space != Space.html
+    return which == st_read_only
+  let name = d.nodes[node].name
+  if which == st_open
+    return name == n_details and has_attribute(d, node, "open") or name == n_select and d.opened == node
+  if which == st_indeterminate
+    let type = type_in(d, node)
+    if type == "radio"
+      return group_choice(d, node) == 0
+    return name > n_none and d.names[name] == "progress" and not has_attribute(d, node, "value")
+  if which == st_valid
+    return is_judged(d, node) and complaint(d, node) == ""
+  if which == st_invalid
+    return is_judged(d, node) and complaint(d, node) != ""
+  if which == st_in_range
+    return has_range(d, node) and not is_out_of_range(d, node)
+  if which == st_out_of_range
+    return has_range(d, node) and is_out_of_range(d, node)
+  let is_field = name == n_input or name == n_textarea or name == n_select
+  if which == st_required
+    return is_field and has_attribute(d, node, "required") and takes_required(d, node)
+  if which == st_optional
+    return is_field and not (has_attribute(d, node, "required") and takes_required(d, node))
+  if which == st_read_only
+    return not can_write(d, node)
+  if which == st_read_write
+    return can_write(d, node)
+  if which == st_placeholder_shown
+    return (name == n_textarea or name == n_input and takes_letters(type_in(d, node))) and has_attribute(d, node, "placeholder") and value_now(d, node) == ""
+  return false
+
+# The type of an `input`, in small letters, where one that isn't known is "text". "" is another element.
+fn type_in(d: Document, node: int) -> text
+  if node <= 0 or d.nodes[node].name != n_input or d.nodes[node].space != Space.html
+    return ""
+  let type = small_letters(attribute(d, node, "type"))
+  if not contains(" text search tel url email password date month week time datetime-local number range color checkbox radio file submit image reset button hidden ", " " + type + " ") or type == ""
+    return "text"
+  return type
+
+# The types into which one just types.
+fn takes_letters(type: text) -> bool
+  return type == "text" or type == "search" or type == "tel" or type == "url" or type == "email" or type == "password" or type == "number"
+
+fn takes_dates(type: text) -> bool
+  return type == "date" or type == "month" or type == "week" or type == "time" or type == "datetime-local"
+
+# Whether the keys go into a text in it.
+fn can_type(d: Document, node: int) -> bool
+  if node <= 0 or d.nodes[node].space != Space.html
+    return false
+  return d.nodes[node].name == n_textarea or takes_letters(type_in(d, node)) or takes_dates(type_in(d, node))
+
+fn has_text(d: Document, node: int) -> bool
+  if node <= 0 or d.nodes[node].space != Space.html
+    return false
+  return d.nodes[node].name == n_textarea or takes_letters(type_in(d, node))
+
+fn can_write(d: Document, node: int) -> bool
+  return can_type(d, node) and not has_attribute(d, node, "readonly") and not is_disabled(d, node)
+
+fn takes_required(d: Document, node: int) -> bool
+  let type = type_in(d, node)
+  return type != "hidden" and type != "range" and type != "color" and type != "submit" and type != "image" and type != "reset" and type != "button"
+
+# What is in a field.
+fn value_now(d: Document, node: int) -> text
+  if contains(d.typed, node)
+    return d.typed[node]
+  if d.nodes[node].name == n_textarea
+    return replace(replace(inner_text(d, node), "\r\n", "\n"), "\r", "\n")
+  if d.nodes[node].name == n_select
+    let option = chosen_option(d, node)
+    if option == 0
+      return ""
+    return option_value(d, option)
+  let type = type_in(d, node)
+  let value = attribute(d, node, "value")
+  if takes_letters(type)
+    value = replace(replace(value, "\r", ""), "\n", "")
+  if type == "email" or type == "url"
+    value = trim(value)
+  if type == "number" and value != "" and not is_number(value)
+    return ""
+  if type == "range"
+    let least = number_said(d, node, "min", 0.0)
+    let most = max(number_said(d, node, "max", 100.0), least)
+    return number_words(fit_range(d, node, number_said(d, node, "value", (least + most) / 2.0)))
+  return value
+
+fn option_value(d: Document, option: int) -> text
+  if has_attribute(d, option, "value")
+    return attribute(d, option, "value")
+  return join(split(all_text(d, option)), " ")
+
+# A number as a script gets it: without a point when it is whole.
+fn number_words(value: number) -> text
+  if value == round(value)
+    return f"{int(value)}"
+  let whole = round(abs(value) * 1000000.0)
+  let digits = f"{int(whole) % 1000000}"
+  while length(digits) < 6
+    digits = "0" + digits
+  while ends_with(digits, "0")
+    digits = slice(digits, 0, length(digits) - 1)
+  let sign = ""
+  if value < 0.0
+    sign = "-"
+  if digits == ""
+    return f"{sign}{int(whole) // 1000000}"
+  return f"{sign}{int(whole) // 1000000}.{digits}"
+
+# Whether a text is a number as HTML writes them, such as `-1.5e3`.
+fn is_number(what: text) -> bool
+  let at = 0
+  if at < length(what) and what[at] == 45
+    at += 1
+  let digits = 0
+  while at < length(what) and is_digit(what[at])
+    at += 1
+    digits += 1
+  if at < length(what) and what[at] == 46
+    at += 1
+    let behind = 0
+    while at < length(what) and is_digit(what[at])
+      at += 1
+      behind += 1
+    if behind == 0
+      return false
+    digits += behind
+  if digits == 0
+    return false
+  if at < length(what) and (what[at] == 101 or what[at] == 69)
+    at += 1
+    if at < length(what) and (what[at] == 45 or what[at] == 43)
+      at += 1
+    let power = 0
+    while at < length(what) and is_digit(what[at])
+      at += 1
+      power += 1
+    if power == 0
+      return false
+  return at == length(what)
+
+# Ticks.
+
+fn can_tick(d: Document, node: int) -> bool
+  let type = type_in(d, node)
+  return type == "checkbox" or type == "radio"
+
+fn is_ticked(d: Document, node: int) -> bool
+  if contains(d.ticks, node)
+    return d.ticks[node]
+  return has_attribute(d, node, "checked")
+
+# The form that a field belongs to, or 0.
+fn form_of(d: Document, node: int) -> int
+  if has_attribute(d, node, "form")
+    let wanted = attribute(d, node, "form")
+    let found = find_id(d, wanted)
+    if found > 0 and d.nodes[found].name == n_form
+      return found
+    return 0
+  let at = d.nodes[node].parent
+  while at > 0
+    if d.nodes[at].name == n_form and d.nodes[at].space == Space.html
+      return at
+    at = d.nodes[at].parent
+  return 0
+
+# The first element with this id, or 0.
+fn find_id(d: Document, wanted: text) -> int
+  if not d.placed
+    d.placed = true
+    let at = next_node(d, 0, 0)
+    while at > 0
+      if d.nodes[at].kind == Kind.element and d.nodes[at].attributes > 0
+        let id = attribute(d, at, "id")
+        if id != "" and not contains(d.places, id)
+          d.places[id] = at
+      at = next_node(d, at, 0)
+  return get(d.places, wanted, 0)
+
+# All radio buttons of which only one can be ticked, with this one.
+fn group_of(d: Document, node: int) -> [int]
+  find_groups(d)
+  let which = get(d.group_at, node, -1)
+  if which < 0
+    return [node]
+  return copy(d.groups[which].nodes)
+
+fn find_groups(d: Document)
+  if d.grouped
+    return
+  d.grouped = true
+  let known: {text: int} = {}
+  let at = next_node(d, 0, 0)
+  while at > 0
+    if d.nodes[at].kind == Kind.element and type_in(d, at) == "radio" and attribute(d, at, "name") != ""
+      let key = f"{form_of(d, at)} {attribute(d, at, "name")}"
+      let which = get(known, key, -1)
+      if which < 0
+        which = length(d.groups)
+        known[key] = which
+        push(d.groups, Choices())
+      push(d.groups[which].nodes, at)
+      d.group_at[at] = which
+    at = next_node(d, at, 0)
+
+# Looks which button of each group is ticked. That stays true until `judged` is false again.
+fn judge_groups(d: Document)
+  find_groups(d)
+  if d.judged
+    return
+  d.judged = true
+  for group in d.groups
+    group.said = 0
+    group.needs = false
+    for one in group.nodes
+      if group.said == 0 and is_ticked(d, one)
+        group.said = one
+      group.needs = group.needs or has_attribute(d, one, "required")
+
+fn group_choice(d: Document, node: int) -> int
+  judge_groups(d)
+  let which = get(d.group_at, node, -1)
+  if which >= 0
+    return d.groups[which].said
+  if is_ticked(d, node)
+    return node
+  return 0
+
+# Of several that a page ticks in one group, only the last one is.
+fn settle_radios(d: Document)
+  if d.settled
+    return
+  d.settled = true
+  let last: {text: int} = {}
+  let at = next_node(d, 0, 0)
+  while at > 0
+    if d.nodes[at].kind == Kind.element and d.nodes[at].name == n_input and has_attribute(d, at, "checked") and type_in(d, at) == "radio" and attribute(d, at, "name") != ""
+      let key = f"{form_of(d, at)} {attribute(d, at, "name")}"
+      let before = get(last, key, 0)
+      if before > 0
+        d.ticks[before] = false
+        d.judged = false
+      last[key] = at
+    at = next_node(d, at, 0)
+
+# Options.
+
+fn select_of(d: Document, option: int) -> int
+  let at = d.nodes[option].parent
+  while at > 0
+    if d.nodes[at].name == n_select
+      return at
+    at = d.nodes[at].parent
+  return 0
+
+fn is_menu(d: Document, select: int) -> bool
+  return not has_attribute(d, select, "multiple") and count_said(d, select, "size", 0) <= 1
+
+# The option that counts in a `select` with one choice, or 0.
+fn chosen_option(d: Document, select: int) -> int
+  if contains(d.chosen, select)
+    return d.chosen[select]
+  let out = 0
+  let first = 0
+  let many = has_attribute(d, select, "multiple")
+  for option in options_of(d, select)
+    if not (many and out > 0) and get(d.picks, option, has_attribute(d, option, "selected"))
+      out = option
+    if first == 0 and not is_option_off(d, option)
+      first = option
+  if out == 0 and is_menu(d, select)
+    out = first
+  d.chosen[select] = out
+  return out
+
+fn is_option_off(d: Document, option: int) -> bool
+  let above = d.nodes[option].parent
+  return has_attribute(d, option, "disabled") or d.nodes[above].name == n_optgroup and has_attribute(d, above, "disabled")
+
+fn is_picked(d: Document, option: int) -> bool
+  let select = select_of(d, option)
+  if select == 0 or has_attribute(d, select, "multiple")
+    return get(d.picks, option, has_attribute(d, option, "selected"))
+  return chosen_option(d, select) == option
+
+# Whether a form may be sent.
+
+# Whether the browser looks at what is in a field at all.
+fn is_judged(d: Document, node: int) -> bool
+  let name = d.nodes[node].name
+  if name == n_form or name == n_fieldset
+    return true
+  if is_disabled(d, node) or has_attribute(d, node, "readonly")
+    return false
+  if name == n_button
+    let type = small_letters(attribute(d, node, "type"))
+    return type != "button" and type != "reset"
+  let type = type_in(d, node)
+  return name == n_textarea or name == n_select or type != "" and type != "hidden" and type != "reset" and type != "button"
+
+fn has_range(d: Document, node: int) -> bool
+  let type = type_in(d, node)
+  return type == "range" or type == "number" and (is_number(attribute(d, node, "min")) or is_number(attribute(d, node, "max"))) and not is_disabled(d, node) and not has_attribute(d, node, "readonly")
+
+fn is_out_of_range(d: Document, node: int) -> bool
+  let value = value_now(d, node)
+  if type_in(d, node) == "range" or not is_number(value)
+    return false
+  let size = number(value) else 0.0
+  return size < number_said(d, node, "min", -1000000000.0) or size > number_said(d, node, "max", 1000000000.0)
+
+# Why what is in a field can't be sent, or "" when it can.
+fn complaint(d: Document, node: int) -> text
+  let name = d.nodes[node].name
+  if name == n_form or name == n_fieldset
+    for one in fields_of(d, node)
+      if is_judged(d, one) and complaint(d, one) != ""
+        return "x"
+    return ""
+  if name == n_button
+    return ""
+  let type = type_in(d, node)
+  let must = has_attribute(d, node, "required") and takes_required(d, node)
+  if type == "checkbox"
+    if must and not is_ticked(d, node)
+      return "Please check this box if you want to proceed."
+    return ""
+  if type == "radio"
+    if group_choice(d, node) > 0
+      return ""
+    let which = get(d.group_at, node, -1)
+    if must or which >= 0 and d.groups[which].needs
+      return "Please select one of these options."
+    return ""
+  let value = value_now(d, node)
+  if must and value == ""
+    if name == n_select
+      return "Please select an item in the list."
+    return "Please fill out this field."
+  if value == ""
+    return ""
+  if type == "email" and not is_mail(value)
+    return "Please enter an email address."
+  if type == "url" and not is_whole_address(value)
+    return "Please enter a URL."
+  if type == "number"
+    let size = number(value) else 0.0
+    let least = number_said(d, node, "min", -1000000000.0)
+    let most = number_said(d, node, "max", 1000000000.0)
+    if size > most
+      return f"Value must be less than or equal to {number_words(most)}."
+    if size < least
+      return f"Value must be greater than or equal to {number_words(least)}."
+    let step = number_said(d, node, "step", 1.0)
+    if small_letters(trim(attribute(d, node, "step"))) != "any"
+      if step <= 0.0
+        step = 1.0
+      let from = 0.0
+      if is_number(attribute(d, node, "min"))
+        from = least
+      else if is_number(attribute(d, node, "value"))
+        from = number_said(d, node, "value", 0.0)
+      let steps = (size - from) / step
+      if abs(steps - round(steps)) > 0.0001 * max(abs(steps), 1.0)
+        return "Please enter a valid value."
+  # Only what a person typed can be too short or too long.
+  if contains(d.typed, node) and has_text(d, node) and type != "number"
+    let count = count_units(value)
+    if count < count_said(d, node, "minlength", 0)
+      return f"Please lengthen this text to {count_said(d, node, "minlength", 0)} characters or more."
+  return ""
+
+# How many letters a script counts: those outside of the usual ones count twice.
+fn count_units(what: text) -> int
+  let out = 0
+  for i in 0..length(what)
+    if what[i] < 128 or what[i] >= 192
+      out += 1
+    if what[i] >= 240
+      out += 1
+  return out
+
+fn is_mail(value: text) -> bool
+  let parts = split(value, "@")
+  if length(parts) != 2 or parts[0] == ""
+    return false
+  for i in 0..length(parts[0])
+    let c = parts[0][i]
+    if not (is_digit(c) or is_plain_letter(c) or contains(".!#$%&'*+/=?^_`{|}~-", slice(parts[0], i, i + 1)))
+      return false
+  for label in split(parts[1], ".")
+    if label == "" or length(label) > 63 or starts_with(label, "-") or ends_with(label, "-")
+      return false
+    for i in 0..length(label)
+      if not (is_digit(label[i]) or is_plain_letter(label[i]) or label[i] == 45)
+        return false
+  return true
+
+fn is_plain_letter(c: int) -> bool
+  return c >= 97 and c <= 122 or c >= 65 and c <= 90
+
+fn is_whole_address(value: text) -> bool
+  let at = scheme_end(value)
+  return at > 0 and length(value) > at + 1
+
+# All fields and buttons of a form, also those that name it from elsewhere. For a `fieldset`, those in it.
+fn fields_of(d: Document, form: int) -> [int]
+  let out: [int] = []
+  let inside = d.nodes[form].name != n_form
+  let at = next_node(d, 0, 0)
+  if inside
+    at = next_node(d, form, form)
+  while at > 0
+    let name = d.nodes[at].name
+    if d.nodes[at].kind == Kind.element and (name == n_input or name == n_select or name == n_textarea or name == n_button)
+      if inside or form_of(d, at) == form
+        push(out, at)
+    at = next_node(d, at, pick_word(inside, form, 0))
+  return out

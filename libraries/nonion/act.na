@@ -1,0 +1,1267 @@
+# What the mouse and the keys do to a page: https://html.spec.whatwg.org/multipage/interaction.html
+# Everything here only changes the document. `stale` says what has to be done again before the next picture, and `wishes` what the
+# program should do.
+
+fn grow_stale(d: Document, much: int)
+  d.judged = false
+  d.stale = max(d.stale, much)
+
+# The states whose sheets count: the page is only styled again when one of them asks for it.
+fn asks(l: Looks, bits: int) -> bool
+  return bit_and(l.asks_states, bits) != 0
+
+fn with_above(d: Document, node: int) -> {int: bool}
+  let out: {int: bool} = {}
+  let at = node
+  while at > 0
+    if d.nodes[at].kind == Kind.element
+      out[at] = true
+      # A label and its field are under the mouse together.
+      if d.nodes[at].name == label_name(d)
+        let field = labeled(d, at)
+        if field > 0
+          out[field] = true
+    at = d.nodes[at].parent
+  return out
+
+fn label_name(d: Document) -> int
+  return get(d.ids, "label", -1)
+
+# The field that a label is for, or 0.
+fn labeled(d: Document, label: int) -> int
+  if has_attribute(d, label, "for")
+    let found = find_id(d, attribute(d, label, "for"))
+    if found > 0 and can_have_label(d, found)
+      return found
+    return 0
+  let at = next_node(d, label, label)
+  while at > 0
+    if d.nodes[at].kind == Kind.element and can_have_label(d, at)
+      return at
+    at = next_node(d, at, label)
+  return 0
+
+fn can_have_label(d: Document, node: int) -> bool
+  let name = d.nodes[node].name
+  if d.nodes[node].space != Space.html
+    return false
+  return name == n_input and type_in(d, node) != "hidden" or name == n_select or name == n_textarea or name == n_button
+
+# The element at a place on the page, or 0.
+fn find_target(g: Plan, x: number, y: number) -> int
+  let i = length(g.targets) - 1
+  while i > 0
+    let one = g.targets[i]
+    if x >= one.left and x < one.right and y >= one.top and y < one.bottom
+      return i
+    i -= 1
+  return i
+
+fn element_under(l: Looks, g: Plan, x: number, y: number) -> int
+  let which = find_target(g, x, y)
+  if which < 0
+    return l.root
+  return int(g.targets[which].node)
+
+# The mouse.
+
+fn mouse_moves(d: Document, l: Looks, g: Plan, x: number, y: number)
+  if d.opened > 0
+    for one in g.choices
+      if x >= one.left and x < one.right and y >= one.top and y < one.bottom
+        if d.nodes[one.node].name == n_option and not is_option_off(d, one.node) and d.lit != one.node
+          if not contains(d.down, -d.opened)
+            d.down[-d.opened] = number(first_row(d, l, g))
+          d.lit = int(one.node)
+          grow_stale(d, 1)
+        return
+    return
+  if d.drags
+    if x != d.drag_x or y != d.drag_y
+      d.drag_x = x
+      d.drag_y = y
+      if type_in(d, d.held) == "range"
+        slide_to(d, l, g, d.held, x - d.grip)
+      else
+        d.waits = true
+        d.extends = true
+        d.seeks = true
+        grow_stale(d, 2)
+  let node = element_under(l, g, x, y)
+  if node != d.over
+    if type_in(d, node) == "number" or type_in(d, d.over) == "number"
+      grow_stale(d, 1)
+    d.over = node
+    d.warm = with_above(d, node)
+    if asks(l, 1)
+      grow_stale(d, 3)
+
+# The place in the entries of the first line of the menu that shows.
+fn first_row(d: Document, l: Looks, g: Plan) -> int
+  if length(g.choices) == 0
+    return 0
+  let which = control_of(g, d.opened)
+  for i, entry in g.controls[which].entries
+    if entry.node == g.choices[0].node
+      return i
+  return 0
+
+fn mouse_leaves(d: Document, l: Looks)
+  if d.over != 0 and asks(l, 1)
+    grow_stale(d, 3)
+  d.over = 0
+  d.warm = {}
+
+fn mouse_goes_down(d: Document, l: Looks, g: Plan, x: number, y: number, clicks: int, shift: bool, ctrl: bool)
+  mouse_moves(d, l, g, x, y)
+  if d.opened > 0
+    let select = d.opened
+    for one in g.choices
+      if x >= one.left and x < one.right and y >= one.top and y < one.bottom
+        if d.nodes[one.node].name == n_option and not is_option_off(d, one.node)
+          choose_option(d, select, one.node)
+          close_menu(d)
+        return
+    # A click elsewhere only closes it.
+    close_menu(d)
+    d.held = 0
+    return
+  let node = element_under(l, g, x, y)
+  d.held = node
+  d.hot = with_above(d, node)
+  if asks(l, 2)
+    grow_stale(d, 3)
+  d.drags = false
+  d.press_x = x
+  d.press_y = y
+  d.presses = clicks
+  let hit = find_target(g, x, y)
+  d.on_words = hit >= 0 and g.targets[hit].words
+  # The keys go to what is under the mouse, or to what is around that.
+  let at = node
+  while at > 0 and not can_focus(d, at)
+    at = int(d.nodes[at].parent)
+  if at > 0 and at != node and d.nodes[at].kind != Kind.element
+    at = 0
+  let known = d.focused == at and at > 0
+  if not known
+    focus_on(d, at, false)
+  d.by_keys = false
+  d.begin = node
+  if d.on_words and g.targets[hit].text > 0
+    d.begin = int(g.targets[hit].text)
+  if at == 0 or is_disabled(d, at)
+    return
+  if type_in(d, at) == "number" and at == node and press_spin(d, l, g, at, x, y)
+    return
+  if has_text(d, at) and at == node
+    d.drag_x = x
+    d.drag_y = y
+    d.waits = true
+    d.extends = shift and known
+    d.drags = clicks < 2
+    d.seeks = false
+    grow_stale(d, 2)
+    if clicks >= 2
+      # The letters have their places already when it had the keys before.
+      let which = control_of(g, at)
+      let stops = stops_of(d, l, g, which, get(d.aside, at, 0.0), get(d.down, at, 0.0))
+      d.waits = false
+      put_cursor(d, at, stops, x, y, false)
+      select_around(d, at, clicks)
+    return
+  if d.nodes[at].name == n_select
+    if is_menu(d, at)
+      open_menu(d, at)
+      return
+    let option = node
+    while option > 0 and option != at and d.nodes[option].name != n_option
+      option = int(d.nodes[option].parent)
+    if option > 0 and option != at and not is_option_off(d, option)
+      if has_attribute(d, at, "multiple") and ctrl
+        d.picks[option] = not is_picked(d, option)
+        d.anchors[at] = option
+        forget_choice(d, at)
+        grow_stale(d, 3)
+      else if has_attribute(d, at, "multiple") and shift
+        choose_stretch(d, at, option)
+      else
+        choose_option(d, at, option)
+    return
+  if type_in(d, at) == "range"
+    d.held = at
+    d.drags = true
+    d.drag_x = x
+    d.drag_y = y
+    d.grip = x - knob_of(d, g, at)
+    if abs(d.grip) > 8.0
+      d.grip = 0.0
+      slide_to(d, l, g, at, x)
+
+fn mouse_goes_up(d: Document, l: Looks, g: Plan, x: number, y: number, ctrl: bool)
+  let held = d.held
+  d.held = 0
+  d.hot = {}
+  if held > 0 and asks(l, 2)
+    grow_stale(d, 3)
+  let drags = d.drags
+  d.drags = false
+  if held == 0 or drags and type_in(d, held) == "range"
+    return
+  # The click is for what is around both the place where the button went down and where it came up.
+  let node = element_under(l, g, x, y)
+  while node > 0 and not is_node_in(d, held, node)
+    node = int(d.nodes[node].parent)
+  if node > 0
+    # Moving over words selects them or takes a link along, and then it is no click for a link or a label.
+    let moved = abs(x - d.press_x) + abs(y - d.press_y) > 3.0
+    click_on(d, l, g, node, x, y, ctrl, moved)
+
+fn is_node_in(d: Document, node: int, outer: int) -> bool
+  let at = node
+  while at > 0
+    if at == outer
+      return true
+    at = int(d.nodes[at].parent)
+  return false
+
+# What a click does. The first element from the inside that knows what to do does it.
+fn click_on(d: Document, l: Looks, g: Plan, from: int, x: number, y: number, ctrl: bool, moved: bool)
+  let node = from
+  while node > 0
+    if d.nodes[node].kind == Kind.element and d.nodes[node].space == Space.html
+      let name = d.nodes[node].name
+      if can_disable(d, node) and name != n_fieldset and is_disabled(d, node)
+        return
+      if (name == n_a or name == n_area) and has_attribute(d, node, "href")
+        if not moved
+          follow_link(d, node, ctrl)
+        return
+      if name == n_button or name == n_input
+        press_field(d, g, node, x, y)
+        return
+      if name == n_select or name == n_textarea
+        return
+      if name == n_summary and is_first_summary(d, node)
+        let details = int(d.nodes[node].parent)
+        if has_attribute(d, details, "open")
+          take_attribute(d, details, "open")
+        else
+          set_attribute(d, details, "open", "")
+        grow_stale(d, 3)
+        return
+      if name == label_name(d)
+        let field = labeled(d, node)
+        if field > 0 and not (d.on_words and (moved or d.presses > 1)) and not is_disabled(d, field)
+          if can_focus(d, field)
+            focus_on(d, field, false)
+          if d.nodes[field].name == n_input or d.nodes[field].name == n_button
+            press_field(d, g, field, 0.0, 0.0)
+        return
+    node = int(d.nodes[node].parent)
+
+fn is_first_summary(d: Document, node: int) -> bool
+  let details = int(d.nodes[node].parent)
+  if d.nodes[details].name != n_details
+    return false
+  let at = int(d.nodes[details].first)
+  while at > 0
+    if d.nodes[at].name == n_summary
+      return at == node
+    at = int(d.nodes[at].next)
+  return false
+
+# A click on a button or on an `input`.
+fn press_field(d: Document, g: Plan, node: int, x: number, y: number)
+  let type = type_in(d, node)
+  if d.nodes[node].name == n_button
+    type = small_letters(attribute(d, node, "type"))
+    if type != "reset" and type != "button"
+      type = "submit"
+  if type == "checkbox"
+    d.ticks[node] = not is_ticked(d, node)
+    grow_stale(d, 3)
+    return
+  if type == "radio"
+    tick_radio(d, node)
+    return
+  let form = form_of(d, node)
+  if form == 0
+    return
+  if type == "reset"
+    reset_form(d, form)
+  else if type == "submit"
+    send_form(d, form, node, 0.0, 0.0)
+  else if type == "image"
+    let across = 0.0
+    let down = 0.0
+    for box in g.boxes
+      if box.node == node and x > 0.0
+        across = x - box.left
+        down = y - box.top
+        break
+    send_form(d, form, node, max(across, 0.0), max(down, 0.0))
+
+fn tick_radio(d: Document, node: int)
+  if is_ticked(d, node)
+    return
+  for one in group_of(d, node)
+    d.ticks[one] = one == node
+  grow_stale(d, 3)
+
+fn follow_link(d: Document, node: int, new_window: bool)
+  let address = whole_address(base_address(d), attribute(d, node, "href"))
+  if address == "" or slice(address, 0, scheme_end(address)) == "javascript"
+    return
+  let window = attribute(d, node, "target")
+  if new_window
+    window = "_blank"
+  let at = find_letter(address, 35)
+  if at >= 0 and window == "" and without_fragment(address) == without_fragment(d.address)
+    d.address = address
+    push(d.wishes, Wish(errand=Errand.scroll, address=address, node=aim_at(d, slice(address, at + 1, length(address)))))
+    return
+  push(d.wishes, Wish(errand=Errand.open, address=address, window=window))
+
+# Finds what the end of an address names, and marks it for `:target`. 0 is the top of the page, and -1 nothing.
+fn aim_at(d: Document, name: text) -> int
+  let node = find_id(d, name)
+  if node == 0
+    node = find_id(d, plain_letters(name))
+  if node == 0 and name != ""
+    let at = next_node(d, 0, 0)
+    while at > 0 and node == 0
+      if d.nodes[at].kind == Kind.element and d.nodes[at].name == n_a and attribute(d, at, "name") == name
+        node = at
+      at = next_node(d, at, 0)
+  if node != d.aimed
+    d.aimed = node
+    grow_stale(d, 3)
+  d.begin = node
+  if node == 0 and name != "" and small_letters(name) != "top"
+    return -1
+  return node
+
+# Attributes.
+
+fn set_attribute(d: Document, node: int, name: text, value: text)
+  let id = name_id(d, name)
+  let known = find_attribute(d, d.nodes[node].attributes, id)
+  if known == 0
+    push(d.attributes, Attribute(name=id, next=d.nodes[node].attributes))
+    known = length(d.attributes) - 1
+    d.nodes[node].attributes = known
+  d.attributes[known].from = make_text(d, value)
+  d.attributes[known].size = length(value)
+
+fn take_attribute(d: Document, node: int, name: text)
+  let id = name_id(d, name)
+  let known = find_attribute(d, d.nodes[node].attributes, id)
+  if known == 0
+    return
+  if d.nodes[node].attributes == known
+    d.nodes[node].attributes = d.attributes[known].next
+    return
+  let at = int(d.nodes[node].attributes)
+  while d.attributes[at].next != known
+    at = int(d.attributes[at].next)
+  d.attributes[at].next = d.attributes[known].next
+
+# The element that has the keys.
+
+fn can_focus(d: Document, node: int) -> bool
+  if d.nodes[node].kind != Kind.element
+    return false
+  if d.nodes[node].space == Space.html
+    let name = d.nodes[node].name
+    if name == n_input or name == n_select or name == n_textarea or name == n_button
+      return type_in(d, node) != "hidden" and not is_disabled(d, node)
+    if (name == n_a or name == n_area) and has_attribute(d, node, "href") or name == n_summary and is_first_summary(d, node)
+      return true
+  return has_attribute(d, node, "tabindex") and is_whole(trim(attribute(d, node, "tabindex")))
+
+fn is_whole(what: text) -> bool
+  let from = 0
+  if starts_with(what, "-") or starts_with(what, "+")
+    from = 1
+  for i in from..length(what)
+    if not is_digit(what[i])
+      return false
+  return length(what) > from
+
+fn focus_on(d: Document, node: int, by_keys: bool)
+  if node == d.focused
+    d.by_keys = by_keys
+    grow_stale(d, 3)
+    return
+  let before = d.focused
+  if has_text(d, before)
+    d.kept[before] = d.cursor
+    d.kept_mark[before] = d.mark
+  if before != 0 or node != 0
+    grow_stale(d, 3)
+  d.focused = node
+  d.begin = node
+  d.by_keys = by_keys
+  d.near = {}
+  let at = node
+  while at > 0
+    d.near[at] = true
+    at = int(d.nodes[at].parent)
+  if has_text(d, node)
+    begin_typing(d, node)
+    if by_keys and d.nodes[node].name != n_textarea
+      d.cursor = length(value_now(d, node))
+      d.mark = 0
+      d.seeks = false
+
+fn begin_typing(d: Document, node: int)
+  let size = length(value_now(d, node))
+  d.column = -1.0
+  d.early = false
+  d.cursor = min(get(d.kept, node, 0), size)
+  d.mark = min(get(d.kept_mark, node, 0), size)
+  d.seeks = true
+
+# All elements that the Tab key goes to, in its order.
+fn stations(d: Document, g: Plan) -> [int]
+  let seen: {int: bool} = {}
+  for box in g.boxes
+    if box.node > 0 and box.shape != Shape.words
+      seen[box.node] = true
+  let first: [Station] = []
+  let out: [int] = []
+  let at = next_node(d, 0, 0)
+  while at > 0
+    if d.nodes[at].kind == Kind.element and contains(seen, at) and can_focus(d, at)
+      let rank = 0
+      if has_attribute(d, at, "tabindex")
+        rank = int(number_said(d, at, "tabindex", 0.0))
+      let stands = rank >= 0
+      if stands and type_in(d, at) == "radio"
+        # Of a group, only the one that is ticked.
+        let choice = group_choice(d, at)
+        stands = choice == 0 or choice == at
+      if stands and rank > 0
+        push(first, Station(node=at, rank=rank))
+      else if stands
+        push(out, at)
+    at = next_node(d, at, 0)
+  sort(first, by=rank)
+  let all: [int] = []
+  for one in first
+    push(all, one.node)
+  push_all(all, out)
+  return all
+
+record Station node=0 rank=0
+
+fn is_hidden(l: Looks, node: int) -> bool
+  return word_in(l.styles[l.style_of[node]], p_visibility) != w_visible
+
+fn go_on(d: Document, l: Looks, g: Plan, back: bool)
+  let all: [int] = []
+  for one in stations(d, g)
+    if not is_hidden(l, one)
+      push(all, one)
+  if length(all) == 0
+    return
+  let place = -1
+  for i, one in all
+    if one == d.focused
+      place = i
+  let next = 0
+  if place >= 0
+    next = place + 1
+    if back
+      next = place - 1
+    if next < 0 or next >= length(all)
+      # The program has the keys next. Then it begins again.
+      focus_on(d, 0, false)
+      d.begin = 0
+      return
+    if type_in(d, all[place]) == "radio"
+      # The rest of its group isn't on the way.
+      while next >= 0 and next < length(all) and type_in(d, all[next]) == "radio" and attribute(d, all[next], "name") == attribute(d, all[place], "name") and attribute(d, all[next], "name") != ""
+        next += pick_word(back, -1, 1)
+      if next < 0 or next >= length(all)
+        focus_on(d, 0, false)
+        return
+  else if d.begin > 0
+    # From the place where the mouse was last.
+    let order: {int: int} = {}
+    let count = 0
+    let at = next_node(d, 0, 0)
+    while at > 0
+      count += 1
+      order[at] = count
+      at = next_node(d, at, 0)
+    let from = get(order, d.begin, 0)
+    next = -1
+    if back
+      for i, one in all
+        if order[one] < from and (next < 0 or order[one] > order[all[next]])
+          next = i
+    else
+      for i, one in all
+        if order[one] > from and (next < 0 or order[one] < order[all[next]])
+          next = i
+    if next < 0
+      focus_on(d, 0, false)
+      d.begin = 0
+      return
+  else if back
+    next = length(all) - 1
+  focus_on(d, all[next], true)
+  bring_into_sight(d, l, g, all[next])
+
+# Asks the program to scroll when an element isn't in the window.
+fn bring_into_sight(d: Document, l: Looks, g: Plan, node: int)
+  let place = place_of_node(d, l, g, node)
+  if place.top < d.top or place.top + place.h > d.top + l.height
+    push(d.wishes, Wish(errand=Errand.scroll, node=node, top=max(place.top - (l.height - place.h) / 2.0, 0.0)))
+
+fn place_of_node(d: Document, l: Looks, g: Plan, node: int) -> Place
+  let all = element_places(d, l, g)
+  return copy(all[node])
+
+# Menus.
+
+fn open_menu(d: Document, node: int)
+  d.opened = node
+  d.lit = chosen_option(d, node)
+  if contains(d.down, -node)
+    remove(d.down, -node)
+  grow_stale(d, 3)
+
+fn close_menu(d: Document)
+  if d.opened > 0
+    if contains(d.down, -d.opened)
+      remove(d.down, -d.opened)
+    grow_stale(d, 3)
+  d.opened = 0
+  d.lit = 0
+
+fn forget_choice(d: Document, select: int)
+  if contains(d.chosen, select)
+    remove(d.chosen, select)
+
+fn choose_option(d: Document, select: int, option: int)
+  d.sought[select] = option
+  d.anchors[select] = option
+  for one in options_of(d, select)
+    d.picks[one] = one == option
+  if contains(d.chosen, select)
+    remove(d.chosen, select)
+  grow_stale(d, 3)
+
+# Chooses all options from the one where the stretch began to this one.
+fn choose_stretch(d: Document, select: int, option: int)
+  let from = get(d.anchors, select, 0)
+  if from == 0
+    from = chosen_option(d, select)
+  if from == 0
+    from = option
+  let inside = false
+  for one in options_of(d, select)
+    let ends = one == from or one == option
+    if ends and not inside and from != option
+      inside = true
+      ends = false
+      d.picks[one] = true
+      continue
+    d.picks[one] = inside or ends
+    if ends
+      inside = false
+  for one in options_of(d, select)
+    if d.picks[one] and is_option_off(d, one)
+      d.picks[one] = false
+  d.anchors[select] = from
+  d.sought[select] = option
+  d.lit = option
+  forget_choice(d, select)
+  grow_stale(d, 3)
+
+# The next option that can be chosen, `step` lines further.
+fn next_option(d: Document, select: int, from: int, step: int) -> int
+  let all: [int] = []
+  let at = -1
+  for one in options_of(d, select)
+    if not is_option_off(d, one) or one == from
+      if one == from
+        at = length(all)
+      push(all, one)
+  if length(all) == 0
+    return 0
+  let out = clamp(at + step, 0, length(all) - 1)
+  if is_option_off(d, all[out])
+    return from
+  return all[out]
+
+fn key_in_select(d: Document, node: int, key: text, ctrl: bool, shift: bool, alt: bool) -> bool
+  let is_open = d.opened == node
+  if is_menu(d, node) and not is_open and (key == "Space" or key == "F4" or alt and (key == "Down" or key == "Up"))
+    open_menu(d, node)
+    return true
+  if is_open and (key == "Escape" or key == "Tab")
+    close_menu(d)
+    return key == "Escape"
+  if is_open and (key == "Return" or key == "Space")
+    if d.lit > 0
+      choose_option(d, node, d.lit)
+    close_menu(d)
+    return true
+  let step = 0
+  let is_list = not is_menu(d, node)
+  let many = has_attribute(d, node, "multiple")
+  if key == "A" and ctrl and many
+    for one in options_of(d, node)
+      d.picks[one] = not is_option_off(d, one)
+    forget_choice(d, node)
+    grow_stale(d, 3)
+    return true
+  if ctrl and not is_list or shift and not many and not is_list or is_list and (key == "Left" or key == "Right")
+    return false
+  if key == "Down" or key == "Right"
+    step = 1
+  else if key == "Up" or key == "Left"
+    step = -1
+  else if key == "PageDown"
+    step = 10
+  else if key == "PageUp"
+    step = -10
+  else if key == "Home"
+    step = -1000000
+  else if key == "End"
+    step = 1000000
+  if step == 0
+    return false
+  let from = chosen_option(d, node)
+  if is_open
+    from = d.lit
+  if many
+    if d.lit > 0 and select_of(d, d.lit) == node
+      from = d.lit
+    let option = next_option(d, node, from, step)
+    if option > 0 and shift
+      choose_stretch(d, node, option)
+    else if option > 0
+      choose_option(d, node, option)
+      d.lit = option
+    return true
+  mark_option(d, node, next_option(d, node, from, step))
+  return true
+
+fn mark_option(d: Document, node: int, option: int)
+  if option == 0
+    return
+  if d.opened == node
+    d.lit = option
+    if contains(d.down, -node)
+      remove(d.down, -node)
+    grow_stale(d, 1)
+  else if option != chosen_option(d, node)
+    choose_option(d, node, option)
+
+# Chooses the next option that begins with these letters.
+fn type_in_select(d: Document, node: int, what: text)
+  let all = options_of(d, node)
+  let from = chosen_option(d, node)
+  if d.opened == node
+    from = d.lit
+  let at = 0
+  for i, one in all
+    if one == from
+      at = i
+  for i in 1..length(all) + 1
+    let one = all[(at + i) % length(all)]
+    if not is_option_off(d, one) and starts_with(small_letters(option_label(d, one)), small_letters(what))
+      mark_option(d, node, one)
+      return
+
+# Sliders and numbers.
+
+fn range_value(d: Document, node: int) -> number
+  return number(value_now(d, node)) else 0.0
+
+# The value that a slider can really have near this one.
+fn fit_range(d: Document, node: int, value: number) -> number
+  let least = number_said(d, node, "min", 0.0)
+  let most = max(number_said(d, node, "max", 100.0), least)
+  let out = clamp(value, least, most)
+  let step = number_said(d, node, "step", 1.0)
+  if small_letters(trim(attribute(d, node, "step"))) == "any"
+    return out
+  if step <= 0.0
+    step = 1.0
+  out = least + round((out - least) / step) * step
+  if out > most + step * 0.0001
+    out -= step
+  return out
+
+fn set_range(d: Document, node: int, value: number)
+  let what = number_words(fit_range(d, node, value))
+  if what != value_now(d, node)
+    d.typed[node] = what
+    grow_stale(d, 3)
+
+fn slide_to(d: Document, l: Looks, g: Plan, node: int, x: number)
+  let which = control_of(g, node)
+  if which == 0
+    return
+  let b = copy(g.boxes[g.controls[which].box])
+  let least = number_said(d, node, "min", 0.0)
+  let most = max(number_said(d, node, "max", 100.0), least)
+  let part = clamp((x - b.left - 8.0) / max(b.w - 16.0, 1.0), 0.0, 1.0)
+  set_range(d, node, least + part * (most - least))
+
+# Where the middle of the knob is.
+fn knob_of(d: Document, g: Plan, node: int) -> number
+  let which = control_of(g, node)
+  let b = copy(g.boxes[g.controls[which].box])
+  return round(b.left) + 8.0 + (b.w - 16.0) * g.controls[which].part
+
+fn key_in_range(d: Document, node: int, key: text) -> bool
+  let least = number_said(d, node, "min", 0.0)
+  let most = max(number_said(d, node, "max", 100.0), least)
+  let step = number_said(d, node, "step", 1.0)
+  if small_letters(trim(attribute(d, node, "step"))) == "any" or step <= 0.0
+    step = (most - least) / 100.0
+  let value = range_value(d, node)
+  if key == "Right" or key == "Up"
+    value += step
+  else if key == "Left" or key == "Down"
+    value -= step
+  else if key == "PageUp"
+    value += max((most - least) / 10.0, step)
+  else if key == "PageDown"
+    value -= max((most - least) / 10.0, step)
+  else if key == "Home"
+    value = least
+  else if key == "End"
+    value = most
+  else
+    return false
+  set_range(d, node, value)
+  return true
+
+# The two small arrows of a field for numbers. False when the mouse isn't on them.
+fn press_spin(d: Document, l: Looks, g: Plan, node: int, x: number, y: number) -> bool
+  let which = control_of(g, node)
+  if which == 0 or not can_write(d, node) or not has_spin(g, which)
+    return false
+  let box = int(g.controls[which].box)
+  let s = style_in(l, g, box)
+  let b = copy(g.boxes[box])
+  let right = b.left + b.w - edge_right(l, s, b.w)
+  if x < right - spin_wide or x >= right
+    return false
+  step_number(d, node, y < b.top + b.h / 2.0)
+  return true
+
+# One more or less in a field for numbers.
+fn step_number(d: Document, node: int, up: bool)
+  let step = number_said(d, node, "step", 1.0)
+  if step <= 0.0
+    step = 1.0
+  let least = number_said(d, node, "min", -1000000000.0)
+  let most = number_said(d, node, "max", 1000000000.0)
+  if least > most
+    return
+  let from = 0.0
+  if is_number(attribute(d, node, "min"))
+    from = least
+  else if is_number(attribute(d, node, "value"))
+    from = number_said(d, node, "value", 0.0)
+  let sign = 1.0
+  if not up
+    sign = -1.0
+  let said = value_told(d, node)
+  let value = number(said) else 0.0
+  if said == ""
+    # Then the first step ends at a value that is allowed.
+    value = clamp(value, least - step * sign, most - step * sign)
+  if up and value >= most or not up and value <= least
+    return
+  let out = least
+  if up and value < least
+    out = least
+  else if not up and value > most
+    out = most
+  else
+    let steps = (value - from) / step
+    if abs(steps - round(steps)) < 0.0001
+      out = value + step * sign
+    else if up
+      out = from + ceiling(steps) * step
+    else
+      out = from + floor(steps) * step
+    out = clamp(out, least, from + floor((most - from) / step + 0.0001) * step)
+  replace_text(d, node, 0, length(value_now(d, node)), number_words(out), false)
+  grow_stale(d, 3)
+
+# Text.
+
+# Puts `what` in the place of a part of the text, and keeps how it was.
+fn replace_text(d: Document, node: int, from: int, to: int, what: text, run: bool)
+  let value = value_now(d, node)
+  let old = slice(value, from, to)
+  if old == what
+    d.cursor = from + length(what)
+    d.mark = d.cursor
+    return
+  let step = Change(node=node, at=from, new=what, cursor=d.cursor, mark=d.mark, run=run)
+  step.old = old
+  let count = length(d.steps)
+  let joins = false
+  if run and count > 0 and d.steps[count - 1].run
+    let last = d.steps[count - 1]
+    joins = last.node == node and last.at + length(last.new) == from and old == ""
+  if joins
+    d.steps[count - 1].new += what
+  else
+    push(d.steps, step)
+    if count > 500
+      remove(d.steps, 0)
+  d.undone = []
+  d.typed[node] = slice(value, 0, from) + what + slice(value, to, length(value))
+  d.cursor = from + length(what)
+  d.mark = d.cursor
+  d.early = false
+  d.column = -1.0
+  d.seeks = true
+  grow_stale(d, 2)
+
+# Takes the last change back, or makes it again, in whichever field it was.
+fn undo(d: Document, back: bool)
+  let one = Change()
+  if back
+    if length(d.steps) == 0
+      return
+    one = pop(d.steps)
+    push(d.undone, copy(one))
+  else
+    if length(d.undone) == 0
+      return
+    one = pop(d.undone)
+    push(d.steps, copy(one))
+  let node = one.node
+  let value = value_now(d, node)
+  let there = one.new
+  if not back
+    there = one.old
+  if one.at + length(there) > length(value) or slice(value, one.at, one.at + length(there)) != there
+    # The form was reset since then, so the changes before it no longer fit.
+    d.steps = []
+    d.undone = []
+    return
+  if node != d.focused
+    focus_on(d, node, false)
+  if back
+    d.typed[node] = slice(value, 0, one.at) + one.old + slice(value, one.at + length(one.new), length(value))
+    d.cursor = one.cursor
+    d.mark = one.mark
+  else
+    d.typed[node] = slice(value, 0, one.at) + one.new + slice(value, one.at + length(one.old), length(value))
+    d.cursor = one.at + length(one.new)
+    d.mark = d.cursor
+  d.seeks = true
+  grow_stale(d, 2)
+
+# Letters that a person typed or pasted.
+fn put_letters(d: Document, l: Looks, what: text)
+  let node = d.focused
+  if node == 0
+    return
+  if d.nodes[node].name == n_select
+    if what != " "
+      type_in_select(d, node, what)
+    return
+  if not has_text(d, node) or not can_write(d, node)
+    return
+  let letters = replace(replace(what, "\r\n", "\n"), "\r", "\n")
+  let type = type_in(d, node)
+  if d.nodes[node].name != n_textarea
+    letters = replace(letters, "\n", "")
+  let from = min(d.cursor, d.mark)
+  let to = max(d.cursor, d.mark)
+  if type == "number"
+    if trim(letters) == ""
+      return
+    let value = value_now(d, node)
+    letters = number_signs(slice(value, 0, from), letters, slice(value, to, length(value)))
+    if letters == "" and from < to
+      # What was selected goes even when none of the letters can stay.
+      replace_text(d, node, from, to, "", false)
+      state_changes(l, d)
+      return
+  if has_attribute(d, node, "maxlength") and type != "number"
+    let most = count_said(d, node, "maxlength", -1)
+    if most >= 0
+      let value = value_now(d, node)
+      let free = max(most - count_units(value) + count_units(slice(value, from, to)), 0)
+      while letters != "" and count_units(letters) > free
+        letters = slice(letters, 0, letter_before(letters, length(letters)))
+  if letters == ""
+    return
+  replace_text(d, node, from, to, letters, count_letters(letters) == 1 and from == to)
+  state_changes(l, d)
+
+# The signs that can be part of a number between these two parts of it.
+fn number_signs(before: text, what: text, behind: text) -> text
+  let out = before
+  for i in 0..length(what)
+    let c = what[i]
+    let raised = contains(lower(out), "e")
+    let fits = is_digit(c)
+    if c == 46
+      fits = not raised and not contains(out + behind, ".")
+    else if c == 101 or c == 69
+      fits = out != "" and not contains(lower(out + behind), "e")
+    else if c == 43 or c == 45
+      # Signs elsewhere don't make a number, but Chrome takes one for each place that could have one.
+      let whole = out + behind
+      let signs = 0
+      for j in 0..length(whole)
+        if whole[j] == 43 or whole[j] == 45
+          signs += 1
+      fits = signs == 0 or signs == 1 and contains(lower(whole), "e")
+    if fits
+      out += slice(what, i, i + 1)
+  return slice(out, length(before), length(out))
+
+# Typing only styles the page again when a sheet asks for what is in the fields.
+fn state_changes(l: Looks, d: Document)
+  if asks(l, value_states + tick_states)
+    grow_stale(d, 3)
+
+fn letter_before(what: text, at: int) -> int
+  let out = at - 1
+  while out > 0 and what[out] >= 128 and what[out] < 192
+    out -= 1
+  return max(out, 0)
+
+# 0 for a space, 1 for a letter or digit, and 2 for another sign.
+fn letter_kind(what: text, at: int) -> int
+  let c = what[at]
+  if is_space(c)
+    return 0
+  if is_digit(c) or is_plain_letter(c) or c == 95 or c >= 128
+    return 1
+  # A point between two letters or two digits belongs to the word.
+  if (c == 46 or c == 39 or c == 44) and at > 0 and at + 1 < length(what)
+    if is_digit(what[at - 1]) and is_digit(what[at + 1])
+      return 1
+    if c != 44 and is_plain_letter(what[at - 1]) and is_plain_letter(what[at + 1])
+      return 1
+  return 2
+
+fn word_before(what: text, at: int) -> int
+  let out = at
+  while out > 0 and letter_kind(what, letter_before(what, out)) == 0
+    out = letter_before(what, out)
+  if out > 0
+    let kind = letter_kind(what, letter_before(what, out))
+    while out > 0 and letter_kind(what, letter_before(what, out)) == kind
+      out = letter_before(what, out)
+  return out
+
+fn word_behind(what: text, at: int) -> int
+  let out = at
+  while out < length(what) and letter_kind(what, out) == 0
+    out += 1
+  if out < length(what)
+    let kind = letter_kind(what, out)
+    while out < length(what) and letter_kind(what, out) == kind
+      out += letter_length(what, out)
+  return out
+
+# A double click selects a word, and a third one the line or everything.
+fn select_around(d: Document, node: int, clicks: int)
+  let what = value_now(d, node)
+  let from = d.cursor
+  let to = d.cursor
+  if clicks >= 3
+    while from > 0 and what[from - 1] != line_feed
+      from -= 1
+    while to < length(what) and what[to] != line_feed
+      to += 1
+    if to < length(what)
+      to += 1
+  else if what != ""
+    if from == length(what) or what[from] == line_feed and from > 0
+      from = letter_before(what, from)
+    to = from
+    let kind = letter_kind(what, from)
+    while to < length(what) and letter_kind(what, to) == kind and what[to] != line_feed
+      to += letter_length(what, to)
+    while from > 0 and letter_kind(what, letter_before(what, from)) == kind and what[from - 1] != line_feed
+      from = letter_before(what, from)
+  d.mark = from
+  d.cursor = to
+  d.seeks = true
+  grow_stale(d, 2)
+
+fn move_cursor(d: Document, to: int, shift: bool)
+  d.early = false
+  d.cursor = to
+  if not shift
+    d.mark = to
+  d.seeks = true
+  grow_stale(d, 2)
+
+# The keys that do something in a text. False for the others.
+fn key_in_text(d: Document, l: Looks, g: Plan, node: int, key: text, ctrl: bool, shift: bool) -> bool
+  let what = value_now(d, node)
+  let from = min(d.cursor, d.mark)
+  let to = max(d.cursor, d.mark)
+  let many = d.nodes[node].name == n_textarea
+  let secret = type_in(d, node) == "password"
+  if key != "Up" and key != "Down"
+    d.column = -1.0
+  if key == "Left"
+    if from < to and not shift and not ctrl
+      move_cursor(d, from, false)
+    else if ctrl and not secret
+      move_cursor(d, word_before(what, d.cursor), shift)
+    else if ctrl
+      move_cursor(d, 0, shift)
+    else
+      move_cursor(d, letter_before(what, d.cursor), shift)
+    return true
+  if key == "Right"
+    if from < to and not shift and not ctrl
+      move_cursor(d, to, false)
+    else if ctrl and not secret
+      move_cursor(d, word_behind(what, d.cursor), shift)
+    else if ctrl
+      move_cursor(d, length(what), shift)
+    else if d.cursor < length(what)
+      move_cursor(d, d.cursor + letter_length(what, d.cursor), shift)
+    else
+      move_cursor(d, d.cursor, shift)
+    return true
+  if (key == "Up" or key == "Down") and type_in(d, node) == "number"
+    if can_write(d, node)
+      step_number(d, node, key == "Up")
+    return true
+  if key == "Home" or key == "End" or key == "Up" or key == "Down" or key == "PageUp" or key == "PageDown"
+    let first = key == "Home" or key == "Up" or key == "PageUp"
+    if not many and (key == "PageUp" or key == "PageDown")
+      return false
+    let place = length(what)
+    if first
+      place = 0
+    let which = control_of(g, node)
+    if many and not ctrl and which > 0
+      let stops = stops_of(d, l, g, which, get(d.aside, node, 0.0), get(d.down, node, 0.0))
+      let stop = min(stop_at(d, node, d.cursor), length(stops.at) - 1)
+      let line = cursor_line(d, stops, stop)
+      let x = stops.x[stop]
+      if line < stops.line[stop]
+        x = stops.ends[line]
+      d.early = false
+      if key == "Home"
+        while stop > 0 and stops.line[stop - 1] >= line
+          stop -= 1
+      else if key == "End"
+        stop = line_end(stops, line)
+        d.early = stops.ends[line] >= 0.0
+      else
+        if d.column < 0.0
+          d.column = x
+        let step = 1
+        if key == "PageUp" or key == "PageDown"
+          step = max(int(g.boxes[g.controls[which].box].h / max(stops.high, 1.0)) - 1, 1)
+        let other = line + step
+        if first
+          other = line - step
+        if other < 0
+          stop = 0
+        else if other > stops.line[length(stops.line) - 1]
+          stop = length(stops.line) - 1
+        else
+          stop = stop_in_line(stops, other, d.column)
+      place = place_at(d, node, stop)
+    let column = d.column
+    let early = d.early
+    move_cursor(d, place, shift)
+    d.early = early
+    d.column = column
+    return true
+  if ctrl and key == "A"
+    d.mark = 0
+    d.cursor = length(what)
+    grow_stale(d, 1)
+    return true
+  if ctrl and (key == "C" or key == "X") or ctrl and key == "Insert" or shift and key == "Delete"
+    if from < to and not secret
+      d.copied = slice(what, from, to)
+      if (key == "X" or key == "Delete") and can_write(d, node)
+        replace_text(d, node, from, to, "", false)
+        state_changes(l, d)
+    return true
+  if not can_write(d, node)
+    return false
+  if ctrl and (key == "Y" or key == "Z")
+    undo(d, key == "Z" and not shift)
+    state_changes(l, d)
+    return true
+  if key == "Backspace" or key == "Delete"
+    let start = from
+    let end = to
+    if from == to
+      if key == "Backspace"
+        start = letter_before(what, from)
+        if ctrl
+          start = word_before(what, from)
+          if from > 0 and what[from - 1] == line_feed
+            start = from - 1
+      else if to < length(what)
+        end = to + letter_length(what, to)
+        if ctrl
+          end = word_behind(what, to)
+    if start < end
+      replace_text(d, node, start, end, "", false)
+      state_changes(l, d)
+    return true
+  if key == "Return" and many
+    replace_text(d, node, from, to, "\n", false)
+    state_changes(l, d)
+    return true
+  return false
+
+# The keys.
+
+fn key_goes_down(d: Document, l: Looks, g: Plan, key: text, ctrl: bool, shift: bool, alt: bool) -> bool
+  let node = d.focused
+  if node > 0 and d.nodes[node].name == n_select and not is_disabled(d, node)
+    if key_in_select(d, node, key, ctrl, shift, alt)
+      return true
+  if key == "Tab"
+    close_menu(d)
+    go_on(d, l, g, shift)
+    return true
+  if ctrl and (key == "Y" or key == "Z") and not has_text(d, node) and length(d.steps) + length(d.undone) > 0
+    undo(d, key == "Z" and not shift)
+    state_changes(l, d)
+    return true
+  if node == 0
+    return false
+  let type = type_in(d, node)
+  if has_text(d, node) and not alt and key_in_text(d, l, g, node, key, ctrl, shift)
+    return true
+  if type == "range" and key_in_range(d, node, key)
+    return true
+  if type == "radio" and not ctrl and (key == "Left" or key == "Up" or key == "Right" or key == "Down")
+    let all: [int] = []
+    let at = 0
+    for one in group_of(d, node)
+      if not is_disabled(d, one)
+        if one == node
+          at = length(all)
+        push(all, one)
+    let step = 1
+    if key == "Left" or key == "Up"
+      step = length(all) - 1
+    if length(all) > 1
+      let next = all[(at + step) % length(all)]
+      focus_on(d, next, true)
+      tick_radio(d, next)
+    return true
+  let name = d.nodes[node].name
+  let presses = name == n_button or type == "submit" or type == "reset" or type == "button" or type == "image"
+  if key == "Return" and not ctrl
+    if presses
+      press_field(d, g, node, 0.0, 0.0)
+      return true
+    if name == n_a or name == n_area or name == n_summary
+      click_on(d, l, g, node, 0.0, 0.0, false, false)
+      return true
+    if type != ""
+      send_by_enter(d, g, node)
+      return true
+    return false
+  if key == "Space" and not ctrl
+    if presses or type == "checkbox" or type == "radio"
+      press_field(d, g, node, 0.0, 0.0)
+      return true
+    if name == n_summary
+      click_on(d, l, g, node, 0.0, 0.0, false, false)
+      return true
+    return has_text(d, node)
+  return false
+
+# Enter in a field presses the first button that sends the form. Without one, the form goes when it has only one such field.
+fn send_by_enter(d: Document, g: Plan, node: int)
+  let form = form_of(d, node)
+  if form == 0
+    return
+  let count = 0
+  for one in fields_of(d, form)
+    let type = type_in(d, one)
+    let sends = type == "submit" or type == "image"
+    if d.nodes[one].name == n_button
+      let said = small_letters(attribute(d, one, "type"))
+      sends = said != "button" and said != "reset"
+    if sends
+      if not is_disabled(d, one)
+        press_field(d, g, one, 0.0, 0.0)
+      return
+    if takes_letters(type) or takes_dates(type)
+      count += 1
+  # Only fields that take letters send it without a button.
+  let type = type_in(d, node)
+  if count <= 1 and (takes_letters(type) or takes_dates(type))
+    send_form(d, form, 0, 0.0, 0.0)
+
+# The wheel over something that scrolls by itself. False when nothing there does, so that the page can.
+fn wheel_turns(d: Document, l: Looks, g: Plan, x: number, y: number, across: number, down: number) -> bool
+  if d.opened > 0
+    let which = control_of(g, d.opened)
+    let shown = length(g.choices)
+    if which > 0 and shown > 0
+      let most = length(g.controls[which].entries) - shown
+      let first = first_row(d, l, g)
+      let step = 1
+      if down < 0.0
+        step = -1
+      d.down[-d.opened] = number(clamp(first + step * 2, 0, max(most, 0)))
+      grow_stale(d, 1)
+    return true
+  let which = find_target(g, x, y)
+  if which < 0
+    return false
+  let box = int(g.targets[which].box)
+  while box > 0
+    let node = int(g.boxes[box].node)
+    if node > 0 and scrolls(d, l, g, box) and word_in(style_in(l, g, box), p_overflow_x) != w_hidden
+      let most = reach_of(l, g, box)
+      let is_down = get(d.down, node, 0.0)
+      let is_aside = get(d.aside, node, 0.0)
+      let to_down = clamp(is_down + down, 0.0, is_down + most.h)
+      let to_aside = clamp(is_aside + across, 0.0, is_aside + most.w)
+      if g.boxes[box].control > 0
+        to_aside = is_aside
+      if abs(to_down - is_down) > 0.5 or abs(to_aside - is_aside) > 0.5
+        d.down[node] = to_down
+        d.aside[node] = to_aside
+        grow_stale(d, 2)
+        return true
+    box = int(g.boxes[box].parent)
+  return false
+
+# How the mouse should look over what is under it, as a word of CSS.
+fn pointer_word(d: Document, l: Looks, g: Plan, x: number, y: number) -> text
+  if d.opened > 0
+    return "default"
+  let which = find_target(g, x, y)
+  if which < 0
+    return "default"
+  let node = int(g.targets[which].node)
+  let word = word_in(l.styles[l.style_of[node]], p_cursor)
+  if word != w_auto
+    return known_words()[word]
+  if g.targets[which].words
+    return "text"
+  return "default"

@@ -1,12 +1,44 @@
 # Turns boxes into a list of things to draw, from the back to the front: https://www.w3.org/TR/CSS22/zindex.html
 
 fn show(g: Plan, take thing: Drawing)
+  if thing.kind == Draw.cut
+    let frame = Target(left=thing.left, top=thing.top, right=thing.left + thing.w, bottom=thing.top + thing.h)
+    if length(g.frames) > 0
+      let outer = copy(g.frames[length(g.frames) - 1])
+      frame = common_part(frame, outer)
+    push(g.frames, frame)
+  if thing.kind == Draw.uncut
+    pop(g.frames)
   if thing.color >= 0
     thing.color = weaker(thing.color, g.strength)
   if thing.color >= 0 and thing.color < 16777216 and thing.kind != Draw.cut and thing.kind != Draw.uncut and thing.kind != Draw.picture
     # Nobody can see it.
     return
   push(g.drawings, thing)
+
+fn common_part(one: Target, other: Target) -> Target
+  let out = copy(one)
+  out.left = max(one.left, other.left)
+  out.top = max(one.top, other.top)
+  out.right = min(one.right, other.right)
+  out.bottom = min(one.bottom, other.bottom)
+  return out
+
+# Notes that the mouse meets an element here.
+fn mark_target(d: Document, l: Looks, g: Plan, box: int, words: bool, left: number, top: number, right: number, bottom: number)
+  let node = int(g.boxes[box].node)
+  # Boxes that no element stands for don't count.
+  if node > 0 and d.nodes[node].kind != Kind.element
+    node = int(d.nodes[node].parent)
+  if node <= 0 or right <= left or bottom <= top or word_in(style_in(l, g, box), p_pointer_events) == w_none
+    return
+  let one = Target(node=node, box=box, text=pick_word(words, g.boxes[box].node, 0), words=words, left=floor(left), top=floor(top), right=ceiling(right), bottom=ceiling(bottom))
+  if length(g.frames) > 0
+    let outer = copy(g.frames[length(g.frames) - 1])
+    one = common_part(one, outer)
+    if one.right <= one.left or one.bottom <= one.top
+      return
+  push(g.targets, one)
 
 # A color with less of it, for `opacity`.
 fn weaker(color: int, strength: number) -> int
@@ -35,6 +67,10 @@ record Layer box:int32 z:int32
 
 fn paint_page(d: Document, l: Looks, g: Plan)
   g.drawings = []
+  g.targets = []
+  g.frames = []
+  g.rings = []
+  g.choices = []
   g.strength = 1.0
   if g.root == 0
     return
@@ -53,11 +89,13 @@ fn paint_page(d: Document, l: Looks, g: Plan)
   show(g, Drawing(kind=Draw.box, w=max(g.width, l.width), h=max(g.height, l.height), color=4294967295))
   show(g, Drawing(kind=Draw.box, w=max(g.width, l.width), h=max(g.height, l.height), color=back))
   paint_closed(d, l, g, g.root)
+  paint_menu(d, l, g)
 
 # A box with all that is in it, with the boxes that have a place of their own sorted by `z-index`.
 fn paint_closed(d: Document, l: Looks, g: Plan, box: int)
   let s = style_in(l, g, box)
   let before = g.strength
+  let rings = length(g.rings)
   g.strength *= clamp(s.values[p_opacity].size, 0.0, 1.0)
   let layers: [Layer] = []
   find_layers(l, g, box, layers)
@@ -66,7 +104,7 @@ fn paint_closed(d: Document, l: Looks, g: Plan, box: int)
   let first = true
   while i < length(layers) and layers[i].z < 0
     if first
-      paint_back(l, g, box)
+      paint_back(d, l, g, box)
       first = false
     paint_layer(d, l, g, layers[i].box, box)
     i += 1
@@ -74,6 +112,7 @@ fn paint_closed(d: Document, l: Looks, g: Plan, box: int)
   while i < length(layers)
     paint_layer(d, l, g, layers[i].box, box)
     i += 1
+  paint_rings(l, g, rings)
   g.strength = before
 
 fn paint_layer(d: Document, l: Looks, g: Plan, box: int, outer: int)
@@ -135,13 +174,13 @@ fn paint_flow(d: Document, l: Looks, g: Plan, box: int, back: bool)
     paint_inline_box(d, l, g, box)
     return
   if back
-    paint_back(l, g, box)
+    paint_back(d, l, g, box)
   let cut = cuts_off(l, g, box)
   if cut
     cut_to(l, g, box)
   if g.boxes[box].shape == Shape.picture
     paint_picture(l, g, box)
-  paint_backs(l, g, box)
+  paint_backs(d, l, g, box)
   if g.boxes[box].joined
     paint_joined(l, g)
   paint_floats(d, l, g, box)
@@ -153,17 +192,17 @@ fn paint_flow(d: Document, l: Looks, g: Plan, box: int, back: bool)
 fn in_one(l: Looks, g: Plan, box: int) -> bool
   return g.boxes[box].item > 0 or in_lines(l, g, box) and not g.boxes[box].between
 
-fn paint_backs(l: Looks, g: Plan, box: int)
+fn paint_backs(d: Document, l: Looks, g: Plan, box: int)
   let child = g.boxes[box].first
   while child > 0
     let shape = g.boxes[child].shape
     if shape == Shape.inline
       if not is_out(g, child) and not is_placed(l, g, child)
         # Blocks can stand between its lines.
-        paint_backs(l, g, child)
+        paint_backs(d, l, g, child)
     else if shape != Shape.words and not is_out(g, child) and not is_placed(l, g, child) and not in_one(l, g, child) and not cuts_off(l, g, child)
-      paint_back(l, g, child)
-      paint_backs(l, g, child)
+      paint_back(d, l, g, child)
+      paint_backs(d, l, g, child)
       if g.boxes[child].joined
         paint_joined(l, g)
     child = g.boxes[child].next
@@ -185,8 +224,10 @@ fn paint_floats(d: Document, l: Looks, g: Plan, box: int)
 fn paint_lines(d: Document, l: Looks, g: Plan, box: int)
   if g.boxes[box].mark > 0
     paint_mark(l, g, box)
+  if g.boxes[box].control > 0 and g.boxes[box].node == d.focused and has_text(d, d.focused)
+    paint_typing(d, l, g, box)
   if g.boxes[box].lines
-    paint_spans(l, g, box, 0)
+    paint_spans(d, l, g, box, 0)
     paint_words(d, l, g, box, 0)
   let child = g.boxes[box].first
   while child > 0
@@ -207,9 +248,9 @@ fn paint_inline_box(d: Document, l: Looks, g: Plan, box: int)
   let lines = g.boxes[box].parent
   while lines > 0 and not g.boxes[lines].lines
     lines = g.boxes[lines].parent
-  paint_backs(l, g, box)
+  paint_backs(d, l, g, box)
   if lines > 0
-    paint_spans(l, g, lines, box)
+    paint_spans(d, l, g, lines, box)
     paint_words(d, l, g, lines, box)
   paint_floats(d, l, g, box)
   paint_lines(d, l, g, box)
@@ -225,21 +266,30 @@ fn belongs(l: Looks, g: Plan, box: int, lines: int, only: int) -> bool
     at = g.boxes[at].parent
   return only == 0 and at == lines
 
-fn paint_spans(l: Looks, g: Plan, lines: int, only: int)
+fn paint_spans(d: Document, l: Looks, g: Plan, lines: int, only: int)
   for i in g.boxes[lines].spans..g.boxes[lines].spans_to
     let span = copy(g.spans[i])
     let s = style_in(l, g, span.box)
+    if is_seen(l, g, span.box) and belongs(l, g, span.box, lines, only)
+      mark_target(d, l, g, span.box, false, span.left, span.top, span.right, span.bottom)
+      if word_in(s, p_outline_style) != w_none
+        add_ring(g, span.box, span.left, span.top, span.right, span.bottom)
     if color_in(s, p_background_color) < 16777216 and line_wide(s, 0) == 0.0 and line_wide(s, 1) == 0.0 and line_wide(s, 2) == 0.0 and line_wide(s, 3) == 0.0
       continue
     if span.right > span.left and is_seen(l, g, span.box) and belongs(l, g, span.box, lines, only)
       paint_box(l, g, s, span.left, span.top, span.right - span.left, span.bottom - span.top, span.first, span.last, false)
 
 # The background and the lines around a box.
-fn paint_back(l: Looks, g: Plan, box: int)
+fn paint_back(d: Document, l: Looks, g: Plan, box: int)
   let b = copy(g.boxes[box])
   if b.shape == Shape.words or b.shape == Shape.inline or not is_seen(l, g, box)
     return
   let s = style_in(l, g, box)
+  if b.shape != Shape.row and b.shape != Shape.column
+    # The mouse only meets cells and the table around them.
+    mark_target(d, l, g, box, false, b.left, b.top, b.left + b.w, b.top + b.h)
+  if word_in(s, p_outline_style) != w_none
+    add_ring(g, box, b.left, b.top, b.left + b.w, b.top + b.h)
   if b.shape == Shape.table
     if b.joined
       show_plain(g, color_in(s, p_background_color), b.left, b.top + b.over, b.w, b.h - b.over - b.under)
@@ -262,7 +312,7 @@ fn paint_back(l: Looks, g: Plan, box: int)
   if b.control > 0
     if not paint_field(l, g, box)
       paint_box(l, g, s, b.left, b.top, b.w, b.h, true, true, false)
-    paint_over_field(l, g, box)
+    paint_over_field(d, l, g, box)
     return
   if b.legend > 0
     paint_titled(l, g, box, s)
@@ -479,6 +529,59 @@ fn paint_mark(l: Looks, g: Plan, box: int)
     # A small triangle in front of what can be folded.
     show(g, Drawing(kind=Draw.arrow, left=left, top=top, w=size, h=size, color=color, which=number_of(mark.type == w_disclosure_open)))
 
+fn add_ring(g: Plan, box: int, left: number, top: number, right: number, bottom: number)
+  let one = Target(box=box, left=left, top=top, right=right, bottom=bottom)
+  # It keeps what cuts it off, because it is drawn after the frame has ended.
+  if length(g.frames) > 0
+    one.node = 1
+    let outer = copy(g.frames[length(g.frames) - 1])
+    push(g.rings, outer)
+  push(g.rings, one)
+
+# The lines around boxes that take no room, on top of all that is drawn with them.
+fn paint_rings(l: Looks, g: Plan, from: int)
+  let cut = Target()
+  for i in from..length(g.rings)
+    let one = copy(g.rings[i])
+    if one.box == 0
+      cut = one
+      continue
+    let s = style_in(l, g, one.box)
+    if one.node == 1
+      show(g, Drawing(kind=Draw.cut, left=cut.left, top=cut.top, w=cut.right - cut.left, h=cut.bottom - cut.top))
+    let thick = s.values[p_outline_width].size
+    let away = length_of(l, s.values[p_outline_offset], 0.0)
+    let color = color_in(s, p_outline_color)
+    let radius = corner_size(l, s, 0, one.right - one.left)
+    if word_in(s, p_outline_style) == w_auto
+      # As in Chrome, half of it lies on the box, and all of it when the box has a border there.
+      thick = 2.0
+      radius = max(radius, 2.0)
+      if s.values[p_border_top_width].size >= 1.0 and word_in(s, p_border_top_style) != w_none and away == 0.0
+        away -= 1.0
+      away -= 1.0
+    if thick > 0.0
+      let left = round(one.left - away - thick)
+      let top = round(one.top - away - thick)
+      let w = round(one.right + away + thick) - left
+      let h = round(one.bottom + away + thick) - top
+      if radius > 0.0
+        radius += away + thick
+      if word_in(s, p_outline_style) == w_dashed or word_in(s, p_outline_style) == w_dotted
+        let around = copy(s)
+        for side in 0..4
+          around.values[p_border_top_style + side] = Value(word=word_in(s, p_outline_style))
+        paint_side(g, around, 0, left, top, w, thick, color)
+        paint_side(g, around, 2, left, top + h - thick, w, thick, color)
+        paint_side(g, around, 3, left, top, thick, h, color)
+        paint_side(g, around, 1, left + w - thick, top, thick, h, color)
+      else if w > 0.0 and h > 0.0
+        show(g, Drawing(kind=Draw.frame, left=left, top=top, w=w, h=h, radius=min(max(radius, 0.0), min(w, h) / 2.0), thick=thick, color=color))
+    if one.node == 1
+      show(g, Drawing(kind=Draw.uncut))
+  while length(g.rings) > from
+    pop(g.rings)
+
 fn number_of(is: bool) -> int
   if is
     return 1
@@ -496,6 +599,10 @@ fn paint_words(d: Document, l: Looks, g: Plan, lines: int, only: int)
     let next = piece.left + piece.w
     if i + 1 < to and abs(g.pieces[i + 1].base - piece.base) < 0.01 and g.pieces[i + 1].left > next
       next = g.pieces[i + 1].left
+    let ends = piece.left + piece.w
+    if i_inside(g, piece, piece.box, next)
+      ends = next
+    mark_target(d, l, g, piece.box, true, piece.left, piece.base - ink.up, ends, piece.base + ink.down)
     paint_marks(d, l, g, lines, piece, next, ink, false)
     show(g, Drawing(kind=Draw.word, which=piece.word, left=piece.left, top=piece.base, size=ink.size, between=ink.between, color=word_in(s, p_color), w=piece.w))
     paint_marks(d, l, g, lines, piece, next, ink, true)
@@ -543,3 +650,90 @@ fn i_inside(g: Plan, piece: Placed, box: int, next: number) -> bool
     if g.pieces[i].left == next and g.pieces[i].base == piece.base
       return is_inside(g, g.pieces[i].box, box)
   return false
+
+# What is selected in the text box that has the keys, and the cursor.
+fn paint_typing(d: Document, l: Looks, g: Plan, box: int)
+  if not is_seen(l, g, box)
+    return
+  let node = d.focused
+  let stops = stops_of(d, l, g, g.boxes[box].control, get(d.aside, node, 0.0), get(d.down, node, 0.0))
+  let last = length(stops.at) - 1
+  let from = min(stop_at(d, node, min(d.cursor, d.mark)), last)
+  let to = min(stop_at(d, node, max(d.cursor, d.mark)), last)
+  if from < to
+    let at = from
+    while at < to
+      let end = at
+      while end < to and stops.line[end + 1] == stops.line[at]
+        end += 1
+      let top = stops.top + number(stops.line[at]) * stops.high
+      let right = stops.x[end]
+      if end < to
+        # The end of the line is selected too.
+        right += 4.0
+      show(g, Drawing(kind=Draw.box, left=stops.x[at], top=round(top), w=right - stops.x[at], h=round(top + stops.high) - round(top), color=4289911295))
+      at = end + 1
+    return
+  if not can_write(d, node)
+    return
+  let place = stop_at(d, node, d.cursor)
+  let i = min(place, last)
+  let line = cursor_line(d, stops, i)
+  let x = stops.x[i]
+  if line < stops.line[i]
+    x = stops.ends[line]
+  let top = round(stops.top + number(line) * stops.high + (stops.high - stops.up - stops.down) / 2.0)
+  show(g, Drawing(kind=Draw.cursor, left=round(x), top=top, w=1.0, h=stops.up + stops.down, color=word_in(style_in(l, g, box), p_color)))
+
+# The menu that is open, over everything else.
+fn paint_menu(d: Document, l: Looks, g: Plan)
+  if d.opened == 0
+    return
+  let which = control_of(g, d.opened)
+  if which == 0
+    return
+  let one = g.controls[which]
+  let b = copy(g.boxes[one.box])
+  let ink = copy(ink_of(l, g, b.style))
+  let high = ink.up + ink.down + 6.0
+  let wide = b.w
+  for entry in one.entries
+    wide = max(wide, ceiling(word_wide(g, ink, entry.word)) + 18.0)
+  # As many as fit into the window, above the field when there is more room.
+  let above = b.top - d.top
+  let below = d.top + l.height - b.top - b.h
+  let count = length(one.entries)
+  let room = max(above, below)
+  if number(count) * high + 2.0 <= below
+    room = below
+  let rows = int(clamp(floor((room - 2.0) / high), 1.0, 20.0))
+  rows = min(rows, count)
+  if rows == 0
+    return
+  let top = round(b.top + b.h)
+  let tall = number(rows) * high + 2.0
+  if room > below
+    top = round(b.top) - tall
+  # The one that is marked is in sight, unless the wheel went elsewhere.
+  let first = int(get(d.down, -d.opened, -1.0))
+  if first < 0
+    first = 0
+    for i, entry in one.entries
+      if entry.node == d.lit
+        first = i - rows // 2
+  first = max(min(first, count - rows), 0)
+  let left = round(b.left)
+  show(g, Drawing(kind=Draw.box, left=left, top=top, w=wide, h=tall, color=4294967295))
+  for i in 0..rows
+    let entry = one.entries[first + i]
+    let y = top + 1.0 + number(i) * high
+    let color = 4278190080
+    let group = d.nodes[entry.node].name == n_optgroup
+    if entry.node == d.lit
+      show(g, Drawing(kind=Draw.box, left=left + 1.0, top=y, w=wide - 2.0, h=high, color=4279854034))
+      color = 4294967295
+    else if group or is_option_off(d, entry.node)
+      color = 4286019447
+    show(g, Drawing(kind=Draw.word, which=entry.word, left=left + 5.0, top=y + 3.0 + ink.up, size=ink.size, between=ink.between, color=color, w=word_wide(g, ink, entry.word)))
+    push(g.choices, Target(node=entry.node, left=left, top=y, right=left + wide, bottom=y + high))
+  show(g, Drawing(kind=Draw.frame, left=left, top=top, w=wide, h=tall, thick=1.0, color=field_line))

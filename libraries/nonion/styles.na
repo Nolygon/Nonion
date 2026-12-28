@@ -55,6 +55,7 @@ fn first_value(l: Looks, property: int) -> Value
   return Value(word=l.kinds[property].first, size=l.kinds[property].size)
 
 fn read_sheets(l: Looks, d: Document)
+  settle_radios(d)
   l.id_name = name_id(d, "id")
   l.class_name = name_id(d, "class")
   read_sheet(l, d, embed("browser.css"), level_browser)
@@ -415,7 +416,7 @@ fn make_style(l: Looks, d: Document, above: int, ranks: [int]) -> Style
       continue
     if chosen[i] >= 0
       set_value(l, d, s, parent, i, chosen[i], found)
-    else if i >= p_border_top_width and i <= p_border_left_width
+    else if is_line_width(i)
       s.values[i] = Value(size=3.0)
   settle(l, s, parent)
   # Menus and simple buttons that look like the system's have lines as high as their letters.
@@ -505,7 +506,7 @@ fn set_value(l: Looks, d: Document, s: Style, parent: Style, property: int, decl
         s.size_word = w_medium
         s.fixed = false
         out = Value(size=word_size(w_medium, s.even))
-      if property >= p_border_top_width and property <= p_border_left_width
+      if is_line_width(property)
         out = Value(size=3.0)
     Worth.plain
       out.word = l.declared[which].word
@@ -514,7 +515,7 @@ fn set_value(l: Looks, d: Document, s: Style, parent: Style, property: int, decl
         return
       if property == p_font_weight
         out = Value(size=bolder(parent.values[property].size, out.word == w_bolder))
-      if property >= p_border_top_width and property <= p_border_left_width
+      if is_line_width(property)
         let wide = 3.0
         if out.word == w_thin
           wide = 1.0
@@ -633,6 +634,9 @@ fn bolder(weight: number, more_of: bool) -> number
   return 700.0
 
 # What some values mean for others.
+fn is_line_width(property: int) -> bool
+  return property >= p_border_top_width and property <= p_border_left_width or property == p_outline_width
+
 fn settle(l: Looks, s: Style, parent: Style)
   for side in 0..4
     let wide = s.values[p_border_top_width + side].size
@@ -649,6 +653,10 @@ fn settle(l: Looks, s: Style, parent: Style)
   if position == w_absolute or position == w_fixed
     s.values[p_float] = Value(word=w_none)
   let shown = s.values[p_display].word
+  let ring = s.values[p_outline_width].size
+  if ring > 0.0 and ring < 1.0
+    ring = 1.0
+  s.values[p_outline_width] = Value(size=floor(ring))
   s.was_block = shown == block_like(shown) and shown != w_table
   if s.values[p_float].word != w_none or position == w_absolute or position == w_fixed or s.above == 0
     s.values[p_display].word = block_like(s.values[p_display].word)

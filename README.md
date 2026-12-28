@@ -4,11 +4,11 @@
 
 An open-source web engine, made for AI first and written in [Noira](https://github.com/Noiraverse/Noira).
 
-**Status:** early. Nonion shows simple pages with text, tables, pictures, flexible boxes and grids in a window. It shows form fields too, but you can't type into them yet. It has no scripts and no internet, so most websites don't look right. Names can still change.
+**Status:** early. Nonion shows simple pages with text, tables, pictures, flexible boxes and grids in a window. You can follow links between saved pages, and fill in and send forms. It has no scripts and no internet, so most websites don't look right. Names can still change.
 
 <p align="center"><img src="https://raw.githubusercontent.com/Noiraverse/Nonion/main/assets/article.png" alt="An article about onions in a Nonion window, with a picture at the side, lists, a table and a piece of code" width="560"></p>
 
-`view.na` shows a page like this one in a [Noice](https://github.com/Noiraverse/Noice) window. The page is in `tests/pages`.
+`view.na` shows a page like this one in a [Noice](https://github.com/Noiraverse/Noice) window. The page is in `tests/pages`. Alt with the arrows left and right goes back and forward, and a page is still as you left it, with what you typed.
 
 ## What it looks like
 
@@ -41,12 +41,22 @@ Copy the folder `libraries/nonion` into the folder `libraries` of your program.
 | `lay_out(page, looks, plan)` | Gives everything its place |
 | `places(page, looks, plan)` | Where every element is, in px |
 | `paint(page, looks, plan)` | A list of boxes, words and pictures to draw, from the back to the front |
+| `move_mouse(page, looks, plan, x, y)`, `leave_mouse(...)` | Tells the page where the mouse is |
+| `press_mouse(...)`, `release_mouse(...)`, `turn_wheel(...)` | The button goes down and comes up, and the wheel |
+| `type_text(page, looks, what)`, `press_key(...)` | Typed or pasted letters, and all other keys |
+| `pointer_at(page, looks, plan, x, y)`, `element_at(...)` | How the mouse should look at a place, and which element is there |
+| `field_value(page, node)`, `is_checked(page, node)` | What is in a field, and whether it is ticked |
+| `aim(page, name)` | Finds the element that the end of an address names |
+| `title(page)`, `icon(page)`, `base(page)` | The title, the address of the icon, and the address that links count from |
+| `resolve(base, what)` | The whole address for a link |
 
 All nodes are in the list `page.nodes`. Each one has `kind`, `parent`, `first`, `last`, `previous` and `next`, and the last five are places in that list. Node 0 is the page itself, and 0 in one of these fields means that there is no such node.
 
 Nonion never opens a file or the internet itself. When a page wants a style sheet from somewhere else, its address is in `looks.missing` after `dress`. Get the sheet, put it into `looks.files` of new looks under that address, and call `dress` again. `main.na` shows how.
 
-It doesn't draw or read fonts either. After `make_plan`, the program says how large the letters of each font in `plan.faces` are and how wide they are on average, how wide each word in `plan.words` is and how large each picture in `plan.pictures` is. Then come `lay_out` and `paint`. `view.na` does all of it in about 300 lines, most of them to find the fonts of the system.
+After the mouse or a key did something, `page.stale` says what to do again: 0 for nothing, 1 for `paint`, 2 for everything from `make_plan` on, and 3 for everything from `dress` on. Set it back to 0 afterwards. `page.wishes` has what the page wants of the program: to open an address, to send a form, to scroll somewhere, or to show a warning at a field. `page.copied` is what goes onto the clipboard.
+
+It doesn't draw or read fonts either. After `make_plan`, the program says how large the letters of each font in `plan.faces` are and how wide they are on average, how wide each word in `plan.words` is and how large each picture in `plan.pictures` is. Then come `lay_out` and `paint`. `view.na` does all of it.
 
 ## Try it
 
@@ -57,7 +67,10 @@ noira build main.na --out nonion
 nonion page.html
 nonion --styles page.html
 nonion --time --styles page.html
+nonion --do steps.txt page.html
 ```
+
+`--do` uses a page as a person would, with steps such as `click 40 12`, `type Hello` and `key Tab`, and prints what is in its fields. `main.na` lists all steps.
 
 The window needs Noice, and Noice needs Noira 0.3.157. Put the folder `libraries/noice` from [its repository](https://github.com/Noiraverse/Noice) next to `libraries/nonion`:
 
@@ -104,6 +117,12 @@ We made random pages and asked Chrome 159 where every element is. An element cou
 
 One wrong line moves everything below it, so a single mistake often makes half of a page count as wrong. The pages also mix things that nobody would write. In the picture of the article above, 1.5% of the dots are clearly different from Chrome, but the two look the same at a glance.
 
+## How well it takes clicks and keys
+
+We made 240 random pages with forms, links and lists, and did the same random clicks and keys in Nonion and Chrome 159, about 14 on each page. After each step we compared which element has the keys, what is selected in it, what is in every field, and where a link or form wants to go. A page ends at its first difference. Of 3,429 steps, 28 were different. Most of these are about drags, double clicks, Ctrl+Z, and where Tab goes on from after a click beside a field.
+
+We also asked both which element is under the mouse, at 233,684 places. In 99.5% of them it was the same one.
+
 ## Compared with the big engines
 
 We ran the same tree tests in the browsers, 1,959 of them without scripts, on a rented server with Linux and four cores. The page is the source of the HTML standard, which has 8.2 MB.
@@ -132,10 +151,10 @@ And this is how long styles and layout take together when the page and its fonts
 
 | | Bootstrap, 5,601 elements | Bulma, 5,777 elements | Grids, 4,135 elements | GitHub, 4,552 elements |
 |---|---|---|---|---|
-| Nonion | 19 ms | 22 ms | 12 ms | 14 ms |
-| Chrome 159 | 30 ms | 26 ms | 28 ms | 39 ms |
-| Firefox 153 | 41 ms | 34 ms | 29 ms | 39 ms |
-| WebKitGTK 2.52 | 75 ms | 58 ms | 73 ms | 87 ms |
+| Nonion | 28 ms | 27 ms | 17 ms | 20 ms |
+| Chrome 159 | 35 ms | 28 ms | 32 ms | 50 ms |
+| Firefox 153 | 42 ms | 32 ms | 37 ms | 47 ms |
+| WebKitGTK 2.52 | 86 ms | 73 ms | 83 ms | 98 ms |
 
 These are other pages than above. The first two are made of menus, cards and columns, and about a third and half of their elements are flexible boxes. We wrote the third one with cards, photos, forms and lists of prices in grids. On all three, every element is where Chrome puts it, with the same test font as above.
 
@@ -163,9 +182,10 @@ On Windows, put `-c core.autocrlf=false` behind the `git` words that clone, beca
 - `color-mix()`, `@container`, `@scope` and `@property`
 - `subgrid`, and boxes with a place of their own that are placed by the lines of a grid
 - Properties for shadows, movement and pictures in the background. They are left out, as in a browser that doesn't know them
-- Form fields only show what the page puts in. You can't type, tick or choose anything yet, and calendars and clocks show their words in English
+- Fields for dates, times, colors and files show what the page puts in, but you can't change them yet. Their words are always in English
+- Selecting text on the page. It only works in fields
+- Forms that send with POST have nowhere to go in `view.na`. The program gets what to send
 - Text that goes from right to left, `::first-letter`, `::first-line`, shadows and columns
-- Links that do something when you click them
 - `ex` and `ch` are always half of the size of the letters
 
 The first goal was a simple article that looks right, without scripts or the internet. Flexible boxes, form fields and grids are in too now, because nearly every website uses them.

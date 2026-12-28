@@ -1,6 +1,6 @@
 # Reads selectors such as `main > p.note:first-child`, and says which elements they fit: https://www.w3.org/TR/selectors-4/
 
-enum Check any tag id class attribute nth nth_last nth_type nth_last_type is unless has anchor root empty link enabled disabled checked lang never always below child next later
+enum Check any tag id class attribute nth nth_last nth_type nth_last_type is unless has anchor root empty link enabled disabled checked state lang never always below child next later
 
 # One step of a selector. They stand from the last element to the first one, because most elements already differ in the last.
 #   name     of a tag, a class, an id or an attribute, in small letters. `other` is the name as it was written, or the selectors
@@ -316,7 +316,11 @@ fn read_pseudo(l: Looks, d: Document, start: int, to: int, how: Selecting, steps
   let part = Part(check=Check.never)
   l.step_weight = class_weight
   if l.cuts[at].sign == Sign.ident
-    if name == "root"
+    if state_number(name) >= 0
+      part.check = Check.state
+      part.name = state_number(name)
+      l.asks_states = bit_or(l.asks_states, shift_left(1, part.name))
+    else if name == "root"
       part.check = Check.root
     else if name == "scope"
       part.check = Check.root
@@ -462,8 +466,8 @@ fn read_pseudo(l: Looks, d: Document, start: int, to: int, how: Selecting, steps
   push(steps, part)
   return out
 
-# What an element can be while somebody uses the page. Nonion shows a page as it is before that.
-const quiet_states = " hover active focus focus-visible focus-within visited target target-within indeterminate default valid invalid in-range out-of-range required optional read-only read-write placeholder-shown autofill user-valid user-invalid modal popover-open fullscreen playing paused seeking muted open picture-in-picture local-link -webkit-autofill -webkit-full-screen host current past future "
+# What an element can be that Nonion doesn't know of. Nothing fits these.
+const quiet_states = " visited target-within default autofill user-valid user-invalid modal popover-open fullscreen playing paused seeking muted picture-in-picture local-link -webkit-autofill -webkit-full-screen host current past future "
 
 fn read_pseudo_element(l: Looks, at: int, how: Selecting, name: text) -> int
   l.step_weight = 1
@@ -668,7 +672,9 @@ fn fits_part(l: Looks, d: Document, part: Part, node: int) -> bool
     Check.disabled
       return can_disable(d, node) and is_disabled(d, node)
     Check.checked
-      return d.nodes[node].name == n_input and has_attribute(d, node, "checked") or d.nodes[node].name == n_option and has_attribute(d, node, "selected")
+      return can_tick(d, node) and is_ticked(d, node) or d.nodes[node].name == n_option and is_picked(d, node)
+    Check.state
+      return fits_state(d, part.name, node)
     Check.lang
       let at = node
       while at > 0

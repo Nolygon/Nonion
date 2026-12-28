@@ -165,6 +165,8 @@ fn parts_of(property: int) -> [int]
     return [p_border_bottom_width, p_border_bottom_style, p_border_bottom_color]
   else if property == s_border_left
     return [p_border_left_width, p_border_left_style, p_border_left_color]
+  else if property == s_outline
+    return [p_outline_width, p_outline_style, p_outline_color]
   else if property == s_background
     return [p_background_color]
   else if property == s_font
@@ -272,6 +274,14 @@ fn read_one(l: Looks, property: int, from: int, to: int) -> bool
     return read_flow(l, from, to)
   else if property >= p_grid_row_start and property <= p_grid_column_end
     return read_edge(l, property, from, to)
+  else if property == p_cursor
+    # Pictures of the page's own come before the word that counts when they can't be shown.
+    let last = from
+    let at = from
+    while at < to
+      last = at
+      at = after_space(l, after(l, at), to)
+    return l.cuts[last].sign == Sign.ident and read_single(l, property, last)
   else if property == p_quotes
     if to == from + 1 and l.cuts[from].sign == Sign.ident
       return read_single(l, property, from)
@@ -457,6 +467,8 @@ fn read_several(l: Looks, property: int, parts: [int], from: int, to: int) -> bo
     return read_border(l, parts, [p_border_top_width, p_border_right_width, p_border_bottom_width, p_border_left_width])
   else if property == s_border_top
     return read_border(l, parts, [p_border_top_width])
+  else if property == s_outline
+    return read_outline(l, parts)
   else if property == s_border_right
     return read_border(l, parts, [p_border_right_width])
   else if property == s_border_bottom
@@ -510,6 +522,24 @@ fn read_border(l: Looks, parts: [int], widths: [int]) -> bool
       let other = copy(l.declared[k])
       other.property += widths[i] - width
       push(l.declared, other)
+  return true
+
+# The same for the line around a box that takes no room.
+fn read_outline(l: Looks, parts: [int]) -> bool
+  if length(parts) > 3
+    return false
+  let seen = [false, false, false]
+  for at in parts
+    let found = false
+    for i in 0..3
+      if not found and not seen[i] and read_single(l, p_outline_width + i, at)
+        seen[i] = true
+        found = true
+    if not found
+      return false
+  for i in 0..3
+    if not seen[i]
+      push(l.declared, Declared(property=p_outline_width + i, worth=Worth.initial))
   return true
 
 fn read_list_style(l: Looks, parts: [int]) -> bool

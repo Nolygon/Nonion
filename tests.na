@@ -497,6 +497,94 @@ fn test_drawing()
   # The page, the word behind everything, the red box, the line under the other word, the word and the picture.
   expect(kinds == ["box 0 0 1000 800", "a", "box 0 0 50 20", "box 0 34 16 1", "b", "c.png"])
 
+# A form that a person fills in: every step does the same in Chrome.
+fn test_using_a_form()
+  let page = nonion.parse("<!doctype html><style>*{margin:0}input,select{display:block;width:200px;height:20px}:checked{width:50px}</style><form action=go?old=1><input name=a required><input name=b type=number value=4 min=0 max=9 step=2><input name=c type=checkbox><input name=r type=radio value=1 checked><input name=r type=radio value=2><select name=s><option>one<option>two</select><button>Send</button></form><a href='../x y.html#end'>next</a>", false)
+  page.address = "file:///pages/here/form.html"
+  let looks = nonion.new_looks(1000.0, 800.0)
+  nonion.dress(page, looks)
+  let plan = planned(page, looks)
+  nonion.paint(page, looks, plan)
+  let a = element_named(page, "a")
+  let b = element_named(page, "b")
+  let c = element_named(page, "c")
+  # An empty field that has to be filled in keeps the form here.
+  nonion.press_key(page, looks, plan, "Tab", false, false, false)
+  expect(page.focused == a)
+  nonion.press_key(page, looks, plan, "Return", false, false, false)
+  expect(length(page.wishes) == 1 and page.wishes[0].errand == nonion.Errand.warn and page.wishes[0].node == a)
+  page.wishes = []
+  nonion.type_text(page, looks, "Käse & co")
+  nonion.press_key(page, looks, plan, "Backspace", true, false, false)
+  expect(nonion.field_value(page, a) == "Käse & ")
+  nonion.press_key(page, looks, plan, "Z", true, false, false)
+  expect(nonion.field_value(page, a) == "Käse & co")
+  # What was typed is in the words that are drawn.
+  plan = planned(page, looks)
+  let drawn = false
+  for one in nonion.paint(page, looks, plan)
+    drawn = drawn or one.kind == nonion.Draw.word and plan.words[one.which].what == "Käse & co"
+  expect(drawn)
+  # The arrows of a number stop at its end, and letters don't get in.
+  nonion.press_key(page, looks, plan, "Tab", false, false, false)
+  nonion.type_text(page, looks, "x")
+  for i in 0..4
+    nonion.press_key(page, looks, plan, "Up", false, false, false)
+  expect(nonion.field_value(page, b) == "8")
+  # A click ticks the box, and the page is styled again because of `:checked`.
+  page.stale = 0
+  let all = nonion.places(page, looks, plan)
+  click(page, looks, plan, all[c].left + 5.0, all[c].top + 5.0)
+  expect(nonion.is_checked(page, c) and page.stale == 3)
+  nonion.press_key(page, looks, plan, "Tab", false, false, false)
+  nonion.press_key(page, looks, plan, "Down", false, false, false)
+  nonion.press_key(page, looks, plan, "Tab", false, false, false)
+  nonion.press_key(page, looks, plan, "Down", false, false, false)
+  nonion.press_key(page, looks, plan, "Tab", false, false, false)
+  nonion.press_key(page, looks, plan, "Return", false, false, false)
+  expect(length(page.wishes) == 1)
+  expect(page.wishes[0].address == "file:///pages/here/go?a=K%C3%A4se+%26+co&b=8&c=on&r=2&s=two")
+  page.wishes = []
+  # A link.
+  nonion.press_key(page, looks, plan, "Tab", false, false, false)
+  nonion.press_key(page, looks, plan, "Return", false, false, false)
+  expect(length(page.wishes) == 1 and page.wishes[0].address == "file:///pages/x%20y.html#end")
+
+# Resetting a form makes the steps before it impossible to take back.
+fn test_undo_after_reset()
+  let page = nonion.parse("<!doctype html><form><input name=a value=ab><button type=reset>x</button></form>", false)
+  let looks = nonion.new_looks(1000.0, 800.0)
+  nonion.dress(page, looks)
+  let plan = planned(page, looks)
+  nonion.press_key(page, looks, plan, "Tab", false, false, false)
+  nonion.type_text(page, looks, "some more")
+  nonion.press_key(page, looks, plan, "Tab", false, false, false)
+  nonion.press_key(page, looks, plan, "Return", false, false, false)
+  nonion.press_key(page, looks, plan, "Z", true, false, false)
+  expect(nonion.field_value(page, element_named(page, "a")) == "ab")
+
+# Many buttons of one group, which a slow way would look through again for each of them.
+fn test_many_radio_buttons()
+  let source = "<!doctype html><style>:invalid{color:red}</style><form>"
+  for i in 0..10000
+    source += "<input type=radio name=a required>"
+  let page = nonion.parse(source, false)
+  let looks = nonion.new_looks(1000.0, 800.0)
+  let start = clock()
+  nonion.dress(page, looks)
+  expect(clock() - start < 2000000)
+
+fn click(page: nonion.Document, looks: nonion.Looks, plan: nonion.Plan, x: number, y: number)
+  nonion.move_mouse(page, looks, plan, x, y)
+  nonion.press_mouse(page, looks, plan, x, y, 1, false, false)
+  nonion.release_mouse(page, looks, plan, x, y, false)
+
+fn element_named(page: nonion.Document, name: text) -> int
+  for one in nonion.elements(page)
+    if nonion.attribute(page, one, "name") == name
+      return one
+  return 0
+
 fn test_linked_sheets()
   let page = nonion.parse("<!doctype html><link rel=stylesheet href=a.css><p>x", false)
   let looks = nonion.new_looks(1000.0, 800.0)
