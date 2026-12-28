@@ -900,8 +900,16 @@ fn mark_page(e: Engine, p: Page)
   for key, v in p.tag_texts
     mark_value(e, v)
   for n in 0..length(p.objects)
-    if p.objects[n] != 0 and (n == 0 or top_of_tree(p, d, n) == 0)
+    if p.objects[n] != 0 and (n == 0 or bit_and(d.nodes[n].flags, nonion.flag_inside) != 0)
       mark_value(e, p.objects[n])
+  # What is in a template or a shadow of the page. To look for the top of each node that isn't in the page would take most of the time.
+  for top, _host in p.hosts
+    if top_of_tree(p, d, top) == 0
+      let at = top
+      while at > 0
+        if at < length(p.objects) and p.objects[at] != 0
+          mark_value(e, p.objects[at])
+        at = nonion.following(d, at, top)
   mark_window(e, p)
 
 # Marks the objects of all nodes in the trees that were found since the last time, and says whether there were any.
@@ -1055,6 +1063,11 @@ fn forget_tree(p: Page, d: nonion.Document, top: int)
       remove(p.shadows, at)
       forget_tree(p, d, shadow)
       nonion.free_node(d, shadow)
+    if d.nodes[at].kind == nonion.Kind.element and int(d.nodes[at].from) > 0
+      # The content of a template goes with it. If its number still led to the template, two later nodes could stand in each other.
+      let inner = int(d.nodes[at].from)
+      if d.nodes[inner].kind == nonion.Kind.fragment
+        forget_tree(p, d, inner)
     if contains(p.shadow_hosts, at)
       remove(p.shadow_hosts, at)
     if contains(p.adopted_in, at)
