@@ -3,8 +3,9 @@ use canvas
 use fill
 use paths
 
-const known_blends = "source-over source-in source-out source-atop destination-over destination-in destination-out destination-atop lighter copy xor multiply screen overlay darken lighten color-dodge color-burn hard-light soft-light difference exclusion hue saturation color luminosity"
+const known_blends = "source-over source-in source-out source-atop destination-over destination-in destination-out destination-atop lighter copy xor multiply screen overlay darken lighten color-dodge color-burn hard-light soft-light difference exclusion hue saturation color luminosity clear"
 const blend_copy = 9
+const blend_clear = 26
 
 fn blend_number(name: text) -> int
   if name == "source-over"
@@ -156,7 +157,7 @@ fn dots_row(ready: Ready, paint: Paint, dots: Dots, x: number, y: number, step_x
   if abs(step_x - 1.0) < 0.00001 and abs(step_y) < 0.00001 and abs(ready.back[3] - 1.0) < 0.00001 and abs(ready.back[2]) < 0.00001
     # Dot on dot, unless it stands between two of them.
     blends = blends and (abs(x - 0.5 - round(x - 0.5)) > 0.001 or abs(y - 0.5 - round(y - 0.5)) > 0.001)
-  let is_picture = not paint.across and not paint.down
+  let is_picture = paint.picture
   for i in 0..count
     let px = x + step_x * number(i)
     let py = y + step_y * number(i)
@@ -205,6 +206,8 @@ fn mix_cover(c: Surface, s: State, cover: Cover, paint: Paint, matrix: [number],
   let clip = s.clip
   let ready = ready_paint(paint, matrix, s.smooth)
   let alpha = int(round(clamp(s.alpha, 0.0, 1.0) * 255.0))
+  if way == blend_clear
+    alpha = 255
   let from_x = max(cover.left, left)
   let to_x = min(cover.left + cover.w, right)
   let from_y = max(cover.top, top)
@@ -292,7 +295,7 @@ fn mix_other(dots: bytes, at: int, row: bytes, much: bytes, keeps: bytes, count:
     let sa = s[3]
     let da = d[3]
     let out = [0.0, 0.0, 0.0, 0.0]
-    if way <= 10
+    if way <= 10 or way == blend_clear
       # How much of each side stays.
       let a = 1.0
       let b = 1.0
@@ -318,6 +321,9 @@ fn mix_other(dots: bytes, at: int, row: bytes, much: bytes, keeps: bytes, count:
         b = sa
       else if way == blend_copy
         b = 0.0
+      else if way == blend_clear
+        a = 0.0
+        b = 1.0 - number(get_byte(much, i)) / 255.0
       else if way == 10
         a = 1.0 - da
         b = 1.0 - sa

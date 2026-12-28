@@ -1,6 +1,6 @@
 # Reads selectors such as `main > p.note:first-child`, and says which elements they fit: https://www.w3.org/TR/selectors-4/
 
-enum Check any tag id class attribute nth nth_last nth_type nth_last_type is unless has anchor root empty link enabled disabled checked state lang never always scope host slotted part below child next later
+enum Check any tag id class attribute nth nth_last nth_type nth_last_type is unless has anchor root empty link enabled disabled checked state lang never always scope host slotted own_state part below child next later
 
 # One step of a selector. They stand from the last element to the first one, because most elements already differ in the last.
 #   name     of a tag, a class, an id or an attribute, in small letters. `other` is the name as it was written, or the selectors
@@ -429,6 +429,16 @@ fn read_pseudo(l: Looks, d: Document, start: int, to: int, how: Selecting, steps
       part.check = Check.always
     push(steps, part)
     return out
+  else if name == "state"
+    let word = after_space(l, from, end)
+    if word >= end or l.cuts[word].sign != Sign.ident or after_space(l, word + 1, end) < end
+      how.bad = true
+      return start
+    part.check = Check.own_state
+    part.from = l.cuts[word].from
+    part.size = l.cuts[word].size
+    push(steps, part)
+    return out
   else if name == "has"
     part.check = Check.has
     if how.has
@@ -750,6 +760,8 @@ fn fits_part(l: Looks, d: Document, part: Part, node: int) -> bool
       return can_tick(d, node) and is_ticked(d, node) or d.nodes[node].name == n_option and is_picked(d, node)
     Check.state
       return fits_state(d, part.name, node)
+    Check.own_state
+      return contains(d.states, node) and contains(d.states[node], cut_stretch(l, part.from, part.size))
     Check.lang
       let at = node
       while at > 0
@@ -780,17 +792,29 @@ fn fits_part(l: Looks, d: Document, part: Part, node: int) -> bool
 
 fn can_disable(d: Document, node: int) -> bool
   let name = d.nodes[node].name
-  return name == n_button or name == n_input or name == n_select or name == n_textarea or name == n_optgroup or name == n_option or name == n_fieldset
+  return name == n_button or name == n_input or name == n_select or name == n_textarea or name == n_optgroup or name == n_option or name == n_fieldset or contains(d.own_fields, node)
 
 fn is_disabled(d: Document, node: int) -> bool
   if has_attribute(d, node, "disabled")
     return true
+  let below = node
   let at = element_above(d, node)
   while at > 0
-    if d.nodes[at].name == n_fieldset and has_attribute(d, at, "disabled")
+    # What is in its first `legend` stays usable.
+    if d.nodes[at].name == n_fieldset and has_attribute(d, at, "disabled") and below != first_legend(d, at)
       return true
+    below = at
     at = element_above(d, at)
   return false
+
+fn first_legend(d: Document, node: int) -> int
+  let which = get(d.ids, "legend", -1)
+  let at = int(d.nodes[node].first)
+  while at > 0
+    if d.nodes[at].kind == Kind.element and d.nodes[at].name == which
+      return at
+    at = int(d.nodes[at].next)
+  return 0
 
 fn fits_nth(place: int, a: int, b: int) -> bool
   let left = place - b

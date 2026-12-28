@@ -37,9 +37,9 @@ fn fits_state(d: Document, which: int, node: int) -> bool
   if which == st_active
     return contains(d.hot, node)
   if which == st_focus
-    return d.focused == node
+    return has_keys(d, node)
   if which == st_focus_visible
-    return d.focused == node and (d.by_keys or can_type(d, node))
+    return has_keys(d, node) and (d.by_keys or can_type(d, d.focused))
   if which == st_focus_within
     return contains(d.near, node)
   if which == st_target
@@ -77,6 +77,22 @@ fn fits_state(d: Document, which: int, node: int) -> bool
     return can_write(d, node)
   if which == st_placeholder_shown
     return (name == n_textarea or name == n_input and takes_letters(type_in(d, node))) and has_attribute(d, node, "placeholder") and value_now(d, node) == ""
+  return false
+
+# Whether the keys go to an element or to something in its shadow.
+fn has_keys(d: Document, node: int) -> bool
+  if d.focused == node
+    return true
+  if not contains(d.shadows, node) or not contains(d.near, node)
+    return false
+  let at = d.focused
+  while at > 0
+    if at == node
+      return true
+    let above = int(d.nodes[at].parent)
+    if above < 0
+      above = get(d.hosts, at, 0)
+    at = above
   return false
 
 # The type of an `input`, in small letters, where one that isn't known is "text". "" is another element.
@@ -352,6 +368,8 @@ fn is_judged(d: Document, node: int) -> bool
     return true
   if is_disabled(d, node) or has_attribute(d, node, "readonly")
     return false
+  if contains(d.own_fields, node)
+    return true
   if name == n_button
     let type = small_letters(attribute(d, node, "type"))
     return type != "button" and type != "reset"
@@ -377,7 +395,9 @@ fn complaint(d: Document, node: int) -> text
       if is_judged(d, one) and complaint(d, one) != ""
         return "x"
     return ""
-  if name == n_button
+  if contains(d.wrong_fields, node)
+    return "x"
+  if name == n_button or contains(d.own_fields, node)
     return ""
   let type = type_in(d, node)
   let must = has_attribute(d, node, "required") and takes_required(d, node)

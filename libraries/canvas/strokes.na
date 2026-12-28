@@ -13,7 +13,7 @@ fn stroke_lines(s: State, p: Path, matrix: [number]) -> Lines
     return out
   let grown = max(growth(s.matrix), 0.000001)
   # The pen keeps its shape in the places that the page uses, so everything happens there.
-  let lines = lines_of(p, joined_matrix(back, matrix), grown)
+  let lines = lines_of(p, joined_matrix(back, matrix), grown, true)
   if length(s.dash) > 0
     lines = dashed(lines, copy(s.dash), s.dash_from)
   for part in 0..length(lines.starts)
@@ -29,52 +29,106 @@ fn stroke_part(s: State, lines: Lines, part: int, grown: number, out: Lines)
   let half = s.width / 2.0
   # The same point twice has no direction.
   let points: [number] = []
+  let ways: [number] = []
   let at = lines.starts[part]
-  while at < end_of(lines, part)
+  let end = end_of(lines, part)
+  while at < end
     let x = lines.places[at]
     let y = lines.places[at + 1]
     let last = length(points)
     if last == 0 or abs(points[last - 2] - x) > 0.00001 or abs(points[last - 1] - y) > 0.00001
       push(points, x, y)
+      for i in 0..4
+        push(ways, lines.ways[at * 2 + i])
+    else
+      # It is left the way that the later one is.
+      let k = length(ways) - 2
+      ways[k] = lines.ways[at * 2 + 2]
+      ways[k + 1] = lines.ways[at * 2 + 3]
     at += 2
   let closed = lines.closed[part]
-  if closed and length(points) > 2 and abs(points[0] - points[length(points) - 2]) <= 0.00001 and abs(points[1] - points[length(points) - 1]) <= 0.00001
+  let last = length(points) - 2
+  if closed and last > 0 and abs(points[0] - points[last]) <= 0.00001 and abs(points[1] - points[last + 1]) <= 0.00001
+    # The first point is reached the way that the last one was.
+    ways[0] = ways[last * 2]
+    ways[1] = ways[last * 2 + 1]
     pop(points)
     pop(points)
+    for i in 0..4
+      pop(ways)
   let count = length(points) // 2
-  if count == 0 or count == 1 and not closed and end_of(lines, part) - lines.starts[part] <= 2
+  if count == 0
     return
   if count == 1
-    if s.cap == "round"
-      add_fan(out, points[0], points[1], half, 0.0, whole_turn, grown)
-    else if s.cap == "square"
-      add_box(out, points[0] - half, points[1], points[0] + half, points[1], half)
+    # Only a dash can have no length and still a direction, and only its ends show.
+    if length(s.dash) == 0 or closed
+      return
+    let dx = ways[2]
+    let dy = ways[3]
+    if dx == 0.0 and dy == 0.0
+      return
+    add_cap(s, out, points[0], points[1], -dx, -dy, half, grown)
+    add_cap(s, out, points[0], points[1], dx, dy, half, grown)
     return
   let pieces = count - 1
   if closed and count > 2
     pieces = count
   else
     closed = false
+  # The direction at both ends of each piece.
+  let turns: [number] = []
+  for i in 0..pieces
+    let j = (i + 1) % count
+    let dx = points[j * 2] - points[i * 2]
+    let dy = points[j * 2 + 1] - points[i * 2 + 1]
+    let long = hypot(dx, dy)
+    dx /= long
+    dy /= long
+    for k in [i * 4 + 2, j * 4]
+      let wx = ways[k]
+      let wy = ways[k + 1]
+      # One that goes elsewhere belongs to a curve too small to draw.
+      if wx * dx + wy * dy > 0.3
+        push(turns, wx, wy)
+      else
+        push(turns, dx, dy)
   for i in 0..pieces
     let j = (i + 1) % count
     let x1 = points[i * 2]
     let y1 = points[i * 2 + 1]
     let x2 = points[j * 2]
     let y2 = points[j * 2 + 1]
-    let long = hypot(x2 - x1, y2 - y1)
-    let dx = (x2 - x1) / long
-    let dy = (y2 - y1) / long
+    let t = i * 4
     if not closed and i == 0
-      add_cap(s, out, x1, y1, -dx, -dy, half, grown)
+      add_cap(s, out, x1, y1, -turns[t], -turns[t + 1], half, grown)
     if not closed and i == pieces - 1
-      add_cap(s, out, x2, y2, dx, dy, half, grown)
-    add_box(out, x1, y1, x2, y2, half)
+      add_cap(s, out, x2, y2, turns[t + 2], turns[t + 3], half, grown)
+    add_piece(out, x1, y1, x2, y2, turns[t], turns[t + 1], turns[t + 2], turns[t + 3], half)
     if i < pieces - 1 or closed
-      let k = (j + 1) % count
-      let x3 = points[k * 2]
-      let y3 = points[k * 2 + 1]
-      let next = hypot(x3 - x2, y3 - y2)
-      add_corner(s, out, x2, y2, dx, dy, (x3 - x2) / next, (y3 - y2) / next, half, grown)
+      let k = (i + 1) % pieces * 4
+      add_corner(s, out, x2, y2, turns[t + 2], turns[t + 3], turns[k], turns[k + 1], half, grown)
+
+# A piece of a line, whose ends stand square to the direction there. Each side of it is a shape of its own.
+fn add_piece(out: Lines, x1: number, y1: number, x2: number, y2: number, ax: number, ay: number, bx: number, by: number, half: number)
+  if abs(ax - bx) < 0.0000001 and abs(ay - by) < 0.0000001
+    add_box(out, x1, y1, x2, y2, half)
+    return
+  for side in [half, -half]
+    let x3 = x2 - by * side
+    let y3 = y2 + bx * side
+    let x4 = x1 - ay * side
+    let y4 = y1 + ax * side
+    # Where the ends meet, on the inner side of a narrow bend.
+    let cross = ay * bx - ax * by
+    let far = (-(x2 - x1) * bx - (y2 - y1) * by) / cross
+    let near = (-(x2 - x1) * ax - (y2 - y1) * ay) / cross
+    if far / side > 0.0 and far / side < 1.0 and near / side > 0.0 and near / side < 1.0
+      let x = x1 - ay * far
+      let y = y1 + ax * far
+      add_shape(out, [x1, y1, x2, y2, x, y])
+      add_shape(out, [x, y, x3, y3, x4, y4])
+    else
+      add_shape(out, [x1, y1, x2, y2, x3, y3, x4, y4])
 
 # A shape from points, turned around when it goes the other way.
 fn add_shape(out: Lines, take points: [number])
@@ -130,7 +184,7 @@ fn add_corner(s: State, out: Lines, x: number, y: number, ax: number, ay: number
     let from = atan2(y1 - y, x1 - x)
     let sweep = atan2(cross, along)
     if abs(cross) < 0.00001
-      sweep = half_turn
+      sweep = -half_turn
     add_fan(out, x, y, half, from, sweep, grown)
     return
   # How long the point is, against the width: 1 / sin(half of the angle between the lines).
@@ -162,7 +216,7 @@ fn dashed(lines: Lines, take dash: [number], from: number) -> Lines
     let left = 0.0
     if is_real(from)
       left = from - floor(from / whole) * whole
-    while left >= dash[which] and which < length(dash) - 1
+    while (left > dash[which] or left > 0.0 and left == dash[which]) and which < length(dash) - 1
       left -= dash[which]
       which += 1
     left = max(dash[which] - left, 0.0)
@@ -172,6 +226,8 @@ fn dashed(lines: Lines, take dash: [number], from: number) -> Lines
       push(out.starts, length(out.places))
       push(out.closed, false)
       push(out.places, lines.places[begin], lines.places[begin + 1])
+      let way = way_at(lines, begin, begin + 2, end, 0.0)
+      push(out.ways, way[0], way[1], way[0], way[1])
     let at = begin
     while at < end
       let next = at + 2
@@ -189,19 +245,24 @@ fn dashed(lines: Lines, take dash: [number], from: number) -> Lines
         gone += left
         let x = x1 + (x2 - x1) * gone / long
         let y = y1 + (y2 - y1) * gone / long
+        let way = way_at(lines, at, next, end, gone / long)
         if which % 2 == 0
           push(out.places, x, y)
+          push(out.ways, way[0], way[1], way[0], way[1])
         which = (which + 1) % length(dash)
         left = dash[which]
         if which % 2 == 0
           push(out.starts, length(out.places))
           push(out.closed, false)
           push(out.places, x, y)
+          push(out.ways, way[0], way[1], way[0], way[1])
         if length(out.starts) > most_dashes
           return out
       left -= long - gone
       if which % 2 == 0
         push(out.places, x2, y2)
+        for i in 0..4
+          push(out.ways, lines.ways[next * 2 + i])
       at += 2
     let last = length(out.starts) - 1
     if lines.closed[part] and first_on and which % 2 == 0 and last > first
@@ -209,9 +270,35 @@ fn dashed(lines: Lines, take dash: [number], from: number) -> Lines
       let tail = slice(out.places, out.starts[last], length(out.places))
       let head = slice(out.places, out.starts[first] + 2, out.starts[first + 1])
       push_all(tail, head)
+      let turns = slice(out.ways, out.starts[last] * 2, length(out.ways))
+      # Both meet in one point, which is reached by one and left by the other.
+      turns[length(turns) - 2] = out.ways[out.starts[first] * 2 + 2]
+      turns[length(turns) - 1] = out.ways[out.starts[first] * 2 + 3]
+      push_all(turns, slice(out.ways, out.starts[first] * 2 + 4, out.starts[first + 1] * 2))
       let start = out.starts[last]
       while length(out.places) > start
         pop(out.places)
       push_all(out.places, tail)
+      while length(out.ways) > start * 2
+        pop(out.ways)
+      push_all(out.ways, turns)
       # The first one is still there, under the other one.
   return out
+
+# The direction of a line at a share of the piece between two of its points.
+fn way_at(lines: Lines, at: int, next: int, end: int, share: number) -> [number]
+  if next >= end
+    return [0.0, 0.0]
+  let dx = lines.places[next] - lines.places[at]
+  let dy = lines.places[next + 1] - lines.places[at + 1]
+  let ax = lines.ways[at * 2 + 2]
+  let ay = lines.ways[at * 2 + 3]
+  let bx = lines.ways[next * 2]
+  let by = lines.ways[next * 2 + 1]
+  if ax * dx + ay * dy > 0.0 and bx * dx + by * dy > 0.0
+    dx = ax + (bx - ax) * share
+    dy = ay + (by - ay) * share
+  let long = hypot(dx, dy)
+  if not (long > 0.0)
+    return [0.0, 0.0]
+  return [dx / long, dy / long]

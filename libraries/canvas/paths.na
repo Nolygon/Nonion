@@ -435,14 +435,16 @@ fn arc_between(p: Path, m: [number], across: number, down: number, turn: number,
   p.x = x
   p.y = y
 
-# Lines. `places` has two numbers for each point, `starts` where each part begins there, and `closed` whether it goes back.
-record Lines places:[number] starts:[int] closed:[bool]
+# Lines. `places` has two numbers for each point, `starts` where each part begins there, and `closed` whether it goes back. `ways` is only
+# there for lines that get a width: the direction in which each point is reached and the one in which it is left, as four numbers. They
+# are 0 where the line is straight.
+record Lines places:[number] starts:[int] closed:[bool] ways:[number]
 
 fn flat_lines(p: Path, m: [number]) -> Lines
-  return lines_of(p, m, 1.0)
+  return lines_of(p, m, 1.0, false)
 
 # `larger` says how much larger the lines are on the surface in the end, so that curves get enough of them.
-fn lines_of(p: Path, m: [number], larger: number) -> Lines
+fn lines_of(p: Path, m: [number], larger: number, with_ways: bool) -> Lines
   let out = Lines()
   let from = p
   let at = 0
@@ -454,6 +456,8 @@ fn lines_of(p: Path, m: [number], larger: number) -> Lines
       if length(out.starts) > 0 and length(out.places) - out.starts[length(out.starts) - 1] <= 2 and not out.closed[length(out.closed) - 1]
         while length(out.places) > out.starts[length(out.starts) - 1]
           pop(out.places)
+        while length(out.ways) > length(out.places) * 2
+          pop(out.ways)
         pop(out.starts)
         pop(out.closed)
       push(out.starts, length(out.places))
@@ -478,6 +482,17 @@ fn lines_of(p: Path, m: [number], larger: number) -> Lines
         push(out.places, held_near(u * u * u * x + 3.0 * u * u * t * x1 + 3.0 * u * t * t * x2 + t * t * t * x3))
         push(out.places, held_near(u * u * u * y + 3.0 * u * u * t * y1 + 3.0 * u * t * t * y2 + t * t * t * y3))
       push(out.places, x3, y3)
+      if with_ways
+        let first = length(out.ways) - 2
+        for i in 0..count + 1
+          let way = way_of_curve(number(i) / number(count), x, y, x1, y1, x2, y2, x3, y3)
+          if i == 0
+            out.ways[first] = way[0]
+            out.ways[first + 1] = way[1]
+          else if i == count
+            push(out.ways, way[0], way[1], 0.0, 0.0)
+          else
+            push(out.ways, way[0], way[1], way[0], way[1])
       x = x3
       y = y3
     else
@@ -485,7 +500,26 @@ fn lines_of(p: Path, m: [number], larger: number) -> Lines
       y = held_near(at_y(m, from.places[at], from.places[at + 1]))
       at += 2
       push(out.places, x, y)
+      if with_ways
+        push(out.ways, 0.0, 0.0, 0.0, 0.0)
   return out
+
+# The direction of a curve at a place from 0 to 1, with a length of 1, or 0 and 0 when it has none.
+fn way_of_curve(t: number, x: number, y: number, x1: number, y1: number, x2: number, y2: number, x3: number, y3: number) -> [number]
+  let u = 1.0 - t
+  let dx = u * u * (x1 - x) + 2.0 * u * t * (x2 - x1) + t * t * (x3 - x2)
+  let dy = u * u * (y1 - y) + 2.0 * u * t * (y2 - y1) + t * t * (y3 - y2)
+  if hypot(dx, dy) < 0.000001
+    # A point that pulls lies on an end.
+    dx = u * (x2 - x) + t * (x3 - x1)
+    dy = u * (y2 - y) + t * (y3 - y1)
+  if hypot(dx, dy) < 0.000001
+    dx = x3 - x
+    dy = y3 - y
+  let long = hypot(dx, dy)
+  if not (long > 0.000001) or not is_real(long)
+    return [0.0, 0.0]
+  return [dx / long, dy / long]
 
 fn held_near(x: number) -> number
   if x > -far_away and x < far_away

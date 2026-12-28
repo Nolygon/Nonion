@@ -1026,6 +1026,44 @@ fn test_shadows()
   nonion.dress(page, looks)
   expect(words_shown(page, looks) == "in light end nothing" and nonion.shown_above(page, p) == in_shadow(page, shadows[0], "slot"))
 
+fn test_own_fields()
+  let page = nonion.parse("<style>x-f { width: 10px } x-f:disabled { width: 20px } x-f:invalid { width: 30px } x-f:state(on) { height: 7px } form:invalid { width: 40px } button:disabled { width: 50px } x-f:focus { color: red }</style><form><x-f></x-f></form><fieldset disabled><legend><button>a</button></legend><legend><input></legend><x-f id=off></x-f></fieldset><x-s><b>1</b><i>2</i></x-s>", false)
+  let looks = nonion.new_looks(600.0, 400.0)
+  let fields: [int] = []
+  for node in nonion.elements(page)
+    if nonion.name_of(page, node) == "x-f"
+      push(fields, node)
+      page.own_fields[node] = []
+  let form = first_of(page, "form")
+  nonion.dress(page, looks)
+  expect(nonion.value_text(looks, fields[0], "width") == "10px" and nonion.value_text(looks, fields[1], "width") == "20px")
+  expect(not nonion.is_off(page, first_of(page, "button")) and nonion.is_off(page, first_of(page, "input")))
+  nonion.mark_wrong(page, fields[0], true)
+  nonion.put_states(page, fields[0], ["on"])
+  nonion.dress(page, looks)
+  expect(nonion.value_text(looks, fields[0], "width") == "30px" and nonion.value_text(looks, form, "width") == "40px" and nonion.value_text(looks, fields[0], "height") == "7px")
+  nonion.mark_wrong(page, fields[0], false)
+  nonion.put_states(page, fields[0], [])
+  nonion.dress(page, looks)
+  expect(nonion.value_text(looks, fields[0], "width") == "10px" and nonion.value_text(looks, fields[0], "height") != "7px")
+  # A host counts as the place of the keys when they go to something in its shadow.
+  let shadow = nonion.make_node(page, nonion.Kind.fragment, "", "")
+  let inner = nonion.make_node(page, nonion.Kind.element, "input", "")
+  nonion.put_node(page, inner, shadow, 0)
+  nonion.show_shadow(page, fields[0], shadow)
+  nonion.give_keys(page, inner)
+  nonion.dress(page, looks)
+  expect(nonion.value_text(looks, fields[0], "color") == "rgb(255, 0, 0)" and nonion.value_text(looks, fields[1], "color") != "rgb(255, 0, 0)")
+  # Slots that only show what a script gives them.
+  let host = first_of(page, "x-s")
+  let other = nonion.make_node(page, nonion.Kind.fragment, "", "")
+  let slot = nonion.make_node(page, nonion.Kind.element, "slot", "")
+  nonion.put_node(page, slot, other, 0)
+  page.by_hand[other] = true
+  page.assigned[first_of(page, "i")] = slot
+  nonion.show_shadow(page, host, other)
+  expect(nonion.shown_above(page, first_of(page, "i")) == slot and nonion.shown_above(page, first_of(page, "b")) != slot)
+
 fn in_shadow(page: nonion.Document, shadow: int, name: text) -> int
   let at = page.nodes[shadow].first
   while at > 0 and nonion.name_of(page, at) != name
