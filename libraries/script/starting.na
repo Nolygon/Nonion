@@ -66,7 +66,7 @@ fn begin_script(e: Engine, p: Page, d: nonion.Document, n: int)
     return
   let one = Waiting(node=n, words=words, address=page_address(d), is_module=kind == 2)
   if not has_source
-    keep_nonce(p, asked)
+    keep_nonce(p, asked, one.address)
   let is_async = nonion.has_attribute(d, n, "async") or state == 0
   if is_async
     one.how = How.any_time
@@ -91,7 +91,7 @@ fn begin_script(e: Engine, p: Page, d: nonion.Document, n: int)
     if not may_get(e, p, d, asked)
       fire_later(e, p, object_of(e, p, n), "error")
       return
-    keep_nonce(p, asked)
+    keep_nonce(p, asked, asked.address)
     one.has_file = true
     one.words = ""
     if kind == 1
@@ -103,7 +103,7 @@ fn begin_script(e: Engine, p: Page, d: nonion.Document, n: int)
           credentials = "same-origin"
       one.number = begin_load(e, p, d, Transfer(what=Transfers.script, target=object_of(e, p, n), value=undefined, asked=[copy(asked)]), "GET", one.address, [], "", mode, credentials, "follow")
     else
-      want_module(e, p, d, one.address, "", asked.sums)
+      want_module(e, p, d, one.address, "", asked)
       one.is_there = true
   else
     one.is_there = true
@@ -189,10 +189,11 @@ fn see_new_nodes(e: Engine, p: Page, d: nonion.Document, from: int)
         add_flag(e, object_of(e, p, 0), is_strange)
       if d.nodes[n].attributes > 0
         if name == "meta"
-          meta_policy(e, p, d, n)
+          meta_policy(e, p, d, n, n)
         else if name == "base"
           check_base(e, p, d, n)
         find_handlers(e, p, d, n)
+        judge_look(e, p, d, n)
         if nonion.has_attribute(d, n, "nonce")
           hide_nonce(e, p, d, n)
       if length(p.definitions) > 0 and definition_for(p, d, n) >= 0
@@ -208,7 +209,9 @@ fn see_new_nodes(e: Engine, p: Page, d: nonion.Document, from: int)
 fn read_more(e: Engine, p: Page, d: nonion.Document) -> int
   let from = length(d.nodes)
   let n = nonion.read_on(d)
+  p.is_parsed = true
   see_new_nodes(e, p, d, from)
+  p.is_parsed = false
   if n > 0
     if length(e.jobs) > 0
       after_callback(e, p)
@@ -267,7 +270,7 @@ fn element_arrived(e: Engine, p: Page, d: nonion.Document, n: int)
   if name == "img"
     want_picture(e, p, d, n)
   else if name == "meta"
-    meta_policy(e, p, d, n)
+    meta_policy(e, p, d, n, length(d.nodes))
   else if name == "base"
     check_base(e, p, d, n)
   else if name == "video" or name == "audio"
@@ -282,7 +285,11 @@ fn element_arrived(e: Engine, p: Page, d: nonion.Document, n: int)
         want_picture(e, p, d, next)
       next = d.nodes[next].next
   else if name == "style"
-    fire_later(e, p, object_of(e, p, n), "load")
+    judge_sheet(e, p, d, n)
+    if not d.guards_sheets or contains(d.good_sheets, n)
+      fire_later(e, p, object_of(e, p, n), "load")
+    else
+      fire_later(e, p, object_of(e, p, n), "error")
   else if name == "iframe" or name == "frame"
     if contains(p.inner, n)
       frame_goes(e, p, d, n)
@@ -297,7 +304,11 @@ fn element_arrived(e: Engine, p: Page, d: nonion.Document, n: int)
         if has_word(rel, "modulepreload")
           let to = Address()
           if address_from(trim(nonion.attribute(d, n, "href")), base_of(p, d), to)
-            want_module(e, p, d, address_text(to), "", nonion.attribute(d, n, "integrity"))
+            let asked = Asked(kind="script-src-elem", address=address_text(to), nonce=usable_nonce(p, d, n), sums=nonion.attribute(d, n, "integrity"), by_page=p.is_parsed, node=n)
+            if not may_get(e, p, d, asked)
+              fire_later(e, p, object_of(e, p, n), "error")
+              return
+            want_module(e, p, d, asked.address, "", asked)
         fire_later(e, p, object_of(e, p, n), "load")
 
 fn want_sheet(e: Engine, p: Page, d: nonion.Document, n: int, name: text)
@@ -309,12 +320,19 @@ fn want_sheet(e: Engine, p: Page, d: nonion.Document, n: int, name: text)
   if length(p.policies) > 0
     # The program asks once more when it loads the sheet, and doesn't know the nonce.
     p.good_sheets[address_text(to)] = true
+  let sums = more_sums(get(p.sheet_sums, name, ""), nonion.attribute(d, n, "integrity"))
+  if sums != ""
+    p.sheet_sums[name] = sums
+  if state == sheet_there and sums != "" and not fits_all(sums, get(p.looks[0].files, name, ""))
+    # Two links want the same file, and it isn't what this one says.
+    say(p, "error", "the hash in `integrity` doesn't fit " + name)
+    p.looks[0].files[name] = ""
+    p.sheet_states[name] = sheet_failed
+    styles_changed(d)
+    state = sheet_failed
   if state == 0
     p.sheet_states[name] = sheet_wanted
     let want = Want(what=Wants.sheet, address=name)
-    let sums = nonion.attribute(d, n, "integrity")
-    if best_sum(sums) >= 0
-      p.sheet_sums[name] = sums
     if nonion.has_attribute(d, n, "crossorigin")
       want.asks_leave = true
       want.sends_cookies = lower_ascii(nonion.attribute(d, n, "crossorigin")) == "use-credentials"
@@ -465,17 +483,24 @@ fn module_kind(type: text) -> text
     return "style-src-elem"
   return "script-src-elem"
 
-# What a script imports has the nonce of the script. We only know the last one that was allowed, which is the same for nearly every page.
-fn keep_nonce(p: Page, asked: Asked)
+# What a script imports has the nonce of the script.
+fn keep_nonce(p: Page, asked: Asked, address: text)
   if asked.nonce != ""
-    p.module_nonce = copy(asked.nonce)
+    p.module_nonces[address] = copy(asked.nonce)
 
-fn want_module(e: Engine, p: Page, d: nonion.Document, to: text, type: text, sums: text)
+# `from` is the script that wants it, or `asked` has the nonce of an element.
+fn want_module(e: Engine, p: Page, d: nonion.Document, to: text, type: text, asked: Asked)
   let key = type + " " + to
+  p.module_sums[key] = more_sums(get(p.module_sums, key, ""), asked.sums)
   if contains(p.module_states, key)
+    if p.module_states[key] == module_there and not fits_all(p.module_sums[key], p.module_words[key])
+      p.module_states[key] = module_lost
+      say(p, "error", "the hash in `integrity` doesn't fit " + to)
     return
   p.module_states[key] = module_wanted
-  begin_load(e, p, d, Transfer(what=Transfers.module, target=undefined, value=undefined, words=key, asked=[Asked(kind=module_kind(type), nonce=copy(p.module_nonce), sums=copy(sums), address=copy(to))]), "GET", to, [], "", "cors", "same-origin", "follow")
+  if not contains(p.module_nonces, to)
+    keep_nonce(p, asked, to)
+  begin_load(e, p, d, Transfer(what=Transfers.module, target=undefined, value=undefined, words=key, asked=[Asked(kind=module_kind(type), nonce=copy(asked.nonce), sums=copy(asked.sums), by_page=asked.by_page, address=copy(to))]), "GET", to, [], "", "cors", "same-origin", "follow")
 
 # https://html.spec.whatwg.org/multipage/webappapis.html#import-maps
 fn read_import_map(e: Engine, p: Page, d: nonion.Document, words: text)
@@ -559,7 +584,7 @@ fn answer_modules(e: Engine, p: Page, d: nonion.Document) -> bool
     let key = type + " " + to
     let state = get(p.module_states, key, 0)
     if state == 0
-      want_module(e, p, d, to, type, "")
+      want_module(e, p, d, to, type, Asked(nonce=get(p.module_nonces, ask.from, "")))
       any = true
     if state == module_there
       let m = find_module(e, to, type)
@@ -592,7 +617,10 @@ fn part_arrived(e: Engine, p: Page, d: nonion.Document, t: Transfer, one: Arriva
     return
   let fine = not one.failed and one.status >= 200 and one.status < 300
   if t.what == Transfers.module
-    if fine
+    if fine and not fits_all(get(p.module_sums, t.words, ""), one.body)
+      p.module_states[t.words] = module_lost
+      say(p, "error", "the hash in `integrity` doesn't fit " + t.address)
+    else if fine
       p.module_words[t.words] = clean_text(one.body)
       p.module_states[t.words] = module_there
     else
@@ -805,6 +833,12 @@ fn do_task(e: Engine, p: Page, d: nonion.Document, one: Task)
   match one.what
     Tasks.promise
       resolve_promise(e, one.target, one.value)
+    Tasks.tell_policy
+      let n = node_in(e, one.target)
+      if n > 0 and not is_connected(p, d, n)
+        # Its element isn't in the page, so the page hears it.
+        one.target = object_of(e, p, 0)
+      send_event(e, p, d, one.value, one.target)
     Tasks.leave_full
       if one.value == true_value or length(p.fulls) > 0
         leave_step(e, p, one.value == true_value)

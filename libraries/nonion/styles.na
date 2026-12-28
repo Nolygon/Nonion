@@ -108,7 +108,7 @@ fn read_tree(l: Looks, d: Document, top: int)
   while at > 0
     if d.nodes[at].kind == Kind.element and (d.nodes[at].space == Space.html or d.nodes[at].space == Space.svg and d.nodes[at].name == n_style)
       let name = d.nodes[at].name
-      if name == n_style
+      if name == n_style and sheet_counts(d, at)
         let type = small_letters(attribute(d, at, "type"))
         if (type == "" or type == "text/css") and media_text_fits(l, attribute(d, at, "media"))
           read_sheet(l, d, sheet_words(d, at), level_sheet)
@@ -119,6 +119,10 @@ fn read_tree(l: Looks, d: Document, top: int)
     at = next_node(d, at, top)
   if contains(d.sheets, top)
     read_sheet(l, d, d.sheets[top], level_sheet)
+
+# Whether the policy of the page lets this `style` element count. What a script makes of its rules later is the script's.
+fn sheet_counts(d: Document, node: int) -> bool
+  return not d.guards_sheets or contains(d.good_sheets, node) and (contains(d.sheets, node) or d.good_sheets[node] == inner_text(d, node))
 
 # What is in a `style` element, or what a script made of it.
 fn sheet_words(d: Document, node: int) -> text
@@ -147,7 +151,7 @@ fn tree_sign(d: Document, top: int) -> text
   while at > 0
     if d.nodes[at].kind == Kind.element and (d.nodes[at].space == Space.html or d.nodes[at].space == Space.svg and d.nodes[at].name == n_style)
       let name = d.nodes[at].name
-      if name == n_style
+      if name == n_style and sheet_counts(d, at)
         out += f"\nstyle {small_letters(attribute(d, at, "type"))} {attribute(d, at, "media")}\n{sheet_words(d, at)}"
       else if name == n_link and has_attribute(d, at, "href")
         out += f"\nlink {has_attribute(d, at, "disabled")} {attribute(d, at, "rel")} {attribute(d, at, "media")} {attribute(d, at, "href")}"
@@ -488,7 +492,7 @@ fn style_node(l: Looks, d: Document, node: int, lists: Ranks)
       let drawn = drawn_attributes(d, node)
       if drawn != ""
         add_own(l, d, drawn, level_old, lists.ranks)
-    let own = attribute(d, node, "style")
+    let own = look_words(d, node)
     if own != ""
       add_own(l, d, own, level_inline, lists.ranks)
   let outer = above_seen(d, node)
