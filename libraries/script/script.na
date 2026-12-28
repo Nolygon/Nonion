@@ -11,6 +11,7 @@
 
 use values
 use heap
+use closer
 use letters
 use shapes
 use objects
@@ -189,6 +190,9 @@ record Engine
   # Texts that are names, by their hash. There is only one of each.
   atoms: [int]
   atom_count = 0
+  # Where the next new name goes, and the end of the room for them.
+  names_at = 0
+  names_end = 0
   letters: [int]
   words: {int: int}
   # The first shape for each prototype.
@@ -216,6 +220,14 @@ record Engine
   # Blocks that were made while something still runs, up to `fresh_at`. Nothing else knows them yet, so they stay.
   fresh: [int]
   fresh_at = 0
+  # For `closer.na`: whether `clean_up` writes down which blocks somebody outside of `cells` knows, whether it goes through blocks just now,
+  # those blocks, and how many free cells stayed between others the last time.
+  sees_outside = false
+  follows = false
+  held_places: [int]
+  stays_scattered = 0
+  # How many cells have to be free in pieces that can't go back to the system, so that moving blocks is worth it.
+  least_scattered = 131072
   # Whether what runs now comes from a click or a key of the person.
   by_person = false
   # Whether the person ever clicked or typed in the page, which sound waits for. And whether the program answers `Page.film_orders`: without
@@ -1145,13 +1157,14 @@ fn run_page(e: Engine, most: number64) -> bool
 
 # For when a page has been quiet for a few seconds, and never while a script runs: frees what no script can reach any more and gives that
 # memory back. A program that also wants to give back its own should call `free_unused` afterwards.
+# Objects can be in another place afterwards, so a program can't use one from before, such as the promise that `run_module` gave it.
 fn tidy(e: Engine)
   for p in e.pages
     for d in p.documents
       nonion.rest_page(d)
   tidy_cells(e)
   tidy_wasm(e)
-  if e.depth == 0 and e.top == 0 and length(e.stack) > first_stack
+  if rests(e) and length(e.stack) > first_stack
     e.stack = filled(first_stack, 0)
 
 # What the script heap holds, in MB and in blocks, for a look at the memory of a page. After `tidy`, everything but the free part is in use.

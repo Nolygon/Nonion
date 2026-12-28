@@ -4,8 +4,8 @@
 #     tests_js test262 <folder of test262> <list of files> <known.txt>
 #
 # Each script in `tests/js` prints lines, and the file with `.txt` next to it has what Node prints there, apart from the words of
-# mistakes. test262 has the public tests of JavaScript. `known.txt` names the ones that go wrong, so that others are noticed. The files
-# in the list are named from the folder on, one in each line.
+# mistakes. `closer.js` runs in several turns, and memory is tidied in between. test262 has the public tests of JavaScript.
+# `known.txt` names the ones that go wrong, so that others are noticed. The files in the list are named from the folder on, one in each line.
 use script
 
 record Test source="" includes:[text] flags:[text] phase="" mistake=""
@@ -206,11 +206,45 @@ fn run_test262(root: text, list: text, known: text) -> int or mistake
   print(f"test262: {right} right, {wrong} wrong, {other} of them not as known.txt says")
   return other
 
+# Makes a heap with many holes, moves what is left together in between, and looks whether everything is still there.
+fn test_closer(folder: text) -> int or mistake
+  let e = script.new_engine()
+  e.least_scattered = 0
+  script.add_test_tools(e)
+  script.run_script(e, try read_file(folder + "/closer.js"), "closer.js")
+  script.run_jobs(e)
+  for round in 0..3
+    let began = clock()
+    script.tidy(e)
+    if environment("CLOSER_TIMES") != ""
+      print(f"tidy took {(clock() - began) // 1000} ms: " + script.heap_weight(e))
+    # Nearly everything that is free is in one piece then, and goes back to the system.
+    let weight = split(replace(script.heap_weight(e), ",", ""), " ")
+    let back = number(weight[10]) else 0.0
+    let free = number(weight[3]) else 0.0
+    if back < free * 0.9
+      push(e.says, "too much stays scattered: " + script.heap_weight(e))
+    script.run_script(e, "look()", "look.js")
+    if script.has_failed(e)
+      push(e.says, "mistake: " + script.shown_mistake(e))
+    script.run_jobs(e)
+  let bad = 0
+  for line in e.says
+    if line != "good"
+      print("closer: " + line)
+      bad += 1
+  if length(e.says) != 6
+    print(f"closer: {length(e.says)} lines and not 6")
+    bad += 1
+  if bad == 0
+    print("closer: right")
+  return bad
+
 fn main()
   let words = args()
   let bad = 0
   if length(words) == 1
-    bad = try run_scripts(words[0])
+    bad = try run_scripts(words[0]) + try test_closer(words[0])
   else if length(words) == 4 and words[0] == "test262"
     bad = try run_test262(words[1], words[2], words[3])
   else

@@ -112,6 +112,9 @@ fn mark_value(e: Engine, v: int)
 
 fn mark_place(e: Engine, at: int)
   let head = e.cells[at]
+  if e.sees_outside
+    if not e.follows
+      hold_place(e, at)
   if bit_and(head, mark_bit) != 0
     return
   e.cells[at] = bit_or(head, mark_bit)
@@ -119,7 +122,10 @@ fn mark_place(e: Engine, at: int)
     push(e.marking, at)
 
 fn is_marked(e: Engine, at: int) -> bool
-  return bit_and(e.cells[at], mark_bit) != 0
+  let out = bit_and(e.cells[at], mark_bit) != 0
+  if out and e.sees_outside and not e.follows
+    hold_place(e, at)
+  return out
 
 # Whether something that is only remembered loosely is still used.
 fn is_alive(e: Engine, v: int) -> bool
@@ -129,6 +135,7 @@ fn is_alive(e: Engine, v: int) -> bool
   return is_marked(e, bit_and(v, 281474976710655))
 
 fn follow_marks(e: Engine)
+  e.follows = true
   while length(e.marking) > 0
     let at = pop(e.marking)
     let head = e.cells[at]
@@ -161,6 +168,7 @@ fn follow_marks(e: Engine)
       let v = e.cells[i]
       if v < 0
         mark_value(e, v)
+  e.follows = false
 
 # The same, and whoever can reach one node of a page can reach all nodes of its tree.
 fn follow_all(e: Engine)
@@ -177,6 +185,8 @@ fn follow_all(e: Engine)
       follow_marks(e)
 
 fn clean_up(e: Engine)
+  e.names_at = 0
+  e.names_end = 0
   if e.next < e.end
     e.cells[e.next] = e.end - e.next
   clear(e.weak)
@@ -253,11 +263,16 @@ fn clean_up(e: Engine)
     if length(e.pages) > 0
       sweep_pages(e)
   sweep_wasm(e)
+  if e.sees_outside
+    # What was found stands there with its place, so it has to be found again.
+    for i in 0..length(e.caches) // 6
+      for k in 1..5
+        e.caches[i * 6 + k] = 0
   forget_caches(e)
   forget_atoms(e)
   let gone: [int] = []
   for proto, shape in e.roots
-    if not is_marked(e, shape)
+    if bit_and(e.cells[shape], mark_bit) == 0
       push(gone, proto)
   for proto in gone
     remove(e.roots, proto)
@@ -273,17 +288,33 @@ fn clean_up(e: Engine)
     i += 2
   give_back(e, i, 16384)
 
+# How much of the stack is always in use.
+const first_top = 8
+
+# Whether no script stands still in the middle of something.
+fn rests(e: Engine) -> bool
+  return e.top <= first_top and e.depth == 0
+
 # Looks for free cells while nothing runs, and gives back what is free. The first cell of a free place says how long it is and stays, and
 # nobody reads the others before they are written.
 fn tidy_cells(e: Engine)
   if e.used > 100000
     e.fresh_at = 0
     clean_up(e)
+  # Nothing may run now, because what runs has places that nobody else knows.
+  if rests(e) and scattered_cells(e) > max(e.stays_scattered, e.least_scattered)
+    e.fresh_at = 0
+    e.sees_outside = true
+    clean_up(e)
+    e.sees_outside = false
+    move_together(e)
+    # What stays scattered now will also do so the next time.
+    e.stays_scattered = scattered_cells(e) * 3 // 2
   let count = length(e.runs)
-  # A long free end goes away for good. The rest moves then, which is only worth it when that is short.
+  # A long free end goes away for good. The rest is copied then, which is only worth it when enough goes.
   if count > 0 and e.run_at == 0
     let from = e.runs[count - 2]
-    if e.runs[count - 1] == length(e.cells) and from < length(e.cells) // 2 and length(e.cells) - from > 131072
+    if e.runs[count - 1] == length(e.cells) and from < length(e.cells) // 4 * 3 and length(e.cells) - from > 131072
       e.cells = slice(e.cells, 0, from)
       pop(e.runs)
       pop(e.runs)
@@ -354,8 +385,13 @@ fn follow_weak(e: Engine)
     while k + 1 < at + size
       let key = e.cells[k]
       if key != nothing
-        if is_alive(e, key)
+        e.follows = true
+        let lives = is_alive(e, key)
+        e.follows = false
+        if lives
+          e.follows = true
           mark_value(e, e.cells[k + 1])
+          e.follows = false
         else
           let place = bit_and(key, 281474976710655)
           push(e.waiting, e.cells[k + 1], get(e.waits, place, -1))
@@ -366,6 +402,8 @@ fn follow_weak(e: Engine)
   e.has_waits = false
   clear(e.waiting)
   e.waits = {}
+  # Only blocks ask now, and those are told when something moves.
+  e.follows = true
   for at in e.weak
     let size = size_at(e, at)
     let k = at + 2
@@ -375,6 +413,7 @@ fn follow_weak(e: Engine)
         e.cells[k] = nothing
         e.cells[k + 1] = undefined
       k += 2
+  e.follows = false
 
 # What `heap_weight` in `script.na` says.
 fn weigh_cells(e: Engine) -> text
