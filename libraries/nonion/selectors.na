@@ -1,6 +1,6 @@
 # Reads selectors such as `main > p.note:first-child`, and says which elements they fit: https://www.w3.org/TR/selectors-4/
 
-enum Check any tag id class attribute nth nth_last nth_type nth_last_type is unless has anchor root empty link enabled disabled checked state lang never always scope host slotted own_state part below child next later
+enum Check any tag id class attribute nth nth_last nth_type nth_last_type is unless has anchor root empty link enabled disabled checked state lang never always scope host slotted own_state part begins ends below child next later
 
 # One step of a selector. They stand from the last element to the first one, because most elements already differ in the last.
 #   name     of a tag, a class, an id or an attribute, in small letters. `other` is the name as it was written, or the selectors
@@ -334,6 +334,10 @@ fn read_pseudo(l: Looks, d: Document, start: int, to: int, how: Selecting, steps
       part.check = Check.scope
     else if name == "empty"
       part.check = Check.empty
+    else if name == "-nonion-begins"
+      part.check = Check.begins
+    else if name == "-nonion-ends"
+      part.check = Check.ends
     else if name == "link"
       part.check = Check.link
     else if name == "any-link"
@@ -749,6 +753,21 @@ fn fits_part(l: Looks, d: Document, part: Part, node: int) -> bool
           return false
         at = d.nodes[at].next
       return true
+    Check.begins
+      # Nothing but space in front of it, for old pages.
+      let at = d.nodes[d.nodes[node].parent].first
+      while at > 0 and at != node
+        if not is_only_space(d, at)
+          return false
+        at = d.nodes[at].next
+      return true
+    Check.ends
+      let at = d.nodes[node].next
+      while at > 0
+        if not is_only_space(d, at)
+          return false
+        at = d.nodes[at].next
+      return true
     Check.link
       let name = d.nodes[node].name
       return (name == n_a or name == n_area) and has_attribute(d, node, "href")
@@ -1031,3 +1050,8 @@ fn read_classes(l: Looks, d: Document, node: int)
         from = end
     at = d.attributes[at].next
   l.class_count[node] = length(l.classes) - l.class_from[node]
+
+fn is_only_space(d: Document, node: int) -> bool
+  if d.nodes[node].kind == Kind.element
+    return false
+  return d.nodes[node].kind != Kind.words or trim(words_of(d, node)) == ""

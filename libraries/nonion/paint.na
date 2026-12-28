@@ -199,7 +199,12 @@ fn paint_layer(d: Document, l: Looks, g: Plan, box: int, outer: int)
     if cuts_off(l, g, at)
       cut_to(l, g, at)
       cuts += 1
-    at = g.boxes[at].parent
+    # What lies between a box with a place of its own and the one that it's told from doesn't cut it off.
+    let position = word_in(style_in(l, g, at), p_position)
+    if g.boxes[at].shape != Shape.words and (position == w_absolute or position == w_fixed)
+      at = around_of(l, g, at)
+    else
+      at = g.boxes[at].parent
   let pin = get(g.pin_of, box, 0)
   let pin_before = g.pin
   if pin > 0
@@ -267,7 +272,20 @@ fn cuts_off(l: Looks, g: Plan, box: int) -> bool
   let shape = g.boxes[box].shape
   if shape == Shape.picture or shape == Shape.words
     return false
-  return word_in(style_in(l, g, box), p_overflow_x) != w_visible and box != g.root and box != g.canvas and g.boxes[box].shape != Shape.inline
+  return word_in(style_in(l, g, box), p_overflow_x) != w_visible and box != g.root and not is_for_window(l, g, box) and g.boxes[box].shape != Shape.inline
+
+# Whether the window takes the `overflow` of a box: that of `body`, when `html` has none. https://drafts.csswg.org/css-overflow-3/#overflow-propagation
+fn is_for_window(l: Looks, g: Plan, box: int) -> bool
+  return box == g.body and word_in(style_in(l, g, g.root), p_overflow_x) == w_visible
+
+# Whether a person can't scroll the page, because it says so.
+fn stands_still(l: Looks, g: Plan) -> bool
+  if g.root == 0
+    return false
+  let word = word_in(style_in(l, g, g.root), p_overflow_y)
+  if word == w_visible and g.body > 0
+    word = word_in(style_in(l, g, g.body), p_overflow_y)
+  return word == w_hidden
 
 # Cuts off what comes next at the lines of a box.
 fn cut_to(l: Looks, g: Plan, box: int)
@@ -735,6 +753,9 @@ fn show_picture(d: Document, l: Looks, g: Plan, s: Style, b: Box, left: number, 
       show(g, Drawing(kind=Draw.frame, left=left, top=top, w=w, h=h, thick=1.0, color=4290822336))
     show(g, Drawing(kind=Draw.word, which=b.label, left=left + pick(low > 4.0, 4.0, 0.0), top=top + ink.line_up + pick(low > 4.0, 2.0, 0.0), size=ink.size, color=word_in(s, p_color), w=word_wide(g, ink, b.label)))
     show(g, Drawing(kind=Draw.uncut))
+    return
+  if picture.frame > 0
+    show_round(g, Drawing(kind=Draw.picture, color=4294967295, left=left, top=top, w=w, h=h, which=b.from), inner_corners(corners_of(l, s, b.w, b.w, b.h), top - b.top, b.left + b.w - left - w, b.top + b.h - top - h, left - b.left))
     return
   if picture.w <= 0.0 or picture.h <= 0.0
     return
