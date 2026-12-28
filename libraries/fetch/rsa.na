@@ -1,0 +1,91 @@
+# Checking RSA signatures (RFC 8017), in both ways that certificates and TLS have.
+use big
+use hash
+use parts
+
+# `n` and `e` are where the two numbers of the key are in `key`. Without `newer`, the signature has the older form (PKCS #1 v1.5).
+fn is_signed_by_rsa(key: bytes, n: [int], e: [int], kind: int, hash: bytes, signature: bytes, newer: bool) -> bool
+  let size = n[1] - n[0]
+  # Shorter keys can be broken, and longer ones only cost time.
+  if size < 256 or size > 1024 or length(signature) != size or e[1] - e[0] > 4 or e[1] == e[0]
+    return false
+  let parts = (size * 8 + 27) // 28
+  let n1 = from_big(key, n[0], n[1], parts)
+  let e1 = from_big(key, e[0], e[1], 2)
+  if n1[0] % 2 == 0 or e1[0] % 2 == 0 or e1[0] < 3
+    return false
+  let s = from_big(signature, 0, size, parts)
+  if compare_big(s, n1) >= 0
+    return false
+  let r = new_ring(n1)
+  let m = to_big(out_of_ring(r, power(r, into_ring(r, s), e1)), size)
+  if newer
+    let bits = size * 8
+    let top = get_byte(key, n[0])
+    while top < 128
+      top *= 2
+      bits -= 1
+    return is_newer_form(m, bits - 1, kind, hash)
+  return is_same(m, older_form(kind, hash, size))
+
+# What has to come out: 0, 1, many times 255, 0, the name of the hash and the hash.
+fn older_form(kind: int, hash: bytes, size: int) -> bytes
+  let out = bytes(size)
+  let last = 1
+  if kind == 384
+    last = 2
+  else if kind == 512
+    last = 3
+  let long = length(hash)
+  let head = [48, 17 + long, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, last, 5, 0, 4, long]
+  let at = size - long - length(head)
+  put_byte(out, 1, 1)
+  for i in 2..at - 1
+    put_byte(out, i, 255)
+  for i, x in head
+    put_byte(out, at + i, x)
+  put_bytes(out, size - long, hash)
+  return out
+
+# RSA-PSS with a salt as long as the hash.
+fn is_newer_form(all: bytes, bits: int, kind: int, hash: bytes) -> bool
+  let long = length(hash)
+  let size = (bits + 7) // 8
+  let skipped = length(all) - size
+  for i in 0..skipped
+    if get_byte(all, i) != 0
+      return false
+  let m = part_of(all, skipped, length(all))
+  if size < long * 2 + 2 or get_byte(m, size - 1) != 188
+    return false
+  let room = size - long - 1
+  let h = part_of(m, room, room + long)
+  let mask = spread(kind, h, room)
+  let over = size * 8 - bits
+  if shift_right(get_byte(m, 0), 8 - over) != 0
+    return false
+  let db = bytes(room)
+  for i in 0..room
+    put_byte(db, i, bit_xor(get_byte(m, i), get_byte(mask, i)))
+  put_byte(db, 0, bit_and(get_byte(db, 0), shift_right(255, over)))
+  for i in 0..room - long - 1
+    if get_byte(db, i) != 0
+      return false
+  if get_byte(db, room - long - 1) != 1
+    return false
+  return is_same(h, hash_of(kind, joined([bytes(8), copy(hash), part_of(db, room - long, room)])))
+
+# MGF1: as many bytes as wanted out of a few.
+fn spread(kind: int, seed: bytes, size: int) -> bytes
+  let out = bytes(size)
+  let at = 0
+  let round = 0
+  while at < size
+    let count = bytes(4)
+    put_big32(count, 0, round)
+    let one = hash_of(kind, joined([copy(seed), count]))
+    for i in 0..min(length(one), size - at)
+      put_byte(out, at + i, get_byte(one, i))
+    at += length(one)
+    round += 1
+  return out

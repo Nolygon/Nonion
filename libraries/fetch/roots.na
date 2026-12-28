@@ -1,0 +1,100 @@
+# The authorities that this computer trusts.
+use certificate
+use names
+use net
+use parts
+
+library "crypt32.dll"
+  fn w_open_store(way: int, name: text) -> int = "CertOpenSystemStoreA"
+  fn w_next_certificate(store: int, last: int) -> int = "CertEnumCertificatesInStore"
+  fn w_close_store(store: int, how: int32) -> int32 = "CertCloseStore"
+
+fn read_roots() -> Roots
+  let r = Roots()
+  if platform() == "windows"
+    let refused = {"": true}
+    for one in from_store("Disallowed")
+      refused[text_of(one, 0, length(one))] = true
+    for name in ["ROOT", "AuthRoot"]
+      for one in from_store(name)
+        if not contains(refused, text_of(one, 0, length(one)))
+          add_root(r, read_certificate(one))
+    # Windows only gets most of them when one of its own programs asks for them, so the list of Mozilla fills that up.
+    for one in from_text(embed("roots.pem"))
+      if not contains(refused, text_of(one, 0, length(one)))
+        add_root(r, read_certificate(one))
+    return r
+  for path in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"]
+    if exists(path)
+      let all = read_file(path) else ""
+      for one in from_text(all)
+        add_root(r, read_certificate(one))
+      if r.count > 0
+        return r
+  return r
+
+fn from_store(name: text) -> [bytes]
+  let out: [bytes] = []
+  if platform() == "windows"
+    let store = w_open_store(0, name)
+    if store == 0
+      return out
+    let one = w_next_certificate(store, 0)
+    while one != 0
+      let about = bytes(24)
+      w_copy(about, one, 24)
+      let size = get_int32(about, 16)
+      if size > 0 and size < 65536
+        let b = bytes(size)
+        w_copy(b, get_int(about, 8), size)
+        push(out, b)
+      one = w_next_certificate(store, one)
+    w_close_store(store, 0)
+  return out
+
+# All certificates in a file that has them as letters.
+fn from_text(all: text) -> [bytes]
+  let out: [bytes] = []
+  let part: [text] = []
+  let inside = false
+  for line in lines(all)
+    if starts_with(line, "-----BEGIN CERTIFICATE-----")
+      inside = true
+      clear(part)
+    else if starts_with(line, "-----END CERTIFICATE-----")
+      if inside
+        push(out, from_letters(join(part, "")))
+      inside = false
+    else if inside
+      push(part, trim(line))
+  return out
+
+# Base64.
+fn from_letters(what: text) -> bytes
+  let size = length(what)
+  while size > 0 and what[size - 1] == 61
+    size -= 1
+  let out = bytes(size * 3 // 4)
+  let held = 0
+  let count = 0
+  let at = 0
+  for i in 0..size
+    let c = what[i]
+    let x = 0
+    if c >= 97
+      x = c - 71
+    else if c >= 65
+      x = c - 65
+    else if c >= 48
+      x = c + 4
+    else if c == 43
+      x = 62
+    else
+      x = 63
+    held = bit_and(held, 4095) * 64 + bit_and(x, 63)
+    count += 6
+    if count >= 8
+      count -= 8
+      put_byte(out, at, bit_and(shift_right(held, count), 255))
+      at += 1
+  return out

@@ -1,0 +1,208 @@
+# SHA-256, SHA-384 and SHA-512 (FIPS 180-4), and HMAC and HKDF with them (RFC 2104 and 5869).
+use parts
+
+# `kind` is 256, 384 or 512. The rest is for the functions here.
+record Hash
+  kind=256
+  words:[int]
+  steps:[int]
+  # What came since the last whole block, and how many bytes came at all.
+  block:bytes
+  used=0
+  total=0
+
+fn new_hash(kind: int) -> Hash
+  let h = Hash(kind=kind, block=bytes(128))
+  if kind == 256
+    h.words = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]
+    h.steps = steps_256()
+  else if kind == 384
+    h.words = [-3766243637369397544, 7105036623409894663, -7973340178411365097, 1526699215303891257, 7436329637833083697, -8163818279084223215, -2662702644619276377, 5167115440072839076]
+    h.steps = steps_512()
+  else
+    h.words = [7640891576956012808, -4942790177534073029, 4354685564936845355, -6534734903238641935, 5840696475078001361, -7276294671716946913, 2270897969802886507, 6620516959819538809]
+    h.steps = steps_512()
+  return h
+
+# How many bytes a hash of this kind has.
+fn hash_size(kind: int) -> int
+  return kind // 8
+
+fn block_size(kind: int) -> int
+  if kind == 256
+    return 64
+  return 128
+
+fn add_hash(h: Hash, what: bytes, from: int, count: int)
+  let size = block_size(h.kind)
+  h.total += count
+  let at = from
+  let end = from + count
+  while at < end
+    if h.used == 0 and end - at >= size
+      mix_block(h, what, at)
+      at += size
+      continue
+    put_byte(h.block, h.used, get_byte(what, at))
+    h.used += 1
+    at += 1
+    if h.used == size
+      mix_block(h, h.block, 0)
+      h.used = 0
+
+fn mix_block(h: Hash, what: bytes, at: int)
+  if h.kind == 256
+    mix_256(h, what, at)
+  else
+    mix_512(h, what, at)
+
+# The hash of all that was added. The hash itself can go on afterwards.
+fn hash_so_far(h: Hash) -> bytes
+  let one = copy(h)
+  let size = block_size(h.kind)
+  let bits = h.total * 8
+  put_byte(one.block, one.used, 128)
+  one.used += 1
+  let room = 8
+  if size == 128
+    room = 16
+  if one.used > size - room
+    for i in one.used..size
+      put_byte(one.block, i, 0)
+    mix_block(one, one.block, 0)
+    one.used = 0
+  for i in one.used..size - 8
+    put_byte(one.block, i, 0)
+  put_big64(one.block, size - 8, bits)
+  mix_block(one, one.block, 0)
+  let out = bytes(hash_size(h.kind))
+  for i in 0..length(out)
+    if h.kind == 256
+      put_byte(out, i, bit_and(shift_right(one.words[i // 4], 24 - i % 4 * 8), 255))
+    else
+      put_byte(out, i, bit_and(unsigned_shift_right(one.words[i // 8], 56 - i % 8 * 8), 255))
+  return out
+
+fn hash_of(kind: int, what: bytes) -> bytes
+  let h = new_hash(kind)
+  add_hash(h, what, 0, length(what))
+  return hash_so_far(h)
+
+fn mix_256(h: Hash, what: bytes, at: int)
+  let w = filled(64, 0)
+  for i in 0..16
+    w[i] = get_big32(what, at + i * 4)
+  for i in 16..64
+    let x = w[i - 15]
+    let y = w[i - 2]
+    let s0 = bit_xor(bit_xor(rotate_right(x, 7), rotate_right(x, 18)), shift_right(x, 3))
+    let s1 = bit_xor(bit_xor(rotate_right(y, 17), rotate_right(y, 19)), shift_right(y, 10))
+    w[i] = bit_and(w[i - 16] + s0 + w[i - 7] + s1, 4294967295)
+  let a = h.words[0]
+  let b = h.words[1]
+  let c = h.words[2]
+  let d = h.words[3]
+  let e = h.words[4]
+  let f = h.words[5]
+  let g = h.words[6]
+  let last = h.words[7]
+  for i in 0..64
+    let s1 = bit_xor(bit_xor(rotate_right(e, 6), rotate_right(e, 11)), rotate_right(e, 25))
+    let choice = bit_xor(g, bit_and(e, bit_xor(f, g)))
+    let t1 = last + s1 + choice + h.steps[i] + w[i]
+    let s0 = bit_xor(bit_xor(rotate_right(a, 2), rotate_right(a, 13)), rotate_right(a, 22))
+    let most = bit_or(bit_and(a, b), bit_and(c, bit_or(a, b)))
+    last = g
+    g = f
+    f = e
+    e = bit_and(d + t1, 4294967295)
+    d = c
+    c = b
+    b = a
+    a = bit_and(t1 + s0 + most, 4294967295)
+  for i, x in [a, b, c, d, e, f, g, last]
+    h.words[i] = bit_and(h.words[i] + x, 4294967295)
+
+fn turned(x: int, by: int) -> int
+  return bit_or(unsigned_shift_right(x, by), shift_left(x, 64 - by))
+
+fn mix_512(h: Hash, what: bytes, at: int)
+  let w = filled(80, 0)
+  for i in 0..16
+    w[i] = get_big64(what, at + i * 8)
+  for i in 16..80
+    let x = w[i - 15]
+    let y = w[i - 2]
+    let s0 = bit_xor(bit_xor(turned(x, 1), turned(x, 8)), unsigned_shift_right(x, 7))
+    let s1 = bit_xor(bit_xor(turned(y, 19), turned(y, 61)), unsigned_shift_right(y, 6))
+    w[i] = wrapping_add(wrapping_add(w[i - 16], s0), wrapping_add(w[i - 7], s1))
+  let a = h.words[0]
+  let b = h.words[1]
+  let c = h.words[2]
+  let d = h.words[3]
+  let e = h.words[4]
+  let f = h.words[5]
+  let g = h.words[6]
+  let last = h.words[7]
+  for i in 0..80
+    let s1 = bit_xor(bit_xor(turned(e, 14), turned(e, 18)), turned(e, 41))
+    let choice = bit_xor(g, bit_and(e, bit_xor(f, g)))
+    let t1 = wrapping_add(wrapping_add(wrapping_add(last, s1), wrapping_add(choice, h.steps[i])), w[i])
+    let s0 = bit_xor(bit_xor(turned(a, 28), turned(a, 34)), turned(a, 39))
+    let most = bit_or(bit_and(a, b), bit_and(c, bit_or(a, b)))
+    last = g
+    g = f
+    f = e
+    e = wrapping_add(d, t1)
+    d = c
+    c = b
+    b = a
+    a = wrapping_add(t1, wrapping_add(s0, most))
+  for i, x in [a, b, c, d, e, f, g, last]
+    h.words[i] = wrapping_add(h.words[i], x)
+
+fn hmac(kind: int, key: bytes, what: bytes) -> bytes
+  let size = block_size(kind)
+  let short = copy(key)
+  if length(key) > size
+    short = hash_of(kind, key)
+  let inner = bytes(size)
+  let outer = bytes(size)
+  for i in 0..size
+    let k = 0
+    if i < length(short)
+      k = get_byte(short, i)
+    put_byte(inner, i, bit_xor(k, 54))
+    put_byte(outer, i, bit_xor(k, 92))
+  let h = new_hash(kind)
+  add_hash(h, inner, 0, size)
+  add_hash(h, what, 0, length(what))
+  let first = hash_so_far(h)
+  h = new_hash(kind)
+  add_hash(h, outer, 0, size)
+  add_hash(h, first, 0, length(first))
+  return hash_so_far(h)
+
+# HKDF-Extract and HKDF-Expand.
+fn drawn_key(kind: int, salt: bytes, secret: bytes) -> bytes
+  return hmac(kind, salt, secret)
+
+fn longer_key(kind: int, key: bytes, info: bytes, size: int) -> bytes
+  let out = bytes(size)
+  let last = bytes(0)
+  let at = 0
+  let round = 1
+  while at < size
+    let what = joined([last, copy(info), one_byte(round)])
+    last = hmac(kind, key, what)
+    for i in 0..min(length(last), size - at)
+      put_byte(out, at + i, get_byte(last, i))
+    at += length(last)
+    round += 1
+  return out
+
+fn steps_256() -> [int]
+  return [1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298]
+
+fn steps_512() -> [int]
+  return [4794697086780616226, 8158064640168781261, -5349999486874862801, -1606136188198331460, 4131703408338449720, 6480981068601479193, -7908458776815382629, -6116909921290321640, -2880145864133508542, 1334009975649890238, 2608012711638119052, 6128411473006802146, 8268148722764581231, -9160688886553864527, -7215885187991268811, -4495734319001033068, -1973867731355612462, -1171420211273849373, 1135362057144423861, 2597628984639134821, 3308224258029322869, 5365058923640841347, 6679025012923562964, 8573033837759648693, -7476448914759557205, -6327057829258317296, -5763719355590565569, -4658551843659510044, -4116276920077217854, -3051310485924567259, 489312712824947311, 1452737877330783856, 2861767655752347644, 3322285676063803686, 5560940570517711597, 5996557281743188959, 7280758554555802590, 8532644243296465576, -9096487096722542874, -7894198246740708037, -6719396339535248540, -6333637450476146687, -4446306890439682159, -4076793802049405392, -3345356375505022440, -2983346525034927856, -860691631967231958, 1182934255886127544, 1847814050463011016, 2177327727835720531, 2830643537854262169, 3796741975233480872, 4115178125766777443, 5681478168544905931, 6601373596472566643, 7507060721942968483, 8399075790359081724, 8693463985226723168, -8878714635349349518, -8302665154208450068, -8016688836872298968, -6606660893046293015, -4685533653050689259, -4147400797238176981, -3880063495543823972, -3348786107499101689, -1523767162380948706, -757361751448694408, 500013540394364858, 748580250866718886, 1242879168328830382, 1977374033974150939, 2944078676154940804, 3659926193048069267, 4368137639120453308, 4836135668995329356, 5532061633213252278, 6448918945643986474, 6902733635092675308, 7801388544844847127]

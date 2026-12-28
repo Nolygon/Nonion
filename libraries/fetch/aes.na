@@ -1,0 +1,384 @@
+# AES with keys of 16 or 32 bytes, and GCM (FIPS 197 and NIST SP 800-38D).
+#
+# Four blocks go through at once, cut into 8 ints: int `i` has bit `i` of all 64 bytes. So nothing takes a path or looks into a table
+# that depends on a secret, and the time tells nothing about it.
+use chacha
+use parts
+
+# `rounds` keys, each cut in the same way, and what GCM multiplies with.
+record Aes
+  keys:[int]
+  rounds=0
+  h1=0
+  h0=0
+
+# The table of AES, worked out with the 113 steps that Boyar and Peralta found.
+fn swap_bytes(q: [int])
+  let x0 = q[7]
+  let x1 = q[6]
+  let x2 = q[5]
+  let x3 = q[4]
+  let x4 = q[3]
+  let x5 = q[2]
+  let x6 = q[1]
+  let x7 = q[0]
+  let y14 = bit_xor(x3, x5)
+  let y13 = bit_xor(x0, x6)
+  let y9 = bit_xor(x0, x3)
+  let y8 = bit_xor(x0, x5)
+  let t0 = bit_xor(x1, x2)
+  let y1 = bit_xor(t0, x7)
+  let y4 = bit_xor(y1, x3)
+  let y12 = bit_xor(y13, y14)
+  let y2 = bit_xor(y1, x0)
+  let y5 = bit_xor(y1, x6)
+  let y3 = bit_xor(y5, y8)
+  let t1 = bit_xor(x4, y12)
+  let y15 = bit_xor(t1, x5)
+  let y20 = bit_xor(t1, x1)
+  let y6 = bit_xor(y15, x7)
+  let y10 = bit_xor(y15, t0)
+  let y11 = bit_xor(y20, y9)
+  let y7 = bit_xor(x7, y11)
+  let y17 = bit_xor(y10, y11)
+  let y19 = bit_xor(y10, y8)
+  let y16 = bit_xor(t0, y11)
+  let y21 = bit_xor(y13, y16)
+  let y18 = bit_xor(x0, y16)
+  let t2 = bit_and(y12, y15)
+  let t3 = bit_and(y3, y6)
+  let t4 = bit_xor(t3, t2)
+  let t5 = bit_and(y4, x7)
+  let t6 = bit_xor(t5, t2)
+  let t7 = bit_and(y13, y16)
+  let t8 = bit_and(y5, y1)
+  let t9 = bit_xor(t8, t7)
+  let t10 = bit_and(y2, y7)
+  let t11 = bit_xor(t10, t7)
+  let t12 = bit_and(y9, y11)
+  let t13 = bit_and(y14, y17)
+  let t14 = bit_xor(t13, t12)
+  let t15 = bit_and(y8, y10)
+  let t16 = bit_xor(t15, t12)
+  let t17 = bit_xor(t4, t14)
+  let t18 = bit_xor(t6, t16)
+  let t19 = bit_xor(t9, t14)
+  let t20 = bit_xor(t11, t16)
+  let t21 = bit_xor(t17, y20)
+  let t22 = bit_xor(t18, y19)
+  let t23 = bit_xor(t19, y21)
+  let t24 = bit_xor(t20, y18)
+  let t25 = bit_xor(t21, t22)
+  let t26 = bit_and(t21, t23)
+  let t27 = bit_xor(t24, t26)
+  let t28 = bit_and(t25, t27)
+  let t29 = bit_xor(t28, t22)
+  let t30 = bit_xor(t23, t24)
+  let t31 = bit_xor(t22, t26)
+  let t32 = bit_and(t31, t30)
+  let t33 = bit_xor(t32, t24)
+  let t34 = bit_xor(t23, t33)
+  let t35 = bit_xor(t27, t33)
+  let t36 = bit_and(t24, t35)
+  let t37 = bit_xor(t36, t34)
+  let t38 = bit_xor(t27, t36)
+  let t39 = bit_and(t29, t38)
+  let t40 = bit_xor(t25, t39)
+  let t41 = bit_xor(t40, t37)
+  let t42 = bit_xor(t29, t33)
+  let t43 = bit_xor(t29, t40)
+  let t44 = bit_xor(t33, t37)
+  let t45 = bit_xor(t42, t41)
+  let z0 = bit_and(t44, y15)
+  let z1 = bit_and(t37, y6)
+  let z2 = bit_and(t33, x7)
+  let z3 = bit_and(t43, y16)
+  let z4 = bit_and(t40, y1)
+  let z5 = bit_and(t29, y7)
+  let z6 = bit_and(t42, y11)
+  let z7 = bit_and(t45, y17)
+  let z8 = bit_and(t41, y10)
+  let z9 = bit_and(t44, y12)
+  let z10 = bit_and(t37, y3)
+  let z11 = bit_and(t33, y4)
+  let z12 = bit_and(t43, y13)
+  let z13 = bit_and(t40, y5)
+  let z14 = bit_and(t29, y2)
+  let z15 = bit_and(t42, y9)
+  let z16 = bit_and(t45, y14)
+  let z17 = bit_and(t41, y8)
+  let t46 = bit_xor(z15, z16)
+  let t47 = bit_xor(z10, z11)
+  let t48 = bit_xor(z5, z13)
+  let t49 = bit_xor(z9, z10)
+  let t50 = bit_xor(z2, z12)
+  let t51 = bit_xor(z2, z5)
+  let t52 = bit_xor(z7, z8)
+  let t53 = bit_xor(z0, z3)
+  let t54 = bit_xor(z6, z7)
+  let t55 = bit_xor(z16, z17)
+  let t56 = bit_xor(z12, t48)
+  let t57 = bit_xor(t50, t53)
+  let t58 = bit_xor(z4, t46)
+  let t59 = bit_xor(z3, t54)
+  let t60 = bit_xor(t46, t57)
+  let t61 = bit_xor(z14, t57)
+  let t62 = bit_xor(t52, t58)
+  let t63 = bit_xor(t49, t58)
+  let t64 = bit_xor(z4, t59)
+  let t65 = bit_xor(t61, t62)
+  let t66 = bit_xor(z1, t63)
+  let s0 = bit_xor(t59, t63)
+  let s6 = bit_xor(bit_xor(t56, t62), -1)
+  let s7 = bit_xor(bit_xor(t48, t60), -1)
+  let t67 = bit_xor(t64, t65)
+  let s3 = bit_xor(t53, t66)
+  let s4 = bit_xor(t51, t66)
+  let s5 = bit_xor(t47, t65)
+  let s1 = bit_xor(bit_xor(t64, s3), -1)
+  let s2 = bit_xor(bit_xor(t55, t67), -1)
+  q[7] = s0
+  q[6] = s1
+  q[5] = s2
+  q[4] = s3
+  q[3] = s4
+  q[2] = s5
+  q[1] = s6
+  q[0] = s7
+
+# Row 1 of each block moves on by one, row 2 by two and row 3 by three.
+fn shift_rows(q: [int])
+  for i in 0..8
+    let x = q[i]
+    let a = bit_or(bit_and(unsigned_shift_right(x, 4), 1152657617789587455), bit_and(shift_left(x, 12), -1152657617789587456))
+    let b = bit_or(bit_and(unsigned_shift_right(x, 8), 71777214294589695), bit_and(shift_left(x, 8), -71777214294589696))
+    let c = bit_or(bit_and(unsigned_shift_right(x, 12), 4222189076152335), bit_and(shift_left(x, 4), -4222189076152336))
+    q[i] = bit_or(bit_or(bit_and(x, 1229782938247303441), bit_and(a, 2459565876494606882)), bit_or(bit_and(b, 4919131752989213764), bit_and(c, -8608480567731124088)))
+
+# Each byte of a column becomes 2 times itself, 3 times the next one, and the two after that.
+fn mix_columns(q: [int])
+  let r: [int] = []
+  let t: [int] = []
+  for i in 0..8
+    let x = q[i]
+    let next = bit_or(bit_and(unsigned_shift_right(x, 1), 8608480567731124087), bit_and(shift_left(x, 3), -8608480567731124088))
+    push(r, next)
+    push(t, bit_xor(x, next))
+  for i in 0..8
+    # `t` two bytes further on has the third and fourth byte.
+    let far = bit_or(bit_and(unsigned_shift_right(t[i], 2), 3689348814741910323), bit_and(shift_left(t[i], 2), -3689348814741910324))
+    let twice = t[7]
+    if i > 0
+      twice = t[i - 1]
+      if i == 1 or i == 3 or i == 4
+        twice = bit_xor(twice, t[7])
+    q[i] = bit_xor(bit_xor(twice, r[i]), far)
+
+# From 64 bytes to the 8 ints, and back.
+fn cut(b: bytes, at: int, q: [int])
+  for i in 0..8
+    q[i] = bit_or(little32(b, at + i * 8), shift_left(little32(b, at + i * 8 + 4), 32))
+  turn_words(q)
+  turn_bits(q)
+
+fn uncut(q: [int], b: bytes)
+  turn_bits(q)
+  turn_words(q)
+  for i in 0..8
+    put_int32(b, i * 8, small(q[i]))
+    put_int32(b, i * 8 + 4, shift_right(q[i], 32))
+
+# Turns the 8 by 8 bits in each group of 8 bytes that lie one int apart, so int `i` gets bit `i` of all bytes.
+fn turn_bits(q: [int])
+  turn_pairs(q, 1, 1, 6148914691236517205)
+  turn_pairs(q, 2, 2, 3689348814741910323)
+  turn_pairs(q, 4, 4, 1085102592571150095)
+
+# Turns the 8 by 8 bytes.
+fn turn_words(q: [int])
+  turn_pairs(q, 1, 8, 71777214294589695)
+  turn_pairs(q, 2, 16, 281470681808895)
+  turn_pairs(q, 4, 32, 4294967295)
+
+fn turn_pairs(q: [int], step: int, by: int, mask: int)
+  for i in 0..8
+    if bit_and(i, step) == 0
+      let t = bit_and(bit_xor(unsigned_shift_right(q[i], by), q[i + step]), mask)
+      q[i + step] = bit_xor(q[i + step], t)
+      q[i] = bit_xor(q[i], shift_left(t, by))
+fn new_aes(key: bytes) -> Aes
+  let a = Aes()
+  let words = length(key) // 4
+  a.rounds = words + 7
+  let w: [int] = []
+  for i in 0..words
+    push(w, little32(key, i * 4))
+  let extra = 1
+  for i in words..a.rounds * 4
+    let t = w[i - 1]
+    if i % words == 0
+      t = bit_xor(swapped(rotate_right(t, 8)), extra)
+      extra *= 2
+      if extra == 256
+        extra = 27
+    else if words == 8 and i % 8 == 4
+      t = swapped(t)
+    push(w, bit_xor(w[i - words], t))
+  let block = bytes(64)
+  for round in 0..a.rounds
+    for i in 0..16
+      put_int32(block, i * 4, small(w[round * 4 + i % 4]))
+    let q = filled(8, 0)
+    cut(block, 0, q)
+    push_all(a.keys, q)
+  # GCM multiplies with a locked block of zeros.
+  let zeros = bytes(64)
+  lock_blocks(a, zeros)
+  a.h1 = get_big64(zeros, 0)
+  a.h0 = get_big64(zeros, 8)
+  return a
+
+fn swapped(word: int) -> int
+  let block = bytes(64)
+  put_int32(block, 0, small(word))
+  let q = filled(8, 0)
+  cut(block, 0, q)
+  swap_bytes(q)
+  uncut(q, block)
+  return little32(block, 0)
+
+# Locks four blocks of 16 bytes.
+fn lock_blocks(a: Aes, block: bytes)
+  let q = filled(8, 0)
+  cut(block, 0, q)
+  add_key(a, q, 0)
+  for round in 1..a.rounds
+    swap_bytes(q)
+    shift_rows(q)
+    if round < a.rounds - 1
+      mix_columns(q)
+    add_key(a, q, round)
+  uncut(q, block)
+
+fn add_key(a: Aes, q: [int], round: int)
+  for i in 0..8
+    q[i] = bit_xor(q[i], a.keys[round * 8 + i])
+
+# Mixes the text with the stream, which both locks and opens it. The first block of the stream is for the tag.
+fn aes_mix(a: Aes, nonce: bytes, what: bytes, from: int, size: int)
+  let block = bytes(64)
+  let count = 2
+  let at = 0
+  while at < size
+    for i in 0..4
+      for j in 0..3
+        put_int32(block, i * 16 + j * 4, get_int32(nonce, j * 4))
+      put_big32(block, i * 16 + 12, count + i)
+    count += 4
+    lock_blocks(a, block)
+    if size - at >= 64
+      for i in 0..16
+        put_int32(what, from + at + i * 4, bit_xor(get_int32(what, from + at + i * 4), get_int32(block, i * 4)))
+    else
+      for i in 0..size - at
+        put_byte(what, from + at + i, bit_xor(get_byte(what, from + at + i), get_byte(block, i)))
+    at += 64
+
+# The lower 64 bits of a product without carries. Between the bits of each part are three empty ones, so no carry gets anywhere.
+fn plain_product(x: int, y: int) -> int
+  let x0 = bit_and(x, 1229782938247303441)
+  let x1 = bit_and(x, 2459565876494606882)
+  let x2 = bit_and(x, 4919131752989213764)
+  let x3 = bit_and(x, -8608480567731124088)
+  let y0 = bit_and(y, 1229782938247303441)
+  let y1 = bit_and(y, 2459565876494606882)
+  let y2 = bit_and(y, 4919131752989213764)
+  let y3 = bit_and(y, -8608480567731124088)
+  let z0 = bit_xor(bit_xor(wrapping_mul(x0, y0), wrapping_mul(x1, y3)), bit_xor(wrapping_mul(x2, y2), wrapping_mul(x3, y1)))
+  let z1 = bit_xor(bit_xor(wrapping_mul(x0, y1), wrapping_mul(x1, y0)), bit_xor(wrapping_mul(x2, y3), wrapping_mul(x3, y2)))
+  let z2 = bit_xor(bit_xor(wrapping_mul(x0, y2), wrapping_mul(x1, y1)), bit_xor(wrapping_mul(x2, y0), wrapping_mul(x3, y3)))
+  let z3 = bit_xor(bit_xor(wrapping_mul(x0, y3), wrapping_mul(x1, y2)), bit_xor(wrapping_mul(x2, y1), wrapping_mul(x3, y0)))
+  return bit_or(bit_or(bit_and(z0, 1229782938247303441), bit_and(z1, 2459565876494606882)), bit_or(bit_and(z2, 4919131752989213764), bit_and(z3, -8608480567731124088)))
+
+fn turned_around(n: int) -> int
+  let x = n
+  x = bit_or(shift_left(bit_and(x, 6148914691236517205), 1), bit_and(unsigned_shift_right(x, 1), 6148914691236517205))
+  x = bit_or(shift_left(bit_and(x, 3689348814741910323), 2), bit_and(unsigned_shift_right(x, 2), 3689348814741910323))
+  x = bit_or(shift_left(bit_and(x, 1085102592571150095), 4), bit_and(unsigned_shift_right(x, 4), 1085102592571150095))
+  x = bit_or(shift_left(bit_and(x, 71777214294589695), 8), bit_and(unsigned_shift_right(x, 8), 71777214294589695))
+  x = bit_or(shift_left(bit_and(x, 281470681808895), 16), bit_and(unsigned_shift_right(x, 16), 281470681808895))
+  return bit_or(shift_left(x, 32), unsigned_shift_right(x, 32))
+
+# What GCM works out over all bytes. `y` has the state: the higher and the lower half.
+fn add_gcm(a: Aes, y: [int], what: bytes, from: int, size: int)
+  let h0 = a.h0
+  let h1 = a.h1
+  let h0r = turned_around(h0)
+  let h1r = turned_around(h1)
+  let h2 = bit_xor(h0, h1)
+  let h2r = bit_xor(h0r, h1r)
+  let y1 = y[0]
+  let y0 = y[1]
+  let last = bytes(16)
+  let at = 0
+  while at < size
+    if size - at >= 16
+      y1 = bit_xor(y1, get_big64(what, from + at))
+      y0 = bit_xor(y0, get_big64(what, from + at + 8))
+    else
+      for i in 0..size - at
+        put_byte(last, i, get_byte(what, from + at + i))
+      y1 = bit_xor(y1, get_big64(last, 0))
+      y0 = bit_xor(y0, get_big64(last, 8))
+    at += 16
+    let y0r = turned_around(y0)
+    let y1r = turned_around(y1)
+    let z0 = plain_product(y0, h0)
+    let z1 = plain_product(y1, h1)
+    let z2 = bit_xor(plain_product(bit_xor(y0, y1), h2), bit_xor(z0, z1))
+    let z0h = plain_product(y0r, h0r)
+    let z1h = plain_product(y1r, h1r)
+    let z2h = bit_xor(plain_product(bit_xor(y0r, y1r), h2r), bit_xor(z0h, z1h))
+    z0h = unsigned_shift_right(turned_around(z0h), 1)
+    z1h = unsigned_shift_right(turned_around(z1h), 1)
+    z2h = unsigned_shift_right(turned_around(z2h), 1)
+    let v0 = z0
+    let v1 = bit_xor(z0h, z2)
+    let v2 = bit_xor(z1, z2h)
+    let v3 = z1h
+    v3 = bit_or(shift_left(v3, 1), unsigned_shift_right(v2, 63))
+    v2 = bit_or(shift_left(v2, 1), unsigned_shift_right(v1, 63))
+    v1 = bit_or(shift_left(v1, 1), unsigned_shift_right(v0, 63))
+    v0 = shift_left(v0, 1)
+    v2 = bit_xor(v2, folded_down(v0))
+    v1 = bit_xor(v1, folded_up(v0))
+    v3 = bit_xor(v3, folded_down(v1))
+    v2 = bit_xor(v2, folded_up(v1))
+    y0 = v2
+    y1 = v3
+  y[0] = y1
+  y[1] = y0
+
+fn folded_down(v: int) -> int
+  return bit_xor(bit_xor(v, unsigned_shift_right(v, 1)), bit_xor(unsigned_shift_right(v, 2), unsigned_shift_right(v, 7)))
+
+fn folded_up(v: int) -> int
+  return bit_xor(bit_xor(shift_left(v, 63), shift_left(v, 62)), shift_left(v, 57))
+
+# The same as `chacha_tag`, for AES.
+fn aes_tag(a: Aes, nonce: bytes, open: bytes, what: bytes, from: int, size: int) -> bytes
+  let y = [0, 0]
+  add_gcm(a, y, open, 0, length(open))
+  add_gcm(a, y, what, from, size)
+  let sizes = bytes(16)
+  put_big64(sizes, 0, length(open) * 8)
+  put_big64(sizes, 8, size * 8)
+  add_gcm(a, y, sizes, 0, 16)
+  let block = bytes(64)
+  put_bytes(block, 0, nonce)
+  put_big32(block, 12, 1)
+  lock_blocks(a, block)
+  let out = bytes(16)
+  put_big64(out, 0, bit_xor(y[0], get_big64(block, 0)))
+  put_big64(out, 8, bit_xor(y[1], get_big64(block, 8)))
+  return out

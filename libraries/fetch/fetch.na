@@ -1,0 +1,1084 @@
+# Gets what is behind an address on the internet, without ever waiting: `begin` begins, `work` does what can be done right now, and a
+# program asks in between whether something is `done`. Everything down to the system's sockets is in this folder, encryption included.
+# Nobody outside of this project has looked through that yet.
+use aes
+use big
+use certificate
+use chacha
+use cookies
+use curve
+use der
+use hash
+use names
+use net
+use nonion
+use parts
+use pipe
+use roots
+use rsa
+use seal
+use tls
+use unpack
+use x25519
+
+# What to get. `from` is the address of the page that asks, and "" when a person typed the address. `opens` is true for a page that takes
+# the place of another one, and false for its pictures and style sheets. `type` and `body` are for forms.
+record Request address="" from="" opens=true method="GET" type="" body="" accepts="*/*"
+
+enum Stage waiting naming connecting securing answering finished
+
+# Something that is on its way, or there.
+record Load
+  id=0
+  # Where it came from in the end, after the website sent us on.
+  address=""
+  done=false
+  # Why nothing came, in plain words, or "". `distrusts` is true when nothing proved that this is the right website.
+  problem=""
+  distrusts=false
+  # 200 when all is well, 404 when the website doesn't have it, and so on. 0 without an answer.
+  status=0
+  # Such as "text/html", and the letters it's written with, such as "utf-8", when the website says so.
+  type=""
+  letters=""
+  body:bytes
+  # How many bytes came so far, and how many the website promised, or -1. Packed pages count as they are sent.
+  got=0
+  expected=-1
+  # True when it came over https and the website never said that this was all, so someone may have cut off the end.
+  cut=false
+  # Whether the website wants it saved as a file, and the name for that.
+  saves=false
+  name=""
+  # What the website said about it: the name in small letters and the value, by turns.
+  said:[text]
+  # For the work on it.
+  asks:Request
+  stage=Stage.waiting
+  secure=false
+  host=""
+  port=0
+  path=""
+  hops=0
+  fresh=false
+  far=false
+  asked:Lookup
+  wire:Wire
+  head=false
+  way=0
+  left=0
+  raw:Pipe
+  since=0
+
+# A connection. Before it stands, `tries` has all sockets that are on their way.
+record Wire key="" socket=-1 tries:[int] next=0 began=0 used=false secure=false tls:Tls out:Pipe into:Pipe gone=false since=0
+
+record House names:Names jar:Jar roots:Roots idle:[Wire] open:{text: int} room:bytes language="en"
+
+# All that is going on. One for each person or window that has its own cookies.
+record Web loads:[Load] house:House count=0
+
+# `folder` is where cookies are kept. With "" they are only remembered until the program ends, which is right for private pages.
+# `language` is what the person reads, such as "vi,en;q=0.5".
+fn new_web(folder: text, language: text) -> Web
+  start_net()
+  let h = House(room=bytes(65536), language=language)
+  h.names = Names()
+  h.jar = read_jar(folder)
+  let w = Web()
+  w.house = h
+  return w
+
+# Begins to get something, and gives its number.
+fn begin(w: Web, asks: Request) -> int
+  w.count += 1
+  let l = Load(id=w.count)
+  l.asks = copy(asks)
+  l.raw = new_pipe()
+  go_to(l, nonion.resolve("", asks.address))
+  push(w.loads, l)
+  return w.count
+
+# What is known about something that was started, or `none` when it was stopped or taken.
+fn look(w: Web, id: int) -> Load?
+  for l in w.loads
+    if l.id == id
+      return l
+  return none
+
+fn is_done(w: Web, id: int) -> bool
+  for l in w.loads
+    if l.id == id
+      return l.done
+  return true
+
+# Ends something, or forgets it once it's done and used.
+fn stop(w: Web, id: int)
+  for i in 0..length(w.loads)
+    if w.loads[i].id == id
+      if w.house
+        hang_up(w.loads[i], w.house)
+      remove(w.loads, i)
+      return
+
+# Goes on with everything, for about `time` milliseconds at most. True when something changed.
+fn work(w: Web, time: int) -> bool
+  let out = false
+  let end = clock() + time * 1000
+  if w.house
+    let h = w.house
+    for l in w.loads
+      if not l.done
+        let before = l.got
+        while not l.done and go_on(l, h, end)
+          out = true
+          if clock() > end
+            break
+        out = out or l.got != before or l.done
+    let i = 0
+    while i < length(h.idle)
+      # Nobody keeps an unused line open for long.
+      if clock() - h.idle[i].since > 30000000 or is_ready(h.idle[i].socket, false)
+        close_wire(h.idle[i])
+        remove(h.idle, i)
+      else
+        i += 1
+    if h.jar and h.jar.changed and clock() - h.jar.saved > 2000000
+      save_quietly(h.jar)
+  return out
+
+# Waits until something happens, or for so many milliseconds. For programs that have nothing else to do.
+fn rest(w: Web, time: int)
+  let sockets: [int] = []
+  let writes: [bool] = []
+  let most = time
+  for l in w.loads
+    if l.done
+      continue
+    if l.stage == Stage.waiting
+      most = min(most, 20)
+    if l.asked and l.stage == Stage.naming and l.asked.socket >= 0
+      push(sockets, l.asked.socket)
+      push(writes, false)
+      most = min(most, 100)
+    if l.wire
+      add_sockets(l.wire, sockets, writes)
+      if l.stage == Stage.connecting
+        most = min(most, 100)
+  wait_for(sockets, writes, max(0, most))
+
+fn add_sockets(w: Wire, sockets: [int], writes: [bool])
+  for s in w.tries
+    push(sockets, s)
+    push(writes, true)
+  if w.socket >= 0
+    push(sockets, w.socket)
+    push(writes, has_to_send(w))
+
+# A folder that can't be written only means that the cookies are gone the next time.
+fn save_quietly(j: Jar)
+  save_jar(j) else problem
+    j.saved = clock()
+
+# Ends everything and keeps the cookies. For the end of a program.
+fn close(w: Web)
+  if w.house
+    let h = w.house
+    for l in w.loads
+      hang_up(l, h)
+    for one in h.idle
+      close_wire(one)
+    clear(h.idle)
+    if h.jar
+      save_quietly(h.jar)
+  clear(w.loads)
+
+# Trusts more authorities than those that this computer has, such as one of a company. `all` is the text of a file with certificates.
+fn trust(w: Web, all: text)
+  if w.house
+    let h = w.house
+    if not h.roots
+      h.roots = read_roots()
+    if h.roots
+      let r = h.roots
+      for one in from_text(all)
+        add_root(r, read_certificate(one))
+
+# Forgets all cookies, also in the folder.
+fn clear_cookies(w: Web)
+  if w.house and w.house.jar
+    let j = w.house.jar
+    clear(j.all)
+    j.changed = true
+    save_quietly(j)
+
+# The text of a page, whatever letters it's written with.
+fn page_text(l: Load) -> text
+  let b = copy(l.body)
+  let size = length(b)
+  let letters = lower(l.letters)
+  let from = 0
+  if size >= 3 and get_byte(b, 0) == 239 and get_byte(b, 1) == 187 and get_byte(b, 2) == 191
+    letters = "utf-8"
+    from = 3
+  else if size >= 2 and get_byte(b, 0) == 255 and get_byte(b, 1) == 254
+    letters = "utf-16le"
+    from = 2
+  else if size >= 2 and get_byte(b, 0) == 254 and get_byte(b, 1) == 255
+    letters = "utf-16be"
+    from = 2
+  else if letters == "" and l.type == "text/html"
+    letters = letters_in_page(lower(text_of(b, 0, min(size, 1024))))
+  if letters == "utf-16le" or letters == "utf-16be" or letters == "utf-16"
+    return from_pairs(b, from, letters == "utf-16be")
+  let out = text_of(b, from, size)
+  if letters == "" and is_unicode(out) or letters == "utf-8" or letters == "utf8"
+    return out
+  return from_latin(out)
+
+fn letters_in_page(top: text) -> text
+  let at = find(top, "charset=")
+  if at < 0
+    return ""
+  at += 8
+  while at < length(top) and (top[at] == 34 or top[at] == 39 or top[at] == 32)
+    at += 1
+  let end = at
+  while end < length(top) and find(" \"'>;/", slice(top, end, end + 1)) < 0
+    end += 1
+  let out = slice(top, at, end)
+  # A page that could say this in single bytes isn't written in pairs of them.
+  if starts_with(out, "utf-16")
+    return "utf-8"
+  return out
+
+fn is_unicode(what: text) -> bool
+  let left = 0
+  for i in 0..length(what)
+    let c = what[i]
+    if left > 0
+      if c < 128 or c > 191
+        return false
+      left -= 1
+    else if c >= 240
+      left = 3
+    else if c >= 224
+      left = 2
+    else if c >= 192
+      left = 1
+    else if c >= 128
+      return false
+  return true
+
+fn put_letter(out: [int], c: int)
+  if c < 128
+    push(out, c)
+  else if c < 2048
+    push(out, 192 + c // 64)
+    push(out, 128 + c % 64)
+  else if c < 65536
+    push(out, 224 + c // 4096)
+    push(out, 128 + c // 64 % 64)
+    push(out, 128 + c % 64)
+  else
+    push(out, 240 + c // 262144)
+    push(out, 128 + c // 4096 % 64)
+    push(out, 128 + c // 64 % 64)
+    push(out, 128 + c % 64)
+
+fn from_latin(what: text) -> text
+  let special = [8364, 129, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 141, 381, 143, 144, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 157, 382, 376]
+  let out: [int] = []
+  for i in 0..length(what)
+    let c = what[i]
+    if c >= 128 and c < 160
+      c = special[c - 128]
+    put_letter(out, c)
+  return from_bytes(out)
+
+fn from_pairs(b: bytes, from: int, big: bool) -> text
+  let out: [int] = []
+  let high = 0
+  let at = from
+  while at + 1 < length(b)
+    let c = get_big16(b, at)
+    if not big
+      c = c % 256 * 256 + c // 256
+    at += 2
+    if c >= 55296 and c < 56320
+      if high > 0
+        put_letter(out, 65533)
+      high = c
+    else if c >= 56320 and c < 57344
+      if high > 0
+        put_letter(out, (high - 55296) * 1024 + c - 56320 + 65536)
+      else
+        put_letter(out, 65533)
+      high = 0
+    else
+      if high > 0
+        put_letter(out, 65533)
+      high = 0
+      put_letter(out, c)
+  return from_bytes(out)
+
+# The work.
+
+fn fail_load(l: Load, problem: text)
+  l.problem = problem
+  l.status = 0
+  l.done = true
+  l.stage = Stage.finished
+
+# Takes an address apart and gets ready for it.
+fn go_to(l: Load, address: text)
+  l.stage = Stage.waiting
+  l.since = clock()
+  l.head = false
+  l.got = 0
+  l.expected = -1
+  l.cut = false
+  l.status = 0
+  l.raw = new_pipe()
+  clear(l.said)
+  let end = find(address, "://")
+  let scheme = ""
+  if end > 0
+    scheme = slice(address, 0, end)
+  if scheme != "http" and scheme != "https"
+    l.address = address
+    fail_load(l, "only addresses with http or https can be opened from the internet")
+    return
+  let rest = slice(address, end + 3, length(address))
+  let cut = 0
+  while cut < length(rest) and find("/?#", slice(rest, cut, cut + 1)) < 0
+    cut += 1
+  let place = slice(rest, 0, cut)
+  l.path = slice(rest, cut, length(rest))
+  # Names and passwords in an address mostly serve to fool people, so they are left out.
+  let at = length(place)
+  while at > 0 and place[at - 1] != 64
+    at -= 1
+  place = slice(place, at, length(place))
+  l.secure = scheme == "https"
+  l.port = 80
+  if l.secure
+    l.port = 443
+  let host = place
+  let colon = length(place) - 1
+  while colon >= 0 and place[colon] >= 48 and place[colon] <= 57
+    colon -= 1
+  let shown = ""
+  if colon >= 0 and place[colon] == 58 and not ends_with(place, "]")
+    host = slice(place, 0, colon)
+    let port = small_number(slice(place, colon + 1, length(place)))
+    if port >= 0 and port < 65536
+      l.port = port
+      shown = f":{port}"
+    else if colon + 1 < length(place)
+      host = ""
+  if starts_with(host, "[") and ends_with(host, "]")
+    l.host = lower(slice(host, 1, length(host) - 1))
+    if length(long_address(l.host)) != 16
+      l.host = ""
+  else
+    l.host = plain_host(host)
+    # "1.2.3" and "0x7f.1" are other ways to write numbers, which mostly hide where something goes.
+    let parts = split(l.host, ".")
+    let last = parts[length(parts) - 1]
+    if number_address(l.host) == "" and (small_number(last) >= 0 or starts_with(last, "0x"))
+      l.host = ""
+  l.address = scheme + "://" + host_shown(l) + shown + l.path
+  if l.host == ""
+    l.address = address
+    fail_load(l, "this isn't an address of a website")
+    return
+  if contains([1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080], l.port)
+    fail_load(l, f"the port {l.port} is for something else than websites")
+    return
+  let hash = find(l.path, "#")
+  if hash >= 0
+    l.path = slice(l.path, 0, hash)
+  if not starts_with(l.path, "/")
+    l.path = "/" + l.path
+
+fn host_shown(l: Load) -> text
+  if contains(l.host, ":")
+    return "[" + l.host + "]"
+  return copy(l.host)
+
+fn wire_key(l: Load) -> text
+  return f"{l.secure} {l.host} {l.port}"
+
+# Does the next thing. True when there may be more to do at once.
+fn go_on(l: Load, h: House, end: int) -> bool
+  if l.stage == Stage.waiting
+    return take_wire(l, h)
+  if l.stage == Stage.naming
+    if clock() - l.since > 30000000
+      hang_up(l, h)
+      fail_load(l, l.host + " didn't answer")
+      return false
+    return find_place(l, h)
+  if l.wire
+    let wire = l.wire
+    if l.stage == Stage.connecting
+      return connect_wire(l, wire, h)
+    if l.stage == Stage.securing or l.stage == Stage.answering
+      return talk(l, wire, h, end)
+  return false
+
+# Takes a line to this host that is still open, or begins a new one. Not more than six at once go to the same place.
+fn take_wire(l: Load, h: House) -> bool
+  if h.jar and not l.secure and l.port == 80 and wants_https(h.jar, l.host)
+    l.secure = true
+    l.port = 443
+    l.address = "https" + slice(l.address, 4, length(l.address))
+  let key = wire_key(l)
+  if not l.fresh and l.asks and l.asks.method == "GET"
+    for i in 0..length(h.idle)
+      if h.idle[i].key == key
+        l.wire = copy(h.idle[i])
+        remove(h.idle, i)
+        count_open(h, key, 1)
+        l.stage = Stage.answering
+        l.since = clock()
+        if l.wire
+          ask(l, l.wire, h)
+        return true
+  if contains(h.open, key) and h.open[key] >= 6
+    return false
+  count_open(h, key, 1)
+  l.wire = new_wire(key, l.secure)
+  l.since = clock()
+  l.stage = Stage.naming
+  let number = number_address(l.host)
+  if number != ""
+    l.asked = Lookup(places=[number], done=true)
+  else if h.names
+    l.asked = new_lookup(h.names, l.host)
+  return true
+
+fn count_open(h: House, key: text, more: int)
+  let now = more
+  if contains(h.open, key)
+    now += h.open[key]
+  h.open[key] = now
+  if now <= 0
+    remove(h.open, key)
+
+fn new_wire(key: text, secure: bool) -> Wire
+  let w = Wire(key=key, secure=secure)
+  w.out = new_pipe()
+  w.into = new_pipe()
+  return w
+
+fn close_wire(w: Wire)
+  close_socket(w.socket)
+  w.socket = -1
+  for s in w.tries
+    close_socket(s)
+  clear(w.tries)
+
+# This place counts as free again. A wire without a key isn't in use.
+fn give_back(w: Wire, h: House)
+  if w.key != ""
+    count_open(h, w.key, -1)
+  w.key = ""
+
+# Ends the work on something.
+fn hang_up(l: Load, h: House)
+  if l.asked
+    stop_lookup(l.asked)
+  if l.wire
+    let w = l.wire
+    close_wire(w)
+    give_back(w, h)
+
+fn find_place(l: Load, h: House) -> bool
+  if l.asked
+    let one = l.asked
+    if not one.done and h.names
+      go_on_asking(h.names, one)
+    if not one.done
+      return false
+    if one.problem != "" or length(one.places) == 0
+      let why = one.problem
+      hang_up(l, h)
+      fail_load(l, why)
+      return false
+    l.stage = Stage.connecting
+    return true
+  return false
+
+# Tries one address after the other, each a moment after the last one, and takes the first that answers.
+fn connect_wire(l: Load, w: Wire, h: House) -> bool
+  let i = 0
+  while i < length(w.tries)
+    let there = is_there(w.tries[i])
+    if there == 0
+      i += 1
+      continue
+    let s = w.tries[i]
+    remove(w.tries, i)
+    if there < 0
+      close_socket(s)
+      w.began = 0
+      continue
+    for other in w.tries
+      close_socket(other)
+    clear(w.tries)
+    w.socket = s
+    return begin_talk(l, w, h)
+  let more = false
+  if l.asked
+    more = w.next < length(l.asked.places)
+    if more and (length(w.tries) == 0 or clock() - w.began > 300000)
+      let s = open_socket(l.asked.places[w.next], l.port, 1)
+      w.next += 1
+      w.began = clock()
+      if s >= 0
+        push(w.tries, s)
+      return s < 0
+  if not more and length(w.tries) == 0
+    hang_up(l, h)
+    fail_load(l, l.host + " doesn't take connections")
+  else if clock() - l.since > 30000000
+    hang_up(l, h)
+    fail_load(l, l.host + " didn't answer")
+  return false
+
+fn begin_talk(l: Load, w: Wire, h: House) -> bool
+  l.since = clock()
+  if not l.secure
+    l.stage = Stage.answering
+    ask(l, w, h)
+    return true
+  let random = random_bytes(160)
+  if length(random) != 160
+    hang_up(l, h)
+    fail_load(l, "this computer gives no random numbers, and nothing is safe without them")
+    return false
+  if not h.roots
+    h.roots = read_roots()
+  let number = number_address(l.host)
+  if number == "" and contains(l.host, ":")
+    number = long_address(l.host)
+  w.tls = new_tls(l.host, number, seconds_now(), random)
+  l.stage = Stage.securing
+  return true
+
+fn has_to_send(w: Wire) -> bool
+  if w.tls
+    if w.tls.out
+      return held(w.tls.out) > 0
+  if w.out
+    return held(w.out) > 0
+  return false
+
+fn send_pipe(w: Wire, p: Pipe)
+  while held(p) > 0 and not w.gone
+    let sent = send_some(w.socket, part_of(p.b, p.from, min(p.end, p.from + 65536)))
+    if sent < 0
+      # What the other side said before it left may still be there.
+      drop(p, held(p))
+      return
+    if sent == 0
+      return
+    drop(p, sent)
+
+fn send_all(w: Wire)
+  if w.tls
+    if w.tls.out
+      send_pipe(w, w.tls.out)
+  else if w.out
+    send_pipe(w, w.out)
+
+fn talk(l: Load, w: Wire, h: House, end: int) -> bool
+  send_all(w)
+  let got = receive_some(w.socket, h.room)
+  if got > 0
+    l.since = clock()
+    if w.tls and h.roots
+      hear(w.tls, h.room, 0, got, h.roots)
+      send_all(w)
+    else if w.into
+      pour(w.into, h.room, 0, got)
+  else if got < 0
+    w.gone = true
+  if w.tls
+    if w.tls.problem != ""
+      let why = w.tls.problem
+      if not w.tls.locked
+        why = l.host + " can't be opened safely, because " + why
+      let distrusts = w.tls.distrusts
+      hang_up(l, h)
+      fail_load(l, why)
+      l.distrusts = distrusts
+      return false
+    if w.tls.ended
+      w.gone = true
+    if l.stage == Stage.securing and w.tls.locked
+      l.stage = Stage.answering
+      ask(l, w, h)
+      send_all(w)
+  if l.stage == Stage.answering
+    if w.tls
+      if w.tls.plain
+        read_answer(l, w, w.tls.plain, h)
+    else if w.into
+      read_answer(l, w, w.into, h)
+  if l.done or l.stage != Stage.answering and l.stage != Stage.securing
+    return not l.done
+  if w.gone
+    if w.used and not l.head
+      # The line was closed just as we used it again.
+      hang_up(l, h)
+      l.fresh = true
+      l.stage = Stage.waiting
+      return true
+    hang_up(l, h)
+    fail_load(l, l.host + " ended the connection too early")
+    return false
+  if clock() - l.since > 60000000
+    hang_up(l, h)
+    fail_load(l, l.host + " stopped answering")
+    return false
+  return got > 0
+
+fn origin_of(address: text) -> text
+  let end = find(address, "://")
+  if end < 0
+    return ""
+  end += 3
+  while end < length(address) and address[end] != 47 and address[end] != 63 and address[end] != 35
+    end += 1
+  return slice(address, 0, end)
+
+fn host_in(address: text) -> text
+  let origin = origin_of(address)
+  let at = find(origin, "://")
+  if at < 0
+    return ""
+  let out = slice(origin, at + 3, length(origin))
+  if starts_with(out, "[")
+    return split(slice(out, 1, length(out)), "]")[0]
+  return split(out, ":")[0]
+
+# Whether the page that asks and this place belong to the same owner, over the same kind of line.
+fn is_near(l: Load) -> bool
+  if l.far
+    return false
+  if l.asks
+    if l.asks.from == ""
+      return true
+    let scheme = "http://"
+    if l.secure
+      scheme = "https://"
+    return starts_with(l.asks.from, scheme) and site_of(host_in(l.asks.from)) == site_of(l.host)
+  return true
+
+fn only_plain(what: text) -> text
+  let out: [int] = []
+  for i in 0..length(what)
+    if what[i] >= 32 and what[i] != 127
+      push(out, what[i])
+  return from_bytes(out)
+
+# Writes the question and sends what fits.
+fn ask(l: Load, w: Wire, h: House)
+  if l.asks
+    let asks = l.asks
+    let host = host_shown(l)
+    if l.port != 443 and l.secure or l.port != 80 and not l.secure
+      host += f":{l.port}"
+    let system = "X11; Linux x86_64"
+    if platform() == "windows"
+      system = "Windows NT 10.0; Win64; x64"
+    else if platform() == "mac"
+      system = "Macintosh; Intel Mac OS X 10_15_7"
+    let out: [text] = [f"{asks.method} {l.path} HTTP/1.1\r\nHost: {host}\r\n"]
+    push(out, f"User-Agent: Mozilla/5.0 ({system}) Nonion/0.1\r\n")
+    push(out, "Accept: " + only_plain(asks.accepts) + "\r\nAccept-Encoding: gzip, deflate\r\nAccept-Language: " + only_plain(h.language) + "\r\n")
+    let origin = origin_of(l.address)
+    let from = origin_of(asks.from)
+    if starts_with(from, "http")
+      if from == origin
+        push(out, "Referer: " + only_plain(split(asks.from, "#")[0]) + "\r\n")
+      else if l.secure or starts_with(from, "http://")
+        push(out, "Referer: " + only_plain(from) + "/\r\n")
+    if asks.method != "GET"
+      if starts_with(from, "http") and not l.far
+        push(out, "Origin: " + only_plain(from) + "\r\n")
+      else if asks.from != ""
+        push(out, "Origin: null\r\n")
+      if asks.type != ""
+        push(out, "Content-Type: " + only_plain(asks.type) + "\r\n")
+      push(out, f"Content-Length: {length(asks.body)}\r\n")
+    if h.jar
+      let kept = cookies_for(h.jar, l.host, split(l.path, "?")[0], l.secure, is_near(l), asks.opens, asks.method == "GET")
+      if kept != ""
+        push(out, "Cookie: " + kept + "\r\n")
+    push(out, "\r\n")
+    if asks.method != "GET"
+      push(out, copy(asks.body))
+    let all = bytes_of(join(out, ""))
+    if w.tls
+      say(w.tls, all)
+    else if w.out
+      pour(w.out, all, 0, length(all))
+
+# The value that the website gave for `name`, or "".
+fn value_of(l: Load, name: text) -> text
+  let i = 0
+  while i + 1 < length(l.said)
+    if l.said[i] == name
+      return copy(l.said[i + 1])
+    i += 2
+  return ""
+
+fn read_answer(l: Load, w: Wire, p: Pipe, h: House)
+  while not l.head
+    let end = head_end(p)
+    if end == -1
+      if held(p) > 262144
+        hang_up(l, h)
+        fail_load(l, l.host + " doesn't answer as a website should")
+      return
+    let ok = read_head(l, text_of(p.b, p.from, end))
+    drop(p, end - p.from)
+    if not ok
+      hang_up(l, h)
+      fail_load(l, l.host + " doesn't answer as a website should")
+      return
+    if l.status >= 200
+      l.head = true
+      begin_body(l, h)
+    else
+      clear(l.said)
+  if l.problem != ""
+    hang_up(l, h)
+    fail_load(l, l.problem)
+    return
+  if l.raw
+    let state = read_body(l, p, l.raw, w.gone)
+    if state < 0
+      hang_up(l, h)
+      fail_load(l, l.host + " sent something that is damaged")
+    else if state > 0
+      if l.way == 3 and w.tls and not w.tls.ended
+        l.cut = true
+      let keeps = l.way != 3 and not w.gone and held(p) == 0 and not contains(lower(value_of(l, "connection")), "close") and not l.fresh
+      if keeps
+        w.used = true
+        w.since = clock()
+        push(h.idle, copy(w))
+        give_back(w, h)
+        # The line belongs to the list now, and must not be closed together with this load.
+        w.socket = -1
+      else
+        hang_up(l, h)
+      finish(l)
+
+# Where the head of an answer ends, or -1.
+fn head_end(p: Pipe) -> int
+  let i = p.from
+  while i < p.end
+    if get_byte(p.b, i) == 10
+      if i + 1 < p.end and get_byte(p.b, i + 1) == 10
+        return i + 2
+      if i + 2 < p.end and get_byte(p.b, i + 1) == 13 and get_byte(p.b, i + 2) == 10
+        return i + 3
+    i += 1
+  return -1
+
+fn read_head(l: Load, all: text) -> bool
+  let list = split(replace(all, "\r\n", "\n"), "\n")
+  if length(list[0]) < 12 or not starts_with(list[0], "HTTP/1.")
+    return false
+  l.status = small_number(slice(list[0], 9, 12))
+  if l.status < 100
+    return false
+  if list[0][7] == 48
+    push(l.said, "connection")
+    push(l.said, "close")
+  for i in 1..length(list)
+    let line = list[i]
+    if line == ""
+      continue
+    if line[0] == 32 or line[0] == 9
+      # A long value that goes on in the next line.
+      if length(l.said) > 0
+        l.said[length(l.said) - 1] += " " + trim(line)
+      continue
+    let at = find(line, ":")
+    if at < 1 or line[at - 1] == 32
+      continue
+    push(l.said, lower(slice(line, 0, at)))
+    push(l.said, trim(slice(line, at + 1, length(line))))
+  return true
+
+# A cookie, or that only https is right from now on.
+fn take_wish(l: Load, j: Jar, name: text, value: text)
+  if name == "set-cookie"
+    let near = is_near(l)
+    if l.asks
+      near = near or l.asks.opens
+    keep_cookie(j, value, l.host, split(l.path, "?")[0], l.secure, near)
+  else if name == "strict-transport-security" and l.secure
+    keep_https(j, l.host, value)
+
+fn begin_body(l: Load, h: House)
+  let i = 0
+  let size = ""
+  while i + 1 < length(l.said)
+    if l.said[i] == "content-length"
+      for one in split(l.said[i + 1], ",")
+        if size != "" and trim(one) != size or small_int(trim(one)) == 0 and trim(one) != "0"
+          l.problem = l.host + " doesn't say clearly how long its answer is"
+          return
+        size = trim(one)
+    if h.jar
+      take_wish(l, h.jar, l.said[i], l.said[i + 1])
+    i += 2
+  let packs = lower(value_of(l, "transfer-encoding"))
+  l.way = 3
+  if l.status == 204 or l.status == 304 or l.asks and l.asks.method == "HEAD"
+    l.way = 0
+  else if packs != ""
+    if packs != "chunked"
+      l.problem = l.host + " packs its answer in a way that isn't known here"
+      return
+    l.way = 2
+    l.left = -1
+  else if size != ""
+    l.way = 1
+    l.left = small_int(size)
+    l.expected = l.left
+  let words = split(value_of(l, "content-type"), ";")
+  l.type = lower(trim(words[0]))
+  l.letters = ""
+  for word in words
+    let one = lower(trim(word))
+    if starts_with(one, "charset=")
+      l.letters = trim(replace(slice(one, 8, length(one)), "\"", ""))
+  let about = value_of(l, "content-disposition")
+  l.saves = starts_with(lower(about), "attachment")
+  l.name = file_name(about, l.path)
+
+# A name for a file on this computer, from what the website said or from the address. Never one that leads to another folder.
+fn file_name(about: text, path: text) -> text
+  let out = ""
+  let small = lower(about)
+  let at = find(small, "filename*=")
+  if at >= 0
+    let value = split(slice(about, at + 10, length(about)), ";")[0]
+    let parts = split(trim(value), "'")
+    if length(parts) == 3 and lower(parts[0]) == "utf-8"
+      out = percent_back(parts[2])
+  at = find(small, "filename=")
+  if out == "" and at >= 0
+    let value = trim(slice(about, at + 9, length(about)))
+    if starts_with(value, "\"")
+      out = split(slice(value, 1, length(value)), "\"")[0]
+    else
+      out = trim(split(value, ";")[0])
+  if out == ""
+    let parts = split(split(path, "?")[0], "/")
+    out = percent_back(parts[length(parts) - 1])
+  if not is_unicode(out)
+    out = from_latin(out)
+  let clean: [int] = []
+  for i in 0..length(out)
+    let c = out[i]
+    if c < 32 or c == 127 or find("/\\:*?\"<>|", from_bytes([c])) >= 0 and c < 128
+      c = 95
+    push(clean, c)
+  out = trim(from_bytes(clean))
+  while starts_with(out, ".")
+    out = slice(out, 1, length(out))
+  while ends_with(out, ".") or ends_with(out, " ")
+    out = slice(out, 0, length(out) - 1)
+  let first = lower(split(out + ".", ".")[0])
+  if contains(["con", "prn", "aux", "nul"], first) or length(first) == 4 and (starts_with(first, "com") or starts_with(first, "lpt"))
+    out = "_" + out
+  if length(out) > 180
+    # Not in the middle of a letter.
+    let end = length(out) - 100
+    while end < length(out) and out[end] >= 128 and out[end] < 192
+      end += 1
+    out = slice(out, end, length(out))
+  if out == ""
+    return "download"
+  return out
+
+fn percent_back(what: text) -> text
+  let out: [int] = []
+  let i = 0
+  while i < length(what)
+    if what[i] == 37 and i + 2 < length(what) and hex_value(what[i + 1]) >= 0 and hex_value(what[i + 2]) >= 0
+      push(out, hex_value(what[i + 1]) * 16 + hex_value(what[i + 2]))
+      i += 3
+    else
+      push(out, what[i])
+      i += 1
+  return from_bytes(out)
+
+# Moves what came into `raw`. 1 when all is there, 0 when more has to come, and -1 when it's wrong.
+fn read_body(l: Load, p: Pipe, raw: Pipe, gone: bool) -> int
+  if l.way == 0
+    return 1
+  if l.way == 3
+    l.got += held(p)
+    move(p, raw, held(p))
+    if gone
+      return 1
+    return 0
+  if l.way == 1
+    let count = min(held(p), l.left)
+    move(p, raw, count)
+    l.got += count
+    l.left -= count
+    if l.left == 0
+      return 1
+    return 0
+  # In pieces, each with its size in front. `left` is -1 before such a size, -2 before the lines at the end, and 0 before the end of a
+  # piece.
+  while held(p) > 0
+    if l.left > 0
+      let count = min(held(p), l.left)
+      move(p, raw, count)
+      l.got += count
+      l.left -= count
+      continue
+    let end = p.from
+    while end < p.end and get_byte(p.b, end) != 10
+      end += 1
+    if end == p.end
+      if held(p) > 16384
+        return -1
+      return 0
+    let line = trim(text_of(p.b, p.from, end))
+    drop(p, end + 1 - p.from)
+    if l.left == 0
+      if line != ""
+        return -1
+      l.left = -1
+    else if l.left == -2
+      if line == ""
+        return 1
+    else
+      let size = trim(split(line, ";")[0])
+      if size == "" or length(size) > 10
+        return -1
+      let n = 0
+      for i in 0..length(size)
+        if hex_value(size[i]) < 0
+          return -1
+        n = n * 16 + hex_value(size[i])
+      l.left = n
+      if n == 0
+        l.left = -2
+  return 0
+
+# All bytes are there: follows where the website sends us, or unpacks them.
+fn finish(l: Load)
+  let where = value_of(l, "location")
+  if where != "" and contains([301, 302, 303, 307, 308], l.status)
+    l.hops += 1
+    if l.hops > 20
+      fail_load(l, l.host + " sends us in circles")
+      return
+    let next = nonion.resolve(l.address, where)
+    if not contains(next, "#") and contains(l.address, "#")
+      next += slice(l.address, find(l.address, "#"), length(l.address))
+    if l.asks
+      if l.status == 303 and l.asks.method != "HEAD" or l.status < 303 and l.asks.method == "POST"
+        l.asks.method = "GET"
+        l.asks.body = ""
+        l.asks.type = ""
+    # Once it went through somebody else's website, it doesn't come from the page any more.
+    let site = site_of(l.host)
+    if not is_near(l)
+      l.far = true
+    l.fresh = false
+    go_to(l, next)
+    if site_of(l.host) != site
+      l.far = not is_near(l)
+    return
+  l.stage = Stage.finished
+  l.done = true
+  let all = bytes(0)
+  if l.raw
+    all = drawn(l.raw, held(l.raw))
+  l.raw = none
+  let packs = lower(value_of(l, "content-encoding"))
+  if packs == "" or packs == "identity" or length(all) == 0
+    l.body = all
+    return
+  if packs == "x-gzip"
+    packs = "gzip"
+  if packs != "gzip" and packs != "deflate"
+    fail_load(l, l.host + " packs its answer in a way that isn't known here")
+    return
+  let out = unpacked(all, packs)
+  if not out.ok
+    fail_load(l, l.host + " sent something that is damaged")
+    return
+  l.body = copy(out.b)
+
+# For the tests with the public examples.
+fn try_seal(aes: bool, key: bytes, nonce: bytes, open: bytes, what: bytes, tag: bytes) -> bytes
+  let s = new_seal(key, aes)
+  let all = joined([copy(what), copy(tag)])
+  if not unlock(s, nonce, open, all, 0, length(what))
+    return bytes(0)
+  let plain = part_of(all, 0, length(what))
+  lock(s, nonce, open, all, 0, length(what))
+  if not is_same(all, joined([copy(what), copy(tag)]))
+    return bytes(0)
+  return joined([one_byte(1), plain])
+
+fn try_hash(kind: int, what: bytes) -> bytes
+  return hash_of(kind, what)
+
+fn try_hmac(kind: int, key: bytes, what: bytes) -> bytes
+  return hmac(kind, key, what)
+
+fn try_hkdf(kind: int, salt: bytes, secret: bytes, info: bytes, size: int) -> bytes
+  return longer_key(kind, drawn_key(kind, salt, secret), info, size)
+
+fn try_speed(aes: bool, size: int)
+  let s = new_seal(bytes(32), aes)
+  let what = bytes(size + 16)
+  lock(s, bytes(12), bytes(0), what, 0, size)
+
+fn try_x25519(secret: bytes, point: bytes) -> bytes
+  return x25519(secret, point)
+
+fn try_ecdh(bits: int, secret: bytes, point: bytes) -> bytes
+  let c = new_curve(bits)
+  return shared_place(c, from_big(secret, 0, length(secret), c.parts), point)
+
+fn try_public(bits: int, secret: bytes) -> bytes
+  let c = new_curve(bits)
+  return public_point(c, from_big(secret, 0, length(secret), c.parts))
+
+fn try_ecdsa(bits: int, key: bytes, kind: int, what: bytes, signature: bytes) -> bool
+  return is_signed_by_point(new_curve(bits), key, 0, length(key), hash_of(kind, what), signature)
+
+fn try_rsa(key: bytes, size: int, kind: int, what: bytes, signature: bytes, newer: bool) -> bool
+  return is_signed_by_rsa(key, [0, size], [size, length(key)], kind, hash_of(kind, what), signature, newer)
+
+# Why these certificates don't prove `host`, or "". All are texts, as in a file of certificates, and the server's own comes first.
+fn try_chain(sent: text, trusted: text, host: text, now: int) -> text
+  let roots = Roots()
+  for one in from_text(trusted)
+    add_root(roots, read_certificate(one))
+  let row: [Certificate] = []
+  for one in from_text(sent)
+    push(row, read_certificate(one))
+  let number = number_address(host)
+  if number == "" and contains(host, ":")
+    number = long_address(host)
+  return why_not(row, roots, host, number, now)

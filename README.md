@@ -4,7 +4,7 @@
 
 An open-source web engine, made for AI first and written in [Noira](https://github.com/Noiraverse/Noira).
 
-**Status:** early. Nonion shows simple pages with text, tables, pictures, flexible boxes and grids in a window. You can follow links between saved pages, and fill in and send forms. It has no scripts and no internet, so most websites don't look right. Names can still change.
+**Status:** early. Nonion shows simple pages with text, tables, pictures, flexible boxes and grids in a window. You can follow links between saved pages, and fill in and send forms. It can get pages from the internet, over connections that it encrypts itself. It has no scripts, so most websites don't look right. Names can still change.
 
 <p align="center"><img src="https://raw.githubusercontent.com/Noiraverse/Nonion/main/assets/article.png" alt="An article about onions in a Nonion window, with a picture at the side, lists, a table and a piece of code" width="560"></p>
 
@@ -52,11 +52,71 @@ Copy the folder `libraries/nonion` into the folder `libraries` of your program.
 
 All nodes are in the list `page.nodes`. Each one has `kind`, `parent`, `first`, `last`, `previous` and `next`, and the last five are places in that list. Node 0 is the page itself, and 0 in one of these fields means that there is no such node.
 
-Nonion never opens a file or the internet itself. When a page wants a style sheet from somewhere else, its address is in `looks.missing` after `dress`. Get the sheet, put it into `looks.files` of new looks under that address, and call `dress` again. `main.na` shows how.
+`libraries/nonion` never opens a file or the internet itself. The part that does is described under [Opening websites](#opening-websites). When a page wants a style sheet from somewhere else, its address is in `looks.missing` after `dress`. Get the sheet, put it into `looks.files` of new looks under that address, and call `dress` again. `main.na` shows how.
 
 After the mouse or a key did something, `page.stale` says what to do again: 0 for nothing, 1 for `paint`, 2 for everything from `make_plan` on, and 3 for everything from `dress` on. Set it back to 0 afterwards. `page.wishes` has what the page wants of the program: to open an address, to send a form, to scroll somewhere, or to show a warning at a field. `page.copied` is what goes onto the clipboard.
 
 It doesn't draw or read fonts either. After `make_plan`, the program says how large the letters of each font in `plan.faces` are and how wide they are on average, how wide each word in `plan.words` is and how large each picture in `plan.pictures` is. Then come `lay_out` and `paint`. `view.na` does all of it.
+
+## Opening websites
+
+`libraries/fetch` gets what is behind an address. Everything from the system's sockets up is written in Noira and in that folder: looking up names, TLS 1.3 and 1.2, checking certificates, HTTP/1.1, unpacking and cookies. No other library is involved.
+
+> **Nobody outside of this project has reviewed the encryption yet.** It passes the tests below and refuses what it can't verify, but tests don't find every mistake. Don't use it for passwords, money or anything else that must stay secret until someone who knows this field has looked through it.
+
+```
+use fetch
+
+fn main()
+  let web = fetch.new_web("", "en")
+  let id = fetch.begin(web, fetch.Request(address="https://pypi.org/"))
+  while not fetch.is_done(web, id)
+    fetch.work(web, 10)
+    fetch.rest(web, 100)
+  let page = fetch.look(web, id)
+  if page
+    if page.problem != ""
+      print(page.problem)
+    else
+      print(fetch.page_text(page))
+  fetch.close(web)
+```
+
+It needs the folder `libraries/nonion` next to it, for the addresses. `get.na` is a small program that uses it.
+
+| Function | What it does |
+|---|---|
+| `new_web(folder, language)` | Begins. Cookies are kept in `folder`. With `""` they are forgotten at the end, which is right for private windows |
+| `begin(web, request)` | Starts to get something and gives its number. Many can be on their way at once |
+| `work(web, time)` | Does what can be done now, for about `time` milliseconds, and never waits. A window calls it in each frame |
+| `is_done(web, id)`, `look(web, id)` | Whether it's there, and everything that is known about it |
+| `stop(web, id)` | Ends it, or forgets it after use |
+| `rest(web, time)` | Waits until something happens. For programs without a window |
+| `page_text(page)` | The page as UTF-8. It knows UTF-8, UTF-16 and Windows-1252 |
+| `clear_cookies(web)`, `close(web)` | Forgets all cookies, and ends everything |
+| `trust(web, certificates)` | Trusts more authorities, such as the one of a company |
+
+What `look` gives has the `address` where it came from in the end, the `status`, the `type`, the `body`, how many bytes came (`got`) and are `expected`, and whether the website wants it saved as a file (`saves`, `name`). When nothing came, `problem` says why in plain words, and `distrusts` is true when it was about the certificate.
+
+What it takes:
+
+- TLS 1.3 and 1.2 with AES-GCM or ChaCha20-Poly1305, and keys from X25519, P-256 or P-384. Nothing older or weaker
+- Certificates with RSA keys of at least 2048 bits, P-256 or P-384, from authorities that the computer trusts. On Windows the list of Mozilla is added, because Windows only gets most of its own when it needs them
+
+What it doesn't do yet:
+
+- It doesn't ask whether a certificate was taken back before its time
+- No keys that are safe from quantum computers
+- No HTTP/2 or HTTP/3, no Brotli, and no proxies
+- It only knows the most common names under which everybody can have a website, such as `co.uk` and `github.io`, and not the whole public list. That matters for who may share cookies
+
+| Tests | Right | Where we differ on purpose |
+|---|---|---|
+| Encryption, from [Wycheproof](https://github.com/C2SP/wycheproof) | 8,239 of 8,239 | 0 |
+| Certificates, from [x509-limbo](https://github.com/C2SP/x509-limbo) | 9,734 of 9,799 | 65 |
+| Servers made with OpenSSL, good ones and bad ones | 38 of 38 | 0 |
+
+`tests_fetch.na` lists the 65 with the reasons. We also ran the tests for TLS programs from [BoringSSL](https://github.com/google/boringssl/tree/main/ssl/test) and fixed what they found. What is left there are things that we don't have, other numbers for the same refusal, and one old workaround for Java servers. And we put a program between the server and Nonion that changed, dropped, repeated or cut off bytes in about 9,500 connections. All but ten were refused. In the ones that we looked at, the change was in a version number that the standard says to ignore, or in the goodbye behind a whole page.
 
 ## Try it
 
@@ -171,6 +231,16 @@ noira build tests.na --out tests
 tests wpt/html/syntax/parsing/resources html5lib-tests/tokenizer rust-cssparser/src/css-parsing-tests
 ```
 
+The tests for `libraries/fetch` need the program `openssl` for its servers:
+
+```
+git clone --depth 1 https://github.com/C2SP/wycheproof
+git clone --depth 1 https://github.com/C2SP/x509-limbo
+noira test libraries/fetch/checks.na
+noira build tests_fetch.na --out tests_fetch
+tests_fetch vectors wycheproof chains x509-limbo/limbo.json servers internet
+```
+
 On Windows, put `-c core.autocrlf=false` behind the `git` words that clone, because some tests are about line ends.
 
 ## What is missing
@@ -196,6 +266,6 @@ If you want to see Nonion happen, you can [sponsor its development on GitHub](ht
 
 ## License
 
-[Apache 2.0](https://github.com/Noiraverse/Nonion/blob/main/LICENSE). Some tables come from the HTML standard, and [NOTICES.txt](https://github.com/Noiraverse/Nonion/blob/main/libraries/nonion/NOTICES.txt) has its license.
+[Apache 2.0](https://github.com/Noiraverse/Nonion/blob/main/LICENSE). Some tables come from the HTML standard, and [NOTICES.txt](https://github.com/Noiraverse/Nonion/blob/main/libraries/nonion/NOTICES.txt) has its license. The list of authorities in `libraries/fetch/roots.pem` comes from Mozilla and has [a license of its own](https://github.com/Noiraverse/Nonion/blob/main/libraries/fetch/NOTICES.txt).
 
 A changed version needs a name of its own, and [NAMES.md](https://github.com/Noiraverse/Nonion/blob/main/NAMES.md) says how you can use ours.

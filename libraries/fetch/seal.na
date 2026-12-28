@@ -1,0 +1,39 @@
+# One way in for all three ciphers. A nonce has 12 bytes, and the tag 16.
+use aes
+use chacha
+use parts
+
+# `aes` is empty for ChaCha20.
+record Seal key:bytes aes:Aes
+
+fn new_seal(key: bytes, uses_aes: bool) -> Seal
+  let s = Seal(key=copy(key))
+  if uses_aes
+    s.aes = new_aes(key)
+  return s
+
+# Locks `size` bytes from `from` on where they are, and puts the tag behind them.
+fn lock(s: Seal, nonce: bytes, open: bytes, what: bytes, from: int, size: int)
+  if s.aes
+    aes_mix(s.aes, nonce, what, from, size)
+  if s.aes
+    put_bytes(what, from + size, aes_tag(s.aes, nonce, open, what, from, size))
+  else
+    chacha_mix(s.key, 1, nonce, what, from, size)
+    put_bytes(what, from + size, chacha_tag(s.key, nonce, open, what, from, size))
+
+# Opens `size` bytes that have a tag behind them. False when somebody changed them, and then they stay locked.
+fn unlock(s: Seal, nonce: bytes, open: bytes, what: bytes, from: int, size: int) -> bool
+  let tag = part_of(what, from + size, from + size + 16)
+  if s.aes
+    return unlock_aes(s.aes, nonce, open, what, from, size, tag)
+  if not is_same(tag, chacha_tag(s.key, nonce, open, what, from, size))
+    return false
+  chacha_mix(s.key, 1, nonce, what, from, size)
+  return true
+
+fn unlock_aes(a: Aes, nonce: bytes, open: bytes, what: bytes, from: int, size: int, tag: bytes) -> bool
+  if not is_same(tag, aes_tag(a, nonce, open, what, from, size))
+    return false
+  aes_mix(a, nonce, what, from, size)
+  return true

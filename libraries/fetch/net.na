@@ -1,0 +1,253 @@
+# The system's sockets, time and random bytes. Nothing in here waits, except `rest`, which is there for that.
+use parts
+
+library "libc.so.6", "libSystem.B.dylib"
+  fn c_socket(family: int32, kind: int32, how: int32) -> int32 = "socket"
+  fn c_connect(s: int32, address: bytes, size: int32) -> int32 = "connect"
+  fn c_send(s: int32, what: bytes, count: int, how: int32) -> int = "send"
+  fn c_receive(s: int32, what: bytes, count: int, how: int32) -> int = "recv"
+  fn c_poll(which: bytes, count: int, time: int32) -> int32 = "poll"
+  fn c_option(s: int32, level: int32, name: int32, value: bytes, size: bytes) -> int32 = "getsockopt"
+  fn c_set_option(s: int32, level: int32, name: int32, value: bytes, size: int32) -> int32 = "setsockopt"
+  fn c_close(s: int32) -> int32 = "close"
+  fn c_copy(to: bytes, from: int, size: int) -> int = "memcpy"
+  fn c_time(which: int32, out: bytes) -> int32 = "clock_gettime"
+  fn c_rights(path: text, how: int32) -> int32 = "chmod"
+
+library "libc.so.6"
+  fn l_errno() -> int = "__errno_location"
+  fn l_random(out: bytes, count: int, how: int32) -> int = "getrandom"
+
+library "libSystem.B.dylib"
+  fn m_errno() -> int = "__error"
+  fn m_random(out: bytes, count: int) -> int32 = "getentropy"
+  # What comes after the first eight is looked for in another place there.
+  fn m_change(s: int32, what: int32, c: int, d: int, e: int, f: int, g: int, h: int, value: int) -> int32 = "fcntl"
+
+library "ws2_32.dll"
+  fn w_start(version: int32, about: bytes) -> int32 = "WSAStartup"
+  fn w_socket(family: int32, kind: int32, how: int32) -> int = "socket"
+  fn w_connect(s: int, address: bytes, size: int32) -> int32 = "connect"
+  fn w_send(s: int, what: bytes, count: int32, how: int32) -> int32 = "send"
+  fn w_receive(s: int, what: bytes, count: int32, how: int32) -> int32 = "recv"
+  fn w_poll(which: bytes, count: int32, time: int32) -> int32 = "WSAPoll"
+  fn w_option(s: int, level: int32, name: int32, value: bytes, size: bytes) -> int32 = "getsockopt"
+  fn w_set_option(s: int, level: int32, name: int32, value: bytes, size: int32) -> int32 = "setsockopt"
+  fn w_change(s: int, what: int32, value: bytes) -> int32 = "ioctlsocket"
+  fn w_close(s: int) -> int32 = "closesocket"
+  fn w_error() -> int32 = "WSAGetLastError"
+
+library "bcrypt.dll"
+  fn w_random(way: int, out: bytes, count: int32, how: int32) -> int32 = "BCryptGenRandom"
+
+library "kernel32.dll"
+  fn w_time(out: bytes) = "GetSystemTimeAsFileTime"
+
+fn start_net()
+  if platform() == "windows"
+    w_start(514, bytes(512))
+
+# The number of the last mistake, as this system has it.
+fn last_error() -> int
+  if platform() == "windows"
+    return w_error()
+  let out = bytes(4)
+  if platform() == "mac"
+    c_copy(out, m_errno(), 4)
+  else
+    c_copy(out, l_errno(), 4)
+  return get_int32(out, 0)
+
+fn only_waits(error: int) -> bool
+  if platform() == "windows"
+    return error == 10035
+  if platform() == "mac"
+    return error == 35 or error == 36 or error == 4
+  return error == 11 or error == 115 or error == 4
+
+# Bytes that nobody can guess. Without them nothing may be locked, so the list is empty when the system has none.
+fn random_bytes(count: int) -> bytes
+  let out = bytes(count)
+  if platform() == "windows"
+    if w_random(0, out, count, 2) != 0
+      return bytes(0)
+  else if platform() == "mac"
+    if m_random(out, count) != 0
+      return bytes(0)
+  else
+    if l_random(out, count, 0) != count
+      return bytes(0)
+  return out
+
+# Seconds since 1970.
+fn seconds_now() -> int
+  let out = bytes(16)
+  if platform() == "windows"
+    w_time(out)
+    return get_int(out, 0) // 10000000 - 11644473600
+  c_time(0, out)
+  return get_int(out, 0)
+
+fn get_int(b: bytes, at: int) -> int
+  let out = 0
+  for i in 0..8
+    out = bit_or(out, shift_left(get_byte(b, at + i), i * 8))
+  return out
+
+fn put_int(b: bytes, at: int, n: int)
+  for i in 0..8
+    put_byte(b, at + i, bit_and(shift_right(n, i * 8), 255))
+
+# Only the owner may read the file. On Windows, the folders of a person are already closed to others.
+fn keep_private(path: text)
+  if platform() != "windows"
+    c_rights(path, 384)
+
+# An address as the system wants it: `host` has 4 or 16 bytes.
+fn place_of(host: text, port: int) -> bytes
+  let size = 16
+  let family = 2
+  if length(host) == 16
+    size = 28
+    family = 10
+    if platform() == "windows"
+      family = 23
+    if platform() == "mac"
+      family = 30
+  let out = bytes(size)
+  put_byte(out, 0, family)
+  if platform() == "mac"
+    put_byte(out, 0, size)
+    put_byte(out, 1, family)
+  put_big16(out, 2, port)
+  let from = 4
+  if size == 28
+    from = 8
+  for i in 0..length(host)
+    put_byte(out, from + i, host[i])
+  return out
+
+# A socket that is on its way to this place, or -1. `kind` is 1 for a connection and 2 for single messages.
+fn open_socket(host: text, port: int, kind: int) -> int
+  let place = place_of(host, port)
+  let family = 2
+  if length(host) == 16
+    family = 10
+  let one = bytes(4)
+  put_byte(one, 0, 1)
+  if platform() == "windows"
+    if family == 10
+      family = 23
+    let s = w_socket(family, kind, 0)
+    if s < 0
+      return -1
+    w_change(s, -2147195266, one)
+    if kind == 1
+      w_set_option(s, 6, 1, one, 4)
+    if w_connect(s, place, length(place)) != 0 and not only_waits(last_error())
+      w_close(s)
+      return -1
+    return s
+  let how = kind
+  if platform() == "mac"
+    if family == 10
+      family = 30
+  else
+    how += 2048 + 524288
+  let s = c_socket(family, how, 0)
+  if s < 0
+    return -1
+  if platform() == "mac"
+    m_change(s, 4, 0, 0, 0, 0, 0, 0, 4)
+    m_change(s, 2, 0, 0, 0, 0, 0, 0, 1)
+    c_set_option(s, 65535, 4130, one, 4)
+  if kind == 1
+    c_set_option(s, 6, 1, one, 4)
+  if c_connect(s, place, length(place)) != 0 and not only_waits(last_error())
+    c_close(s)
+    return -1
+  return s
+
+fn close_socket(s: int)
+  if s < 0
+    return
+  if platform() == "windows"
+    w_close(s)
+  else
+    c_close(s)
+
+# Whether a connection stands: 1 for yes, 0 for not yet and -1 for never.
+fn is_there(s: int) -> int
+  let out = bytes(4)
+  let size = bytes(4)
+  put_byte(size, 0, 4)
+  if not is_ready(s, true)
+    return 0
+  if platform() == "windows"
+    if w_option(s, 65535, 4103, out, size) != 0 or get_int32(out, 0) != 0
+      return -1
+  else if platform() == "mac"
+    if c_option(s, 65535, 4103, out, size) != 0 or get_int32(out, 0) != 0
+      return -1
+  else
+    if c_option(s, 1, 4, out, size) != 0 or get_int32(out, 0) != 0
+      return -1
+  return 1
+
+# Whether something can be written, or read.
+fn is_ready(s: int, writes: bool) -> bool
+  return wait_for([s], [writes], 0)
+
+# Waits until one of these is ready, or for so many milliseconds.
+fn wait_for(sockets: [int], writes: [bool], time: int) -> bool
+  let count = length(sockets)
+  if platform() == "windows"
+    if count == 0
+      sleep(time * 1000)
+      return false
+    let list = bytes(count * 16)
+    for i, s in sockets
+      put_int(list, i * 16, s)
+      if writes[i]
+        put_big16(list, i * 16 + 8, 4096)
+      else
+        put_big16(list, i * 16 + 8, 3)
+    return w_poll(list, count, time) != 0
+  let list = bytes(count * 8)
+  for i, s in sockets
+    put_int32(list, i * 8, s)
+    if writes[i]
+      put_byte(list, i * 8 + 4, 4)
+    else
+      put_byte(list, i * 8 + 4, 1)
+  return c_poll(list, count, time) != 0
+
+# Sends what it can. How many bytes went out, 0 when it has to wait, or -1 when nobody listens any more.
+fn send_some(s: int, what: bytes) -> int
+  let sent = 0
+  if platform() == "windows"
+    sent = w_send(s, what, length(what), 0)
+  else if platform() == "mac"
+    sent = c_send(s, what, length(what), 0)
+  else
+    sent = c_send(s, what, length(what), 16384)
+  if sent < 0
+    if only_waits(last_error())
+      return 0
+    return -1
+  return sent
+
+# Reads what is there into `room`. How many bytes, 0 when nothing is there yet, -1 when the other side is done, and -2 when it broke.
+fn receive_some(s: int, room: bytes) -> int
+  let got = 0
+  if platform() == "windows"
+    got = w_receive(s, room, length(room), 0)
+  else
+    got = c_receive(s, room, length(room), 0)
+  if got < 0
+    if only_waits(last_error())
+      return 0
+    return -2
+  if got == 0
+    return -1
+  return got

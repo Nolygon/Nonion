@@ -1,0 +1,155 @@
+# Large numbers as lists of parts with 28 bits, the lowest first, and counting modulo an odd one in the way of Montgomery.
+use parts
+
+# `n` is what everything is modulo, `minus` turns its lowest part into -1, and `one` and `square` are R and R*R modulo `n`, where R is
+# 2 to the power of 28 times the number of parts.
+record Ring n:[int] minus=0 one:[int] square:[int]
+
+fn from_big(b: bytes, from: int, end: int, parts: int) -> [int]
+  let out = filled(parts, 0)
+  let bit = 0
+  let i = end - 1
+  while i >= from
+    let n = get_byte(b, i)
+    let at = bit // 28
+    let by = bit % 28
+    if at < parts
+      out[at] += bit_and(shift_left(n, by), 268435455)
+    if by > 20 and at + 1 < parts
+      out[at + 1] += shift_right(n, 28 - by)
+    bit += 8
+    i -= 1
+  return out
+
+fn to_big(a: [int], size: int) -> bytes
+  let out = bytes(size)
+  for i in 0..size
+    let bit = i * 8
+    let at = bit // 28
+    let by = bit % 28
+    let n = 0
+    if at < length(a)
+      n = shift_right(a[at], by)
+    if by > 20 and at + 1 < length(a)
+      n = bit_or(n, shift_left(a[at + 1], 28 - by))
+    put_byte(out, size - 1 - i, bit_and(n, 255))
+  return out
+
+# -1, 0 or 1. Only for numbers that anybody may know.
+fn compare_big(a: [int], b: [int]) -> int
+  let i = length(a) - 1
+  while i >= 0
+    if a[i] != b[i]
+      if a[i] < b[i]
+        return -1
+      return 1
+    i -= 1
+  return 0
+
+fn is_zero(a: [int]) -> bool
+  let all = 0
+  for x in a
+    all = bit_or(all, x)
+  return all == 0
+
+fn new_ring(n: [int]) -> Ring
+  let r = Ring(n=copy(n))
+  # Each step doubles how many of the lowest bits are right.
+  let x = 1
+  for i in 0..5
+    x = bit_and(x * bit_and(2 - n[0] * x, 268435455), 268435455)
+  r.minus = bit_and(-x, 268435455)
+  let one = filled(length(n), 0)
+  one[0] = 1
+  # Doubling 1 as often as R has bits gives R.
+  for i in 0..length(n) * 28
+    one = plus(r, one, one)
+  r.one = copy(one)
+  for i in 0..length(n) * 28
+    one = plus(r, one, one)
+  r.square = one
+  return r
+
+# Takes `n` away from a number with one more bit in `more` when it isn't below `n`.
+fn less_once(r: Ring, a: [int], more: int)
+  let size = length(a)
+  let t = filled(size, 0)
+  let carry = 0
+  for i in 0..size
+    carry += a[i] - r.n[i]
+    t[i] = bit_and(carry, 268435455)
+    carry = shift_right(carry, 28)
+  # All bits when that went below 0.
+  let below = shift_right(carry + more, 63)
+  for i in 0..size
+    a[i] = bit_or(bit_and(a[i], below), bit_and(t[i], bit_xor(below, -1)))
+
+fn plus(r: Ring, a: [int], b: [int]) -> [int]
+  let out = filled(length(a), 0)
+  let carry = 0
+  for i in 0..length(a)
+    carry += a[i] + b[i]
+    out[i] = bit_and(carry, 268435455)
+    carry = shift_right(carry, 28)
+  less_once(r, out, carry)
+  return out
+
+fn minus(r: Ring, a: [int], b: [int]) -> [int]
+  let out = filled(length(a), 0)
+  let carry = 0
+  for i in 0..length(a)
+    carry += a[i] - b[i]
+    out[i] = bit_and(carry, 268435455)
+    carry = shift_right(carry, 28)
+  # `n` comes back when that went below 0.
+  let below = carry
+  carry = 0
+  for i in 0..length(a)
+    carry += out[i] + bit_and(r.n[i], below)
+    out[i] = bit_and(carry, 268435455)
+    carry = shift_right(carry, 28)
+  return out
+
+# The product divided by R.
+fn times(r: Ring, a: [int], b: [int]) -> [int]
+  let size = length(a)
+  let t = filled(size + 1, 0)
+  for i in 0..size
+    let x = a[i]
+    let m = bit_and((t[0] + x * b[0]) % 268435456 * r.minus, 268435455)
+    let carry = shift_right(t[0] + x * b[0] + m * r.n[0], 28)
+    for j in 1..size
+      carry += t[j] + x * b[j] + m * r.n[j]
+      t[j - 1] = bit_and(carry, 268435455)
+      carry = shift_right(carry, 28)
+    carry += t[size]
+    t[size - 1] = bit_and(carry, 268435455)
+    t[size] = shift_right(carry, 28)
+  let more = pop(t)
+  less_once(r, t, more)
+  return t
+
+fn into_ring(r: Ring, a: [int]) -> [int]
+  return times(r, a, r.square)
+
+fn out_of_ring(r: Ring, a: [int]) -> [int]
+  let one = filled(length(a), 0)
+  one[0] = 1
+  return times(r, a, one)
+
+# `a` to the power of a number that anybody may know.
+fn power(r: Ring, a: [int], by: [int]) -> [int]
+  let out = copy(r.one)
+  let bit = length(by) * 28 - 1
+  while bit >= 0
+    out = times(r, out, out)
+    if bit_and(shift_right(by[bit // 28], bit % 28), 1) == 1
+      out = times(r, out, a)
+    bit -= 1
+  return out
+
+# 1 divided by `a`, when `n` is a prime.
+fn one_over(r: Ring, a: [int]) -> [int]
+  let by = copy(r.n)
+  by[0] -= 2
+  return power(r, a, by)

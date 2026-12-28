@@ -1,0 +1,211 @@
+# The curves P-256 and P-384 of FIPS 186-5: secrets that two sides share, and checking signatures.
+use big
+use der
+use parts
+
+# `field` is where the places of points are, and `order` where the numbers that points are taken times are. The places are in the ring.
+record Curve bits=0 parts=0 field:Ring order:Ring b:[int] x:[int] y:[int]
+
+# A point with its places divided by `z`. The point that counts as 0 has `z` 0.
+record Point x:[int] y:[int] z:[int]
+
+fn new_curve(bits: int) -> Curve
+  let p: [int] = []
+  let b: [int] = []
+  let x: [int] = []
+  let y: [int] = []
+  let n: [int] = []
+  if bits == 256
+    p = [268435455, 268435455, 268435455, 4095, 0, 0, 16777216, 0, 268435455, 15]
+    b = [131227723, 216253410, 61929019, 7015621, 113009949, 89614728, 129231805, 178497854, 180762072, 5]
+    x = [144229014, 169055325, 187932916, 131601118, 15890179, 240532036, 133741798, 236110884, 186110450, 6]
+    y = [129978869, 191104643, 22990539, 53835443, 236334030, 78102777, 193914859, 266446841, 266552034, 4]
+    n = [207824209, 194817071, 127829235, 262855281, 268418278, 268435455, 16777215, 0, 268435455, 15]
+  else
+    p = [268435455, 15, 0, 268431360, 268369919, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 1048575]
+    b = [65809135, 140283613, 248618282, 60348578, 123389526, 150274360, 33756168, 266867729, 136158318, 260231569, 235236323, 243157384, 262660670, 733970]
+    x = [41290423, 88466311, 86600762, 254139381, 171463938, 235414850, 140113729, 146438585, 236796770, 34264902, 29826803, 5470443, 170049163, 698492]
+    y = [15339103, 70375369, 243375482, 186442199, 146803296, 20668171, 216652337, 42574151, 150216125, 153993887, 244891538, 46593497, 239769126, 221565]
+    n = [214247795, 247568044, 10975980, 14361739, 232740890, 136266610, 264725325, 268435455, 268435455, 268435455, 268435455, 268435455, 268435455, 1048575]
+  let field = new_ring(p)
+  let c = Curve(bits=bits, parts=length(p), order=new_ring(n), b=into_ring(field, b), x=into_ring(field, x), y=into_ring(field, y))
+  c.field = field
+  return c
+
+fn no_point(f: Ring) -> Point
+  let zero = filled(length(f.n), 0)
+  return Point(x=copy(zero), y=copy(f.one), z=zero)
+
+# The sum of two points, with the same steps for all of them, also for twice the same and for 0. These are the ones of algorithm 4 in
+# "Complete addition formulas for prime order elliptic curves" by Renes, Costello and Batina.
+fn add_points(f: Ring, curve_b: [int], p: Point, q: Point) -> Point
+  let t0 = times(f, p.x, q.x)
+  let t1 = times(f, p.y, q.y)
+  let t2 = times(f, p.z, q.z)
+  let t3 = plus(f, p.x, p.y)
+  let t4 = plus(f, q.x, q.y)
+  t3 = times(f, t3, t4)
+  t4 = plus(f, t0, t1)
+  t3 = minus(f, t3, t4)
+  t4 = plus(f, p.y, p.z)
+  let x3 = plus(f, q.y, q.z)
+  t4 = times(f, t4, x3)
+  x3 = plus(f, t1, t2)
+  t4 = minus(f, t4, x3)
+  x3 = plus(f, p.x, p.z)
+  let y3 = plus(f, q.x, q.z)
+  x3 = times(f, x3, y3)
+  y3 = plus(f, t0, t2)
+  y3 = minus(f, x3, y3)
+  let z3 = times(f, curve_b, t2)
+  x3 = minus(f, y3, z3)
+  z3 = plus(f, x3, x3)
+  x3 = plus(f, x3, z3)
+  z3 = minus(f, t1, x3)
+  x3 = plus(f, t1, x3)
+  y3 = times(f, curve_b, y3)
+  t1 = plus(f, t2, t2)
+  t2 = plus(f, t1, t2)
+  y3 = minus(f, y3, t2)
+  y3 = minus(f, y3, t0)
+  t1 = plus(f, y3, y3)
+  y3 = plus(f, t1, y3)
+  t1 = plus(f, t0, t0)
+  t0 = plus(f, t1, t0)
+  t0 = minus(f, t0, t2)
+  t1 = times(f, t4, y3)
+  t2 = times(f, t0, y3)
+  y3 = times(f, x3, z3)
+  y3 = plus(f, y3, t2)
+  x3 = times(f, t3, x3)
+  x3 = minus(f, x3, t1)
+  z3 = times(f, t4, z3)
+  t1 = times(f, t3, t0)
+  z3 = plus(f, z3, t1)
+  return Point(x=x3, y=y3, z=z3)
+
+# `p` taken `by` times, with the same steps whatever `by` is.
+fn point_times(f: Ring, curve_b: [int], p: Point, by: [int], bits: int) -> Point
+  let out = no_point(f)
+  let i = bits - 1
+  while i >= 0
+    out = add_points(f, curve_b, out, out)
+    let more = add_points(f, curve_b, out, p)
+    # All bits when this bit of `by` is 1.
+    let takes = -bit_and(shift_right(by[i // 28], i % 28), 1)
+    choose(out.x, more.x, takes)
+    choose(out.y, more.y, takes)
+    choose(out.z, more.z, takes)
+    i -= 1
+  return out
+
+fn choose(a: [int], b: [int], takes: int)
+  for i in 0..length(a)
+    a[i] = bit_xor(a[i], bit_and(bit_xor(a[i], b[i]), takes))
+
+# Reads a point that somebody sent: a 4 and its two places. None when it isn't on the curve.
+fn read_point(c: Curve, f: Ring, b: bytes, from: int, end: int) -> Point?
+  let size = c.bits // 8
+  if end - from != size * 2 + 1 or get_byte(b, from) != 4
+    return none
+  let x = from_big(b, from + 1, from + 1 + size, c.parts)
+  let y = from_big(b, from + 1 + size, end, c.parts)
+  if compare_big(x, f.n) >= 0 or compare_big(y, f.n) >= 0
+    return none
+  x = into_ring(f, x)
+  y = into_ring(f, y)
+  # y*y has to be x*x*x - 3*x + b.
+  let right = times(f, times(f, x, x), x)
+  let more = plus(f, plus(f, x, x), x)
+  right = plus(f, minus(f, right, more), c.b)
+  if compare_big(times(f, y, y), right) != 0
+    return none
+  return Point(x=x, y=y, z=copy(f.one))
+
+fn point_bytes(c: Curve, f: Ring, p: Point) -> bytes
+  let size = c.bits // 8
+  let by = one_over(f, p.z)
+  return joined([one_byte(4), to_big(out_of_ring(f, times(f, p.x, by)), size), to_big(out_of_ring(f, times(f, p.y, by)), size)])
+
+# A number from 1 up to the order, out of random bytes. Empty when they don't fit, which hardly ever happens.
+fn secret_number(c: Curve, random: bytes) -> [int]
+  let out = from_big(random, 0, c.bits // 8, c.parts)
+  let zero = is_zero(out)
+  if c.order
+    if not zero and compare_big(out, c.order.n) < 0
+      return out
+  return []
+
+fn public_point(c: Curve, secret: [int]) -> bytes
+  if c.field
+    let p = Point(x=copy(c.x), y=copy(c.y), z=copy(c.field.one))
+    return point_bytes(c, c.field, point_times(c.field, c.b, p, secret, c.bits))
+  return bytes(0)
+
+# What both sides know in the end, or nothing when the other side sent something wrong.
+fn shared_place(c: Curve, secret: [int], other: bytes) -> bytes
+  if c.field
+    return place_with(c, c.field, secret, other)
+  return bytes(0)
+
+fn place_with(c: Curve, f: Ring, secret: [int], other: bytes) -> bytes
+  let p = read_point(c, f, other, 0, length(other))
+  if p
+    let out = point_times(f, c.b, p, secret, c.bits)
+    if is_zero(out.z)
+      return bytes(0)
+    return to_big(out_of_ring(f, times(f, out.x, one_over(f, out.z))), c.bits // 8)
+  return bytes(0)
+
+# Whether a signature in the way of DER fits a hash and the point of who signed.
+fn is_signed_by_point(c: Curve, key: bytes, from: int, end: int, hash: bytes, signature: bytes) -> bool
+  if c.field and c.order
+    return is_signed_in(c, c.field, c.order, key, from, end, hash, signature)
+  return false
+
+fn is_signed_in(c: Curve, f: Ring, o: Ring, key: bytes, from: int, end: int, hash: bytes, signature: bytes) -> bool
+  let q = read_point(c, f, key, from, end)
+  if q
+    return fits_signature(c, f, o, q, hash, signature)
+  return false
+
+fn fits_signature(c: Curve, f: Ring, o: Ring, q: Point, hash: bytes, signature: bytes) -> bool
+  let d = new_der(signature, 0, length(signature))
+  let two = enter(d, 48)
+  let r = positive(two)
+  let s = positive(two)
+  if d.wrong or two.wrong or d.at != d.end or two.at != two.end
+    return false
+  let size = c.bits // 8
+  if r[1] - r[0] > size or s[1] - s[0] > size
+    return false
+  let r1 = from_big(signature, r[0], r[1], c.parts)
+  let s1 = from_big(signature, s[0], s[1], c.parts)
+  if is_zero(r1) or is_zero(s1) or compare_big(r1, o.n) >= 0 or compare_big(s1, o.n) >= 0
+    return false
+  # A longer hash only counts with its first bytes.
+  let e = from_big(hash, 0, min(length(hash), size), c.parts)
+  less_once(o, e, 0)
+  let w = one_over(o, into_ring(o, s1))
+  let u = times(o, e, w)
+  let v = times(o, r1, w)
+  let g = Point(x=copy(c.x), y=copy(c.y), z=copy(f.one))
+  let both = add_points(f, c.b, g, q)
+  let sum = no_point(f)
+  let i = c.bits - 1
+  while i >= 0
+    sum = add_points(f, c.b, sum, sum)
+    let has_u = bit_and(shift_right(u[i // 28], i % 28), 1) == 1
+    let has_v = bit_and(shift_right(v[i // 28], i % 28), 1) == 1
+    if has_u and has_v
+      sum = add_points(f, c.b, sum, both)
+    else if has_u
+      sum = add_points(f, c.b, sum, g)
+    else if has_v
+      sum = add_points(f, c.b, sum, q)
+    i -= 1
+  if is_zero(sum.z)
+    return false
+  let x = out_of_ring(f, times(f, sum.x, one_over(f, sum.z)))
+  less_once(o, x, 0)
+  return compare_big(x, r1) == 0

@@ -1,0 +1,924 @@
+# The side of TLS 1.3 (RFC 8446) and TLS 1.2 (RFC 5246) that begins a connection. It has no socket: what comes in goes through `hear`,
+# and what has to go out is in `out`. Only the ways that nobody knows how to break are in here, and anything unexpected ends it.
+use certificate
+use curve
+use der
+use hash
+use parts
+use pipe
+use rsa
+use seal
+use x25519
+
+enum Step hello extras certificate proof finished exchange done_hello change open over
+
+record Tls
+  host=""
+  # The host as 4 or 16 bytes when it's a number.
+  address=""
+  now=0
+  step=Step.hello
+  # What went wrong, or "".
+  problem=""
+  # Whether the certificate was the reason.
+  distrusts=false
+  # What comes in from the socket, what goes out to it, and what the other side said to the program.
+  into:Pipe
+  out:Pipe
+  plain:Pipe
+  # Messages of the handshake that aren't whole yet.
+  messages:Pipe
+  # Whether the other side ended it in the right way.
+  ended=false
+  newer=true
+  suite=0
+  kind=256
+  random:bytes
+  their_random:bytes
+  session:bytes
+  secret:bytes
+  # For P-256 and P-384, which only some servers ask for.
+  group=29
+  curve:Curve
+  number:[int]
+  retried=false
+  first_hello:bytes
+  # All messages so far, for the hash of them.
+  said:[bytes]
+  heard:Hash
+  counts=false
+  # The locks for both ways, with the number of the next record.
+  ours:Seal
+  theirs:Seal
+  our_nonce:bytes
+  their_nonce:bytes
+  our_count=0
+  their_count=0
+  locked=false
+  master:bytes
+  our_secret:bytes
+  their_secret:bytes
+  our_next:bytes
+  their_next:bytes
+  own:Certificate
+  asked=false
+  extended=false
+  same_random:bytes
+  empties=0
+  warnings=0
+  updated=false
+  # Whether we said that locked records follow, which old machines in between expect to see.
+  announced=false
+  changes=0
+
+# `random` needs 160 bytes that nobody can guess.
+fn new_tls(host: text, address: text, now: int, random: bytes) -> Tls
+  let t = Tls(host=host, address=address, now=now)
+  t.into = new_pipe()
+  t.out = new_pipe()
+  t.plain = new_pipe()
+  t.messages = new_pipe()
+  t.random = part_of(random, 0, 32)
+  t.session = part_of(random, 32, 64)
+  t.secret = part_of(random, 64, 96)
+  t.same_random = part_of(random, 96, 160)
+  let nine = bytes(32)
+  put_byte(nine, 0, 9)
+  say_hello(t, 29, x25519(t.secret, nine), bytes(0))
+  return t
+
+# Something with its size before it, in `count` bytes.
+fn sized(count: int, what: bytes) -> bytes
+  let out = bytes(count + length(what))
+  let n = length(what)
+  for i in 0..count
+    put_byte(out, count - 1 - i, bit_and(shift_right(n, i * 8), 255))
+  put_bytes(out, count, what)
+  return out
+
+fn list16(numbers: [int]) -> bytes
+  let out = bytes(length(numbers) * 2)
+  for i, n in numbers
+    put_big16(out, i * 2, n)
+  return out
+
+fn extension(kind: int, what: bytes) -> bytes
+  return joined([list16([kind]), sized(2, what)])
+
+fn say_hello(t: Tls, group: int, share: bytes, cookie: bytes)
+  let parts: [bytes] = []
+  if t.address == ""
+    push(parts, extension(0, sized(2, joined([one_byte(0), sized(2, bytes_of(t.host))]))))
+  push(parts, extension(23, bytes(0)))
+  push(parts, extension(65281, bytes(1)))
+  push(parts, extension(10, sized(2, list16([29, 23, 24]))))
+  push(parts, extension(11, sized(1, bytes(1))))
+  push(parts, extension(16, sized(2, sized(1, bytes_of("http/1.1")))))
+  push(parts, extension(13, sized(2, list16([1027, 2052, 1025, 1283, 2053, 1281, 2054, 1537]))))
+  push(parts, extension(43, sized(1, list16([772, 771]))))
+  if length(cookie) > 0
+    push(parts, extension(44, sized(2, cookie)))
+  push(parts, extension(51, sized(2, joined([list16([group]), sized(2, share)]))))
+  let suites = list16([4867, 4865, 4866, 52393, 52392, 49195, 49199, 49196, 49200])
+  let body = joined([list16([771]), copy(t.random), sized(1, t.session), sized(2, suites), sized(1, bytes(1)), sized(2, joined(parts))])
+  let message = joined([one_byte(1), sized(3, body)])
+  t.first_hello = copy(message)
+  push(t.said, copy(message))
+  if t.retried
+    count_message(t, message)
+  send_record(t, 22, message)
+
+fn give_up(t: Tls, alert: int, problem: text)
+  if t.problem != ""
+    return
+  t.problem = problem
+  let what = bytes(2)
+  put_byte(what, 0, 2)
+  put_byte(what, 1, alert)
+  if t.step != Step.over
+    send_record(t, 21, what)
+  t.step = Step.over
+
+# Locks a record when both sides have keys, and puts it into `out`.
+fn send_record(t: Tls, kind: int, what: bytes)
+  if t.newer and not t.announced and (t.ours or t.retried)
+    t.announced = true
+    let change = bytes(6)
+    for i, x in [20, 3, 3, 0, 1, 1]
+      put_byte(change, i, x)
+    if t.out
+      pour(t.out, change, 0, 6)
+  if t.ours
+    send_locked(t, t.ours, kind, what)
+    return
+  let head = bytes(5)
+  put_byte(head, 0, kind)
+  put_big16(head, 1, 771)
+  if kind == 22 and length(t.said) == 1 and not t.heard
+    # The very first one looks older, because some servers want that.
+    put_big16(head, 1, 769)
+  put_big16(head, 3, length(what))
+  if t.out
+    pour_both(t.out, head, what)
+
+fn send_locked(t: Tls, seal: Seal, kind: int, what: bytes)
+  let head = bytes(5)
+  put_byte(head, 0, kind)
+  put_big16(head, 1, 771)
+  let size = length(what)
+  let count = t.our_count
+  t.our_count += 1
+  if t.newer
+    put_byte(head, 0, 23)
+    put_big16(head, 3, size + 17)
+    let all = bytes(size + 17)
+    put_bytes(all, 0, what)
+    put_byte(all, size, kind)
+    lock(seal, nonce_for(t.our_nonce, count), head, all, 0, size + 1)
+    if t.out
+      pour_both(t.out, head, all)
+    return
+  let before = 0
+  if is_aes(t.suite)
+    before = 8
+  let all = bytes(before + size + 16)
+  put_bytes(all, before, what)
+  if before > 0
+    put_big64(all, 0, count)
+  lock(seal, older_nonce(t, t.our_nonce, count, all, 0), older_open(count, kind, size), all, before, size)
+  put_big16(head, 3, length(all))
+  if t.out
+    pour_both(t.out, head, all)
+
+fn nonce_for(base: bytes, count: int) -> bytes
+  let out = copy(base)
+  for i in 0..8
+    put_byte(out, 4 + i, bit_xor(get_byte(out, 4 + i), bit_and(shift_right(count, 56 - i * 8), 255)))
+  return out
+
+# In TLS 1.2, AES has the last 8 bytes of the nonce in front of each record.
+fn older_nonce(t: Tls, base: bytes, count: int, what: bytes, at: int) -> bytes
+  if not is_aes(t.suite)
+    return nonce_for(base, count)
+  return joined([part_of(base, 0, 4), part_of(what, at, at + 8)])
+
+fn older_open(count: int, kind: int, size: int) -> bytes
+  let out = bytes(13)
+  put_big64(out, 0, count)
+  put_byte(out, 8, kind)
+  put_big16(out, 9, 771)
+  put_big16(out, 11, size)
+  return out
+
+fn is_aes(suite: int) -> bool
+  return suite != 4867 and suite != 52393 and suite != 52392
+
+# Takes what came from the socket and does everything that this makes possible.
+fn hear(t: Tls, what: bytes, from: int, count: int, roots: Roots)
+  if t.into
+    pour(t.into, what, from, count)
+  while t.problem == "" and not t.ended
+    let one = next_record(t)
+    if length(one) == 0
+      break
+    take_record(t, one, roots)
+
+# A whole record with its five bytes in front, or nothing.
+fn next_record(t: Tls) -> bytes
+  if t.into
+    let p = t.into
+    if held(p) < 5
+      return bytes(0)
+    let kind = get_byte(p.b, p.from)
+    let size = get_big16(p.b, p.from + 3)
+    if kind < 20 or kind > 23 or get_byte(p.b, p.from + 1) != 3
+      give_up(t, 10, "the other side doesn't speak a secure language")
+      return bytes(0)
+    let most = 16384
+    if t.theirs
+      most += 256
+      if get_big16(p.b, p.from + 1) != 771
+        give_up(t, 70, "the other side changed its language")
+        return bytes(0)
+    if size > most or size == 0 and not (kind == 23 and t.locked)
+      give_up(t, 22, "the other side sent a part of a wrong size")
+      return bytes(0)
+    if held(p) < 5 + size
+      return bytes(0)
+    return drawn(p, 5 + size)
+  return bytes(0)
+
+fn take_record(t: Tls, one: bytes, roots: Roots)
+  let kind = get_byte(one, 0)
+  let from = 5
+  let size = length(one) - 5
+  if kind == 20 and (t.newer or not t.theirs)
+    # Says that locked records follow. In TLS 1.3 it means nothing, and is only there for old machines in between.
+    if size != 1 or get_byte(one, 5) != 1 or t.step == Step.open or length(t.said) < 1
+      give_up(t, 10, "the other side sent something at the wrong time")
+      return
+    t.changes += 1
+    if t.changes > 2
+      give_up(t, 10, "the other side sent something at the wrong time")
+      return
+    if not t.newer and t.step == Step.change
+      if held_messages(t) > 0
+        give_up(t, 10, "the other side sent something at the wrong time")
+        return
+      open_older(t)
+      t.step = Step.finished
+    else if not t.newer
+      give_up(t, 10, "the other side sent something at the wrong time")
+    return
+  if t.theirs
+    if t.newer and kind != 23
+      # Someone who can't lock yet may only complain.
+      give_up(t, 10, "the other side sent something that isn't locked")
+      return
+    let place = open_record(t, t.theirs, one)
+    if place[0] < 0
+      give_up(t, 20, "something was changed on the way")
+      return
+    kind = place[0]
+    from = place[1]
+    size = place[2]
+    if size > 16384
+      give_up(t, 22, "the other side sent a part of a wrong size")
+      return
+  if size == 0
+    t.empties += 1
+    if t.empties > 32 or kind != 23 or not t.locked
+      give_up(t, 10, "the other side sent too many empty parts")
+    return
+  if kind == 21
+    take_alert(t, one, from, size)
+  else if kind == 23
+    if t.step != Step.open or not t.locked
+      give_up(t, 10, "the other side sent something at the wrong time")
+    else if held_messages(t) > 0
+      give_up(t, 10, "the other side mixed two messages")
+    else if t.plain
+      pour(t.plain, one, from, size)
+      t.changes = 0
+      t.warnings = 0
+      t.empties = 0
+  else if kind == 22
+    if t.messages
+      pour(t.messages, one, from, size)
+    take_messages(t, roots)
+  else
+    give_up(t, 10, "the other side sent something at the wrong time")
+
+fn held_messages(t: Tls) -> int
+  if t.messages
+    return held(t.messages)
+  return 0
+
+# The kind of what is in a locked record, and where it is: from where on, and how many bytes. -1 as the kind when it was changed.
+fn open_record(t: Tls, seal: Seal, one: bytes) -> [int]
+  let size = length(one) - 5
+  let count = t.their_count
+  t.their_count += 1
+  if t.newer
+    if size < 17 or size > 16401 or not unlock(seal, nonce_for(t.their_nonce, count), part_of(one, 0, 5), one, 5, size - 16)
+      return [-1, 0, 0]
+    let end = 5 + size - 17
+    while end >= 5 and get_byte(one, end) == 0
+      end -= 1
+    if end < 5
+      return [-1, 0, 0]
+    return [get_byte(one, end), 5, end - 5]
+  let before = 0
+  if is_aes(t.suite)
+    before = 8
+  let inside = size - before - 16
+  if inside < 0
+    return [-1, 0, 0]
+  if not unlock(seal, older_nonce(t, t.their_nonce, count, one, 5), older_open(count, get_byte(one, 0), inside), one, 5 + before, inside)
+    return [-1, 0, 0]
+  return [get_byte(one, 0), 5 + before, inside]
+
+fn take_alert(t: Tls, one: bytes, from: int, size: int)
+  if size != 2
+    give_up(t, 50, "the other side sent something that makes no sense")
+    return
+  let what = get_byte(one, from + 1)
+  if what == 0
+    t.ended = true
+    if t.step != Step.open
+      t.problem = "the other side ended the connection while it was still being made"
+      t.step = Step.over
+    return
+  # Warnings change nothing in TLS 1.2, and in TLS 1.3 only one kind is left.
+  if get_byte(one, from) == 1 and (not t.newer or t.step == Step.hello or what == 90)
+    t.warnings += 1
+    if t.warnings > 4
+      give_up(t, 10, "the other side sent too many warnings")
+    return
+  let words = {40: "it knows no way to talk that both sides have", 42: "it doesn't like our certificate", 47: "it says that we sent something wrong", 70: "it only knows ways that are too old", 71: "it wants a stronger way", 80: "something went wrong on its side", 112: "it doesn't know this name", 116: "it wants a certificate from us"}
+  let why = get(words, what, f"it gave the number {what} as the reason")
+  t.problem = "the other side ended the connection: " + why
+  t.step = Step.over
+
+fn take_messages(t: Tls, roots: Roots)
+  while t.problem == ""
+    let one = next_message(t)
+    if length(one) == 0
+      return
+    take_message(t, one, roots)
+
+fn next_message(t: Tls) -> bytes
+  if t.messages
+    let p = t.messages
+    if held(p) < 4
+      return bytes(0)
+    let size = get_big24(p.b, p.from + 1)
+    if size > 262144
+      give_up(t, 50, "the other side sent something that is too large")
+      return bytes(0)
+    if held(p) < 4 + size
+      return bytes(0)
+    return drawn(p, 4 + size)
+  return bytes(0)
+
+fn count_message(t: Tls, one: bytes)
+  if t.heard
+    add_hash(t.heard, one, 0, length(one))
+
+fn hash_now(t: Tls) -> bytes
+  if t.heard
+    return hash_so_far(t.heard)
+  return bytes(0)
+
+fn take_message(t: Tls, one: bytes, roots: Roots)
+  let kind = get_byte(one, 0)
+  if t.step == Step.open
+    after_opening(t, kind, one)
+    return
+  if t.step == Step.hello and kind == 2
+    take_hello(t, one)
+    return
+  # These need the hash of all before them.
+  let before = hash_now(t)
+  if t.newer
+    if t.step == Step.finished and kind == 20
+      take_finished(t, one, before)
+      return
+    count_message(t, one)
+    if t.step == Step.extras and kind == 8
+      take_extras(t, one)
+      return
+    if t.step == Step.certificate and kind == 13 and not t.asked
+      t.asked = true
+      if length(one) < 5 or get_byte(one, 4) != 0
+        give_up(t, 47, "the other side sent something that makes no sense")
+      return
+    if t.step == Step.certificate and kind == 11
+      take_certificates(t, one, roots)
+      return
+    if t.step == Step.proof and kind == 15
+      take_proof(t, one, before)
+      return
+  else
+    if t.step == Step.finished and kind == 20
+      take_older_finished(t, one, before)
+      return
+    count_message(t, one)
+    if t.step == Step.certificate and kind == 11
+      take_certificates(t, one, roots)
+      return
+    if t.step == Step.exchange and kind == 12
+      take_exchange(t, one)
+      return
+    if t.step == Step.done_hello and kind == 13 and not t.asked
+      t.asked = true
+      return
+    if t.step == Step.done_hello and kind == 14 and length(one) == 4
+      answer_older(t)
+      return
+  give_up(t, 10, "the other side sent something at the wrong time")
+
+# Goes through a message. `wrong` is true as soon as something doesn't fit.
+record Reader b:bytes at=0 end=0 wrong=false
+
+fn take_number(r: Reader, count: int) -> int
+  if r.wrong or r.at + count > r.end
+    r.wrong = true
+    return 0
+  let out = 0
+  for i in 0..count
+    out = out * 256 + get_byte(r.b, r.at + i)
+  r.at += count
+  return out
+
+fn take_bytes(r: Reader, count: int) -> bytes
+  if r.wrong or r.at + count > r.end
+    r.wrong = true
+    return bytes(0)
+  r.at += count
+  return part_of(r.b, r.at - count, r.at)
+
+fn take_sized(r: Reader, count: int) -> bytes
+  return take_bytes(r, take_number(r, count))
+
+fn all_of(b: bytes) -> text
+  return text_of(b, 0, length(b))
+
+fn read_all(b: bytes) -> Reader
+  return Reader(b=copy(b), end=length(b))
+
+fn take_hello(t: Tls, one: bytes)
+  let r = Reader(b=copy(one), at=4, end=length(one))
+  let version = take_number(r, 2)
+  let random = take_bytes(r, 32)
+  let session = take_sized(r, 1)
+  let suite = take_number(r, 2)
+  let packs = take_number(r, 1)
+  let list = bytes(0)
+  if r.at < r.end
+    list = take_sized(r, 2)
+  if r.wrong or r.at != r.end or version != 771 or packs != 0 or length(session) > 32
+    give_up(t, 50, "the other side sent something that makes no sense")
+    return
+  let newest = 0
+  let group = 0
+  let share = bytes(0)
+  let cookie = bytes(0)
+  let extended = false
+  let seen: [int] = []
+  let again = is_same(random, retry_random())
+  let e = read_all(list)
+  while e.at < e.end and not e.wrong
+    let kind = take_number(e, 2)
+    let what = read_all(take_sized(e, 2))
+    if contains(seen, kind) or not contains([43, 51, 44, 23, 65281, 11, 16, 0, 10], kind)
+      # Only what we asked for may come back.
+      give_up(t, 110, "the other side answered something that nobody asked")
+      return
+    push(seen, kind)
+    if kind == 43
+      newest = take_number(what, 2)
+    else if kind == 51
+      group = take_number(what, 2)
+      if not again
+        share = take_sized(what, 2)
+    else if kind == 44 and again
+      cookie = take_sized(what, 2)
+    else if kind == 23
+      extended = true
+    else if kind == 65281
+      if take_number(what, 1) != 0
+        what.wrong = true
+    else if kind == 16
+      if all_of(take_sized(what, 2)) != from_bytes([8]) + "http/1.1"
+        what.wrong = true
+    else if kind == 11
+      if find(all_of(take_sized(what, 1)), from_bytes([0])) < 0
+        what.wrong = true
+    else
+      what.at = what.end
+    if what.wrong or what.at != what.end
+      e.wrong = true
+  if e.wrong
+    give_up(t, 50, "the other side sent something that makes no sense")
+    return
+  if newest == 772
+    if not contains([4867, 4865, 4866], suite) or not is_same(session, t.session) or contains(seen, 23) or contains(seen, 65281) or contains(seen, 11) or contains(seen, 10) or contains(seen, 16) or contains(seen, 0)
+      give_up(t, 47, "the other side chose something that nobody offered")
+      return
+    if t.retried and suite != t.suite
+      give_up(t, 47, "the other side changed its mind")
+      return
+    t.suite = suite
+    t.kind = 256
+    if suite == 4866
+      t.kind = 384
+    if again
+      hello_again(t, one, group, cookie)
+      return
+    if group != t.group
+      give_up(t, 47, "the other side chose something that nobody offered")
+      return
+    if not t.retried
+      begin_counting(t)
+    count_message(t, one)
+    let both = shared_secret(t, share)
+    if length(both) == 0
+      give_up(t, 47, "the other side sent a wrong key")
+      return
+    make_newer_keys(t, both)
+    t.step = Step.extras
+    return
+  # TLS 1.2.
+  if newest != 0 or again or t.retried or contains(seen, 51) or contains(seen, 44) or is_same(session, t.session) or not contains([52393, 52392, 49195, 49199, 49196, 49200], suite)
+    give_up(t, 47, "the other side chose something that nobody offered")
+    return
+  let mark = part_of(random, 24, 32)
+  if is_same(mark, bytes_of("DOWNGRD" + from_bytes([1]))) or is_same(mark, bytes_of("DOWNGRD" + from_bytes([0])))
+    give_up(t, 47, "someone on the way made the connection weaker")
+    return
+  t.newer = false
+  t.suite = suite
+  t.kind = 256
+  if suite == 49196 or suite == 49200
+    t.kind = 384
+  t.extended = extended
+  t.their_random = random
+  begin_counting(t)
+  count_message(t, one)
+  t.step = Step.certificate
+
+# The hash of what a server sends as its random bytes when it wants another key.
+fn retry_random() -> bytes
+  return hash_of(256, bytes_of("HelloRetryRequest"))
+
+fn begin_counting(t: Tls)
+  t.heard = new_hash(t.kind)
+  for one in t.said
+    count_message(t, one)
+
+# The server wants a key for another curve.
+fn hello_again(t: Tls, one: bytes, group: int, cookie: bytes)
+  if t.retried or group != 23 and group != 24 and (group != 0 or length(cookie) == 0)
+    give_up(t, 47, "the other side chose something that nobody offered")
+    return
+  if held_messages(t) > 0
+    give_up(t, 10, "the other side mixed two messages")
+    return
+  t.retried = true
+  let first = hash_of(t.kind, t.first_hello)
+  t.said = []
+  t.heard = new_hash(t.kind)
+  count_message(t, joined([one_byte(254), sized(3, first)]))
+  count_message(t, one)
+  if group == 0
+    let nine = bytes(32)
+    put_byte(nine, 0, 9)
+    say_hello(t, 29, x25519(t.secret, nine), cookie)
+    return
+  t.group = group
+  say_hello(t, group, make_curve_key(t), cookie)
+
+# A new key for the curve in `group`: gives the part that everybody may see.
+fn make_curve_key(t: Tls) -> bytes
+  let bits = 256
+  if t.group == 24
+    bits = 384
+  let c = new_curve(bits)
+  t.number = secret_number(c, t.same_random)
+  let out = bytes(0)
+  if length(t.number) > 0
+    out = public_point(c, t.number)
+  t.curve = c
+  return out
+
+fn shared_secret(t: Tls, share: bytes) -> bytes
+  if t.group == 29
+    if length(share) != 32
+      return bytes(0)
+    let out = x25519(t.secret, share)
+    if is_same(out, bytes(32))
+      return bytes(0)
+    return out
+  if t.curve and length(t.number) > 0
+    return shared_place(t.curve, t.number, share)
+  return bytes(0)
+
+fn labeled(kind: int, secret: bytes, label: text, what: bytes, size: int) -> bytes
+  return longer_key(kind, secret, joined([list16([size]), sized(1, bytes_of("tls13 " + label)), sized(1, what)]), size)
+
+fn make_newer_keys(t: Tls, both: bytes)
+  let size = hash_size(t.kind)
+  let none_said = hash_of(t.kind, bytes(0))
+  let early = drawn_key(t.kind, bytes(size), bytes(size))
+  let secret = drawn_key(t.kind, labeled(t.kind, early, "derived", none_said, size), both)
+  let now = hash_now(t)
+  t.our_secret = labeled(t.kind, secret, "c hs traffic", now, size)
+  t.their_secret = labeled(t.kind, secret, "s hs traffic", now, size)
+  t.master = drawn_key(t.kind, labeled(t.kind, secret, "derived", none_said, size), bytes(size))
+  if held_messages(t) > 0
+    give_up(t, 10, "the other side mixed two messages")
+    return
+  use_our_secret(t)
+  use_their_secret(t)
+
+fn key_size(t: Tls) -> int
+  if contains([4865, 49195, 49199], t.suite)
+    return 16
+  return 32
+
+fn use_our_secret(t: Tls)
+  t.ours = new_seal(labeled(t.kind, t.our_secret, "key", bytes(0), key_size(t)), is_aes(t.suite))
+  t.our_nonce = labeled(t.kind, t.our_secret, "iv", bytes(0), 12)
+  t.our_count = 0
+
+fn use_their_secret(t: Tls)
+  t.theirs = new_seal(labeled(t.kind, t.their_secret, "key", bytes(0), key_size(t)), is_aes(t.suite))
+  t.their_nonce = labeled(t.kind, t.their_secret, "iv", bytes(0), 12)
+  t.their_count = 0
+
+fn take_extras(t: Tls, one: bytes)
+  let r = Reader(b=copy(one), at=4, end=length(one))
+  let e = read_all(take_sized(r, 2))
+  let seen: [int] = []
+  while e.at < e.end and not e.wrong
+    let kind = take_number(e, 2)
+    let what = read_all(take_sized(e, 2))
+    if contains(seen, kind) or not contains([0, 10, 16], kind)
+      give_up(t, 110, "the other side answered something that nobody asked")
+      return
+    push(seen, kind)
+    if kind == 16
+      let names = read_all(take_sized(what, 2))
+      if not is_same(take_sized(names, 1), bytes_of("http/1.1")) or names.at != names.end
+        give_up(t, 47, "the other side chose something that nobody offered")
+        return
+  if r.wrong or r.at != r.end or e.wrong
+    give_up(t, 50, "the other side sent something that makes no sense")
+    return
+  t.step = Step.certificate
+
+fn take_certificates(t: Tls, one: bytes, roots: Roots)
+  let r = Reader(b=copy(one), at=4, end=length(one))
+  if t.newer and length(take_sized(r, 1)) > 0
+    r.wrong = true
+  let list = read_all(take_sized(r, 3))
+  let row: [Certificate] = []
+  while list.at < list.end and not list.wrong and length(row) < 12
+    push(row, read_certificate(take_sized(list, 3)))
+    if t.newer and length(take_sized(list, 2)) > 0
+      give_up(t, 110, "the other side answered something that nobody asked")
+      return
+  if r.wrong or r.at != r.end or list.wrong or list.at != list.end
+    give_up(t, 50, "the other side sent something that makes no sense")
+    return
+  let why = why_not(row, roots, t.host, t.address, t.now)
+  if why != ""
+    t.distrusts = true
+    give_up(t, 42, "nothing proves that this is really " + t.host + ": " + why)
+    return
+  t.own = copy(row[0])
+  if t.newer
+    t.step = Step.proof
+  else
+    t.step = Step.exchange
+
+# Whether the server signed something with the key of its certificate, in a way that we offered.
+fn has_signed(t: Tls, way: int, what: bytes, signature: bytes) -> bool
+  let ways = {1027: "ecdsa 256 p256", 1283: "ecdsa 384 p384", 2052: "pss 256 rsa", 2053: "pss 384 rsa", 2054: "pss 512 rsa", 1025: "rsa 256 rsa", 1281: "rsa 384 rsa", 1537: "rsa 512 rsa"}
+  let words = split(get(ways, way, ""), " ")
+  if length(words) != 3 or t.newer and words[0] == "rsa"
+    return false
+  let kind = int(words[1]) else 0
+  if t.own
+    # TLS 1.2 lets any hash go with any curve.
+    if t.own.kind != words[2] and (t.newer or words[0] != "ecdsa" or t.own.kind == "rsa")
+      return false
+    return fits_key(t.own, words[0], kind, hash_of(kind, what), signature)
+  return false
+
+fn take_proof(t: Tls, one: bytes, before: bytes)
+  let r = Reader(b=copy(one), at=4, end=length(one))
+  let way = take_number(r, 2)
+  let signature = take_sized(r, 2)
+  let spaces = bytes(64)
+  for i in 0..64
+    put_byte(spaces, i, 32)
+  if r.wrong or r.at != r.end
+    give_up(t, 50, "the other side sent something that makes no sense")
+    return
+  if not has_signed(t, way, joined([spaces, bytes_of("TLS 1.3, server CertificateVerify"), bytes(1), copy(before)]), signature)
+    t.distrusts = true
+    give_up(t, 51, "nothing proves that this is really " + t.host + ": it doesn't have the key of its certificate")
+    return
+  t.step = Step.finished
+
+fn finished_proof(t: Tls, secret: bytes, now: bytes) -> bytes
+  return hmac(t.kind, labeled(t.kind, secret, "finished", bytes(0), hash_size(t.kind)), now)
+
+fn take_finished(t: Tls, one: bytes, before: bytes)
+  if not is_same(part_of(one, 4, length(one)), finished_proof(t, t.their_secret, before))
+    give_up(t, 51, "something was changed on the way")
+    return
+  if held_messages(t) > 0
+    give_up(t, 10, "the other side mixed two messages")
+    return
+  count_message(t, one)
+  let now = hash_now(t)
+  let size = hash_size(t.kind)
+  let our_next = labeled(t.kind, t.master, "c ap traffic", now, size)
+  let their_next = labeled(t.kind, t.master, "s ap traffic", now, size)
+  if t.asked
+    # The server wants to know who we are, and gets no answer to that.
+    let none_here = joined([one_byte(11), sized(3, bytes(4))])
+    count_message(t, none_here)
+    send_record(t, 22, none_here)
+  let proof = finished_proof(t, t.our_secret, hash_now(t))
+  send_record(t, 22, joined([one_byte(20), sized(3, proof)]))
+  t.our_secret = our_next
+  t.their_secret = their_next
+  use_our_secret(t)
+  use_their_secret(t)
+  t.locked = true
+  t.step = Step.open
+  forget(t)
+
+# What nobody needs any more once the connection stands.
+fn forget(t: Tls)
+  t.secret = bytes(0)
+  t.master = bytes(0)
+  t.same_random = bytes(0)
+  t.number = []
+  t.said = []
+  t.first_hello = bytes(0)
+
+fn after_opening(t: Tls, kind: int, one: bytes)
+  if t.newer and kind == 4
+    # A ticket to come back faster, which isn't used yet.
+    let r = Reader(b=copy(one), at=4, end=length(one))
+    take_number(r, 4)
+    take_number(r, 4)
+    take_sized(r, 1)
+    let ticket = take_sized(r, 2)
+    let e = read_all(take_sized(r, 2))
+    let seen: [int] = []
+    while e.at < e.end and not e.wrong
+      let name = take_number(e, 2)
+      take_sized(e, 2)
+      if contains(seen, name)
+        e.wrong = true
+      push(seen, name)
+    if r.wrong or r.at != r.end or e.wrong or length(ticket) == 0
+      give_up(t, 50, "the other side sent something that makes no sense")
+    return
+  if t.newer and kind == 24 and length(one) == 5 and get_byte(one, 4) < 2
+    let size = hash_size(t.kind)
+    if held_messages(t) > 0
+      give_up(t, 10, "the other side mixed two messages")
+      return
+    t.changes += 1
+    if t.changes > 32
+      give_up(t, 10, "the other side changes its keys too often")
+      return
+    t.their_secret = labeled(t.kind, t.their_secret, "traffic upd", bytes(0), size)
+    use_their_secret(t)
+    # One answer is enough until we say something again.
+    if get_byte(one, 4) == 1 and not t.updated
+      t.updated = true
+      send_record(t, 22, joined([one_byte(24), sized(3, bytes(1))]))
+      t.our_secret = labeled(t.kind, t.our_secret, "traffic upd", bytes(0), size)
+      use_our_secret(t)
+    return
+  if not t.newer and kind == 0
+    give_up(t, 100, "the other side wants to begin again")
+    return
+  give_up(t, 10, "the other side sent something at the wrong time")
+
+# TLS 1.2.
+
+fn take_exchange(t: Tls, one: bytes)
+  let r = Reader(b=copy(one), at=4, end=length(one))
+  let way = take_number(r, 1)
+  let group = take_number(r, 2)
+  let share = take_sized(r, 1)
+  let end = r.at
+  let how = take_number(r, 2)
+  let signature = take_sized(r, 2)
+  if r.wrong or r.at != r.end or way != 3 or not contains([29, 23, 24], group)
+    give_up(t, 47, "the other side chose something that nobody offered")
+    return
+  let by_curve = contains([52393, 49195, 49196], t.suite)
+  let fits = false
+  if t.own
+    fits = by_curve == (t.own.kind != "rsa")
+  if not fits or not has_signed(t, how, joined([copy(t.random), copy(t.their_random), part_of(one, 4, end)]), signature)
+    t.distrusts = true
+    give_up(t, 51, "nothing proves that this is really " + t.host + ": it doesn't have the key of its certificate")
+    return
+  t.group = group
+  t.master = share
+  t.step = Step.done_hello
+
+# The way in which TLS 1.2 makes keys.
+fn older_key(kind: int, secret: bytes, label: text, seed: bytes, size: int) -> bytes
+  let all = joined([bytes_of(label), copy(seed)])
+  let out = bytes(size)
+  let a = hmac(kind, secret, all)
+  let at = 0
+  while at < size
+    let one = hmac(kind, secret, joined([copy(a), copy(all)]))
+    for i in 0..min(length(one), size - at)
+      put_byte(out, at + i, get_byte(one, i))
+    at += length(one)
+    a = hmac(kind, secret, a)
+  return out
+
+fn answer_older(t: Tls)
+  if held_messages(t) > 0
+    give_up(t, 10, "the other side mixed two messages")
+    return
+  let ours = bytes(32)
+  put_byte(ours, 0, 9)
+  if t.group == 29
+    ours = x25519(t.secret, ours)
+  else
+    ours = make_curve_key(t)
+  let both = shared_secret(t, t.master)
+  if length(both) == 0 or length(ours) == 0
+    give_up(t, 47, "the other side sent a wrong key")
+    return
+  if t.asked
+    let none_here = joined([one_byte(11), sized(3, bytes(3))])
+    count_message(t, none_here)
+    send_record(t, 22, none_here)
+  let key = joined([one_byte(16), sized(3, sized(1, ours))])
+  count_message(t, key)
+  send_record(t, 22, key)
+  if t.extended
+    t.master = older_key(t.kind, both, "extended master secret", hash_now(t), 48)
+  else
+    t.master = older_key(t.kind, both, "master secret", joined([copy(t.random), copy(t.their_random)]), 48)
+  send_record(t, 20, one_byte(1))
+  let size = key_size(t)
+  let long = 12
+  if is_aes(t.suite)
+    long = 4
+  let keys = older_key(t.kind, t.master, "key expansion", joined([copy(t.their_random), copy(t.random)]), size * 2 + long * 2)
+  t.ours = new_seal(part_of(keys, 0, size), is_aes(t.suite))
+  t.their_next = part_of(keys, size, size * 2)
+  t.our_nonce = part_of(keys, size * 2, size * 2 + long)
+  t.their_nonce = part_of(keys, size * 2 + long, size * 2 + long * 2)
+  let proof = joined([one_byte(20), sized(3, older_key(t.kind, t.master, "client finished", hash_now(t), 12))])
+  count_message(t, proof)
+  send_record(t, 22, proof)
+  t.step = Step.change
+
+fn open_older(t: Tls)
+  t.theirs = new_seal(t.their_next, is_aes(t.suite))
+  t.their_count = 0
+
+fn take_older_finished(t: Tls, one: bytes, before: bytes)
+  if not t.theirs or not is_same(part_of(one, 4, length(one)), older_key(t.kind, t.master, "server finished", before, 12)) or held_messages(t) > 0
+    give_up(t, 51, "something was changed on the way")
+    return
+  t.locked = true
+  t.step = Step.open
+  t.their_next = bytes(0)
+  forget(t)
+
+# For the program: locks what it wants to say, in parts that aren't too large.
+fn say(t: Tls, what: bytes)
+  t.updated = false
+  let at = 0
+  while at < length(what)
+    let end = min(at + 16384, length(what))
+    send_record(t, 23, part_of(what, at, end))
+    at = end
+
+# Says that nothing more comes.
+fn say_goodbye(t: Tls)
+  if t.step == Step.open
+    let what = bytes(2)
+    put_byte(what, 0, 1)
+    send_record(t, 21, what)
+    t.step = Step.over

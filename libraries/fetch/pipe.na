@@ -1,0 +1,51 @@
+# Bytes that come in at one end and go out at the other.
+use parts
+
+record Pipe b:bytes from=0 end=0
+
+fn new_pipe() -> Pipe
+  return Pipe(b=bytes(4096))
+
+fn held(p: Pipe) -> int
+  return p.end - p.from
+
+fn add_room(p: Pipe, count: int)
+  if p.end + count <= length(p.b)
+    return
+  let size = held(p)
+  let room = length(p.b)
+  while room < size + count
+    room *= 2
+  let out = bytes(room)
+  put_bytes(out, 0, part_of(p.b, p.from, p.end))
+  p.b = out
+  p.from = 0
+  p.end = size
+
+fn pour(p: Pipe, what: bytes, from: int, count: int)
+  add_room(p, count)
+  if from == 0 and count == length(what)
+    put_bytes(p.b, p.end, what)
+  else
+    for i in 0..count
+      put_byte(p.b, p.end + i, get_byte(what, from + i))
+  p.end += count
+
+fn drop(p: Pipe, count: int)
+  p.from += count
+  if p.from == p.end
+    p.from = 0
+    p.end = 0
+
+fn drawn(p: Pipe, count: int) -> bytes
+  let out = part_of(p.b, p.from, p.from + count)
+  drop(p, count)
+  return out
+
+fn pour_both(p: Pipe, one: bytes, other: bytes)
+  pour(p, one, 0, length(one))
+  pour(p, other, 0, length(other))
+
+fn move(p: Pipe, other: Pipe, count: int)
+  let what = drawn(p, count)
+  pour(other, what, 0, count)

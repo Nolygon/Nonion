@@ -1,0 +1,254 @@
+# Unpacks what websites pack with gzip or deflate (RFC 1951, 1952 and 1950).
+use parts
+
+record Unpack b:bytes at=0 end=0 held=0 count=0 out:bytes size=0 wrong=false
+
+# How many bytes a page may have when it's unpacked. A small file can say that it's a huge one.
+const most_unpacked = 268435456
+
+# `ok` is false when it's damaged, and then `b` has what came before.
+record Unpacked b:bytes ok=false
+
+fn unpacked(b: bytes, way: text) -> Unpacked
+  let u = Unpack(b=copy(b), end=length(b), out=bytes(max(1024, min(length(b) * 4, most_unpacked))))
+  if way == "gzip"
+    if length(b) < 18 or get_byte(b, 0) != 31 or get_byte(b, 1) != 139 or get_byte(b, 2) != 8
+      return Unpacked(b=bytes(0))
+    let flags = get_byte(b, 3)
+    u.at = 10
+    if bit_and(flags, 4) != 0
+      u.at += 2 + get_byte(b, 10) + get_byte(b, 11) * 256
+    for flag in [8, 16]
+      if bit_and(flags, flag) != 0
+        while u.at < u.end and get_byte(b, u.at) != 0
+          u.at += 1
+        u.at += 1
+    if bit_and(flags, 2) != 0
+      u.at += 2
+    if u.at >= u.end
+      return Unpacked(b=bytes(0))
+  else if length(b) >= 2 and get_byte(b, 0) % 16 == 8 and get_big16(b, 0) % 31 == 0
+    # Some leave out these two bytes, although they shouldn't.
+    u.at = 2
+  let last = false
+  while not last and not u.wrong
+    last = take_bits(u, 1) == 1
+    let kind = take_bits(u, 2)
+    if kind == 0
+      take_plain(u)
+    else if kind == 1
+      take_packed(u, new_codes(usual_sizes()), new_codes(usual_ways()))
+    else if kind == 2
+      take_block(u)
+    else
+      u.wrong = true
+  let out = Unpacked(b=part_of(u.out, 0, u.size), ok=not u.wrong)
+  if way == "gzip" and out.ok
+    u.at -= u.count // 8
+    out.ok = u.at + 8 <= u.end and sum_of(out.b) == bit_and(get_int32(b, u.at), 4294967295)
+  return out
+
+fn sum_of(b: bytes) -> int
+  let table: [int] = []
+  for i in 0..256
+    let x = i
+    for k in 0..8
+      if bit_and(x, 1) == 1
+        x = bit_xor(shift_right(x, 1), 3988292384)
+      else
+        x = shift_right(x, 1)
+    push(table, x)
+  let out = 4294967295
+  for i in 0..length(b)
+    out = bit_xor(table[bit_and(bit_xor(out, get_byte(b, i)), 255)], shift_right(out, 8))
+  return bit_xor(out, 4294967295)
+
+fn fill_bits(u: Unpack)
+  while u.count <= 48
+    let x = 0
+    if u.at < u.end
+      x = get_byte(u.b, u.at)
+    else if u.at > u.end + 8
+      # Far behind the end.
+      u.wrong = true
+    u.at += 1
+    u.held = bit_or(u.held, shift_left(x, u.count))
+    u.count += 8
+
+fn take_bits(u: Unpack, count: int) -> int
+  if u.count < count
+    fill_bits(u)
+  let out = bit_and(u.held, shift_left(1, count) - 1)
+  u.held = shift_right(u.held, count)
+  u.count -= count
+  return out
+
+# Room for `count` more bytes.
+fn make_room(u: Unpack, count: int)
+  if u.size + count <= length(u.out)
+    return
+  if u.size + count > most_unpacked
+    u.wrong = true
+    return
+  let more = bytes(min(length(u.out) * 2 + count, most_unpacked))
+  put_bytes(more, 0, u.out)
+  u.out = more
+
+fn take_plain(u: Unpack)
+  take_bits(u, u.count % 8)
+  let size = take_bits(u, 16)
+  let turned = take_bits(u, 16)
+  if size + turned != 65535
+    u.wrong = true
+    return
+  u.at -= u.count // 8
+  u.held = 0
+  u.count = 0
+  make_room(u, size)
+  if u.wrong or u.at + size > u.end
+    u.wrong = true
+    return
+  for i in 0..size
+    put_byte(u.out, u.size + i, get_byte(u.b, u.at + i))
+  u.at += size
+  u.size += size
+
+fn usual_sizes() -> [int]
+  let out: [int] = []
+  for i in 0..288
+    if i < 144
+      push(out, 8)
+    else if i < 256
+      push(out, 9)
+    else if i < 280
+      push(out, 7)
+    else
+      push(out, 8)
+  return out
+
+fn usual_ways() -> [int]
+  let out: [int] = []
+  for i in 0..30
+    push(out, 5)
+  return out
+
+# For each of the next 15 bits what they stand for, times 16, plus how many bits that takes. 0 is wrong.
+fn new_codes(sizes: [int]) -> [int]
+  let counts: [int] = []
+  for i in 0..16
+    push(counts, 0)
+  let longest = 1
+  for size in sizes
+    if size > 0
+      counts[size] += 1
+      longest = max(longest, size)
+  let out: [int] = [longest]
+  for i in 0..shift_left(1, longest)
+    push(out, 0)
+  let next: [int] = [0]
+  let code = 0
+  for i in 1..16
+    code = (code + counts[i - 1]) * 2
+    if i == 1
+      code = 0
+    push(next, code)
+    if code + counts[i] > shift_left(1, i)
+      # More codes than there can be.
+      return [0]
+  for i, size in sizes
+    if size == 0
+      continue
+    let x = next[size]
+    next[size] += 1
+    let turned = 0
+    for k in 0..size
+      turned = turned * 2 + bit_and(shift_right(x, k), 1)
+    while turned < shift_left(1, longest)
+      out[turned + 1] = i * 16 + size
+      turned += shift_left(1, size)
+  return out
+
+fn take_code(u: Unpack, codes: [int]) -> int
+  if u.count < 15
+    fill_bits(u)
+  let x = codes[1 + bit_and(u.held, shift_left(1, codes[0]) - 1)]
+  if x == 0
+    u.wrong = true
+    return 0
+  u.held = shift_right(u.held, x % 16)
+  u.count -= x % 16
+  return x // 16
+
+fn take_block(u: Unpack)
+  let letters = take_bits(u, 5) + 257
+  let ways = take_bits(u, 5) + 1
+  let count = take_bits(u, 4) + 4
+  let sizes: [int] = []
+  for i in 0..19
+    push(sizes, 0)
+  for i, place in [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    if i < count
+      sizes[place] = take_bits(u, 3)
+  let codes = new_codes(sizes)
+  if length(codes) < 2
+    u.wrong = true
+    return
+  let all: [int] = []
+  while length(all) < letters + ways and not u.wrong
+    let x = take_code(u, codes)
+    let what = 0
+    let times = 1
+    if x < 16
+      what = x
+    else if x == 16
+      if length(all) == 0
+        u.wrong = true
+        return
+      what = all[length(all) - 1]
+      times = 3 + take_bits(u, 2)
+    else if x == 17
+      times = 3 + take_bits(u, 3)
+    else
+      times = 11 + take_bits(u, 7)
+    for i in 0..times
+      push(all, what)
+  if u.wrong or length(all) != letters + ways or letters > 286
+    u.wrong = true
+    return
+  take_packed(u, new_codes(slice(all, 0, letters)), new_codes(slice(all, letters, letters + ways)))
+
+fn take_packed(u: Unpack, letters: [int], ways: [int])
+  if length(letters) < 2 or length(ways) < 2
+    u.wrong = true
+    return
+  let sizes = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+  let more = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+  while not u.wrong
+    if u.size + 258 > length(u.out)
+      make_room(u, 258)
+    let x = take_code(u, letters)
+    if u.wrong or x == 256
+      return
+    if x < 256
+      put_byte(u.out, u.size, x)
+      u.size += 1
+      continue
+    if x > 285
+      u.wrong = true
+      return
+    let size = sizes[x - 257] + take_bits(u, more[x - 257])
+    let way = take_code(u, ways)
+    if u.wrong or way > 29
+      u.wrong = true
+      return
+    let back = way + 1
+    if way >= 4
+      let extra = way // 2 - 1
+      back = (2 + way % 2) * shift_left(1, extra) + 1 + take_bits(u, extra)
+    if back > u.size
+      u.wrong = true
+      return
+    let from = u.size - back
+    for i in 0..size
+      put_byte(u.out, u.size + i, get_byte(u.out, from + i))
+    u.size += size

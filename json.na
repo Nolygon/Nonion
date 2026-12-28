@@ -1,0 +1,123 @@
+# Reads JSON for the tests.
+# One value of a JSON file. Only the fields that belong to `kind` count.
+enum Shape empty yes no digits word list object
+
+record Json
+  shape=Shape.empty
+  word=""
+  items:[Json]
+  keys:[text]
+
+record Source all="" at=0
+
+fn skip(s: Source)
+  while s.at < length(s.all) and s.all[s.at] <= 32
+    s.at += 1
+
+fn read_json(s: Source) -> Json
+  skip(s)
+  let first = s.all[s.at]
+  let out = Json()
+  if first == 34
+    out.shape = Shape.word
+    out.word = read_word(s)
+  else if first == 91 or first == 123
+    out.shape = Shape.list
+    if first == 123
+      out.shape = Shape.object
+    s.at += 1
+    skip(s)
+    while s.all[s.at] != 93 and s.all[s.at] != 125
+      if first == 123
+        push(out.keys, read_word(s))
+        skip(s)
+        s.at += 1
+      push(out.items, read_json(s))
+      skip(s)
+      if s.all[s.at] == 44
+        s.at += 1
+        skip(s)
+    s.at += 1
+  else
+    if first == 116
+      out.shape = Shape.yes
+    else if first == 102
+      out.shape = Shape.no
+    let from = s.at
+    while s.at < length(s.all) and not contains(",]} \n\r", slice(s.all, s.at, s.at + 1))
+      s.at += 1
+    if first == 45 or first >= 48 and first <= 57
+      out.shape = Shape.digits
+      out.word = slice(s.all, from, s.at)
+  return out
+
+fn read_word(s: Source) -> text
+  let from = s.at + 1
+  s.at = from
+  while s.all[s.at] != 34
+    if s.all[s.at] == 92
+      s.at += 1
+    s.at += 1
+  s.at += 1
+  return unescaped(slice(s.all, from, s.at - 1))
+
+fn hex(what: text, at: int) -> int
+  let n = 0
+  for i in at..at + 4
+    let digit = what[i] - 48
+    if digit > 9
+      digit = bit_or(what[i], 32) - 87
+    n = n * 16 + digit
+  return n
+
+fn utf8(n: int) -> text
+  if n < 128
+    return from_bytes([n])
+  if n < 2048
+    return from_bytes([192 + n // 64, 128 + n % 64])
+  if n < 65536
+    return from_bytes([224 + n // 4096, 128 + n // 64 % 64, 128 + n % 64])
+  return from_bytes([240 + n // 262144, 128 + n // 4096 % 64, 128 + n // 64 % 64, 128 + n % 64])
+
+# Half of a letter becomes a byte that no text can have, so that the test can be left out.
+fn unescaped(what: text) -> text
+  let out = ""
+  let i = 0
+  while i < length(what)
+    if what[i] != 92
+      out += slice(what, i, i + 1)
+      i += 1
+      continue
+    let letter = slice(what, i + 1, i + 2)
+    i += 2
+    if letter == "u"
+      let n = hex(what, i)
+      i += 4
+      if n >= 55296 and n < 56320 and i + 6 <= length(what) and slice(what, i, i + 2) == "\\u"
+        let low = hex(what, i + 2)
+        if low >= 56320 and low < 57344
+          n = 65536 + (n - 55296) * 1024 + low - 56320
+          i += 6
+      if n >= 55296 and n < 57344
+        out += from_bytes([255])
+      else
+        out += utf8(n)
+    else if letter == "n"
+      out += "\n"
+    else if letter == "r"
+      out += "\r"
+    else if letter == "t"
+      out += "\t"
+    else if letter == "f"
+      out += from_bytes([12])
+    else if letter == "b"
+      out += from_bytes([8])
+    else
+      out += letter
+  return out
+
+fn field(what: Json, key: text) -> Json?
+  let at = find(what.keys, key)
+  if at < 0
+    return none
+  return what.items[at]

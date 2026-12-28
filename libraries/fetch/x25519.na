@@ -1,0 +1,116 @@
+# X25519 (RFC 7748): numbers modulo 2^255 - 19 as 16 parts of 16 bits. The steps are the same whatever the secret is.
+use parts
+
+fn settle(a: [int])
+  for i in 0..16
+    let carry = shift_right(a[i], 16)
+    a[i] -= shift_left(carry, 16)
+    if i < 15
+      a[i + 1] += carry
+    else
+      a[0] += carry * 38
+
+fn field_sum(a: [int], b: [int], out: [int])
+  for i in 0..16
+    out[i] = a[i] + b[i]
+
+fn field_less(a: [int], b: [int], out: [int])
+  for i in 0..16
+    out[i] = a[i] - b[i]
+
+fn field_times(a: [int], b: [int], out: [int])
+  let t = filled(31, 0)
+  for i in 0..16
+    let x = a[i]
+    for j in 0..16
+      t[i + j] += x * b[j]
+  for i in 0..15
+    out[i] = t[i] + 38 * t[i + 16]
+  out[15] = t[15]
+  settle(out)
+  settle(out)
+
+fn swap_when(a: [int], b: [int], bit: int)
+  for i in 0..16
+    let t = bit_and(bit_xor(a[i], b[i]), -bit)
+    a[i] = bit_xor(a[i], t)
+    b[i] = bit_xor(b[i], t)
+
+fn field_bytes(a: [int]) -> bytes
+  let t = copy(a)
+  settle(t)
+  settle(t)
+  settle(t)
+  for round in 0..2
+    let m = filled(16, 0)
+    m[0] = t[0] - 65517
+    for i in 1..15
+      m[i] = t[i] - 65535 - bit_and(shift_right(m[i - 1], 16), 1)
+      m[i - 1] = bit_and(m[i - 1], 65535)
+    m[15] = t[15] - 32767 - bit_and(shift_right(m[14], 16), 1)
+    let below = bit_and(shift_right(m[15], 16), 1)
+    m[14] = bit_and(m[14], 65535)
+    swap_when(t, m, 1 - below)
+  let out = bytes(32)
+  for i in 0..16
+    put_byte(out, i * 2, bit_and(t[i], 255))
+    put_byte(out, i * 2 + 1, bit_and(shift_right(t[i], 8), 255))
+  return out
+
+fn x25519(secret: bytes, point: bytes) -> bytes
+  let k: [int] = []
+  let x: [int] = []
+  for i in 0..32
+    push(k, get_byte(secret, i))
+  k[0] = bit_and(k[0], 248)
+  k[31] = bit_or(bit_and(k[31], 127), 64)
+  for i in 0..16
+    push(x, get_byte(point, i * 2) + get_byte(point, i * 2 + 1) * 256)
+  x[15] = bit_and(x[15], 32767)
+  let a = filled(16, 0)
+  let b = copy(x)
+  let c = filled(16, 0)
+  let d = filled(16, 0)
+  let e = filled(16, 0)
+  let f = filled(16, 0)
+  let small = filled(16, 0)
+  small[0] = 56129
+  small[1] = 1
+  a[0] = 1
+  d[0] = 1
+  let i = 254
+  while i >= 0
+    let bit = bit_and(shift_right(k[i // 8], i % 8), 1)
+    swap_when(a, b, bit)
+    swap_when(c, d, bit)
+    field_sum(a, c, e)
+    field_less(a, c, a)
+    field_sum(b, d, c)
+    field_less(b, d, b)
+    field_times(e, e, d)
+    field_times(a, a, f)
+    field_times(c, a, a)
+    field_times(b, e, c)
+    field_sum(a, c, e)
+    field_less(a, c, a)
+    field_times(a, a, b)
+    field_less(d, f, c)
+    field_times(c, small, a)
+    field_sum(a, d, a)
+    field_times(c, a, c)
+    field_times(d, f, a)
+    field_times(b, x, d)
+    field_times(e, e, b)
+    swap_when(a, b, bit)
+    swap_when(c, d, bit)
+    i -= 1
+  # `c` to the power of 2^255 - 21 is 1 divided by it.
+  let turned = copy(c)
+  let j = 253
+  while j >= 0
+    field_times(turned, turned, turned)
+    if j != 2 and j != 4
+      field_times(turned, c, turned)
+    j -= 1
+  field_times(a, turned, a)
+  return field_bytes(a)

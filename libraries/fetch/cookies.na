@@ -1,0 +1,303 @@
+# What websites ask a browser to remember (RFC 6265 and its successor), and which of them only want to be asked over https (RFC 6797).
+use certificate
+use names
+use net
+
+# `until` is 0 for one that ends with the program. `alone` is true when only this very host gets it. `same` is "strict", "lax" or "none".
+record Cookie name="" value="" host="" path="/" same="lax" alone=true secure=false hidden=false until=0
+
+record Jar all:[Cookie] strict:{text: int} folder="" changed=false saved=0
+
+fn read_jar(folder: text) -> Jar
+  let j = Jar(folder=folder)
+  if folder == ""
+    return j
+  let file = read_file(folder + "/cookies.txt") else ""
+  let now = seconds_now()
+  for line in lines(file)
+    let p = split(line, "\t")
+    if length(p) == 9
+      let until = small_int(p[8])
+      if until > now
+        push(j.all, Cookie(name=p[0], value=p[1], host=p[2], path=p[3], same=p[4], alone=p[5] == "1", secure=p[6] == "1", hidden=p[7] == "1", until=until))
+  let other = read_file(folder + "/https.txt") else ""
+  for line in lines(other)
+    let p = split(line, "\t")
+    if length(p) == 2 and small_int(p[1]) > now
+      j.strict[p[0]] = small_int(p[1])
+  return j
+
+fn small_int(what: text) -> int
+  if length(what) > 15
+    return 0
+  let out = 0
+  for i in 0..length(what)
+    if what[i] < 48 or what[i] > 57
+      return 0
+    out = out * 10 + what[i] - 48
+  return out
+
+fn save_jar(j: Jar) or mistake
+  if j.folder == "" or not j.changed
+    return
+  j.changed = false
+  j.saved = clock()
+  try create_folder(j.folder)
+  let out: [text] = []
+  for c in j.all
+    if c.until > 0
+      push(out, join([c.name, c.value, c.host, c.path, c.same, flag(c.alone), flag(c.secure), flag(c.hidden), f"{c.until}"], "\t") + "\n")
+  try save_closed(j.folder + "/cookies.txt", join(out, ""))
+  clear(out)
+  for host, until in j.strict
+    push(out, f"{host}\t{until}\n")
+  try save_closed(j.folder + "/https.txt", join(out, ""))
+
+fn flag(what: bool) -> text
+  if what
+    return "1"
+  return "0"
+
+# Nobody else may read it, also not for a moment. A file that stops halfway never replaces the old one.
+fn save_closed(path: text, what: text) or mistake
+  try write_file(path + ".new", "")
+  keep_private(path + ".new")
+  try write_file(path + ".new", what)
+  try rename_file(path + ".new", path)
+
+# Whether everybody can get a name below this one, such as "com" or "co.uk". There is a long public list of those, and this only knows
+# how most of them look.
+fn is_shared(host: text) -> bool
+  let parts = split(host, ".")
+  let count = length(parts)
+  if count < 2
+    return true
+  if count == 2
+    let words = ["com", "co", "net", "org", "gov", "edu", "ac", "or", "ne", "go", "gob", "gouv", "mil", "info", "biz", "nom", "web", "sch", "ltd", "plc", "me", "id", "in", "name", "pro", "health", "asn", "ad", "ed", "gr", "lg", "io", "art", "blog", "app", "dev"]
+    if length(parts[1]) == 2 and contains(words, parts[0])
+      return true
+  return contains(["github.io", "gitlab.io", "vercel.app", "netlify.app", "pages.dev", "workers.dev", "web.app", "firebaseapp.com", "herokuapp.com", "blogspot.com", "azurewebsites.net", "cloudfront.net", "appspot.com", "run.app", "fly.dev", "onrender.com", "surge.sh", "glitch.me", "ngrok.io", "ngrok-free.app", "myshopify.com", "githubusercontent.com", "readthedocs.io", "neocities.org", "deno.dev", "repl.co", "replit.app", "r2.dev", "hf.space", "streamlit.app", "s3.amazonaws.com", "trycloudflare.com", "duckdns.org"], host)
+
+# The name that someone owns, which is one part longer than a shared one: "example.co.uk" for "www.example.co.uk".
+fn site_of(host: text) -> text
+  if number_address(host) != "" or contains(host, ":")
+    return copy(host)
+  let parts = split(host, ".")
+  let from = length(parts) - 1
+  let out = parts[from]
+  while from > 0 and is_shared(out)
+    from -= 1
+    out = parts[from] + "." + out
+  return out
+
+fn goes_to(limit: text, host: text) -> bool
+  return host == limit or ends_with(host, "." + limit) and number_address(host) == ""
+
+fn is_under(path: text, limit: text) -> bool
+  return path == limit or starts_with(path, limit) and (ends_with(limit, "/") or path[length(limit)] == 47)
+
+# What to send to this place. `near` is true when the page that asks is of the same site, and `opens` when a person goes there.
+fn cookies_for(j: Jar, host: text, path: text, secure: bool, near: bool, opens: bool, safe: bool) -> text
+  let now = seconds_now()
+  let out: [Cookie] = []
+  for c in j.all
+    if c.until > 0 and c.until <= now or c.secure and not secure
+      continue
+    if c.alone and c.host != host or not c.alone and not goes_to(c.host, host) or not is_under(path, c.path)
+      continue
+    if not near and (c.same == "strict" or c.same == "lax" and not (opens and safe))
+      continue
+    # Those with longer paths come first.
+    let at = length(out)
+    while at > 0 and length(out[at - 1].path) < length(c.path)
+      at -= 1
+    insert(out, at, copy(c))
+  let words: [text] = []
+  for c in out
+    if c.name == ""
+      push(words, c.value)
+    else
+      push(words, c.name + "=" + c.value)
+  return join(words, "; ")
+
+fn keep_cookie(j: Jar, line: text, host: text, path: text, secure: bool, near: bool)
+  if length(line) > 8192
+    return
+  for i in 0..length(line)
+    if line[i] < 32 and line[i] != 9 or line[i] == 127
+      return
+  let parts = split(line, ";")
+  let c = Cookie(host=host)
+  let at = find(parts[0], "=")
+  if at >= 0
+    c.name = trim(slice(parts[0], 0, at))
+  c.value = trim(slice(parts[0], at + 1, length(parts[0])))
+  if c.name == "" and c.value == "" or length(c.name) + length(c.value) > 4096 or contains(c.name + c.value, "\t")
+    return
+  # The folder of the page.
+  let end = length(path) - 1
+  while end > 0 and path[end] != 47
+    end -= 1
+  c.path = slice(path, 0, max(end, 1))
+  let lasts = false
+  for i in 1..length(parts)
+    let cut = find(parts[i], "=")
+    let name = lower(trim(parts[i]))
+    let value = ""
+    if cut >= 0
+      name = lower(trim(slice(parts[i], 0, cut)))
+      value = trim(slice(parts[i], cut + 1, length(parts[i])))
+    if name == "secure"
+      c.secure = true
+    else if name == "httponly"
+      c.hidden = true
+    else if name == "path"
+      if starts_with(value, "/") and not contains(value, "\t")
+        c.path = value
+    else if name == "domain" and value != ""
+      let limit = lower(value)
+      if starts_with(limit, ".")
+        limit = slice(limit, 1, length(limit))
+      if limit == host and (is_shared(limit) or number_address(host) != "")
+        c.alone = true
+      else if not goes_to(limit, host) or is_shared(limit)
+        return
+      else
+        c.host = limit
+        c.alone = false
+    else if name == "samesite"
+      let kind = lower(value)
+      if contains(["strict", "lax", "none"], kind)
+        c.same = kind
+    else if name == "max-age"
+      let sign = starts_with(value, "-")
+      let digits = replace(value, "-", "")
+      let n = 0
+      if length(digits) > 9
+        n = 34560000
+      else
+        n = small_int(digits)
+      lasts = true
+      if sign or n == 0
+        c.until = 1
+      else
+        c.until = seconds_now() + min(n, 34560000)
+    else if name == "expires" and not lasts
+      let when = date_in(value)
+      if when > 0
+        c.until = min(when, seconds_now() + 34560000)
+  if c.secure and not secure or c.same == "none" and not c.secure
+    return
+  let small = lower(c.name)
+  if starts_with(small, "__secure-") and not c.secure or starts_with(small, "__host-") and not (c.secure and c.alone and c.path == "/")
+    return
+  if c.name == "" and starts_with(lower(c.value), "__")
+    return
+  if not near and c.same != "none"
+    return
+  let count = 0
+  let i = 0
+  while i < length(j.all)
+    let old = j.all[i]
+    if old.name == c.name and old.host == c.host and old.path == c.path and old.alone == c.alone
+      # Someone who can change what goes over http must not replace what only goes over https.
+      if old.secure and not secure
+        return
+      remove(j.all, i)
+      j.changed = true
+      continue
+    if old.host == c.host
+      count += 1
+    i += 1
+  if c.until > 0 and c.until <= seconds_now()
+    return
+  # Too many: the oldest goes.
+  if count >= 180 or length(j.all) >= 3300
+    for k in 0..length(j.all)
+      if count < 180 or j.all[k].host == c.host
+        remove(j.all, k)
+        break
+  j.changed = true
+  push(j.all, c)
+
+fn is_between(what: int, from: int, to: int) -> bool
+  return what >= from and what <= to
+
+# Dates come in many ways, so this only looks for a time, a day, a month and a year (RFC 6265, 5.1.1). 0 when it isn't one.
+fn date_in(what: text) -> int
+  let time = -1
+  let day = 0
+  let month = 0
+  let year = -1
+  let clean = lower(what)
+  for mark in [",", "-", "/", "\t"]
+    clean = replace(clean, mark, " ")
+  for word in split(clean, " ")
+    if word == ""
+      continue
+    if time < 0 and contains(word, ":")
+      let p = split(word, ":")
+      if length(p) == 3
+        let h = small_number(p[0])
+        let m = small_number(p[1])
+        let s = small_number(p[2])
+        if is_between(h, 0, 23) and is_between(m, 0, 59) and is_between(s, 0, 59)
+          time = h * 3600 + m * 60 + s
+      continue
+    let n = small_number(word)
+    if n >= 0
+      if day == 0 and length(word) <= 2
+        day = n
+      else if year < 0 and (length(word) == 2 or length(word) == 4)
+        year = n
+      continue
+    if month == 0 and length(word) >= 3
+      let at = find("janfebmaraprmayjunjulaugsepoctnovdec", slice(word, 0, 3))
+      if at >= 0 and at % 3 == 0
+        month = at // 3 + 1
+  if is_between(year, 0, 69)
+    year += 2000
+  else if is_between(year, 70, 99)
+    year += 1900
+  if time < 0 or day < 1 or day > 31 or month == 0 or year < 1601
+    return 0
+  return max(1, seconds_at(year, month, day) + time)
+
+# Whether this host only wants https.
+fn wants_https(j: Jar, host: text) -> bool
+  let now = seconds_now()
+  let name = host
+  let whole = true
+  while true
+    if contains(j.strict, name) and j.strict[name] > now and whole
+      return true
+    if contains(j.strict, "*." + name) and j.strict["*." + name] > now
+      return true
+    let dot = find(name, ".")
+    if dot < 0
+      return false
+    name = slice(name, dot + 1, length(name))
+    whole = false
+
+fn keep_https(j: Jar, host: text, line: text)
+  let age = -1
+  let below = false
+  for part in split(lower(line), ";")
+    let word = trim(part)
+    if word == "includesubdomains"
+      below = true
+    else if starts_with(word, "max-age=")
+      let digits = trim(replace(slice(word, 8, length(word)), "\"", ""))
+      if small_number(digits) >= 0
+        age = min(small_number(digits), 63072000)
+  if age < 0 or number_address(host) != ""
+    return
+  for name in [host, "*." + host]
+    if contains(j.strict, name)
+      remove(j.strict, name)
+  let name = host
+  if below
+    name = "*." + host
+  if age > 0
+    j.strict[name] = seconds_now() + age
+  j.changed = true

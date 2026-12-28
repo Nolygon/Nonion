@@ -1,0 +1,180 @@
+# Tests for the parts that need no server: `noira test libraries/fetch/checks.na`.
+use certificate
+use cookies
+use fetch
+use names
+use net
+use parts
+use pipe
+use roots
+use tls
+use unpack
+
+fn test_numbers_as_addresses()
+  expect(number_address("127.0.0.1") == from_bytes([127, 0, 0, 1]))
+  for wrong in ["127.0.0", "127.0.0.256", "127.0.0.01", "1.2.3.4.5", "a.b.c.d", "1..2.3", ""]
+    expect(number_address(wrong) == "")
+  expect(length(long_address("::")) == 16 and long_address("::1")[15] == 1 and long_address("::ffff:1.2.3.4")[12] == 1)
+  expect(long_address("2001:db8::8:800:200c:417a") == long_address("2001:DB8:0:0:8:800:200C:417A"))
+  for wrong in [":", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "1::2::3", "12345::", "::g", "1:2:3:4:5:6:7::8", "::1.2.3", "1.2.3.4::"]
+    expect(long_address(wrong) == "")
+
+fn test_names_in_other_letters()
+  expect(plain_host("Bücher.Example") == "xn--bcher-kva.example")
+  expect(plain_host("例え.テスト") == "xn--r8jz45g.xn--zckzah")
+  expect(plain_host("việtnam.vn") == "xn--vitnam-jk8b.vn")
+  expect(plain_host("example.com.") == "example.com")
+  expect(plain_host("a b.com") == "" and plain_host("a%00.com") == "" and plain_host("a\\b.com") == "")
+
+fn answer(name: text, kind: int, id: int, rest: [int]) -> bytes
+  let q = question(name, id, kind)
+  # Without the part at the end that says how long answers may be.
+  let head = part_of(q, 0, length(q) - 11)
+  put_byte(head, 2, 129)
+  put_byte(head, 3, 128)
+  put_byte(head, 7, 1)
+  put_byte(head, 11, 0)
+  return joined([head, bytes_of(from_bytes(rest))])
+
+fn test_answers_about_names()
+  let a = [192, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]
+  let l = Lookup(name="a.example", id=7)
+  let good = answer("a.example", 1, 7, a)
+  # Wrong numbers and wrong names don't count, because anyone can send them.
+  take_answer(l, answer("a.example", 1, 9, a), length(good))
+  take_answer(l, answer("b.example", 1, 7, a), length(good))
+  expect(not l.has4 and length(l.places) == 0)
+  take_answer(l, good, length(good))
+  expect(l.has4 and l.places == [from_bytes([1, 2, 3, 4])] and l.lasts == 60)
+  # Cut off, or with names that lead to themselves.
+  for size in 0..length(good)
+    take_answer(Lookup(name="a.example", id=7), good, size)
+  let round = answer("a.example", 1, 7, [192, 27, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4])
+  let other = Lookup(name="a.example", id=7)
+  take_answer(other, round, length(round))
+  expect(length(other.places) == 0)
+
+fn kept(line: text, host: text, path: text, secure: bool) -> int
+  let j = Jar()
+  keep_cookie(j, line, host, path, secure, true)
+  return length(j.all)
+
+fn test_which_cookies_count()
+  expect(kept("a=1", "example.com", "/", true) == 1)
+  expect(kept("a=1; Domain=example.com", "www.example.com", "/", true) == 1)
+  # Not for others, and not for everybody.
+  expect(kept("a=1; Domain=other.com", "example.com", "/", true) == 0)
+  expect(kept("a=1; Domain=ample.com", "example.com", "/", true) == 0)
+  expect(kept("a=1; Domain=www.example.com", "example.com", "/", true) == 0)
+  expect(kept("a=1; Domain=com", "example.com", "/", true) == 0)
+  expect(kept("a=1; Domain=co.uk", "example.co.uk", "/", true) == 0)
+  expect(kept("a=1; Domain=github.io", "me.github.io", "/", true) == 0)
+  expect(kept("a=1; Domain=0.0.1", "127.0.0.1", "/", true) == 0)
+  expect(kept("a=1; Secure", "example.com", "/", false) == 0)
+  expect(kept("a=1; SameSite=None", "example.com", "/", true) == 0)
+  expect(kept("__Host-a=1; Secure; Path=/", "example.com", "/", true) == 1)
+  expect(kept("__Host-a=1; Secure; Path=/; Domain=example.com", "example.com", "/", true) == 0)
+  expect(kept("__Host-a=1; Secure", "example.com", "/deep/er", true) == 0)
+  expect(kept("__Secure-a=1", "example.com", "/", true) == 0)
+  expect(kept("=__Host-a=1", "example.com", "/", true) == 0)
+  expect(kept("a=1\r\nb", "example.com", "/", true) == 0)
+  expect(kept("a=1; Max-Age=0", "example.com", "/", true) == 0)
+  expect(kept("a=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT", "example.com", "/", true) == 0)
+
+fn test_who_gets_cookies()
+  let j = Jar()
+  keep_cookie(j, "one=1; Secure; HttpOnly", "example.com", "/a/b", true, true)
+  keep_cookie(j, "all=2; Domain=example.com; Path=/", "example.com", "/", true, true)
+  keep_cookie(j, "strict=3; Path=/; SameSite=Strict", "example.com", "/", true, true)
+  keep_cookie(j, "none=4; Path=/; SameSite=None; Secure", "example.com", "/", true, true)
+  expect(cookies_for(j, "example.com", "/a/c", true, true, true, true) == "one=1; all=2; strict=3; none=4")
+  expect(cookies_for(j, "example.com", "/ab", true, true, true, true) == "all=2; strict=3; none=4")
+  expect(cookies_for(j, "example.com", "/a", false, true, true, true) == "all=2; strict=3")
+  expect(cookies_for(j, "www.example.com", "/a/", true, true, true, true) == "all=2")
+  expect(cookies_for(j, "badexample.com", "/a/", true, true, true, true) == "")
+  # From another website: a link, a picture and a form.
+  expect(cookies_for(j, "example.com", "/", true, false, true, true) == "all=2; none=4")
+  expect(cookies_for(j, "example.com", "/", true, false, false, true) == "none=4")
+  expect(cookies_for(j, "example.com", "/", true, false, true, false) == "none=4")
+  # What came over http can't replace what is only for https.
+  keep_cookie(j, "none=5; Path=/", "example.com", "/", false, true)
+  expect(contains(cookies_for(j, "example.com", "/", true, true, true, true), "none=4"))
+  # Another website's picture can't put one there either.
+  keep_cookie(j, "all=9; Domain=example.com; Path=/", "example.com", "/", true, false)
+  expect(contains(cookies_for(j, "example.com", "/", true, true, true, true), "all=2"))
+
+fn test_dates()
+  expect(date_in("Sun, 06 Nov 1994 08:49:37 GMT") == 784111777)
+  expect(date_in("Sunday, 06-Nov-94 08:49:37 GMT") == 784111777)
+  expect(date_in("Sun Nov  6 08:49:37 1994") == 784111777)
+  expect(date_in("yesterday") == 0 and date_in("99 Foo 2020 1:2:3") == 0 and date_in("1 Jan 2020 25:00:00") == 0)
+
+fn test_only_https()
+  let j = Jar()
+  keep_https(j, "a.example", "max-age=1000; includeSubDomains")
+  keep_https(j, "b.example", "max-age=1000")
+  expect(wants_https(j, "a.example") and wants_https(j, "x.a.example") and wants_https(j, "b.example"))
+  expect(not wants_https(j, "x.b.example") and not wants_https(j, "example") and not wants_https(j, "ba.example"))
+  keep_https(j, "a.example", "max-age=0")
+  expect(not wants_https(j, "a.example") and not wants_https(j, "x.a.example"))
+
+fn test_names_of_files()
+  expect(file_name("attachment; filename=\"a b.txt\"", "/x") == "a b.txt")
+  expect(file_name("attachment; filename=\"..\\..\\evil.exe\"", "/x") == "_.._evil.exe")
+  expect(file_name("attachment; filename=\"/etc/passwd\"", "/x") == "_etc_passwd")
+  expect(file_name("attachment; filename=x; filename*=UTF-8''na%C3%AFve.txt", "/x") == "naïve.txt")
+  expect(file_name("", "/a/b%20c.zip?d=/e") == "b c.zip")
+  expect(file_name("", "/") == "download" and file_name("attachment; filename=nul", "/") == "_nul")
+
+fn test_unpacking()
+  # "hello hello hello hello\n" as gzip.
+  let b = from_letters("H4sIAAAAAAAC/8tIzcnJV8hAJ7kAAIhZCxgAAAA=")
+  let out = unpacked(b, "gzip")
+  expect(out.ok and text_of(out.b, 0, length(out.b)) == "hello hello hello hello\n")
+  # Every cut and every changed bit must end in an answer, never in a crash.
+  for size in 0..length(b)
+    expect(not unpacked(part_of(b, 0, size), "gzip").ok)
+  for i in 0..length(b) * 8
+    let other = copy(b)
+    put_byte(other, i // 8, bit_xor(get_byte(b, i // 8), shift_left(1, i % 8)))
+    unpacked(other, "gzip")
+    unpacked(other, "deflate")
+
+fn test_changed_certificates()
+  # Whatever comes, reading it must end, and nothing that was changed may pass.
+  let file = try read_file("tests/fetch/chain.pem")
+  let all = from_text(file)
+  expect(length(all) == 2)
+  let roots = Roots()
+  add_root(roots, read_certificate(all[1]))
+  let own = all[0]
+  let now = 1800000000
+  let row = [read_certificate(own)]
+  expect(why_not(row, roots, "localhost", "", now) == "")
+  expect(why_not(row, roots, "localhost.evil", "", now) != "" and why_not(row, Roots(), "localhost", "", now) != "")
+  expect(why_not(row, roots, "localhost", "", 1700000000) != "" and why_not(row, roots, "localhost", "", 9000000000) != "")
+  for i in 0..length(own)
+    let other = copy(own)
+    put_byte(other, i, bit_xor(get_byte(own, i), shift_left(1, i % 8)))
+    let changed = [read_certificate(other)]
+    expect(why_not(changed, roots, "localhost", "", now) != "")
+  for size in 0..length(own)
+    expect(read_certificate(part_of(own, 0, size)).wrong != "")
+
+fn test_random_talk()
+  # A server that says anything at all. The program must go on.
+  for i in 0..3000
+    let noise = random_bytes(200)
+    let t = new_tls("example.com", "", 1800000000, random_bytes(160))
+    # The beginning looks right, so that more of it is read.
+    put_byte(noise, 0, 20 + i % 4)
+    put_byte(noise, 1, 3)
+    put_byte(noise, 2, 3)
+    put_byte(noise, 3, 0)
+    put_byte(noise, 4, 1 + get_byte(noise, 4) % 100)
+    put_byte(noise, 5, [2, 11, 8, 1][i // 4 % 4])
+    put_byte(noise, 6, 0)
+    put_byte(noise, 7, 0)
+    put_byte(noise, 8, get_byte(noise, 8) % 100)
+    hear(t, noise, 0, 200, Roots())
+    expect(not t.locked)

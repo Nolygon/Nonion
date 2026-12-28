@@ -1,0 +1,102 @@
+# Reads DER, the way in which certificates are written: a kind, how long it is, and what is in it. Anything that isn't written in the
+# one right way makes `wrong` true, and then everything after it is empty.
+use parts
+
+record Der b:bytes at=0 end=0 wrong=false
+
+fn new_der(b: bytes, from: int, end: int) -> Der
+  return Der(b=copy(b), at=from, end=end)
+
+fn der_done(d: Der) -> bool
+  return d.wrong or d.at >= d.end
+
+fn next_kind(d: Der) -> int
+  if der_done(d)
+    return -1
+  return get_byte(d.b, d.at)
+
+# Where the contents of the next thing begin and end, whatever kind it is. `d` goes on behind it.
+fn take_any(d: Der) -> [int]
+  if d.wrong or d.at + 2 > d.end
+    d.wrong = true
+    return [0, 0]
+  let size = get_byte(d.b, d.at + 1)
+  let from = d.at + 2
+  # Kinds with a number above 30 don't come up here.
+  if get_byte(d.b, d.at) % 32 == 31
+    d.wrong = true
+    return [0, 0]
+  if size >= 128
+    let count = size - 128
+    if count == 0 or count > 3 or from + count > d.end
+      d.wrong = true
+      return [0, 0]
+    size = 0
+    for i in 0..count
+      size = size * 256 + get_byte(d.b, from + i)
+    if size < 128 or get_byte(d.b, from) == 0
+      d.wrong = true
+      return [0, 0]
+    from += count
+  if from + size > d.end
+    d.wrong = true
+    return [0, 0]
+  d.at = from + size
+  return [from, from + size]
+
+fn take_kind(d: Der, kind: int) -> [int]
+  if next_kind(d) != kind
+    d.wrong = true
+    return [0, 0]
+  return take_any(d)
+
+# Goes into the next thing, which has others in it.
+fn enter(d: Der, kind: int) -> Der
+  let place = take_kind(d, kind)
+  let out = Der(b=copy(d.b), at=place[0], end=place[1], wrong=d.wrong)
+  return out
+
+# A whole number above 0, without the byte that only says that it isn't below 0.
+fn positive(d: Der) -> [int]
+  let place = take_kind(d, 2)
+  if d.wrong
+    return [0, 0]
+  let from = place[0]
+  let end = place[1]
+  if from == end or get_byte(d.b, from) >= 128
+    d.wrong = true
+    return [0, 0]
+  if get_byte(d.b, from) == 0
+    if end - from > 1 and get_byte(d.b, from + 1) < 128
+      d.wrong = true
+      return [0, 0]
+    from += 1
+  return [from, end]
+
+# The name of a kind of thing, such as "1.2.840.113549.1.1.11".
+fn take_name(d: Der) -> text
+  let place = take_kind(d, 6)
+  if d.wrong or place[0] == place[1]
+    d.wrong = true
+    return ""
+  let out = ""
+  let n = 0
+  let count = 0
+  for i in place[0]..place[1]
+    let x = get_byte(d.b, i)
+    if count == 0 and x == 128 or count > 7
+      d.wrong = true
+      return ""
+    n = n * 128 + x % 128
+    count += 1
+    if x < 128
+      if out == ""
+        let first = min(n // 40, 2)
+        out = f"{first}.{n - first * 40}"
+      else
+        out += f".{n}"
+      n = 0
+      count = 0
+  if count > 0
+    d.wrong = true
+  return out

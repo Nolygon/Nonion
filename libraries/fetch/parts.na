@@ -1,0 +1,73 @@
+# Small helpers for bytes. Numbers in what the internet sends begin with their highest byte.
+
+fn get_big16(b: bytes, at: int) -> int
+  return get_byte(b, at) * 256 + get_byte(b, at + 1)
+
+fn get_big24(b: bytes, at: int) -> int
+  return get_byte(b, at) * 65536 + get_big16(b, at + 1)
+
+fn get_big32(b: bytes, at: int) -> int
+  return get_big16(b, at) * 65536 + get_big16(b, at + 2)
+
+fn get_big64(b: bytes, at: int) -> int
+  return bit_or(shift_left(get_big32(b, at), 32), get_big32(b, at + 4))
+
+fn put_big16(b: bytes, at: int, n: int)
+  put_byte(b, at, bit_and(shift_right(n, 8), 255))
+  put_byte(b, at + 1, bit_and(n, 255))
+
+fn put_big32(b: bytes, at: int, n: int)
+  put_big16(b, at, shift_right(n, 16))
+  put_big16(b, at + 2, n)
+
+fn put_big64(b: bytes, at: int, n: int)
+  put_big32(b, at, shift_right(n, 32))
+  put_big32(b, at + 4, n)
+
+fn one_byte(n: int) -> bytes
+  let out = bytes(1)
+  put_byte(out, 0, n)
+  return out
+
+fn joined(parts: [bytes]) -> bytes
+  let size = 0
+  for part in parts
+    size += length(part)
+  let out = bytes(size)
+  let at = 0
+  for part in parts
+    put_bytes(out, at, part)
+    at += length(part)
+  return out
+
+fn part_of(b: bytes, from: int, end: int) -> bytes
+  let out = bytes(end - from)
+  for i in 0..end - from
+    put_byte(out, i, get_byte(b, from + i))
+  return out
+
+fn bytes_of(what: text) -> bytes
+  let out = bytes(length(what))
+  for i in 0..length(what)
+    put_byte(out, i, what[i])
+  return out
+
+fn text_of(b: bytes, from: int, end: int) -> text
+  let parts: [text] = []
+  let part: [int] = []
+  for i in from..end
+    push(part, get_byte(b, i))
+    if length(part) == 4096
+      push(parts, from_bytes(part))
+      clear(part)
+  push(parts, from_bytes(part))
+  return join(parts, "")
+
+# Whether both are the same, in a time that doesn't tell where they differ.
+fn is_same(a: bytes, b: bytes) -> bool
+  if length(a) != length(b)
+    return false
+  let all = 0
+  for i in 0..length(a)
+    all = bit_or(all, bit_xor(get_byte(a, i), get_byte(b, i)))
+  return all == 0

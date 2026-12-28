@@ -1,0 +1,458 @@
+# Reads certificates (RFC 5280) and checks whether a row of them proves a name. Whatever isn't sure counts as no.
+use big
+use curve
+use der
+use hash
+use parts
+use rsa
+
+record Certificate
+  b:bytes
+  # The part that is signed, and the signature. `hash` is the kind of hash, and `signs` "rsa", "ecdsa" or "" for ways that don't count.
+  signed:[int]
+  signature:[int]
+  signs=""
+  hash=0
+  # Both names as they are written, so that two can be compared.
+  issuer=""
+  subject=""
+  # "rsa", "p256", "p384" or "". For RSA, the places of both numbers, and otherwise the point.
+  kind=""
+  key:[int]
+  begins=0
+  ends=0
+  is_authority=false
+  most_below=-1
+  # What the key may be used for: -1 when the certificate doesn't say.
+  usage=-1
+  for_servers=true
+  says_purpose=false
+  hosts:[text]
+  addresses:[text]
+  # What names an authority may speak for. `limits_more` is true when it limits something that isn't understood here.
+  allowed:[text]
+  refused:[text]
+  allowed_addresses:[text]
+  refused_addresses:[text]
+  limits_hosts=false
+  limits_addresses=false
+  limits_more=false
+  # Why it can't be used, or "".
+  wrong=""
+
+fn read_certificate(b: bytes) -> Certificate
+  let c = Certificate(b=copy(b))
+  let d = new_der(b, 0, length(b))
+  let all = enter(d, 48)
+  if d.at != length(b)
+    d.wrong = true
+  let from = all.at
+  let t = enter(all, 48)
+  c.signed = [from, all.at]
+  let outer = take_kind(all, 48)
+  let bits = take_kind(all, 3)
+  if d.wrong or all.wrong or all.at != all.end or bits[0] == bits[1] or get_byte(b, bits[0]) != 0
+    c.wrong = "it isn't written as a certificate should be"
+    return c
+  c.signature = [bits[0] + 1, bits[1]]
+  let version = 1
+  if next_kind(t) == 160
+    let v = enter(t, 160)
+    let place = take_kind(v, 2)
+    if place[1] - place[0] != 1 or not der_done(v)
+      t.wrong = true
+    else
+      version = get_byte(b, place[0]) + 1
+  let serial = take_kind(t, 2)
+  if serial[1] == serial[0] or serial[1] - serial[0] > 21
+    t.wrong = true
+  let inner = take_kind(t, 48)
+  if text_of(b, inner[0], inner[1]) != text_of(b, outer[0], outer[1])
+    t.wrong = true
+  read_way(c, new_der(b, inner[0], inner[1]))
+  let issuer = take_kind(t, 48)
+  c.issuer = text_of(b, issuer[0], issuer[1])
+  let dates = enter(t, 48)
+  c.begins = take_date(dates)
+  c.ends = take_date(dates)
+  let subject = take_kind(t, 48)
+  c.subject = text_of(b, subject[0], subject[1])
+  let key = enter(t, 48)
+  read_key(c, key)
+  # Two numbers that nobody uses any more.
+  for kind in [129, 130]
+    if next_kind(t) == kind
+      take_any(t)
+  if next_kind(t) == 163 and version == 3
+    let wrapped = enter(t, 163)
+    let list = enter(wrapped, 48)
+    let seen: [text] = []
+    while not der_done(list)
+      let one = enter(list, 48)
+      let name = take_name(one)
+      let must = false
+      if next_kind(one) == 1
+        let place = take_kind(one, 1)
+        must = place[1] - place[0] == 1 and get_byte(b, place[0]) == 255
+        if not must
+          one.wrong = true
+      let place = take_kind(one, 4)
+      if one.wrong or one.at != one.end or contains(seen, name)
+        list.wrong = true
+        break
+      push(seen, name)
+      let inside = new_der(b, place[0], place[1])
+      if not read_extra(c, name, inside) and must
+        c.wrong = "it has a rule that Nonion doesn't know"
+      if inside.wrong
+        list.wrong = true
+    if list.wrong or wrapped.wrong or wrapped.at != wrapped.end
+      t.wrong = true
+  if t.wrong or t.at != t.end or dates.wrong or dates.at != dates.end or key.wrong
+    c.wrong = "it isn't written as a certificate should be"
+  else if version != 3 and c.wrong == ""
+    c.wrong = "it is of an old kind"
+  return c
+
+# Which way of signing it is.
+fn read_way(c: Certificate, d: Der)
+  let name = take_name(d)
+  let ways = {"1.2.840.113549.1.1.11": "rsa 256", "1.2.840.113549.1.1.12": "rsa 384", "1.2.840.113549.1.1.13": "rsa 512", "1.2.840.10045.4.3.2": "ecdsa 256", "1.2.840.10045.4.3.3": "ecdsa 384", "1.2.840.10045.4.3.4": "ecdsa 512"}
+  let way = split(get(ways, name, ""), " ")
+  if d.wrong or length(way) != 2
+    return
+  if way[0] == "rsa"
+    let place = take_kind(d, 5)
+    if place[0] != place[1]
+      return
+  if d.wrong or d.at != d.end
+    return
+  c.signs = way[0]
+  c.hash = int(way[1]) else 0
+
+fn read_key(c: Certificate, d: Der)
+  let way = enter(d, 48)
+  let name = take_name(way)
+  let bits = take_kind(d, 3)
+  if d.wrong or way.wrong or d.at != d.end or bits[1] - bits[0] < 2 or get_byte(d.b, bits[0]) != 0
+    d.wrong = true
+    return
+  if name == "1.2.840.10045.2.1"
+    let curve = take_name(way)
+    if way.wrong or way.at != way.end
+      return
+    if curve == "1.2.840.10045.3.1.7"
+      c.kind = "p256"
+    else if curve == "1.3.132.0.34"
+      c.kind = "p384"
+    c.key = [bits[0] + 1, bits[1]]
+  else if name == "1.2.840.113549.1.1.1"
+    take_kind(way, 5)
+    let inside = new_der(d.b, bits[0] + 1, bits[1])
+    let two = enter(inside, 48)
+    let n = positive(two)
+    let e = positive(two)
+    if way.wrong or way.at != way.end or inside.wrong or inside.at != inside.end or two.wrong or two.at != two.end
+      d.wrong = true
+      return
+    # Shorter keys can be broken.
+    if n[1] - n[0] >= 256
+      c.kind = "rsa"
+    c.key = [n[0], n[1], e[0], e[1]]
+
+# Seconds since 1970.
+fn take_date(d: Der) -> int
+  let kind = next_kind(d)
+  let place = take_any(d)
+  if d.wrong
+    return 0
+  let what = text_of(d.b, place[0], place[1])
+  if kind == 23 and length(what) == 13
+    # Two digits for the year: from 50 on it's 19.., and before that 20...
+    if what[0] >= 53
+      what = "19" + what
+    else
+      what = "20" + what
+  else if kind != 24 or length(what) != 15
+    d.wrong = true
+    return 0
+  let parts: [int] = [digits(what, 0, 4)]
+  for i in 0..5
+    push(parts, digits(what, 4 + i * 2, 6 + i * 2))
+  if what[14] != 90 or contains(parts, -1) or parts[1] < 1 or parts[1] > 12 or parts[2] < 1 or parts[2] > 31 or parts[3] > 23 or parts[4] > 59 or parts[5] > 59
+    d.wrong = true
+    return 0
+  return seconds_at(parts[0], parts[1], parts[2]) + parts[3] * 3600 + parts[4] * 60 + parts[5]
+
+fn digits(what: text, from: int, end: int) -> int
+  let out = 0
+  for i in from..end
+    if what[i] < 48 or what[i] > 57
+      return -1
+    out = out * 10 + what[i] - 48
+  return out
+
+# The beginning of a day. The year begins in March here, so that the day that only some have comes last.
+fn seconds_at(year: int, month: int, day: int) -> int
+  let y = year
+  let m = month - 3
+  if m < 0
+    m += 12
+    y -= 1
+  let days = y * 365 + y // 4 - y // 100 + y // 400 + (m * 153 + 2) // 5 + day - 1
+  return (days - 719468) * 86400
+
+# Reads one of the additions. False when it isn't known here.
+fn read_extra(c: Certificate, name: text, d: Der) -> bool
+  if name == "2.5.29.19"
+    let list = enter(d, 48)
+    if next_kind(list) == 1
+      let place = take_kind(list, 1)
+      if place[1] - place[0] != 1 or get_byte(d.b, place[0]) != 255
+        d.wrong = true
+        return true
+      c.is_authority = true
+    if next_kind(list) == 2
+      let place = take_kind(list, 2)
+      if place[1] - place[0] != 1 or get_byte(d.b, place[0]) > 127 or not c.is_authority
+        d.wrong = true
+        return true
+      c.most_below = get_byte(d.b, place[0])
+    d.wrong = d.wrong or list.wrong or list.at != list.end or d.at != d.end
+    return true
+  if name == "2.5.29.15"
+    let place = take_kind(d, 3)
+    if d.wrong or d.at != d.end or place[1] - place[0] < 2 or place[1] - place[0] > 3
+      d.wrong = true
+      return true
+    c.usage = get_byte(d.b, place[0] + 1)
+    return true
+  if name == "2.5.29.37"
+    let list = enter(d, 48)
+    c.for_servers = false
+    c.says_purpose = true
+    if der_done(list)
+      d.wrong = true
+    while not der_done(list)
+      if take_name(list) == "1.3.6.1.5.5.7.3.1"
+        c.for_servers = true
+    d.wrong = d.wrong or list.wrong or d.at != d.end
+    return true
+  if name == "2.5.29.17"
+    let list = enter(d, 48)
+    if der_done(list)
+      d.wrong = true
+    while not der_done(list)
+      let kind = next_kind(list)
+      let place = take_any(list)
+      if kind == 130
+        push(c.hosts, small_name(text_of(d.b, place[0], place[1])))
+      else if kind == 135
+        push(c.addresses, text_of(d.b, place[0], place[1]))
+    d.wrong = d.wrong or list.wrong or d.at != d.end
+    return true
+  if name == "2.5.29.30"
+    let list = enter(d, 48)
+    if der_done(list)
+      d.wrong = true
+    for kind in [160, 161]
+      if next_kind(list) == kind
+        let trees = enter(list, kind)
+        if der_done(trees)
+          d.wrong = true
+        while not der_done(trees)
+          let one = enter(trees, 48)
+          let what = next_kind(one)
+          let place = take_any(one)
+          # Both other numbers must not be there.
+          if one.wrong or one.at != one.end
+            d.wrong = true
+            return true
+          let said = text_of(d.b, place[0], place[1])
+          if what == 130
+            c.limits_hosts = c.limits_hosts or kind == 160
+            if kind == 160
+              push(c.allowed, small_name(said))
+            else
+              push(c.refused, small_name(said))
+          else if what == 135
+            if length(said) != 8 and length(said) != 32
+              d.wrong = true
+              return true
+            c.limits_addresses = c.limits_addresses or kind == 160
+            if kind == 160
+              push(c.allowed_addresses, said)
+            else
+              push(c.refused_addresses, said)
+          else
+            c.limits_more = true
+        d.wrong = d.wrong or trees.wrong
+    d.wrong = d.wrong or list.wrong or list.at != list.end or d.at != d.end
+    return true
+  # Rules about what a certificate was given for. They change nothing here.
+  return name == "2.5.29.32"
+
+# Only the letters from A to Z change, so nothing else can become the same.
+fn small_name(what: text) -> text
+  let out: [int] = []
+  for i in 0..length(what)
+    let c = what[i]
+    if c >= 65 and c <= 90
+      c += 32
+    push(out, c)
+  return from_bytes(out)
+
+# Whether `one` was signed with the key of `by`.
+fn is_signed(one: Certificate, by: Certificate) -> bool
+  if one.signs == "" or one.signs == "rsa" and by.kind != "rsa" or one.signs == "ecdsa" and by.kind != "p256" and by.kind != "p384"
+    return false
+  let h = new_hash(one.hash)
+  add_hash(h, one.b, one.signed[0], one.signed[1] - one.signed[0])
+  return fits_key(by, one.signs, one.hash, hash_so_far(h), part_of(one.b, one.signature[0], one.signature[1]))
+
+# `way` is "rsa", "pss" or "ecdsa".
+fn fits_key(by: Certificate, way: text, kind: int, hash: bytes, signature: bytes) -> bool
+  if by.kind == "rsa" and way != "ecdsa"
+    return is_signed_by_rsa(by.b, slice(by.key, 0, 2), slice(by.key, 2, 4), kind, hash, signature, way == "pss")
+  if way == "ecdsa" and by.kind == "p256"
+    return is_signed_by_point(new_curve(256), by.b, by.key[0], by.key[1], hash, signature)
+  if way == "ecdsa" and by.kind == "p384"
+    return is_signed_by_point(new_curve(384), by.b, by.key[0], by.key[1], hash, signature)
+  return false
+
+# Whether a name in a certificate is this one. A `*` stands for the first part of a name, alone and never for more.
+fn is_host(said: text, host: text) -> bool
+  if not starts_with(said, "*.")
+    return said == host and not contains(said, "*")
+  let rest = slice(said, 1, length(said))
+  let dot = find(host, ".")
+  return dot > 0 and slice(host, dot, length(host)) == rest and contains(slice(rest, 1, length(rest)), ".") and not contains(rest, "*")
+
+# Whether a name is below another one, as the limits of an authority have it.
+fn is_below(name: text, limit: text) -> bool
+  if limit == ""
+    return true
+  if starts_with(limit, ".")
+    return ends_with(name, limit)
+  return name == limit or ends_with(name, "." + limit)
+
+fn is_in_range(address: text, range: text) -> bool
+  if length(range) != length(address) * 2
+    return false
+  for i in 0..length(address)
+    if bit_and(address[i], range[length(address) + i]) != bit_and(range[i], range[length(address) + i])
+      return false
+  return true
+
+# Whether an authority may speak for all names of a certificate.
+fn may_speak(by: Certificate, one: Certificate) -> bool
+  if by.limits_more
+    return false
+  # So many that somebody only wants to keep this program busy.
+  if (length(one.hosts) + length(one.addresses)) * (length(by.allowed) + length(by.refused) + length(by.allowed_addresses) + length(by.refused_addresses)) > 100000
+    return false
+  for host in one.hosts
+    let ok = not by.limits_hosts
+    # A `*` could stand for something that is refused, so its own place counts.
+    let name = host
+    for limit in by.allowed
+      ok = ok or is_below(name, limit)
+    for limit in by.refused
+      if is_below(name, limit) or starts_with(name, "*.") and is_below(limit, slice(name, 2, length(name)))
+        return false
+    if not ok
+      return false
+  for address in one.addresses
+    let ok = not by.limits_addresses
+    for range in by.allowed_addresses
+      ok = ok or is_in_range(address, range)
+    for range in by.refused_addresses
+      if is_in_range(address, range)
+        return false
+    if not ok
+      return false
+  return true
+
+# The authorities that count, by their names.
+record Roots all:{text: [Certificate]} count=0
+
+fn add_root(r: Roots, c: Certificate)
+  # The oldest ones can't say yet that they are authorities.
+  if c.wrong != "it is of an old kind" and (c.wrong != "" or not c.is_authority)
+    return
+  if not contains(r.all, c.subject)
+    let none_yet: [Certificate] = []
+    r.all[c.subject] = none_yet
+  push(r.all[c.subject], copy(c))
+  r.count += 1
+
+# How many signatures one row may cost.
+record Search left=40
+
+# Why these certificates don't prove `host`, or "" when they do. The first one is the server's own. `address` is the host as 4 or 16
+# bytes when it's a number, and "" otherwise. `now` is in seconds since 1970.
+fn why_not(sent: [Certificate], roots: Roots, host: text, address: text, now: int) -> text
+  if length(sent) == 0
+    return "it sent no certificate"
+  let own = sent[0]
+  if own.wrong != ""
+    return "its certificate can't be used: " + own.wrong
+  if now < own.begins
+    return "its certificate isn't valid yet"
+  if now > own.ends
+    return "its certificate has run out"
+  let names = false
+  if address != ""
+    names = contains(own.addresses, address)
+  else
+    for one in own.hosts
+      names = names or is_host(one, small_name(host))
+  if not names
+    return "its certificate is for another name"
+  if not own.for_servers or not own.says_purpose and own.is_authority
+    return "its certificate isn't for a website"
+  if own.usage >= 0 and own.usage < 128
+    return "its certificate isn't for signing"
+  if own.kind == ""
+    return "its certificate has a key of an unknown kind"
+  let s = Search()
+  if leads_to_root(sent, roots, [0], now, s)
+    return ""
+  return "no authority that this computer trusts stands behind its certificate"
+
+# Goes from the last certificate of `row` to one that signed it, until that is a root.
+fn leads_to_root(sent: [Certificate], roots: Roots, row: [int], now: int, s: Search) -> bool
+  let last = sent[row[length(row) - 1]]
+  if contains(roots.all, last.issuer)
+    for root in roots.all[last.issuer]
+      if s.left > 0 and may_sign(root, sent, row, now)
+        s.left -= 1
+        if is_signed(last, root)
+          return true
+  if length(row) >= 8
+    return false
+  for i, one in sent
+    if i > 0 and not contains(row, i) and one.subject == last.issuer and one.wrong == "" and one.is_authority and s.left > 0 and may_sign(one, sent, row, now)
+      s.left -= 1
+      if is_signed(last, one)
+        let longer = copy(row)
+        push(longer, i)
+        if leads_to_root(sent, roots, longer, now, s)
+          return true
+  return false
+
+# Whether an authority may stand above all in `row`.
+fn may_sign(by: Certificate, sent: [Certificate], row: [int], now: int) -> bool
+  if now < by.begins or now > by.ends or by.kind == ""
+    return false
+  if by.usage >= 0 and bit_and(by.usage, 4) == 0
+    return false
+  if not by.for_servers
+    return false
+  let between = 0
+  for i in row
+    if i > 0 and sent[i].subject != sent[i].issuer
+      between += 1
+    if not may_speak(by, sent[i])
+      return false
+  return by.most_below < 0 or between <= by.most_below
