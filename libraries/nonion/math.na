@@ -1,0 +1,678 @@
+# Formulas: the elements of MathML. A formula is a box in a line, and everything in it is a box with a part in `formulas`, which first gets
+# a size and a place beside the others, and then its place on the page.
+#
+# Sizes follow the rules of TeX in a short form. Fonts don't say here how high each letter is, so `ink_reach` knows it well enough for
+# groups of letters.
+
+enum Math row sign frac sup sub both under over limits root grid space
+
+record Formula
+  part=Math.row
+  # For a sign: its word, how much larger than its letters it is, and the room before and behind it in parts of the size of its letters.
+  word:int32
+  grown=1.0
+  lead=0.0
+  trail=0.0
+  # Whether it gets as high as what is beside it, and the least and most that it gets then, or 0.
+  stretches=false
+  least=0.0
+  most=0.0
+  # A large sign such as a sum, one whose limits can stand beside it, and one that leans, whose lower limit stands closer.
+  large=false
+  moves=false
+  leans=false
+  # For a fraction without a line, and for a formula whose limits stand under it.
+  bare=false
+  # A sign that is a line as wide as what it stands over or under.
+  line=false
+  shows=false
+  # Where it stands in the part around it, and how far it reaches from the line that its letters stand on.
+  x=0.0
+  y=0.0
+  up=0.0
+  down=0.0
+  wide=0.0
+  # What the page itself says about its size, or -1.
+  said_wide=-1.0
+  said_up=-1.0
+  said_down=-1.0
+
+# How high the middle of a formula is, where the line of a fraction stands, in parts of the size of its letters.
+const middle_line = 0.25
+
+fn part_named(name: text) -> Math
+  if name == "mi" or name == "mo" or name == "mn" or name == "ms" or name == "mtext"
+    return Math.sign
+  if name == "mfrac"
+    return Math.frac
+  if name == "msup"
+    return Math.sup
+  if name == "msub"
+    return Math.sub
+  if name == "msubsup" or name == "mmultiscripts"
+    return Math.both
+  if name == "munder"
+    return Math.under
+  if name == "mover"
+    return Math.over
+  if name == "munderover"
+    return Math.limits
+  if name == "msqrt" or name == "mroot"
+    return Math.root
+  if name == "mtable"
+    return Math.grid
+  if name == "mspace"
+    return Math.space
+  return Math.row
+
+# Makes the parts of a formula. `box` is there already.
+fn grow_formula(d: Document, l: Looks, g: Plan, box: int, node: int, shows: bool)
+  let name = d.names[d.nodes[node].name]
+  let one = Formula(part=part_named(name), shows=shows)
+  g.boxes[box].alone = true
+  g.boxes[box].formula = length(g.formulas)
+  if name == "mstyle" or name == "math" or name == "mtable"
+    let said = attribute(d, node, "displaystyle")
+    if said != ""
+      one.shows = said == "true"
+  let inner_shows = one.shows and one.part != Math.frac
+  one.bare = one.part == Math.frac and math_length(attribute(d, node, "linethickness")) == 0.0
+  if one.part == Math.space or name == "mpadded"
+    one.said_wide = math_length(attribute(d, node, "width"))
+    one.said_up = math_length(attribute(d, node, "height"))
+    one.said_down = math_length(attribute(d, node, "depth"))
+  if one.part == Math.sign
+    fill_sign(d, l, g, box, node, name, one)
+    push(g.formulas, one)
+    return
+  push(g.formulas, one)
+  if one.part == Math.root
+    # Its sign is a part like the others, and stands first.
+    let sign = add_box(g, Shape.block, 0, plain_style(l, d, g.boxes[box].style))
+    g.boxes[sign].lines = true
+    g.boxes[sign].alone = true
+    g.boxes[sign].formula = length(g.formulas)
+    push(g.formulas, Formula(part=Math.sign, word=word_id(g, "√", face_of(l, g, g.boxes[sign].style)), stretches=true))
+    join_box(g, box, sign)
+  let around = box
+  if name == "msqrt"
+    around = add_box(g, Shape.block, 0, plain_style(l, d, g.boxes[box].style))
+    g.boxes[around].alone = true
+    g.boxes[around].formula = length(g.formulas)
+    push(g.formulas, Formula(shows=one.shows))
+    join_box(g, box, around)
+  let count = 0
+  let child = d.nodes[node].first
+  while child > 0
+    if d.nodes[child].kind == Kind.element and d.nodes[child].space == Space.math
+      let own = d.names[d.nodes[child].name]
+      let style = l.style_of[child]
+      if word_in(l.styles[style], p_display) != w_none
+        let next = add_box(g, Shape.block, child, style)
+        # What stands at another one is never large.
+        let small = count > 0 and (one.part == Math.sup or one.part == Math.sub or one.part == Math.both or one.part == Math.under or one.part == Math.over or one.part == Math.limits or one.part == Math.root)
+        grow_formula(d, l, g, next, child, inner_shows and not small)
+        if name == "mmultiscripts" and own == "mprescripts"
+          return
+        join_box(g, around, next)
+        count += 1
+    child = d.nodes[child].next
+
+# A length such as `0.2em` in parts of the size of the letters, or -1.
+fn math_length(said: text) -> number
+  let what = trim(said)
+  let end = 0
+  while end < length(what) and (is_digit(what[end]) or what[end] == 46 or what[end] == dash and end == 0)
+    end += 1
+  let size = number(slice(what, 0, end)) else -1.0
+  if end == 0 or end > 12
+    return -1.0
+  let unit = small_letters(slice(what, end, length(what)))
+  if unit == "em" or size == 0.0
+    return clamp(size, -100.0, 100.0)
+  if unit == "ex"
+    return clamp(size / 2.0, -100.0, 100.0)
+  if unit == "px"
+    return clamp(size / 16.0, -100.0, 100.0)
+  if unit == "pt"
+    return clamp(size / 12.0, -100.0, 100.0)
+  return -1.0
+
+fn math_words(d: Document, node: int) -> text
+  let out = ""
+  let child = d.nodes[node].first
+  while child > 0
+    if d.nodes[child].kind == Kind.words
+      out += words_of(d, child)
+    child = d.nodes[child].next
+  return out
+
+const relations = "=<>≤≥≠≡≈≅≃∼∝≪≫∈∉∋⊂⊃⊆⊇⊢⊨⊥∣∥→←↔⇒⇐⇔↦⟶⟵⟷⟹⟸⟺↪↠⇀≺≻⪯⪰≐≜≔:"
+const binaries = "+−±∓×⋅·∗∘÷∖⊕⊗⊖⊙∧∨∪∩⊔⊓†‡∙•⋆"
+const fences = "()[]{}|‖∣∥⟨⟩⌊⌋⌈⌉/∕"
+const sum_signs = "∑∏∐⋃⋂⋁⋀⨁⨂⨀⨄⨆"
+const integral_signs = "∫∬∭∮∯∰"
+const low_letters = "acemnorsuvwxzαεικνοπστυωϵ∞"
+const hanging_letters = "gpqyμργηφχψϕ"
+
+fn fill_sign(d: Document, l: Looks, g: Plan, box: int, node: int, name: text, one: Formula)
+  g.boxes[box].lines = true
+  let what = ""
+  if name == "mtext" or name == "ms"
+    what = replace(math_words(d, node), "\n", " ")
+  else
+    what = join(split(math_words(d, node)), " ")
+  let shown = without_hidden(what)
+  if name == "mo" and shown == "-"
+    shown = "−"
+  if name == "mo" and shown == "'"
+    shown = "′"
+  let first = 0
+  if shown != ""
+    first = letter_code(shown, 0)
+  let single = count_letters(shown) == 1
+  if single and first >= 8289 and first <= 8292
+    # Signs that only say how something is meant. The first one stands behind the name of a function.
+    one.lead = pick(first == 8289, 2.0 / 18.0, 0.0)
+    return
+  if name == "mo"
+    let before = has_formula_beside(d, node, false)
+    let behind = has_formula_beside(d, node, true)
+    let infix = before and behind
+    if single
+      if contains(relations, shown)
+        one.lead = pick(infix, 5.0 / 18.0, 0.0)
+        one.trail = one.lead
+      else if contains(binaries, shown)
+        one.lead = pick(infix, 4.0 / 18.0, 0.0)
+        one.trail = one.lead
+      else if shown == "," or shown == ";"
+        one.trail = 3.0 / 18.0
+      one.large = contains(sum_signs, shown) or contains(integral_signs, shown)
+      one.leans = contains(integral_signs, shown)
+      one.moves = contains(sum_signs, shown)
+      one.stretches = contains(fences, shown) and not (shown == "/" or shown == "∕")
+      if one.large
+        one.lead = 3.0 / 18.0
+        one.trail = one.lead
+    else if behind and shown != "" and is_letter(shown[0])
+      # Names of functions.
+      one.lead = pick(before, 3.0 / 18.0, 0.0)
+      one.trail = 3.0 / 18.0
+    let said = attribute(d, node, "stretchy")
+    one.line = said != "false" and (shown == "¯" or shown == "‾" or shown == "―" or shown == "_" or shown == "̲")
+    if said == "false"
+      one.stretches = false
+    if attribute(d, node, "largeop") == "false"
+      one.large = false
+    if attribute(d, node, "movablelimits") != ""
+      one.moves = attribute(d, node, "movablelimits") == "true"
+    if has_attribute(d, node, "lspace")
+      one.lead = max(math_length(attribute(d, node, "lspace")), 0.0)
+    if has_attribute(d, node, "rspace")
+      one.trail = max(math_length(attribute(d, node, "rspace")), 0.0)
+    one.least = max(math_length(attribute(d, node, "minsize")), 0.0)
+    one.most = max(math_length(attribute(d, node, "maxsize")), 0.0)
+    if one.large and one.shows
+      one.grown = pick(one.leans, 1.9, 1.4)
+  if shown == ""
+    return
+  let face = face_of(l, g, g.boxes[box].style)
+  let variant = attribute(d, node, "mathvariant")
+  if name == "mi" and single and variant == "" and leans_alone(first)
+    face = other_face(g, face, true, g.faces[face].weight)
+  else if variant != ""
+    let weight = g.faces[face].weight
+    if starts_with(variant, "bold")
+      weight = 700
+    face = other_face(g, face, variant == "italic" or variant == "bold-italic", weight)
+  one.word = word_id(g, shown, face)
+
+# Whether a name of one letter leans: those of Latin and Greek do.
+fn leans_alone(code: int) -> bool
+  return code < 128 and is_letter(code) or code >= 913 and code <= 982 or code == 1013 or code == 8706 or code == 305 or code == 567
+
+# The same letters, but leaning or not, and with another weight.
+fn other_face(g: Plan, face: int, slanted: bool, weight: int) -> int
+  let families = copy(g.faces[face].families)
+  let key = f"{weight} {slanted} formula {families}"
+  let known = get(g.face_at, key, -1)
+  if known >= 0
+    return known
+  let id = length(g.faces)
+  g.face_at[key] = id
+  push(g.faces, Face(families=families, weight=weight, slanted=slanted))
+  push(g.shelves, Shelf())
+  word_id(g, " ", id)
+  return id
+
+# Whether something that counts stands before or behind an element.
+fn has_formula_beside(d: Document, node: int, behind: bool) -> bool
+  let at = node
+  while true
+    if behind
+      at = d.nodes[at].next
+    else
+      at = d.nodes[at].previous
+    if at == 0
+      return false
+    if d.nodes[at].kind == Kind.element
+      return true
+
+# How far some letters reach above the line that they stand on, and below it.
+fn ink_reach(what: text) -> Gap
+  let up = -1.0
+  let down = -1.0
+  let at = 0
+  while at < length(what)
+    let end = at + letter_length(what, at)
+    let one = slice(what, at, end)
+    let high = 0.69
+    let low = 0.02
+    if one == " "
+      high = 0.0
+      low = 0.0
+    else if contains(low_letters, one)
+      high = 0.46
+    else if contains(hanging_letters, one)
+      high = 0.46
+      low = 0.22
+    else if one == "j" or one == "Q" or one == "β" or one == "ζ" or one == "ξ"
+      low = 0.22
+    else if one == "," or one == ";" or one == "." or one == "…"
+      high = 0.1
+      low = 0.15
+    else if one == "⋯" or one == "⋅" or one == "·"
+      high = 0.3
+      low = -0.2
+    else if contains(fences, one)
+      high = 0.72
+      low = 0.22
+    else if one == "√"
+      high = 0.8
+      low = 0.1
+    else if contains(sum_signs, one) or contains(integral_signs, one)
+      high = 0.75
+      low = 0.22
+    else if contains(relations, one) or contains(binaries, one)
+      high = 0.52
+      low = 0.02
+    else if one == "^"
+      high = 0.66
+      low = -0.32
+    else if one == "ˆ" or one == "ˇ" or one == "˘" or one == "˙" or one == "¨" or one == "′" or one == "˜"
+      high = 0.68
+      low = -0.5
+    else if one == "¯" or one == "‾" or one == "―"
+      high = 0.68
+      low = -0.6
+    else if one == "~"
+      high = 0.36
+      low = -0.18
+    else if one == "_"
+      high = -0.05
+      low = 0.12
+    up = max(up, high)
+    down = max(down, low)
+    at = end
+  return Gap(up=up, down=down)
+
+# Gives a formula its place, and says how high it is.
+fn lay_formula(d: Document, l: Looks, g: Plan, box: int, left: number, top: number, wide: number) -> number
+  size_formula(l, g, box)
+  let one = copy(g.formulas[g.boxes[box].formula])
+  let x = left
+  if word_in(style_in(l, g, box), p_display) == w_block or word_in(style_in(l, g, box), p_text_align) == w_center
+    x += max((wide - one.wide) / 2.0, 0.0)
+  let base = top + one.up
+  let child = g.boxes[box].first
+  while child > 0
+    place_formula(l, g, child, x, base)
+    child = g.boxes[child].next
+  g.boxes[box].base = base
+  g.boxes[box].first_base = base
+  return max(one.up + one.down, 0.0)
+
+fn place_formula(l: Looks, g: Plan, box: int, left: number, base: number)
+  let one = copy(g.formulas[g.boxes[box].formula])
+  let x = left + one.x
+  let y = base + one.y
+  g.boxes[box].left = x
+  g.boxes[box].top = y - one.up
+  g.boxes[box].w = max(one.wide, 0.0)
+  g.boxes[box].h = max(one.up + one.down, 0.0)
+  g.boxes[box].base = y
+  g.boxes[box].first_base = y
+  g.boxes[box].spans = length(g.spans)
+  g.boxes[box].spans_to = length(g.spans)
+  if one.part == Math.sign
+    let size = ink_of(l, g, g.boxes[box].style).size
+    g.boxes[box].pieces = length(g.pieces)
+    if one.word > 0 and not (one.line and one.down == 0.0)
+      let w = g.words[one.word].w * size * one.grown
+      push(g.pieces, Placed(box=box, word=one.word, left=x + one.lead * size, base=y + sign_shift(g, one, size), w=w))
+    g.boxes[box].pieces_to = length(g.pieces)
+    return
+  let child = g.boxes[box].first
+  while child > 0
+    place_formula(l, g, child, x, y)
+    child = g.boxes[child].next
+
+# How much lower than the others the letters of a larger sign stand, so that its middle is the one of the formula.
+fn sign_shift(g: Plan, one: Formula, size: number) -> number
+  if one.grown == 1.0 and not one.stretches and not one.large
+    return 0.0
+  let ink = ink_reach(g.words[one.word].what)
+  return ((ink.up - ink.down) / 2.0 * one.grown - middle_line) * size
+
+fn formula_of(g: Plan, box: int) -> Formula
+  return copy(g.formulas[g.boxes[box].formula])
+
+fn put_formula(g: Plan, box: int, x: number, y: number)
+  let which = g.boxes[box].formula
+  g.formulas[which].x = x
+  g.formulas[which].y = y
+
+fn size_formula(l: Looks, g: Plan, box: int)
+  let which = int(g.boxes[box].formula)
+  let size = ink_of(l, g, g.boxes[box].style).size
+  let children: [int] = []
+  let child = g.boxes[box].first
+  while child > 0
+    size_formula(l, g, child)
+    push(children, child)
+    child = g.boxes[child].next
+  let part = g.formulas[which].part
+  let got = Formula()
+  if part == Math.sign
+    size_sign(g, which, size)
+    return
+  if part == Math.space
+    got.wide = max(g.formulas[which].said_wide, 0.0) * size
+    got.up = max(g.formulas[which].said_up, 0.0) * size
+    got.down = max(g.formulas[which].said_down, 0.0) * size
+  else if part == Math.row or length(children) < 2
+    got = size_row(l, g, children, size)
+  else if part == Math.frac
+    got = size_fraction(g, children, size, g.formulas[which].bare)
+  else if part == Math.root
+    got = size_root(l, g, children, size)
+  else if part == Math.grid
+    got = size_grid(l, g, children, size)
+  else
+    let limits = part == Math.under or part == Math.over or part == Math.limits
+    if limits and not (moves_limits(g, children[0], 0) and not g.formulas[which].shows)
+      got = size_limits(g, children, size, part)
+    else
+      got = size_scripts(l, g, children, size, part)
+  if part == Math.row
+    if g.formulas[which].said_wide >= 0.0
+      got.wide = g.formulas[which].said_wide * size
+    if g.formulas[which].said_up >= 0.0
+      got.up = g.formulas[which].said_up * size
+    if g.formulas[which].said_down >= 0.0
+      got.down = g.formulas[which].said_down * size
+  g.formulas[which].wide = got.wide
+  g.formulas[which].up = got.up
+  g.formulas[which].down = got.down
+
+fn size_sign(g: Plan, which: int, size: number)
+  let one = copy(g.formulas[which])
+  if one.word == 0
+    g.formulas[which].wide = one.lead * size
+    g.formulas[which].up = 0.0
+    g.formulas[which].down = 0.0
+    return
+  let ink = ink_reach(g.words[one.word].what)
+  let shift = sign_shift(g, one, size)
+  g.formulas[which].wide = (g.words[one.word].w * one.grown + one.lead + one.trail) * size
+  g.formulas[which].up = ink.up * one.grown * size - shift
+  g.formulas[which].down = ink.down * one.grown * size + shift
+
+# Puts parts beside each other, and makes brackets as high as what is between them.
+fn size_row(l: Looks, g: Plan, children: [int], size: number) -> Formula
+  let out = Formula()
+  let reach = 0.0
+  let some = false
+  for child in children
+    let one = formula_of(g, child)
+    if one.part == Math.sign and one.stretches
+      some = true
+    else
+      reach = max(reach, max(one.up - middle_line * size, one.down + middle_line * size))
+  if some
+    for child in children
+      if formula_of(g, child).stretches
+        stretch_sign(g, child, reach, ink_of(l, g, g.boxes[child].style).size)
+  let x = 0.0
+  for i, child in children
+    let one = formula_of(g, child)
+    put_formula(g, child, x, 0.0)
+    x += one.wide
+    if i == 0
+      out.up = one.up
+      out.down = one.down
+    out.up = max(out.up, one.up)
+    out.down = max(out.down, one.down)
+  out.wide = x
+  return out
+
+# Makes a bracket reach as far from the middle as `reach` says.
+fn stretch_sign(g: Plan, box: int, reach: number, size: number)
+  let which = int(g.boxes[box].formula)
+  if size <= 0.0 or g.formulas[which].word == 0
+    return
+  let ink = ink_reach(g.words[g.formulas[which].word].what)
+  let own = ink.up + ink.down
+  let grown = max(reach * 2.0 / size / own * 0.95, 1.0)
+  if g.formulas[which].most > 0.0
+    grown = min(grown, max(g.formulas[which].most / own, 1.0))
+  if g.formulas[which].least > 0.0
+    grown = max(grown, g.formulas[which].least / own)
+  if grown < 1.1
+    grown = 1.0
+  g.formulas[which].grown = min(grown, 12.0)
+  size_sign(g, which, size)
+
+fn size_fraction(g: Plan, children: [int], size: number, bare: bool) -> Formula
+  let over = formula_of(g, children[0])
+  let below = formula_of(g, children[1])
+  let gap = pick(bare, 0.16, 0.13) * size
+  let middle = middle_line * size
+  let up = max(middle + gap + over.down, 0.4 * size)
+  let down = max(below.up - middle + gap, 0.34 * size)
+  let edge = 0.1 * size
+  let wide = max(over.wide, below.wide)
+  put_formula(g, children[0], edge + (wide - over.wide) / 2.0, -up)
+  put_formula(g, children[1], edge + (wide - below.wide) / 2.0, down)
+  return Formula(wide=wide + edge * 2.0, up=up + over.up, down=down + below.down)
+
+fn size_root(l: Looks, g: Plan, children: [int], size: number) -> Formula
+  let inner = formula_of(g, children[1])
+  let gap = 0.12 * size
+  let which = int(g.boxes[children[0]].formula)
+  # The sign reaches from below the content to the line over it.
+  let high = max(inner.up, 0.46 * size) + max(inner.down, 0.0) + gap
+  let ink = ink_reach("√")
+  g.formulas[which].grown = clamp(high / size / (ink.up + ink.down), 1.0, 12.0)
+  size_sign(g, which, size)
+  let sign = formula_of(g, children[0])
+  let line = max(inner.up, 0.46 * size) + gap
+  let own = sign.up + sign.down
+  let before = 0.0
+  if length(children) > 2
+    let third = formula_of(g, children[2])
+    before = max(third.wide - sign.wide * 0.5, 0.0)
+    put_formula(g, children[2], max(sign.wide * 0.5 - third.wide, 0.0), -(line - own * 0.62 + third.down))
+  # The upper end of the sign meets the line.
+  put_formula(g, children[0], before, sign.up - line)
+  put_formula(g, children[1], before + sign.wide, 0.0)
+  let up = line + 0.06 * size
+  if length(children) > 2
+    let third = formula_of(g, children[2])
+    up = max(up, third.up - third.y)
+  return Formula(wide=before + sign.wide + inner.wide + 0.05 * size, up=up, down=max(inner.down, own - line))
+
+# Whether the limits of a part stand beside it when there is little room.
+fn moves_limits(g: Plan, box: int, depth: int) -> bool
+  let one = formula_of(g, box)
+  if one.part == Math.sign
+    return one.moves
+  let child = int(g.boxes[box].first)
+  return one.part == Math.row and child > 0 and g.boxes[child].next == 0 and depth < 20 and moves_limits(g, child, depth + 1)
+
+fn size_limits(g: Plan, children: [int], size: number, part: Math) -> Formula
+  let base = formula_of(g, children[0])
+  let out = Formula(up=base.up, down=base.down, wide=base.wide)
+  for i in 1..min(length(children), 3)
+    out.wide = max(out.wide, formula_of(g, children[i]).wide)
+  for i in 1..min(length(children), 3)
+    let which = g.boxes[children[i]].formula
+    if g.formulas[which].line
+      g.formulas[which].wide = base.wide
+      g.formulas[which].up = 0.06 * size
+      g.formulas[which].down = 0.0
+  put_formula(g, children[0], (out.wide - base.wide) / 2.0, 0.0)
+  for i in 1..min(length(children), 3)
+    let one = formula_of(g, children[i])
+    let x = (out.wide - one.wide) / 2.0
+    if part == Math.under or part == Math.limits and i == 1
+      let gap = 0.12 * size
+      put_formula(g, children[i], x, base.down + gap + one.up)
+      out.down = base.down + gap + one.up + one.down
+    else
+      # An accent stands close, and one that is drawn high has its room in it already.
+      let gap = pick(one.down < 0.0, 0.05, 0.12) * size
+      put_formula(g, children[i], x, -(base.up + gap + one.down))
+      out.up = base.up + gap + one.down + one.up
+  return out
+
+fn size_scripts(l: Looks, g: Plan, children: [int], size: number, part: Math) -> Formula
+  let base = formula_of(g, children[0])
+  let sign = base.part == Math.sign and base.grown == 1.0
+  let out = Formula(up=base.up, down=base.down, wide=base.wide)
+  let sub = 0
+  let sup = 0
+  if part == Math.sub or part == Math.under
+    sub = children[1]
+  else if part == Math.sup or part == Math.over
+    sup = children[1]
+  else
+    sub = children[1]
+    if length(children) > 2
+      sup = children[2]
+  let up = 0.0
+  let down = 0.0
+  if sup > 0
+    let one = formula_of(g, sup)
+    up = max(0.38 * size, one.down + 0.11 * size)
+    if not sign
+      up = max(up, base.up - 0.27 * size)
+  if sub > 0
+    let one = formula_of(g, sub)
+    down = max(0.17 * size, one.up - 0.36 * size)
+    if not sign
+      down = max(down, base.down + 0.04 * size)
+  if sup > 0 and sub > 0
+    let gap = up - formula_of(g, sup).down + down - formula_of(g, sub).up
+    down += max(0.16 * size - gap, 0.0)
+  let wide = 0.0
+  if sup > 0
+    let one = formula_of(g, sup)
+    put_formula(g, sup, base.wide, -up)
+    out.up = max(out.up, up + one.up)
+    out.down = max(out.down, one.down - up)
+    wide = one.wide
+  if sub > 0
+    let one = formula_of(g, sub)
+    let back = 0.0
+    if base.leans
+      back = min((base.trail + 0.12 * base.grown) * size, base.wide)
+    put_formula(g, sub, base.wide - back, down)
+    out.down = max(out.down, down + one.down)
+    out.up = max(out.up, one.up - down)
+    wide = max(wide, one.wide - back)
+  put_formula(g, children[0], 0.0, 0.0)
+  # More parts, as signs around a sign can have, follow behind.
+  let x = base.wide + wide + 0.04 * size
+  for i in 3..length(children)
+    let one = formula_of(g, children[i])
+    let y = pick(i % 2 == 1, max(down, 0.17 * size), -max(up, 0.38 * size))
+    put_formula(g, children[i], x, y)
+    if i % 2 == 0 or i + 1 == length(children)
+      x += one.wide
+  out.wide = x
+  return out
+
+# Rows with cells in columns, around the middle of the formula.
+fn size_grid(l: Looks, g: Plan, rows: [int], size: number) -> Formula
+  let columns: [number] = []
+  for row in rows
+    let cell = int(g.boxes[row].first)
+    let at = 0
+    while cell > 0
+      let one = formula_of(g, cell)
+      if at == length(columns)
+        push(columns, 0.0)
+      columns[at] = max(columns[at], one.wide)
+      at += 1
+      cell = g.boxes[cell].next
+  let gap = 0.8 * size
+  let y = 0.0
+  let wide = 0.0
+  for column in columns
+    wide += column
+  wide += gap * number(max(length(columns) - 1, 0))
+  for i, row in rows
+    let one = formula_of(g, row)
+    let up = max(one.up, 0.7 * size)
+    let down = max(one.down, 0.25 * size)
+    if i > 0
+      y += 0.3 * size
+    y += up
+    put_formula(g, row, 0.0, y)
+    let which = g.boxes[row].formula
+    g.formulas[which].wide = wide
+    y += down
+    let x = 0.0
+    let at = 0
+    let cell = int(g.boxes[row].first)
+    while cell > 0
+      let inner = formula_of(g, cell)
+      let align = word_in(style_in(l, g, cell), p_text_align)
+      let shift = (columns[at] - inner.wide) / 2.0
+      if align == w_left
+        shift = 0.0
+      else if align == w_right
+        shift = columns[at] - inner.wide
+      put_formula(g, cell, x + shift, 0.0)
+      x += columns[at] + gap
+      at += 1
+      cell = g.boxes[cell].next
+  let up = y / 2.0 + middle_line * size
+  for row in rows
+    let which = g.boxes[row].formula
+    g.formulas[which].y -= up
+  return Formula(wide=wide, up=up, down=y - up)
+
+# The line of a fraction, and the one over what is in a root.
+fn paint_formula(l: Looks, g: Plan, box: int)
+  let one = copy(g.formulas[g.boxes[box].formula])
+  let line = one.line and one.down == 0.0
+  if one.part != Math.frac and one.part != Math.root and not line or one.bare or not is_seen(l, g, box)
+    return
+  let size = ink_of(l, g, g.boxes[box].style).size
+  let thick = max(round(size * 0.05), 1.0)
+  let color = letter_color(l, style_in(l, g, box))
+  if line
+    show(g, Drawing(kind=Draw.box, left=g.boxes[box].left, top=round(g.boxes[box].top), w=one.wide, h=thick, color=color))
+    return
+  if one.part == Math.frac
+    show(g, Drawing(kind=Draw.box, left=g.boxes[box].left + 0.04 * size, top=round(g.boxes[box].base - middle_line * size - thick / 2.0), w=max(one.wide - 0.08 * size, 0.0), h=thick, color=color))
+    return
+  let sign = int(g.boxes[box].first)
+  if sign == 0 or g.boxes[sign].next == 0
+    return
+  let inner = int(g.boxes[sign].next)
+  let left = g.boxes[sign].left + g.boxes[sign].w - 0.04 * size
+  show(g, Drawing(kind=Draw.box, left=left, top=round(g.boxes[sign].top), w=g.boxes[inner].left + g.boxes[inner].w + 0.04 * size - left, h=thick, color=color))

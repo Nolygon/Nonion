@@ -260,6 +260,7 @@ On Windows, put `-c core.autocrlf=false` behind the `git` words that clone, beca
 - Masks only cut a shape out of a background, which is what websites use for icons. `clip-path` only knows `inset` without round corners, and `filter` knows no `drop-shadow`, and `blur` only for boxes with nothing in them
 - Fonts in the older WOFF form, and `font-stretch`, `size-adjust` and `ascent-override`. Fonts in WOFF2, .ttf and .otf files work
 - Fields for dates, times, colors and files show what the page puts in, but you can't change them yet. Their words are always in English
+- Formulas (MathML) don't look at the font for how high each letter is, so their parts can stand a little off. Long arrows and braces over a formula stay short, and `font-variant: small-caps` shows usual letters
 - Selecting text on the page. It only works in fields
 - Forms that send with POST have nowhere to go in `view.na`. The program gets what to send
 - Text that goes from right to left, `::first-letter`, `::first-line`, shadows of letters and columns
