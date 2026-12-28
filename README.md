@@ -335,11 +335,11 @@ On Windows, put `-c core.autocrlf=false` behind the `git` words that clone, beca
 - Pages that arrive bit by bit. The parser wants the whole source at once
 - In shadow trees, `:host-context()` and slots that a script fills by hand (`assign`). `template` elements that change another part of the page (`for`) do nothing
 - Elements more than 512 deep go next to each other instead of into each other, as in Chrome and Safari
-- `@container` and `@scope`. Sizes that count from a container, such as `cqw`, count from the window
+- `@scope`, and questions of `@container` about styles (`style()`). Questions about sizes work, and so do lengths such as `cqw`
 - `subgrid`, and boxes with a place of their own that are placed by the lines of a grid
 - Movement. Words stay level in a box that is turned with `transform`, and nothing leans or has a depth
 - Slow changes of color work as lines and circles (`linear-gradient`, `radial-gradient` and their repeating forms). `conic-gradient` shows one color from the middle of all of them
-- Masks only cut a shape out of a background, which is what websites use for icons. `clip-path` only knows `inset` without round corners, and `filter` knows no `drop-shadow`, and `blur` only for boxes with nothing in them
+- Masks only cut a shape out of a background, which is what websites use for icons. `clip-path` knows `inset` without round corners, and cuts circles and shapes with corners (`polygon`) only out of the background of a box. `filter` knows no `drop-shadow`, and `blur` only for boxes with nothing in them
 - Fonts in the older WOFF form, and `font-stretch`, `size-adjust` and `ascent-override`. Fonts in WOFF2, .ttf and .otf files work
 - Fields for dates, times, colors and files show what the page puts in, but you can't change them yet. Their words are always in English
 - Formulas (MathML) don't look at the font for how high each letter is, so their parts can stand a little off. Long arrows and braces over a formula stay short, and `font-variant: small-caps` shows usual letters

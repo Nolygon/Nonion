@@ -479,6 +479,12 @@ fn paint_box(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, 
     for i in 0..4
       radius = max(radius, corner_size(l, s, i, w))
     radius = min(radius, min(wide, high) / 2.0)
+  if is_cut_round(l, s)
+    radius = min(wide, high) / 2.0
+  let corners = clip_corners(l, s, wide, high)
+  if length(corners) > 0
+    show(g, Drawing(kind=Draw.shape, left=x, top=y, w=wide, h=high, color=color_in(s, p_background_color), part=corners))
+    return
   let back = color_in(s, p_background_color)
   let masked = has_picture(l, s, p_mask_image)
   if s.values[p_filter].word >= own_text
@@ -526,10 +532,45 @@ fn paint_box(l: Looks, g: Plan, s: Style, left: number, top: number, w: number, 
     # In one piece, so that corners aren't drawn twice.
     show(g, Drawing(kind=Draw.frame, left=x, top=y, w=wide, h=high, thick=sizes[0], color=colors[0]))
     return
+  if radius > 0.0 and radius >= min(wide, high) / 2.0 - 0.5 and abs(wide - high) < 1.0 and sizes[0] > 0.0 and sizes[0] == sizes[1] and sizes[1] == sizes[2] and sizes[2] == sizes[3]
+    # A ring with a side of another color, as in the signs that turn while something loads.
+    for side in 0..4
+      let from = number(side) * 0.25 - 0.375
+      show(g, Drawing(kind=Draw.arc, left=x, top=y, w=wide, h=high, thick=sizes[0], color=colors[side], part=[from, from + 0.25]))
+    return
+  if meets_slanted(s, sizes, colors)
+    let a = sizes[3] / wide
+    let b = sizes[0] / high
+    let c = 1.0 - sizes[1] / wide
+    let e = 1.0 - sizes[2] / high
+    for side in 0..4
+      let shape = [0.0, 0.0, 1.0, 0.0, c, b, a, b]
+      if side == 1
+        shape = [1.0, 0.0, 1.0, 1.0, c, e, c, b]
+      else if side == 2
+        shape = [1.0, 1.0, 0.0, 1.0, a, e, c, e]
+      else if side == 3
+        shape = [0.0, 1.0, 0.0, 0.0, a, b, a, e]
+      if sizes[side] > 0.0
+        show(g, Drawing(kind=Draw.shape, left=x, top=y, w=wide, h=high, color=colors[side], part=shape))
+    return
   paint_side(g, s, 0, x, y, wide, sizes[0], colors[0])
   paint_side(g, s, 2, x, y + high - sizes[2], wide, sizes[2], colors[2])
   paint_side(g, s, 3, x, y + sizes[0], sizes[3], high - sizes[0] - sizes[2], colors[3])
   paint_side(g, s, 1, x + wide - sizes[1], y + sizes[0], sizes[1], high - sizes[0] - sizes[2], colors[1])
+
+# Whether two lines of different colors meet at a corner, so that the slanted edge between them can be seen. Small triangles are made of
+# such lines, with some of them clear.
+fn meets_slanted(s: Style, sizes: [number], colors: [int]) -> bool
+  let found = false
+  for side in 0..4
+    let next = (side + 1) % 4
+    let line = word_in(s, p_border_top_style + side)
+    if sizes[side] > 0.0 and colors[side] >= 16777216 and line != w_solid and line != w_inset and line != w_outset
+      return false
+    if sizes[side] > 0.0 and sizes[next] > 0.0 and colors[side] != colors[next] and max(sizes[side], sizes[next]) >= 2.0
+      found = true
+  return found
 
 # One of the four lines around a box: solid, or in two or many pieces.
 fn paint_side(g: Plan, s: Style, side: int, left: number, top: number, w: number, h: number, color: int)

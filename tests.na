@@ -329,6 +329,27 @@ fn test_huge_grids()
   let plan = planned(page, looks)
   expect(plan.height > 100.0)
 
+# Rules and lengths that go by the width of a part of the page, also when that part is in another one. The widths are those of Chrome.
+fn test_containers()
+  let source = "<!doctype html><style>body{margin:0} .a{container-type:inline-size;width:300px} .b{container:wide/inline-size;width:600px} p{margin:0;width:10px} @container (min-width:400px){p{width:40px}} @container wide (width > 500px){p{height:7px}} i{display:block;width:50cqw}</style><div class=a><p></p><i></i></div><div class=b><p></p><i></i><div class=a><p></p><i></i></div></div><p></p>"
+  let page = nonion.parse(source, false)
+  let looks = nonion.new_looks(1000.0, 800.0)
+  nonion.dress(page, looks)
+  let plan = planned(page, looks)
+  # The boxes have to have their sizes before the rules can ask for them.
+  for _ in 0..5
+    if page.stale > 0
+      page.stale = 0
+      nonion.dress(page, looks)
+      plan = planned(page, looks)
+  expect(page.stale == 0)
+  let wide:[text] = []
+  for row in lines(nonion.outline_places(page, looks, plan))
+    let parts = split(trim(row), " ")
+    if parts[0] == "p" or parts[0] == "i"
+      push(wide, parts[0] + parts[3])
+  expect(join(wide, " ") == "p10 i150 p40 i300 p10 i150 p10")
+
 fn check_places(name: text) or mistake
   let page = nonion.parse(try read_file(name + ".html"), false)
   let looks = nonion.new_looks(1000.0, 800.0)

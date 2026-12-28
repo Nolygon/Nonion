@@ -790,9 +790,32 @@ fn measure_lines(d: Document, l: Looks, g: Plan, box: int)
 
 record Size w=0.0 h=0.0
 
-# How large a picture is by itself, or what the page says of one that isn't there yet. `room` is how wide it can be, or below 0.
+# How large the boxes are whose size others ask for.
+fn learn_rooms(d: Document, l: Looks, g: Plan)
+  let new: {int: Size} = {}
+  let same = true
+  for i in 1..length(g.boxes)
+    let node = int(g.boxes[i].node)
+    if node <= 0 or g.boxes[i].shape == Shape.words or contains(new, node)
+      continue
+    let s = style_in(l, g, i)
+    if word_in(s, p_container_type) == w_normal
+      continue
+    let one = Size(w=max(g.boxes[i].w - sum_edges_across(l, s, g.boxes[i].w), 0.0), h=max(g.boxes[i].h - edge_top(l, s, g.boxes[i].w) - edge_bottom(l, s, g.boxes[i].w), 0.0))
+    if not contains(d.room_sizes, node) or abs(d.room_sizes[node].w - one.w) >= 0.5 or word_in(s, p_container_type) == w_size and abs(d.room_sizes[node].h - one.h) >= 0.5
+      same = false
+    new[node] = one
+  if same or d.room_rounds >= 4
+    return
+  d.room_sizes = new
+  d.room_version += 1
+  d.room_rounds += 1
+  d.stale = 3
+
 # Remembers what only a plan shows and the styles need. See `lay_out`.
 fn learn(d: Document, l: Looks, g: Plan)
+  if length(l.rooms) > 1 or l.asks_room
+    learn_rooms(d, l, g)
   for key, asked in l.asks_sizes
     if contains(d.letter_sizes, key)
       continue
@@ -828,6 +851,7 @@ fn move_dots(g: Plan, box: int, across: number, down: number)
       one.left += across
       one.base += down
 
+# How large a picture is by itself, or what the page says of one that isn't there yet. `room` is how wide it can be, or below 0.
 fn own_size(d: Document, node: int, picture: Picture, room: number) -> Size
   let name = d.nodes[node].name
   if name == n_img
@@ -946,12 +970,13 @@ fn move_parts(g: Plan, box: int, across: number, down: number, done: bool)
     for i in g.boxes[box].pieces..g.boxes[box].pieces_to
       g.pieces[i].left += across
       g.pieces[i].base += down
-    move_dots(g, box, across, down)
     for i in g.boxes[box].spans..g.boxes[box].spans_to
       g.spans[i].left += across
       g.spans[i].right += across
       g.spans[i].top += down
       g.spans[i].bottom += down
+  # Each box has its own dots, also one in the lines of another.
+  move_dots(g, box, across, down)
   let inner = done or g.boxes[box].lines
   let child = g.boxes[box].first
   while child > 0

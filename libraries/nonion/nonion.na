@@ -219,6 +219,10 @@ record Document
   # that have no `viewBox`.
   letter_sizes:{text: [number]}
   drawing_sizes:{int: Size}
+  # How large the boxes with a `container-type` were, how often that changed, and how often since the page or its window did.
+  room_sizes:{int: Size}
+  room_version=0
+  room_rounds=0
   # What scripts drew into `<canvas>`, by its element, and the fonts for that. The program hands on those whose `changed` went up.
   surfaces:{int: canvas.Surface}
   # The shadow of each host, the host of each shadow, and which slot shows which child of a host, as it was when `edits` was `slots_at`.
@@ -395,6 +399,14 @@ record Looks
   tree=0
   inner:{int: Inner}
   part_rules:[int]
+  # What `@container` asks for, the one that is read now, and whether a length counts from such a box. `room_w` and `room_h` are the size
+  # of the one around the element that is styled now, and `room_version` is from the page.
+  rooms:[Asking]
+  room=0
+  asks_room=false
+  room_w=-1.0
+  room_h=-1.0
+  room_version=0
   slots_were:{int: int}
   # The element that `::slotted()` and `::part()` are asked about, and what its parts are called.
   asked=0
@@ -585,7 +597,9 @@ record Span
 #   cursor    the line in a text box where typed letters go. It usually blinks
 #   pin       what comes until the `unpin` that belongs to it stays in sight while the page is scrolled. With the page `y` px down, all
 #             of it has to be drawn clamp(y - left, -h, w) - top further down than its places say. One inside of another counts alone
-enum Draw box frame word picture arrow tick chevron cut uncut cursor tinted shadow pin unpin
+#   shape     a filled shape without dents. `part` has its corners as x and y in turn, from 0 to 1 in this place
+#   arc       a part of the line of a circle, `thick` px wide, from `part[0]` to `part[1]` in whole turns. 0 is at the right, 0.25 at the bottom
+enum Draw box frame word picture arrow tick chevron cut uncut cursor tinted shadow pin unpin shape arc
 
 # With a `turn`, it is turned around its middle, in degrees and to the right.
 # `color` is an int with 8 bits each for how solid it is, red, green and blue, from the top.
@@ -602,7 +616,8 @@ record Drawing
   between=0.0
   turn=0.0
   color=0
-  # The part of a picture that shows, when it isn't all of it: its left, top, right and bottom, each from 0 to 1.
+  # The part of a picture that shows, when it isn't all of it: its left, top, right and bottom, each from 0 to 1. Shapes and arcs have
+  # their own numbers here.
   part:[number]
 
 # A part of the page that belongs to an element: from `left` and `top` to `right` and `bottom`. `words` says that it is text.
@@ -777,6 +792,8 @@ fn new_looks(width: number, height: number) -> Looks
 # again after a change of the page as long as `still_fits` says so, which is much faster because the sheets aren't read again.
 fn dress(page: Document, looks: Looks)
   let sign = sheets_sign(looks, page)
+  if looks.done != page.edits or looks.sign != sign
+    page.room_rounds = 0
   let new = false
   if length(page.shadows) > 0
     settle_slots(page)

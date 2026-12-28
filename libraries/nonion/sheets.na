@@ -8,6 +8,8 @@ record Rule
   to:int32
   layer:int32
   level:int32
+  # The `@container` around it, as a place in `rooms`, or 0.
+  room:int32
   serious=false
   usual=false
 
@@ -118,7 +120,7 @@ fn add_rule(l: Looks, d: Document, set: int, first: int, place: Around)
 fn finish_rule(l: Looks, first: int, level: int, layer: int) -> int
   if length(l.declared) == first
     return -1
-  let rule = Rule(from=first, to=length(l.declared), level=level, layer=layer)
+  let rule = Rule(from=first, to=length(l.declared), level=level, layer=layer, room=l.room)
   for i in first..length(l.declared)
     if l.declared[i].serious
       rule.serious = true
@@ -184,6 +186,7 @@ fn read_at_rule(l: Looks, d: Document, start: int, to: int, place: Around) -> in
   let out = after(l, open)
   let inner = Around(level=place.level, layer=place.layer, parent=place.parent, depth=place.depth + 1, layer_name=place.layer_name)
   let wanted = false
+  let outer = l.room
   if name == "media"
     wanted = media_fits(l, from, open)
   else if name == "supports"
@@ -199,7 +202,13 @@ fn read_at_rule(l: Looks, d: Document, start: int, to: int, place: Around) -> in
   else if name == "scope"
     wanted = false
   else if name == "container"
-    wanted = false
+    let one = Asking(outer=outer, from=after_space(l, from, open), to=open)
+    if one.from < open and l.cuts[one.from].sign == Sign.ident and not is_word(l, one.from, open, "not")
+      one.name = cut_text(l, one.from)
+      one.from = after_space(l, one.from + 1, open)
+    l.room = length(l.rooms)
+    push(l.rooms, one)
+    wanted = true
   else if name == "font-face"
     read_font_face(l, inside, end)
   else if name == "property"
@@ -213,7 +222,50 @@ fn read_at_rule(l: Looks, d: Document, start: int, to: int, place: Around) -> in
       read_block(l, d, inside, end, place.parent, inner)
     else
       read_rules(l, d, inside, end, inner)
+  l.room = outer
   return out
+
+# What `@container` asks of a box around an element. `outer` is the one that this one stands in.
+record Asking outer=0 name="" from=0 to=0
+
+# Whether a box around `start`, or that element itself, is as a rule wants it. The boxes get their sizes after the styles, so this goes by
+# the ones of the last time, and `learn` asks for new styles when they change.
+fn has_room(l: Looks, d: Document, which: int, start: int) -> bool
+  let room = copy(l.rooms[which])
+  if room.outer > 0 and not has_room(l, d, room.outer, start)
+    return false
+  let at = room_around(l, d, start, room.name)
+  if at == 0
+    return false
+  if room.from >= room.to
+    return true
+  if not contains(d.room_sizes, at)
+    return false
+  let wide = l.width
+  let high = l.height
+  l.width = d.room_sizes[at].w
+  l.height = d.room_sizes[at].h
+  let out = condition(l, d, room.from, room.to, true, 0) == 1
+  l.width = wide
+  l.height = high
+  return out
+
+# The nearest box from `start` on that others can ask for its size, with this name if there is one.
+fn room_around(l: Looks, d: Document, start: int, name: text) -> int
+  let at = start
+  while at > 0
+    if d.nodes[at].kind == Kind.element
+      let s = l.styles[l.style_of[at]]
+      if word_in(s, p_container_type) != w_normal and (name == "" or has_room_name(l, s, name))
+        return at
+    at = above_seen(d, at)
+  return 0
+
+fn has_room_name(l: Looks, s: Style, name: text) -> bool
+  for one in tokens_for(l, s, p_container_name, 0)
+    if cut_text(l, one) == name
+      return true
+  return false
 
 # `@property`, which says what a custom property is at first.
 fn read_known(l: Looks, d: Document, from: int, open: int, end: int)
@@ -493,9 +545,9 @@ fn turned_sign(sign: int) -> int
 
 # Whether something is there at all, such as `(hover)`.
 fn feature_there(l: Looks, name: text) -> int
-  if name == "width"
+  if name == "width" or name == "inline-size"
     return yes_or_no(l.width > 0.0)
-  else if name == "height"
+  else if name == "height" or name == "block-size"
     return yes_or_no(l.height > 0.0)
   else if name == "color"
     return 1
@@ -540,11 +592,11 @@ fn compare_feature(l: Looks, name: text, sign: int, at: int, to: int) -> int
   if l.cuts[at].sign == Sign.ident
     word = small_letters(cut_text(l, at))
   let have: number = 0.0
-  if name == "width"
+  if name == "width" or name == "inline-size"
     have = l.width
   else if name == "device-width"
     have = l.width
-  else if name == "height"
+  else if name == "height" or name == "block-size"
     have = l.height
   else if name == "device-height"
     have = l.height

@@ -26,6 +26,8 @@ record Style
   # that are all equally wide. Those are smaller.
   size_word:int32
   even=false
+  room_w=-1.0
+  room_h=-1.0
   # Whether the size of the letters comes from one that the page has in px, which stays as it is then.
   fixed=false
   # Whether the page itself says something about its background or its lines.
@@ -70,11 +72,13 @@ fn read_sheets(l: Looks, d: Document)
   if d.scripted
     read_sheet(l, d, "noscript { display: none !important }", level_browser)
   l.tree = 0
+  push(l.rooms, Asking())
   read_tree(l, d, 0)
   for i, home in l.tree_homes
     l.tree = i + 1
     read_tree(l, d, home)
   l.tree = 0
+  l.asks_room = find(l.source, "cqw") >= 0 or find(l.source, "cqi") >= 0 or find(l.source, "cqm") >= 0 or find(l.source, "cqh") >= 0 or find(l.source, "cqb") >= 0
 
 # The sheets of the page's own tree, or of a shadow.
 fn read_tree(l: Looks, d: Document, top: int)
@@ -327,14 +331,20 @@ fn try_list(l: Looks, d: Document, first: int, node: int, above: int, lists: Ran
       let selector = l.spots[at].selector
       let tree = l.selectors[selector].tree
       if (tree == l.tree or tree < 0) and fits(l, d, l.selectors[selector].from, l.selectors[selector].to, node) == fits_here
-        add_fit(l, selector, lists, 1)
+        add_fit(l, d, node, selector, lists, 1)
     at = l.spots[at].next
 
 # Notes the rule of a selector that fits.
-fn add_fit(l: Looks, selector: int, lists: Ranks, part: int)
+fn add_fit(l: Looks, d: Document, node: int, selector: int, lists: Ranks, part: int)
   let rule = int(l.selectors[selector].rule)
   let weight = int(l.selectors[selector].weight)
   let pseudo = l.selectors[selector].pseudo
+  if l.rules[rule].room > 0
+    let start = node
+    if pseudo == 0
+      start = above_seen(d, node)
+    if not has_room(l, d, l.rules[rule].room, start)
+      return
   if pseudo == 0
     add_ranks(l, rule, weight, part, lists.ranks)
   else if pseudo == 1
@@ -445,6 +455,14 @@ fn style_node(l: Looks, d: Document, node: int, lists: Ranks)
     if own != ""
       add_own(l, d, own, level_inline, lists.ranks)
   let above = l.style_of[above_seen(d, node)]
+  if l.asks_room
+    let around = room_around(l, d, above_seen(d, node), "")
+    l.room_w = -1.0
+    l.room_h = -1.0
+    if contains(d.room_sizes, around)
+      l.room_w = d.room_sizes[around].w
+      if word_in(l.styles[l.style_of[around]], p_container_type) == w_size
+        l.room_h = d.room_sizes[around].h
   let style = shared_style(l, d, above, lists.ranks)
   l.style_of[node] = style
   if length(lists.before) > 0
@@ -468,6 +486,7 @@ fn style_node(l: Looks, d: Document, node: int, lists: Ranks)
 fn remember_state(l: Looks, d: Document)
   l.raised = copy(d.raised)
   l.done = d.edits
+  l.room_version = d.room_version
   if length(d.hosts) > 0 or length(l.slots_were) > 0
     l.slots_were = copy(d.slot_of)
   l.state = [d.over, d.held, d.focused, d.aimed]
@@ -475,6 +494,8 @@ fn remember_state(l: Looks, d: Document)
 # Works out only the styles that the changes since the last time can have touched. False when that isn't known, and then everything has to
 # be done again.
 fn restyle(l: Looks, d: Document) -> bool
+  if l.room_version != d.room_version and (length(l.rooms) > 1 or l.asks_room)
+    return false
   if l.done < 0 or l.state != [d.over, d.held, d.focused, d.aimed] or l.raised != d.raised
     return false
   if length(l.styles) > l.first_styles * 2 + 1000 or length(l.cuts) > l.first_cuts * 2 + 10000
@@ -666,7 +687,7 @@ fn shared_style(l: Looks, d: Document, above: int, ranks: [int]) -> int
   let first = get(l.shared, hash, -1)
   let at = first
   while at >= 0
-    if l.styles[at].above == above and l.styles[at].keys == ranks
+    if l.styles[at].above == above and l.styles[at].keys == ranks and l.styles[at].room_w == l.room_w and l.styles[at].room_h == l.room_h
       return at
     at = l.styles[at].next
   push(l.styles, make_style(l, d, above, ranks))
@@ -677,7 +698,7 @@ fn shared_style(l: Looks, d: Document, above: int, ranks: [int]) -> int
 
 fn make_style(l: Looks, d: Document, above: int, ranks: [int]) -> Style
   let parent = l.styles[above]
-  let s = Style(above=above, keys=copy(ranks), customs=parent.handed, handed=parent.handed)
+  let s = Style(above=above, keys=copy(ranks), customs=parent.handed, handed=parent.handed, room_w=l.room_w, room_h=l.room_h)
   # The declaration that wins for each property, and what would win without the page's own sheets.
   let chosen = filled(property_count, -1)
   let plain: [int] = []
@@ -790,6 +811,8 @@ fn measures_of(l: Looks, s: Style) -> Measures
   m.weight = int(s.values[p_font_weight].size)
   m.slanted = word_in(s, p_font_style) != w_normal
   m.root_line = m.line
+  m.room_w = s.room_w
+  m.room_h = s.room_h
   if l.root > 0
     m.rem = l.styles[l.root_style].values[p_font_size].size
     m.root_line = line_size(l.styles[l.root_style])
