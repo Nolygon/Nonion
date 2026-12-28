@@ -229,6 +229,17 @@ fn get_one(address: text, trusted: text) -> fetch.Load
   fetch.close(w)
   return out
 
+# One that ran out in 2021. Newer versions of openssl only make those with `ca`, which wants a folder with a list.
+fn make_old(name: text, by: text) or mistake
+  make_key(name, "prime256v1")
+  try write_file("build/leaf.cnf", "[req]\ndistinguished_name=d\nprompt=no\n[d]\nCN=x\n")
+  try write_file("build/leaf.ext", "subjectAltName=DNS:localhost\nbasicConstraints=critical,CA:FALSE\n")
+  try write_file("build/list.txt", "")
+  try write_file("build/serial.txt", "09")
+  try write_file("build/old.cnf", "[ca]\ndefault_ca=d\n[d]\ndatabase=build/list.txt\nserial=build/serial.txt\nnew_certs_dir=build\ndefault_md=sha256\npolicy=p\n[p]\ncommonName=supplied\n")
+  openssl(["req", "-new", "-key", "build/" + name + ".key", "-config", "build/leaf.cnf", "-out", "build/" + name + ".csr"])
+  openssl(["ca", "-batch", "-notext", "-config", "build/old.cnf", "-in", "build/" + name + ".csr", "-cert", "build/" + by + ".pem", "-keyfile", "build/" + by + ".key", "-extfile", "build/leaf.ext", "-startdate", "20200101000000Z", "-enddate", "20210101000000Z", "-out", "build/" + name + ".pem"])
+
 record Case name="" words:[text] good=true
 
 fn servers() -> bool or mistake
@@ -240,7 +251,7 @@ fn servers() -> bool or mistake
   try make_certificate("name", "prime256v1", "ca", "DNS:other.test", "", "30")
   try make_certificate("unknown", "prime256v1", "stranger", "DNS:localhost", "", "30")
   try make_certificate("client", "prime256v1", "ca", "DNS:localhost", "extendedKeyUsage=clientAuth\n", "30")
-  try make_certificate("old", "prime256v1", "ca", "DNS:localhost", "", "-1")
+  try make_old("old", "ca")
   let cases: [Case] = []
   for kind in ["rsa", "prime256v1", "secp384r1"]
     for suite in ["TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"]
