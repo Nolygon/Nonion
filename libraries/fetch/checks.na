@@ -385,6 +385,92 @@ fn test_damaged_databases()
   expect_same(kept_words(last), "1 came old.new.2")
   forget_kept(last, o)
 
+fn test_put_base_and_limits()
+  let k = new_keeper("")
+  let o = "https://example.com"
+  let hidden = from_bytes([255]) + "caches "
+  # A name too long to fit doesn't appear in the list.
+  let long = "a"
+  for i in 0..17
+    long = long + long
+  open_kept(k, 1, o, long)
+  put_kept(k, 1, o, long, "x", 9)
+  close_kept(k, 1, o, long)
+  take_kept(k)
+  # Plain names count up to 1000, and names beginning with \xff fill the rest up to 5000.
+  for i in 0..1000
+    let name = f"p{i}"
+    open_kept(k, 1, o, name)
+    put_kept(k, 1, o, name, "a", i + 1)
+    close_kept(k, 1, o, name)
+  open_kept(k, 1, o, "p1000")
+  put_kept(k, 1, o, "p1000", "a", 1001)
+  close_kept(k, 1, o, "p1000")
+  take_kept(k)
+  list_kept(k, 1, o, 1)
+  let all = take_kept(k)
+  expect(length(all) == 1 and length(all[0].names) == 1000 and all[0].names[0] == "p0" and all[0].versions[0] == 1 and all[0].names[999] == "p999" and all[0].versions[999] == 1000)
+  expect(not contains(all[0].names, "p1000") and not contains(all[0].names, long))
+  for i in 0..4000
+    let name = hidden + f"{i}"
+    open_kept(k, 1, o, name)
+    put_kept(k, 1, o, name, "b", 10 + i)
+    close_kept(k, 1, o, name)
+  open_kept(k, 1, o, hidden + "4000")
+  put_kept(k, 1, o, hidden + "4000", "b", 5000)
+  close_kept(k, 1, o, hidden + "4000")
+  take_kept(k)
+  list_kept(k, 1, o, 2)
+  all = take_kept(k)
+  expect(length(all) == 1 and length(all[0].names) == 5000 and all[0].names[1000] == hidden + "0" and all[0].versions[1000] == 10 and all[0].names[4999] == hidden + "3999" and all[0].versions[4999] == 4009)
+  expect(not contains(all[0].names, hidden + "4000"))
+  # Filling \xff names up to their share still leaves IndexedDB its 1000 plain names.
+  let o2 = "https://other.com"
+  for i in 0..4000
+    let name = hidden + f"{i}"
+    open_kept(k, 1, o2, name)
+    put_kept(k, 1, o2, name, "b", i + 1)
+    close_kept(k, 1, o2, name)
+  open_kept(k, 1, o2, hidden + "4000")
+  put_kept(k, 1, o2, hidden + "4000", "b", 4001)
+  close_kept(k, 1, o2, hidden + "4000")
+  # Replacing an existing name at the limit still works, and plain names still fit.
+  open_kept(k, 1, o2, hidden + "0")
+  put_kept(k, 1, o2, hidden + "0", "bb", 99)
+  close_kept(k, 1, o2, hidden + "0")
+  open_kept(k, 1, o2, "idb")
+  put_kept(k, 1, o2, "idb", "ok", 7)
+  close_kept(k, 1, o2, "idb")
+  take_kept(k)
+  list_kept(k, 1, o2, 3)
+  all = take_kept(k)
+  expect(length(all) == 1 and length(all[0].names) == 4001 and all[0].versions[0] == 99 and all[0].names[4000] == "idb" and all[0].versions[4000] == 7)
+  expect(not contains(all[0].names, hidden + "4000"))
+  # Deleting one frees its slot.
+  open_kept(k, 1, o2, hidden + "0")
+  put_kept(k, 1, o2, hidden + "0", "", 0)
+  close_kept(k, 1, o2, hidden + "0")
+  open_kept(k, 1, o2, hidden + "4000")
+  put_kept(k, 1, o2, hidden + "4000", "b", 4001)
+  close_kept(k, 1, o2, hidden + "4000")
+  take_kept(k)
+  list_kept(k, 1, o2, 4)
+  all = take_kept(k)
+  expect(length(all) == 1 and length(all[0].names) == 4001 and all[0].names[4000] == hidden + "4000" and all[0].versions[4000] == 4001)
+  # On disk, put_base creates the folder, saves first, and records the version.
+  let folder = "build/put_base"
+  let disk = new_keeper(folder)
+  forget_kept(disk, o)
+  open_kept(disk, 1, o, hidden + "list")
+  put_kept(disk, 1, o, hidden + "list", "saved", 5)
+  close_kept(disk, 1, o, hidden + "list")
+  take_kept(disk)
+  let again = new_keeper(folder)
+  list_kept(again, 1, o, 5)
+  all = take_kept(again)
+  expect(length(all) == 1 and length(all[0].names) == 1 and all[0].names[0] == hidden + "list" and all[0].versions[0] == 5)
+  forget_kept(again, o)
+
 fn test_who_owns_a_name()
   let all = ["www.example.com", "example.com", "example.com", "example.com", "a.b.example.co.uk", "example.co.uk", "me.github.io", "me.github.io", "github.io", "github.io", "one.two.azurestaticapps.net", "two.azurestaticapps.net", "x.bucket.s3.amazonaws.com", "bucket.s3.amazonaws.com", "aws.amazonaws.com", "amazonaws.com", "a.b.wixsite.com", "b.wixsite.com", "x.y.z.ck", "y.z.ck", "a.www.ck", "www.ck", "a.city.kobe.jp", "city.kobe.jp", "a.b.c.kobe.jp", "b.c.kobe.jp", "a.b.unknownname", "b.unknownname", "localhost", "localhost", "127.0.0.1", "127.0.0.1", "a.xn--p1ai", "a.xn--p1ai", "0.bg", "0.bg", "a.0.bg", "a.0.bg", "zw", "zw"]
   for i in 0..length(all) // 2

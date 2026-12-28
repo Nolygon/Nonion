@@ -10,6 +10,30 @@ const path = r => new URL(r.url).pathname;
     parent.postMessage([await caches.has('first'), await caches.match(location.origin + '/shared') === undefined], '*');
     return;
   }
+  if (location.search === '?drop') {
+    caches.has('turns');
+    caches.open('turns').then(c => c.match('/t1'));
+    parent.postMessage('started', location.origin);
+    return;
+  }
+  if (location.search === '?same') {
+    const c = await caches.open('turns');
+    window.onmessage = async e => {
+      if (e.origin !== location.origin) return;
+      if (e.data === 'turn1') {
+        await c.put('/t1', new Response('C'.repeat(6000)));
+        parent.postMessage('ok1', location.origin);
+      } else if (e.data === 'turn2') {
+        await c.put('/t3', new Response('c3'));
+        parent.postMessage('ok2', location.origin);
+      } else if (e.data === 'both') {
+        await c.put('/both-child', new Response('B'.repeat(5000)));
+        parent.postMessage('ok3', location.origin);
+      }
+    };
+    parent.postMessage('ready', location.origin);
+    return;
+  }
   say(caches === window.caches, caches instanceof CacheStorage, await caches.has('first'));
   const a = await caches.open('first'), b = await caches.open('');
   const again = await caches.open('first');
@@ -65,5 +89,86 @@ const path = r => new URL(r.url).pathname;
   say(JSON.stringify(await caches.keys()));
   for (const name of await caches.keys()) await caches.delete(name);
   say((await caches.keys()).length);
+  const big = await caches.open('big');
+  const meg = 'abcd'.repeat(262144);
+  await big.put('/big', new Response(meg));
+  await big.put('/at4k', new Response('k'.repeat(4096)));
+  await big.put('/over4k', new Response('o'.repeat(4097)));
+  for (let i = 0; i < 40; i++) await big.put('/s/' + i, new Response('small-' + i));
+  const gotMeg = await textOf(await big.match('/big'));
+  const got4k = await textOf(await big.match('/at4k'));
+  const gotOver = await textOf(await big.match('/over4k'));
+  say('sizes', gotMeg.length, gotMeg.startsWith('abcd'), gotMeg.endsWith('abcd'), got4k.length, gotOver.length, (await big.keys()).length, await textOf(await big.match('/s/0')), await textOf(await big.match('/s/39')));
+  await big.put('/big', new Response('efgh'.repeat(2000)));
+  const repBig = await textOf(await big.match('/big'));
+  await big.put('/big', new Response('tiny'));
+  const repTiny = await textOf(await big.match('/big'));
+  await big.put('/s/0', new Response('xy'.repeat(3000)));
+  const repLarge = await textOf(await big.match('/s/0'));
+  say('replace', repBig.length, repBig.startsWith('efgh'), repTiny, repLarge.length, await big.delete('/s/0'), await big.match('/s/0'), await big.delete('/s/1'), await big.match('/s/1'));
+  const vary = await caches.open('vary');
+  const vReq = lang => new Request('/v?q=1', {headers: {'X-Lang': lang}});
+  const vRes = ch => new Response(ch.repeat(5000), {headers: {Vary: 'X-Lang'}});
+  await vary.put(vReq('en'), vRes('E'));
+  await vary.put(vReq('fr'), vRes('F'));
+  const vEn = await textOf(await vary.match(vReq('en')));
+  const vMiss = await vary.match('/v?q=1');
+  const vAny = await textOf(await vary.match('/v?q=2', {ignoreSearch: true, ignoreVary: true}));
+  const vAll = await vary.matchAll('/v', {ignoreSearch: true, ignoreVary: true});
+  say('varyBig', vEn.length, vEn[0], vMiss, vAny.length, vAny[0], vAll.length, (await vAll[0].text()).length, (await vAll[1].text()).length);
+  const live = await caches.open('live');
+  await live.put('/stream', new Response('z'.repeat(10000)));
+  const resp = await live.match('/stream');
+  const readStream = resp.body.getReader();
+  const droppedLive = await caches.delete('live');
+  let readBytes = 0;
+  for (;;) {
+    const {done, value} = await readStream.read();
+    if (done) break;
+    readBytes += value.length;
+  }
+  const stillLive = await textOf(await live.match('/stream'));
+  const race = await caches.open('race');
+  await race.put('/r', new Response('r'.repeat(8000)));
+  const [raceResp, raceDel] = await Promise.all([race.match('/r'), caches.delete('race')]);
+  say('liveRead', droppedLive, readBytes, stillLive.length, raceDel, (await textOf(raceResp)).length);
+  const turns = await caches.open('turns');
+  const same = document.createElement('iframe');
+  same.src = '/caches.https.html?same';
+  const nextMsg = () => new Promise(done => window.onmessage = e => { if (e.origin === location.origin) done(e.data); });
+  const ready = nextMsg();
+  document.body.appendChild(same);
+  await ready;
+  await turns.put('/t0', new Response('p0'));
+  let step = nextMsg();
+  same.contentWindow.postMessage('turn1', location.origin);
+  await step;
+  await turns.put('/t2', new Response('P'.repeat(6000)));
+  step = nextMsg();
+  same.contentWindow.postMessage('turn2', location.origin);
+  await step;
+  step = nextMsg();
+  same.contentWindow.postMessage('both', location.origin);
+  await turns.put('/both-parent', new Response('A'.repeat(5000)));
+  await step;
+  const turnKeys = (await turns.keys()).map(path).sort().join(',');
+  say('turns', turnKeys, await textOf(await turns.match('/t0')), (await textOf(await turns.match('/t1'))).length, (await textOf(await turns.match('/t2'))).length, await textOf(await turns.match('/t3')), (await textOf(await turns.match('/both-parent'))).length, (await textOf(await turns.match('/both-child'))).length);
+  same.remove();
+  const drop = document.createElement('iframe');
+  drop.src = '/caches.https.html?drop';
+  step = nextMsg();
+  document.body.appendChild(drop);
+  await step;
+  drop.remove();
+  await turns.put('/after-drop', new Response('D'.repeat(5000)));
+  const afterDrop = await textOf(await turns.match('/after-drop'));
+  say('afterDrop', afterDrop.length, afterDrop[0]);
+  const many = await caches.open('many');
+  for (let i = 0; i < 40; i++) await many.put('/m/' + i, new Response(String(i).padStart(4, '0') + 'm'.repeat(4996)));
+  const manyAll = await many.matchAll();
+  const manyTexts = await Promise.all(manyAll.map(r => r.text()));
+  say('many', manyAll.length, manyTexts.every(t => t.length === 5000), manyTexts[0].slice(0, 4), manyTexts[32].slice(0, 4), manyTexts[39].slice(0, 4), (await indexedDB.databases()).length);
+  for (const name of await caches.keys()) await caches.delete(name);
+  say('end', (await caches.keys()).length, (await indexedDB.databases()).length);
 })();
 </script>

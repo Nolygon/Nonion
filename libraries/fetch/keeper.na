@@ -9,8 +9,22 @@ use parts
 # A website can keep this many bytes, and one database this many. One that has more names than this can't make another one.
 const most_of_site = 4294967296
 const most_of_base = 1200000000
-const most_names = 1000
+const most_names = 5000
+const most_plain_names = 1000
 const longest_name = 100000
+
+fn is_hidden_name(name: text) -> bool
+  return length(name) > 0 and name[0] == 255
+
+fn can_add_name(s: KeptSite, name: text) -> bool
+  let hidden = is_hidden_name(name)
+  let count = 0
+  for one in s.names
+    if is_hidden_name(one) == hidden
+      count += 1
+  if hidden
+    return count < most_names - most_plain_names
+  return count < most_plain_names
 
 # A file that Windows sealed has these words, and then each piece with its length in front of it as eight letters.
 const sealed_base = "pieces sealed by Windows 1\n"
@@ -51,9 +65,11 @@ fn kept_site(k: Keeper, origin: text) -> KeptSite
       let parts = split(line, " ")
       # A line that somebody damaged is left out.
       if i > 0 and length(parts) == 3 and length(s.names) < most_names and length(parts[2]) % 2 == 0 and (parts[2] == "" or unhex_text(parts[2]) != "")
-        push(s.names, unhex_text(parts[2]))
-        push(s.versions, count_in(parts[0]))
-        push(s.sizes, min(count_in(parts[1]), most_of_base))
+        let name = unhex_text(parts[2])
+        if can_add_name(s, name)
+          push(s.names, name)
+          push(s.versions, count_in(parts[0]))
+          push(s.sizes, min(count_in(parts[1]), most_of_base))
   push(k.sites, s)
   return s
 
@@ -69,6 +85,7 @@ fn count_in(what: text) -> int
   return out
 
 fn save_site(k: Keeper, s: KeptSite)
+  s.unsaved = false
   if k.folder == ""
     return
   let place = place_of_site(k, s.origin)
@@ -232,25 +249,32 @@ fn put_base(k: Keeper, who: int, origin: text, name: text, what: text, version: 
     return
   let b = k.bases[i]
   let u = user_at(b, who)
-  if u < 0 or b.users[u].holds <= 0 or not has_room(k, b, length(what) - b.size)
+  if u < 0 or b.users[u].holds <= 0
     return
   if what == ""
     forget_base(k, b)
     return
-  note_version(k, b, version, length(what))
+  if not has_room(k, b, length(what) - b.size)
+    return
   if k.folder == ""
     clear(b.pieces)
     push(b.pieces, what)
   else
+    let place = place_of_site(k, b.origin)
+    create_folder(place) else problem
+      return
+    if platform() != "windows"
+      c_rights(k.folder + "/bases", 448)
     save_pieces(file_of(k, b), what) else problem
       return
+  note_version(k, b, version, length(what))
   b.size = length(what)
   b.is_broken = false
 
 fn has_room(k: Keeper, b: KeptBase, more: int) -> bool
   let s = kept_site(k, b.origin)
   let sum = b.size + more
-  if sum > most_of_base or length(b.name) > longest_name or index_of_name(s, b.name) < 0 and length(s.names) >= most_names
+  if sum > most_of_base or length(b.name) > longest_name or index_of_name(s, b.name) < 0 and (length(s.names) >= most_names or not can_add_name(s, b.name))
     return false
   for i, name in s.names
     if name != b.name
@@ -271,8 +295,16 @@ fn note_version(k: Keeper, b: KeptBase, given: int, size: int)
   if s.versions[i] != version
     s.versions[i] = version
     save_site(k, s)
+  else
+    s.unsaved = true
 
+# A file that can't be deleted now keeps its name, so that it can go later.
 fn forget_base(k: Keeper, b: KeptBase)
+  if k.folder != ""
+    let path = file_of(k, b)
+    delete_file(path) else problem
+      if exists(path)
+        return
   b.size = 0
   b.is_broken = false
   clear(b.pieces)
@@ -283,10 +315,6 @@ fn forget_base(k: Keeper, b: KeptBase)
   remove(s.names, i)
   remove(s.versions, i)
   remove(s.sizes, i)
-  if k.folder != ""
-    delete_file(file_of(k, b)) else problem
-      # It was never written.
-      b.size = 0
   save_site(k, s)
 
 # `was` is what the process had when it said so. When it got more meanwhile, it doesn't know that yet, and will let go of that later.
@@ -379,8 +407,11 @@ fn drop_base(k: Keeper, i: int)
   if k.folder == ""
     if b.size > 0
       return
-  else if b.size > 0
-    save_site(k, kept_site(k, b.origin))
+  else
+    # Sizes change often, so they are only saved here.
+    let s = kept_site(k, b.origin)
+    if s.unsaved
+      save_site(k, s)
   remove(k.bases, i)
 
 # Gives everybody what can be given now, and asks for the rest.
@@ -443,5 +474,7 @@ fn forget_site(k: Keeper, origin: text)
         serve_base(k, k.bases[i])
     i -= 1
   let s = kept_site(k, origin)
-  while length(s.names) > 0
-    forget_base(k, KeptBase(origin=origin, name=s.names[0]))
+  let n = length(s.names) - 1
+  while n >= 0
+    forget_base(k, KeptBase(origin=origin, name=s.names[n]))
+    n -= 1

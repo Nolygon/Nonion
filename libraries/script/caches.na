@@ -1,6 +1,14 @@
 # https://w3c.github.io/ServiceWorker/#cache-interface
 enum CacheDo caches cacheOpen cacheHas cacheDrop cacheNames cacheFind cacheMatch cacheAll cacheAdd cacheAddAll cachePut cacheDelete cacheKeys end_of_caches
 
+const inline_body_limit = 4096
+const body_batch_size = 32
+const cache_version = "caches 2"
+
+enum CacheStage ready opening_list reading_bodies writing_bodies checking_bodies checking_list deleting_bodies
+
+record CacheFile id="" body="" size=0 done=false
+
 # A pair keeps copies, even of the headers.
 record CachePair
   url=""
@@ -15,15 +23,18 @@ record CachePair
   headers:[text]
   has_body=false
   body=""
+  body_file=""
+  body_size=0
 
 record StoredCache name="" id="" gone=false handles:[int] pairs:[CachePair]
-record CacheSite origin="" stores:[StoredCache]
+record CacheSite origin="" stores:[StoredCache] list_version=0 swept=false
 record CacheJob
   what=CacheDo.cacheOpen
   origin=""
   page=0
   promise=0
   target=0
+  result=undefined
   name=""
   named_only=false
   id=""
@@ -34,10 +45,27 @@ record CacheJob
   loads:[int]
   fetching:[int]
   reading:[int]
-  opening=false
+  stage=CacheStage.ready
+  list_open=false
   arrived=false
+  abandoned=false
   file=""
+  damaged=false
   changed=false
+  sweep=false
+  failed=false
+  added_id=""
+  list_ask=0
+  expect_list_version=0
+  listed_names:[text]
+  listed_versions:[int]
+  matched:[CachePair]
+  match_at=0
+  files:[CacheFile]
+  batch_from=0
+  batch_to=0
+  write_files:[CacheFile]
+  drop_files:[text]
 
 fn cache_address(address: text) -> bool
   let a = Address()
@@ -205,6 +233,7 @@ fn cache_body(e: Engine, p: Page, pair: CachePair, response: int, fetched: bool)
       cache_full(e, p)
       return 0
     pair.body = bytes_out(e, bytes)
+    pair.body_size = length(pair.body)
   else if stream != undefined
     pair.has_body = true
     let promise = read_all_bytes(e, p, stream)
@@ -249,10 +278,10 @@ fn restore_headers(e: Engine, o: int, headers: [text])
     push_to_list(e, field(e, h, 0), text_value(e, part))
   set_field(e, h, 1, text_value(e, "immutable"))
 
-fn cached_response(e: Engine, p: Page, pair: CachePair) -> int
+fn cached_response(e: Engine, p: Page, pair: CachePair, body_bytes: text) -> int
   let body = null_value
   if pair.has_body
-    body = byte_letters(e, pair.body)
+    body = byte_letters(e, body_bytes)
   let out = new_response(e, p, pair.status, pair.words, body)
   set_field(e, out, 1, text_value(e, pair.address))
   set_field(e, out, 5, text_value(e, pair.kind))
@@ -273,8 +302,27 @@ fn cached_request(e: Engine, p: Page, pair: CachePair) -> int
   return out
 
 # Each file belongs to one origin. Its first byte can't occur in an IndexedDB name.
+fn cache_prefix() -> text
+  return from_bytes([255]) + "caches "
+
 fn cache_file(origin: text) -> text
-  return from_bytes([255]) + "caches " + origin
+  return cache_prefix() + origin
+
+fn cache_body_file(origin: text, id: text) -> text
+  return cache_file(origin) + " " + id
+
+fn is_body_id(id: text) -> bool
+  if length(id) == 0 or length(id) > 64
+    return false
+  for i in 0..length(id)
+    let c = id[i]
+    if not (c >= 48 and c <= 57 or c >= 97 and c <= 102 or c == 45)
+      return false
+  return true
+
+fn push_unique(all: [text], one: text)
+  if one != "" and not contains(all, one)
+    push(all, one)
 
 fn pack_cache_list(out: Packer, all: [text])
   push(out.parts, f"{length(all)};")
@@ -299,8 +347,14 @@ fn pack_cache(out: Packer, store: StoredCache)
       flags += 1
     if pair.has_body
       flags += 2
+    if pair.body_file != ""
+      flags += 4
     push(out.parts, f"{flags};")
-    pack_text(out, pair.body)
+    if pair.body_file != ""
+      pack_text(out, pair.body_file)
+      push(out.parts, f"{pair.body_size};")
+    else
+      pack_text(out, pair.body)
 
 fn unpack_cache_list(r: Unpacker) -> [text]
   let out: [text] = []
@@ -317,34 +371,76 @@ fn unpack_cache_list(r: Unpacker) -> [text]
 fn read_caches(site: CacheSite, file: text) -> bool
   let stores: [StoredCache] = []
   let r = Unpacker(what=file)
-  if file != "" and (length(file) > most_of_base or unpack_text(r) != site.origin or r.broke)
-    return false
-  while r.at < length(file)
-    let store = StoredCache(name=unpack_text(r))
-    store.id = unpack_text(r)
-    let count = unpack_int(r)
-    if r.broke or count < 0 or count > length(file) - r.at or store.id == ""
-      return false
-    for i in 0..count
-      let one = CachePair(url=unpack_text(r))
-      one.options = unpack_cache_list(r)
-      one.sent = unpack_cache_list(r)
-      one.status = unpack_int(r)
-      one.words = unpack_text(r)
-      one.address = unpack_text(r)
-      one.kind = unpack_text(r)
-      one.headers = unpack_cache_list(r)
-      let flags = unpack_int(r)
-      one.redirected = flags % 2 == 1
-      one.has_body = flags >= 2
-      one.body = unpack_text(r)
-      if r.broke or length(one.options) != 6 or one.status < 0 or one.status > 599
-        return false
-      push(store.pairs, one)
-    push(stores, store)
+  let ok = true
+  let version = 0
+  if file != ""
+    if length(file) > most_of_base
+      ok = false
+    else
+      let head = unpack_text(r)
+      if r.broke or head != cache_version or unpack_text(r) != site.origin
+        ok = false
+      else
+        version = unpack_int(r)
+        if r.broke or version <= 0
+          ok = false
+  if ok and file != ""
+    while r.at < length(file)
+      let store = StoredCache(name=unpack_text(r))
+      store.id = unpack_text(r)
+      let count = unpack_int(r)
+      if r.broke or count < 0 or count > length(file) - r.at or store.id == ""
+        ok = false
+        break
+      for i in 0..count
+        let one = CachePair(url=unpack_text(r))
+        one.options = unpack_cache_list(r)
+        one.sent = unpack_cache_list(r)
+        one.status = unpack_int(r)
+        one.words = unpack_text(r)
+        one.address = unpack_text(r)
+        one.kind = unpack_text(r)
+        one.headers = unpack_cache_list(r)
+        let flags = unpack_int(r)
+        if flags < 0 or flags > 7
+          ok = false
+          break
+        one.redirected = bit_and(flags, 1) != 0
+        one.has_body = bit_and(flags, 2) != 0
+        if bit_and(flags, 4) != 0
+          if not one.has_body
+            ok = false
+            break
+          one.body_file = unpack_text(r)
+          one.body_size = unpack_int(r)
+          if not is_body_id(one.body_file) or one.body_size <= inline_body_limit or one.body_size > most_of_base
+            ok = false
+            break
+        else
+          one.body = unpack_text(r)
+          one.body_size = length(one.body)
+          if not one.has_body and one.body != "" or one.body_size > inline_body_limit
+            ok = false
+            break
+        if r.broke or length(one.options) != 6 or one.status < 0 or one.status > 599
+          ok = false
+          break
+        push(store.pairs, one)
+      if not ok
+        break
+      push(stores, store)
+  if not ok
+    clear(stores)
+  else if version > site.list_version
+    site.list_version = version
   # Deleting a name leaves the old Cache objects in use.
   for take old in site.stores
     if length(old.handles) == 0
+      if old.gone
+        for pair in old.pairs
+          if pair.body_file != ""
+            site.swept = false
+            break
       continue
     for store in stores
       if old.id == store.id
@@ -354,7 +450,7 @@ fn read_caches(site: CacheSite, file: text) -> bool
       old.gone = true
       push(stores, old)
   site.stores = stores
-  return true
+  return ok
 
 # Count the lengths too, before joining a possibly large file.
 fn cache_size(out: Packer) -> int
@@ -363,22 +459,43 @@ fn cache_size(out: Packer) -> int
     size += length(part)
   return size
 
+fn cache_external_size(store: StoredCache) -> int
+  let size = 0
+  for pair in store.pairs
+    if pair.body_file != ""
+      size += pair.body_size
+  return size
+
 fn cache_fits(site: CacheSite, next: StoredCache) -> bool
   let out = Packer()
+  pack_text(out, cache_version)
   pack_text(out, site.origin)
+  push(out.parts, "9007199254740991;")
   pack_cache(out, next)
+  let bodies = cache_external_size(next)
   for store in site.stores
     if store.id != next.id
       pack_cache(out, store)
-  return cache_size(out) <= most_of_base
+      bodies += cache_external_size(store)
+  return cache_size(out) + bodies <= most_of_base
 
-fn write_caches(site: CacheSite) -> text
+fn has_live_store(site: CacheSite) -> bool
+  for store in site.stores
+    if not store.gone
+      return true
+  return false
+
+fn write_caches(site: CacheSite, version: int) -> text
   let out = Packer()
+  pack_text(out, cache_version)
   pack_text(out, site.origin)
+  push(out.parts, f"{version};")
+  let any = false
   for store in site.stores
     if not store.gone
       pack_cache(out, store)
-  if length(out.parts) == 2
+      any = true
+  if not any
     return ""
   return join(out.parts, "")
 
@@ -395,6 +512,8 @@ fn cache_batch(e: Engine, p: Page, site: CacheSite, store: StoredCache, job: Cac
         throw_dom(e, p, "InvalidStateError", "two requests would replace one another")
         return
   let next = StoredCache(name=store.name, id=store.id)
+  let drops: [text] = []
+  let replaced = false
   for old in store.pairs
     let stays = true
     for pair in job.pairs
@@ -403,13 +522,36 @@ fn cache_batch(e: Engine, p: Page, site: CacheSite, store: StoredCache, job: Cac
         break
     if stays
       push(next.pairs, copy(old))
+    else
+      replaced = true
+      if old.body_file != ""
+        push(drops, old.body_file)
+  let writes: [CacheFile] = []
   for take pair in job.pairs
+    if not store.gone and e.keeps_bases and pair.has_body and length(pair.body) > inline_body_limit
+      let id = random_id(e)
+      if e.thrown
+        return
+      pair.body_file = id
+      pair.body_size = length(pair.body)
+      let body = pair.body
+      pair.body = ""
+      push(writes, CacheFile(id=id, body=body, size=pair.body_size))
+    else
+      pair.body_file = ""
+      pair.body_size = length(pair.body)
     push(next.pairs, pair)
   if not cache_fits(site, next)
     cache_full(e, p)
     return
   store.pairs = take next.pairs
-  job.changed = not store.gone
+  if not store.gone
+    job.changed = true
+  if replaced
+    job.sweep = true
+  job.write_files = writes
+  for id in drops
+    push_unique(job.drop_files, id)
 
 fn cache_handle(e: Engine, p: Page, site: CacheSite, store: StoredCache) -> int
   let out = new_thing(e, p, "Cache", 2)
@@ -439,6 +581,11 @@ fn use_caches(e: Engine, p: Page, site: CacheSite, job: CacheJob) -> int
     if what == CacheDo.cacheDrop
       store.gone = true
       job.changed = true
+      job.sweep = true
+      # `handles` only knows this process, so another one that still has the cache open can lose its bodies.
+      if length(store.handles) == 0
+        for pair in store.pairs
+          push_unique(job.drop_files, pair.body_file)
       return true_value
     if what == CacheDo.cachePut or what == CacheDo.cacheAdd or what == CacheDo.cacheAddAll
       cache_batch(e, p, site, store, job)
@@ -448,18 +595,26 @@ fn use_caches(e: Engine, p: Page, site: CacheSite, job: CacheJob) -> int
     while i < length(store.pairs)
       if length(job.pairs) == 0 or cache_matches(store.pairs[i], job.pairs[0], job)
         if what == CacheDo.cacheDelete
-          remove(store.pairs, i)
+          let removed = remove(store.pairs, i)
+          push_unique(job.drop_files, removed.body_file)
           deleted = true
           continue
         if what == CacheDo.cacheMatch or what == CacheDo.cacheFind
-          return cached_response(e, p, store.pairs[i])
-        if what == CacheDo.cacheKeys
+          if length(job.matched) == 0 and store.pairs[i].body_file == ""
+            return cached_response(e, p, store.pairs[i], store.pairs[i].body)
+          push(job.matched, copy(store.pairs[i]))
+          if store.pairs[i].body_file == ""
+            return undefined
+        else if what == CacheDo.cacheKeys
           push(out, cached_request(e, p, store.pairs[i]))
         else
-          push(out, cached_response(e, p, store.pairs[i]))
+          push(job.matched, copy(store.pairs[i]))
       i += 1
     if what == CacheDo.cacheDelete
-      job.changed = deleted and not store.gone
+      if deleted
+        job.sweep = true
+        if not store.gone
+          job.changed = true
       return truth(deleted)
   if what == CacheDo.cacheOpen
     let store = StoredCache(name=job.name, id=random_id(e))
@@ -469,6 +624,7 @@ fn use_caches(e: Engine, p: Page, site: CacheSite, job: CacheJob) -> int
       cache_full(e, p)
       return undefined
     push(site.stores, store)
+    job.added_id = store.id
     job.changed = true
     return cache_handle(e, p, site, store)
   if what == CacheDo.cacheDrop or what == CacheDo.cacheHas or what == CacheDo.cacheDelete
@@ -516,24 +672,87 @@ fn cache_ready(e: Engine, p: Page, job: CacheJob) -> bool
           cache_full(e, p)
           return true
         job.pairs[i].body = bytes_out(e, bytes)
+        job.pairs[i].body_size = length(job.pairs[i].body)
         job.reading[i] = 0
   return not waiting
 
 fn cache_came(e: Engine, name: text, what: text, holds: int) -> bool
-  for job in e.cache_jobs
-    if job.opening and cache_file(job.origin) == name
+  if not starts_with(name, cache_prefix())
+    return false
+  for i in 0..length(e.cache_jobs)
+    let job = e.cache_jobs[i]
+    if job.stage == CacheStage.opening_list and not job.arrived and cache_file(job.origin) == name
+      if job.abandoned
+        push(e.pages[0].wants, Want(what=Wants.base_close, address=name))
+        job.list_open = false
+        remove(e.cache_jobs, i)
+        return true
       if holds == 2
         job.file = what
         job.arrived = true
       else
         push(e.pages[0].wants, Want(what=Wants.base_close, address=name))
-        job.opening = false
+        job.list_open = false
+        job.stage = CacheStage.ready
+      return true
+    if (job.stage == CacheStage.reading_bodies or job.stage == CacheStage.writing_bodies or job.stage == CacheStage.deleting_bodies) and not job.arrived
+      let all_done = true
+      let matched = false
+      for k in job.batch_from..job.batch_to
+        let f = job.files[k]
+        if not f.done and cache_body_file(job.origin, f.id) == name
+          matched = true
+          if job.abandoned
+            f.body = ""
+            push(e.pages[0].wants, Want(what=Wants.base_close, address=name))
+            f.done = true
+          else if job.stage == CacheStage.reading_bodies
+            f.body = what
+            push(e.pages[0].wants, Want(what=Wants.base_close, address=name))
+            f.done = true
+          else if job.stage == CacheStage.writing_bodies
+            if holds > 0
+              push(e.pages[0].wants, Want(what=Wants.base_set, address=name, body=f.body, by=f.size))
+            f.body = ""
+            push(e.pages[0].wants, Want(what=Wants.base_close, address=name))
+            f.done = true
+          else
+            if holds > 0
+              push(e.pages[0].wants, Want(what=Wants.base_set, address=name, body="", by=0))
+            else
+              cache_site(e, job.origin).swept = false
+            push(e.pages[0].wants, Want(what=Wants.base_close, address=name))
+            f.done = true
+        if not f.done
+          all_done = false
+      if matched
+        if all_done
+          if job.abandoned
+            close_cache_job(e, job)
+            remove(e.cache_jobs, i)
+          else
+            job.arrived = true
+        return true
+  push(e.pages[0].wants, Want(what=Wants.base_close, address=name))
+  return true
+
+fn cache_listed(e: Engine, number: int, names: [text], versions: [int]) -> bool
+  for i in 0..length(e.cache_jobs)
+    let job = e.cache_jobs[i]
+    if (job.stage == CacheStage.checking_bodies or job.stage == CacheStage.checking_list) and not job.arrived and job.list_ask == number
+      if job.abandoned
+        close_cache_job(e, job)
+        remove(e.cache_jobs, i)
+        return true
+      job.listed_names = copy(names)
+      job.listed_versions = copy(versions)
+      job.arrived = true
       return true
   return false
 
 fn cache_busy(e: Engine, origin: text) -> bool
   for job in e.cache_jobs
-    if job.origin == origin and job.opening
+    if job.origin == origin and job.stage != CacheStage.ready
       return true
   return false
 
@@ -544,63 +763,301 @@ fn cache_site(e: Engine, origin: text) -> CacheSite
   push(e.cache_sites, CacheSite(origin=origin))
   return e.cache_sites[length(e.cache_sites) - 1]
 
-fn run_cache_job(e: Engine, p: Page, job: CacheJob) -> int
+fn open_body_batch(e: Engine, job: CacheJob, stage: CacheStage)
+  job.stage = stage
+  job.arrived = false
+  job.batch_from = job.batch_to
+  job.batch_to = min(job.batch_from + body_batch_size, length(job.files))
+  for k in job.batch_from..job.batch_to
+    push(e.pages[0].wants, Want(what=Wants.base_open, address=cache_body_file(job.origin, job.files[k].id)))
+
+fn ask_cache_list(e: Engine, job: CacheJob, stage: CacheStage)
+  e.base_asks += 1
+  job.list_ask = e.base_asks
+  job.stage = stage
+  job.arrived = false
+  clear(job.listed_names)
+  clear(job.listed_versions)
+  push(e.pages[0].wants, Want(what=Wants.base_list, number=job.list_ask))
+
+fn close_cache_job(e: Engine, job: CacheJob)
+  if job.list_open
+    push(e.pages[0].wants, Want(what=Wants.base_close, address=cache_file(job.origin)))
+    job.list_open = false
+
+fn next_match_step(e: Engine, p: Page, job: CacheJob) -> bool
+  while job.match_at < length(job.matched)
+    let pair = job.matched[job.match_at]
+    if pair.body_file == ""
+      job.result = cached_response(e, p, pair, pair.body)
+      return finish_cache_write(e, cache_site(e, job.origin), job)
+    job.files = [CacheFile(id=pair.body_file, size=pair.body_size)]
+    job.batch_from = 0
+    job.batch_to = 0
+    open_body_batch(e, job, CacheStage.reading_bodies)
+    return false
+  job.result = undefined
+  return finish_cache_write(e, cache_site(e, job.origin), job)
+
+fn start_match_all(e: Engine, p: Page, job: CacheJob) -> bool
+  let seen: {text: bool} = {}
+  job.files = []
+  for pair in job.matched
+    if pair.body_file != "" and not contains(seen, pair.body_file)
+      seen[pair.body_file] = true
+      push(job.files, CacheFile(id=pair.body_file, size=pair.body_size))
+  if length(job.files) > 0
+    job.batch_from = 0
+    job.batch_to = 0
+    open_body_batch(e, job, CacheStage.reading_bodies)
+    return false
+  return finish_match_all(e, p, job)
+
+fn finish_match_all(e: Engine, p: Page, job: CacheJob) -> bool
+  let bodies: {text: text} = {}
+  for f in job.files
+    bodies[f.id] = f.body
+  let out: [int] = []
+  for pair in job.matched
+    if pair.body_file == ""
+      push(out, cached_response(e, p, pair, pair.body))
+    else
+      let body = get(bodies, pair.body_file, "")
+      if length(body) == pair.body_size
+        push(out, cached_response(e, p, pair, body))
+  let list = new_list_object(e, out)
+  freeze(e, list)
+  job.result = list
+  return finish_cache_write(e, cache_site(e, job.origin), job)
+
+fn cache_live_bodies(site: CacheSite, live: {text: bool})
+  for store in site.stores
+    if store.gone and length(store.handles) == 0
+      continue
+    for pair in store.pairs
+      if pair.body_file != ""
+        live[pair.body_file] = true
+
+fn start_deleting_files(e: Engine, job: CacheJob, ids: [text]) -> bool
+  if length(ids) == 0
+    return true
+  job.files = []
+  for id in ids
+    push(job.files, CacheFile(id=id))
+  job.batch_from = 0
+  job.batch_to = 0
+  open_body_batch(e, job, CacheStage.deleting_bodies)
+  return false
+
+fn write_cache_list(e: Engine, site: CacheSite, job: CacheJob) -> bool
+  let next = site.list_version + 1
+  if next > 9007199254740991
+    next = 1
+  let body = write_caches(site, next)
+  if body == ""
+    job.expect_list_version = 0
+    push(e.pages[0].wants, Want(what=Wants.base_set, address=cache_file(job.origin), body="", by=0))
+  else
+    job.expect_list_version = next
+    push(e.pages[0].wants, Want(what=Wants.base_set, address=cache_file(job.origin), body=body, by=next))
+  ask_cache_list(e, job, CacheStage.checking_list)
+  return false
+
+fn finish_cache_write(e: Engine, site: CacheSite, job: CacheJob) -> bool
+  if not e.keeps_bases
+    return true
+  if job.changed
+    if length(job.write_files) > 0
+      job.files = take job.write_files
+      job.batch_from = 0
+      job.batch_to = 0
+      open_body_batch(e, job, CacheStage.writing_bodies)
+      return false
+    if (job.file == "" or job.damaged) and has_live_store(site)
+      ask_cache_list(e, job, CacheStage.checking_bodies)
+      return false
+    return write_cache_list(e, site, job)
+  if length(job.drop_files) > 0
+    let live: {text: bool} = {}
+    cache_live_bodies(site, live)
+    let drops: [text] = []
+    for id in job.drop_files
+      if not contains(live, id)
+        push_unique(drops, id)
+    return start_deleting_files(e, job, drops)
+  return true
+
+fn cache_list_versions(job: CacheJob) -> {text: int}
+  let out: {text: int} = {}
+  let base = cache_file(job.origin)
+  let prefix = base + " "
+  for i in 0..length(job.listed_names)
+    let name = job.listed_names[i]
+    if name == base or starts_with(name, prefix)
+      out[name] = job.listed_versions[i]
+  return out
+
+fn rollback_cache_job(site: CacheSite, job: CacheJob)
+  if job.added_id != ""
+    for i, store in site.stores
+      if store.id == job.added_id
+        remove(site.stores, i)
+        break
+  read_caches(site, job.file)
+
+fn fail_cache_write(e: Engine, p: Page, site: CacheSite, job: CacheJob, versions: {text: int}) -> bool
+  rollback_cache_job(site, job)
+  job.failed = true
+  let undo: [text] = []
+  for f in job.write_files
+    if contains(versions, cache_body_file(job.origin, f.id))
+      push_unique(undo, f.id)
+  if not start_deleting_files(e, job, undo)
+    return false
+  cache_full(e, p)
+  return true
+
+fn check_written_bodies(e: Engine, p: Page, job: CacheJob) -> bool
+  let site = cache_site(e, job.origin)
+  let versions = cache_list_versions(job)
+  let list_ver = get(versions, cache_file(job.origin), 0)
+  if list_ver > site.list_version
+    site.list_version = list_ver
+  for f in job.write_files
+    if get(versions, cache_body_file(job.origin, f.id), 0) != f.size
+      return fail_cache_write(e, p, site, job, versions)
+  return write_cache_list(e, site, job)
+
+fn check_written_list(e: Engine, p: Page, job: CacheJob) -> bool
+  let site = cache_site(e, job.origin)
+  let versions = cache_list_versions(job)
+  let actual = get(versions, cache_file(job.origin), 0)
+  if actual != job.expect_list_version
+    return fail_cache_write(e, p, site, job, versions)
+  if job.expect_list_version > 0
+    site.list_version = job.expect_list_version
+  let live: {text: bool} = {}
+  cache_live_bodies(site, live)
+  let drops: [text] = []
+  if not site.swept or job.sweep or job.file == ""
+    site.swept = true
+    let prefix = cache_file(job.origin) + " "
+    for name in job.listed_names
+      if starts_with(name, prefix)
+        let id = slice(name, length(prefix), length(name))
+        if not contains(live, id)
+          push_unique(drops, id)
+  for id in job.drop_files
+    if not contains(live, id) and contains(versions, cache_body_file(job.origin, id))
+      push_unique(drops, id)
+  return start_deleting_files(e, job, drops)
+
+fn run_cache_job(e: Engine, p: Page, job: CacheJob) -> bool
   let site = cache_site(e, job.origin)
   if e.keeps_bases and not read_caches(site, job.file)
-    throw_dom(e, p, "UnknownError", "the cache file can't be read")
-    return undefined
+    job.damaged = true
+    job.changed = true
+    job.sweep = true
   let i = 0
   while i < length(site.stores)
     if site.stores[i].gone and length(site.stores[i].handles) == 0
       remove(site.stores, i)
     else
       i += 1
-  let out = use_caches(e, p, site, job)
-  if job.changed and e.keeps_bases
-    # Version zero keeps this out of indexedDB.databases().
-    push(e.pages[0].wants, Want(what=Wants.base_set, address=cache_file(job.origin), body=write_caches(site), by=0))
-  return out
+  job.result = use_caches(e, p, site, job)
+  if e.thrown
+    return true
+  if length(job.matched) > 0
+    if job.what == CacheDo.cacheAll
+      return start_match_all(e, p, job)
+    return next_match_step(e, p, job)
+  return finish_cache_write(e, site, job)
 
-# Keeper gives us the file alone. Let the next process in after each operation.
+fn step_cache_job(e: Engine, p: Page, job: CacheJob) -> bool
+  if job.stage == CacheStage.ready or job.stage == CacheStage.opening_list
+    return run_cache_job(e, p, job)
+  if job.stage == CacheStage.reading_bodies
+    if job.what == CacheDo.cacheAll
+      if job.batch_to < length(job.files)
+        open_body_batch(e, job, CacheStage.reading_bodies)
+        return false
+      return finish_match_all(e, p, job)
+    let pair = job.matched[job.match_at]
+    if length(job.files[0].body) == pair.body_size
+      job.result = cached_response(e, p, pair, job.files[0].body)
+      return finish_cache_write(e, cache_site(e, job.origin), job)
+    job.match_at += 1
+    return next_match_step(e, p, job)
+  if job.stage == CacheStage.writing_bodies
+    if job.batch_to < length(job.files)
+      open_body_batch(e, job, CacheStage.writing_bodies)
+      return false
+    job.write_files = take job.files
+    ask_cache_list(e, job, CacheStage.checking_bodies)
+    return false
+  if job.stage == CacheStage.checking_bodies
+    return check_written_bodies(e, p, job)
+  if job.stage == CacheStage.checking_list
+    return check_written_list(e, p, job)
+  if job.batch_to < length(job.files)
+    open_body_batch(e, job, CacheStage.deleting_bodies)
+    return false
+  if job.failed
+    cache_full(e, p)
+  return true
+
+# Scripts that ran meanwhile can have ended jobs before it.
+fn put_job_back(e: Engine, i: int, take job: CacheJob)
+  insert(e.cache_jobs, min(i, length(e.cache_jobs)), job)
+
+# Keeper gives us the list file alone. Keep it held through body reads/writes and let the next process in after each operation.
 fn step_caches(e: Engine, p: Page) -> bool
   for i in 0..length(e.cache_jobs)
-    if e.cache_jobs[i].page != p.number or e.cache_jobs[i].opening and not e.cache_jobs[i].arrived
+    if e.cache_jobs[i].abandoned or e.cache_jobs[i].page != p.number or e.cache_jobs[i].stage != CacheStage.ready and not e.cache_jobs[i].arrived
       continue
     # Scripts can run in between and end the page with all its jobs, so this one is outside of the list meanwhile.
     let job = remove(e.cache_jobs, i)
     let fresh = e.fresh_at
     keep_cache_job(e, job)
-    let ready = cache_ready(e, p, job)
-    if not p.in_use
-      if job.opening
-        push(e.pages[0].wants, Want(what=Wants.base_close, address=cache_file(job.origin)))
-      return true
-    if not ready
-      insert(e.cache_jobs, i, job)
-      e.fresh_at = fresh
-      # Reading the first piece can have queued the next one.
-      if e.job_at < length(e.jobs)
+    if job.stage == CacheStage.ready
+      let ready = cache_ready(e, p, job)
+      if not p.in_use
+        close_cache_job(e, job)
         return true
-      continue
-    if not e.thrown and (not may_cache(e, p) or origin_text(own_parts(p, p.documents[0])) != job.origin)
-      throw_dom(e, p, "SecurityError", "this cache belongs to another website")
-    if not e.thrown and e.keeps_bases and not job.opening
-      if cache_busy(e, job.origin)
-        insert(e.cache_jobs, i, job)
+      if not ready
+        put_job_back(e, i, job)
+        e.fresh_at = fresh
+        # Reading the first piece can have queued the next one.
+        if e.job_at < length(e.jobs)
+          return true
         continue
-      job.opening = true
-      push(e.pages[0].wants, Want(what=Wants.base_open, address=cache_file(job.origin)))
-      insert(e.cache_jobs, i, job)
-      return true
-    let out = undefined
+      if not e.thrown and (not may_cache(e, p) or origin_text(own_parts(p, p.documents[0])) != job.origin)
+        throw_dom(e, p, "SecurityError", "this cache belongs to another website")
+      if not e.thrown and e.keeps_bases
+        if cache_busy(e, job.origin)
+          put_job_back(e, i, job)
+          e.fresh_at = fresh
+          continue
+        job.stage = CacheStage.opening_list
+        job.list_open = true
+        job.arrived = false
+        push(e.pages[0].wants, Want(what=Wants.base_open, address=cache_file(job.origin)))
+        put_job_back(e, i, job)
+        e.fresh_at = fresh
+        return true
+    let done = true
     if not e.thrown
-      out = run_cache_job(e, p, job)
-    if job.opening
-      push(e.pages[0].wants, Want(what=Wants.base_close, address=cache_file(job.origin)))
+      done = step_cache_job(e, p, job)
+    if not done
+      put_job_back(e, i, job)
+      e.fresh_at = fresh
+      return true
+    close_cache_job(e, job)
     if e.thrown
       for number in job.loads
         drop_transfer(p, number)
     let promise = job.promise
+    let out = job.result
     keep(e, promise)
     keep(e, out)
     if e.thrown
@@ -615,15 +1072,27 @@ fn end_cache_jobs(e: Engine, page: int)
   let i = length(e.cache_jobs) - 1
   while i >= 0
     let job = e.cache_jobs[i]
-    if job.page == page
-      if job.opening
-        push(e.pages[0].wants, Want(what=Wants.base_close, address=cache_file(job.origin)))
-      remove(e.cache_jobs, i)
+    if job.page == page and not job.abandoned
+      if job.stage != CacheStage.ready
+        # Bodies that no list names may stay behind.
+        cache_site(e, job.origin).swept = false
+      if job.stage != CacheStage.ready and not job.arrived
+        job.abandoned = true
+        job.page = -1
+        job.promise = 0
+        job.target = 0
+        job.result = undefined
+        clear(job.fetching)
+        clear(job.reading)
+      else
+        close_cache_job(e, job)
+        remove(e.cache_jobs, i)
     i -= 1
 
 fn keep_cache_job(e: Engine, job: CacheJob)
   keep(e, job.promise)
   keep(e, job.target)
+  keep(e, job.result)
   for v in job.fetching
     if v != 0
       keep(e, v)
@@ -633,8 +1102,11 @@ fn keep_cache_job(e: Engine, job: CacheJob)
 
 fn mark_cache_jobs(e: Engine)
   for job in e.cache_jobs
+    if job.abandoned
+      continue
     mark_value(e, job.promise)
     mark_value(e, job.target)
+    mark_value(e, job.result)
     for v in job.fetching
       if v != 0
         mark_value(e, v)
