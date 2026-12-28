@@ -24,7 +24,12 @@ use x25519
 # What to get. `from` is the address of the page that asks, and "" when a person typed the address. `opens` is true for a page that takes
 # the place of another one, and false for its pictures and style sheets. `type` and `body` are for forms. `public` is for pages from the
 # internet: nothing is taken from this computer or its network then, whatever name leads there and wherever a website sends us.
-record Request address="" from="" opens=true method="GET" type="" body="" accepts="*/*" public=false
+#
+# The rest is for what scripts ask for. `headers` has names and values in turn. They are sent as they are, so whoever calls this has to
+# leave out those that a page may not set, such as `Host`. `cookies` is "all", "first" for only the origin that `address` has, or "none",
+# and also says whose cookies are kept. `redirects` is "follow", "error", "manual" for getting the answer that would lead on, or "same" for
+# only following within the same origin. `names_origin` says in every request to another origin who asks.
+record Request address="" from="" opens=true method="GET" type="" body="" accepts="*/*" public=false headers:[text] cookies="all" redirects="follow" names_origin=false
 
 enum Stage waiting naming connecting securing answering finished
 
@@ -39,6 +44,10 @@ record Load
   distrusts=false
   # 200 when all is well, 404 when the website doesn't have it, and so on. 0 without an answer.
   status=0
+  # What the website wrote behind that number, such as "Not Found".
+  words=""
+  # Whether it went through an origin that isn't the one of `from`, before it came to `address`.
+  crossed=false
   # Such as "text/html", and the letters it's written with, such as "utf-8", when the website says so.
   type=""
   letters=""
@@ -65,6 +74,9 @@ record Load
   hops=0
   fresh=false
   far=false
+  # The origin that was asked first, and whether two others led to each other, so that nobody can say any more who asks.
+  first=""
+  tainted=false
   asked:Lookup
   wire:Wire
   head=false
@@ -100,6 +112,7 @@ fn begin(w: Web, asks: Request) -> int
   l.asks = copy(asks)
   l.raw = new_pipe()
   go_to(l, nonion.resolve("", asks.address))
+  l.first = origin_of(l.address)
   push(w.loads, l)
   return w.count
 
@@ -215,6 +228,26 @@ fn clear_cookies(w: Web)
     clear(j.all)
     j.changed = true
     save_quietly(j)
+
+# The cookies that scripts of a page may see: names and values in turn.
+fn page_cookies(w: Web, address: text) -> [text]
+  let out: [text] = []
+  let l = Load()
+  go_to(l, address)
+  if l.done or not w.house or not w.house.jar
+    return out
+  for c in fitting_cookies(w.house.jar, l.host, split(l.path, "?")[0], l.secure, true, true, true)
+    if not c.hidden
+      push(out, c.name, c.value)
+  return out
+
+# Keeps a cookie that a script of this page sets. Those that are hidden from scripts stay as they are.
+fn keep_page_cookie(w: Web, address: text, words: text)
+  let l = Load()
+  go_to(l, address)
+  if l.done or not w.house or not w.house.jar
+    return
+  keep_cookie(w.house.jar, words, l.host, split(l.path, "?")[0], l.secure, true, true)
 
 # The text of a page, whatever letters it's written with.
 fn page_text(l: Load) -> text
@@ -718,6 +751,23 @@ fn only_plain(what: text) -> text
       push(out, what[i])
   return from_bytes(out)
 
+# What this browser calls itself.
+fn agent() -> text
+  let system = "X11; Linux x86_64"
+  if platform() == "windows"
+    system = "Windows NT 10.0; Win64; x64"
+  else if platform() == "mac"
+    system = "Macintosh; Intel Mac OS X 10_15_7"
+  return f"Mozilla/5.0 ({system}) Nonion/0.1"
+
+# Whether cookies go to where this load is now, and are taken from there.
+fn has_cookies(l: Load) -> bool
+  if l.asks
+    if l.asks.cookies == "none"
+      return false
+    return l.asks.cookies == "all" or l.first == "" or origin_of(l.address) == l.first
+  return true
+
 # Writes the question and sends what fits.
 fn ask(l: Load, w: Wire, h: House)
   if l.asks
@@ -725,14 +775,17 @@ fn ask(l: Load, w: Wire, h: House)
     let host = host_shown(l)
     if l.port != 443 and l.secure or l.port != 80 and not l.secure
       host += f":{l.port}"
-    let system = "X11; Linux x86_64"
-    if platform() == "windows"
-      system = "Windows NT 10.0; Win64; x64"
-    else if platform() == "mac"
-      system = "Macintosh; Intel Mac OS X 10_15_7"
     let out: [text] = [f"{asks.method} {l.path} HTTP/1.1\r\nHost: {host}\r\n"]
-    push(out, f"User-Agent: Mozilla/5.0 ({system}) Nonion/0.1\r\n")
-    push(out, "Accept: " + only_plain(asks.accepts) + "\r\nAccept-Encoding: gzip, deflate\r\nAccept-Language: " + only_plain(h.language) + "\r\n")
+    push(out, "User-Agent: " + agent() + "\r\nAccept-Encoding: gzip, deflate\r\n")
+    let given: [text] = []
+    for i in 0..length(asks.headers) // 2
+      let name = only_plain(asks.headers[i * 2])
+      push(given, lower(name))
+      push(out, name + ": " + only_plain(asks.headers[i * 2 + 1]) + "\r\n")
+    if not contains(given, "accept")
+      push(out, "Accept: " + only_plain(asks.accepts) + "\r\n")
+    if not contains(given, "accept-language")
+      push(out, "Accept-Language: " + only_plain(h.language) + "\r\n")
     let origin = origin_of(l.address)
     let from = origin_of(asks.from)
     if starts_with(from, "http")
@@ -740,20 +793,22 @@ fn ask(l: Load, w: Wire, h: House)
         push(out, "Referer: " + only_plain(split(asks.from, "#")[0]) + "\r\n")
       else if l.secure or starts_with(from, "http://")
         push(out, "Referer: " + only_plain(from) + "/\r\n")
-    if asks.method != "GET"
-      if starts_with(from, "http") and not l.far
+    if asks.method != "GET" and asks.method != "HEAD" or asks.names_origin and (from != origin or l.tainted)
+      if starts_with(from, "http") and not l.far and not l.tainted
         push(out, "Origin: " + only_plain(from) + "\r\n")
       else if asks.from != ""
         push(out, "Origin: null\r\n")
+    if asks.method != "GET" and asks.method != "HEAD"
       if asks.type != ""
         push(out, "Content-Type: " + only_plain(asks.type) + "\r\n")
       push(out, f"Content-Length: {length(asks.body)}\r\n")
-    if h.jar
+    let sends = has_cookies(l)
+    if h.jar and sends
       let kept = cookies_for(h.jar, l.host, split(l.path, "?")[0], l.secure, is_near(l), asks.opens, asks.method == "GET")
       if kept != ""
         push(out, "Cookie: " + kept + "\r\n")
     push(out, "\r\n")
-    if asks.method != "GET"
+    if asks.method != "GET" and asks.method != "HEAD"
       push(out, copy(asks.body))
     let all = bytes_of(join(out, ""))
     if w.tls
@@ -832,6 +887,7 @@ fn read_head(l: Load, all: text) -> bool
   l.status = small_number(slice(list[0], 9, 12))
   if l.status < 100
     return false
+  l.words = trim(slice(list[0], 12, length(list[0])))
   if list[0][7] == 48
     push(l.said, "connection")
     push(l.said, "close")
@@ -857,7 +913,8 @@ fn take_wish(l: Load, j: Jar, name: text, value: text)
     let near = is_near(l)
     if l.asks
       near = near or l.asks.opens
-    keep_cookie(j, value, l.host, split(l.path, "?")[0], l.secure, near)
+    if has_cookies(l)
+      keep_cookie(j, value, l.host, split(l.path, "?")[0], l.secure, near, false)
   else if name == "strict-transport-security" and l.secure
     keep_https(j, l.host, value)
 
@@ -1014,10 +1071,24 @@ fn read_body(l: Load, p: Pipe, raw: Pipe, gone: bool) -> int
         l.left = -2
   return 0
 
+# The headers of a request that has no body any more.
+fn without_body(headers: [text]) -> [text]
+  let out: [text] = []
+  for i in 0..length(headers) // 2
+    if not starts_with(lower(headers[i * 2]), "content-")
+      push(out, headers[i * 2], headers[i * 2 + 1])
+  return out
+
 # All bytes are there: follows where the website sends us, or unpacks them.
 fn finish(l: Load)
   let where = value_of(l, "location")
-  if where != "" and contains([301, 302, 303, 307, 308], l.status)
+  let how = "follow"
+  if l.asks
+    how = copy(l.asks.redirects)
+  if where != "" and contains([301, 302, 303, 307, 308], l.status) and how != "manual"
+    if how == "error"
+      fail_load(l, l.host + " sends us somewhere else")
+      return
     l.hops += 1
     if l.hops > 20
       fail_load(l, l.host + " sends us in circles")
@@ -1025,11 +1096,23 @@ fn finish(l: Load)
     let next = nonion.resolve(l.address, where)
     if not contains(next, "#") and contains(l.address, "#")
       next += slice(l.address, find(l.address, "#"), length(l.address))
-    if l.asks
-      if l.status == 303 and l.asks.method != "HEAD" or l.status < 303 and l.asks.method == "POST"
-        l.asks.method = "GET"
-        l.asks.body = ""
-        l.asks.type = ""
+    let here = origin_of(l.address)
+    let there = origin_of(next)
+    if how == "same" and there != here
+      fail_load(l, l.host + " sends us to another website")
+      return
+    let own = ""
+    let asks = l.asks
+    if asks
+      own = origin_of(asks.from)
+      if l.status == 303 and asks.method != "HEAD" or l.status < 303 and asks.method == "POST"
+        asks.method = "GET"
+        asks.body = ""
+        asks.type = ""
+        asks.headers = without_body(asks.headers)
+    if own != ""
+      l.crossed = l.crossed or here != own
+      l.tainted = l.tainted or here != own and there != here
     # Once it went through somebody else's website, it doesn't come from the page any more.
     let site = site_of(l.host)
     if not is_near(l)

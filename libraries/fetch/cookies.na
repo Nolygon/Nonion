@@ -98,6 +98,15 @@ fn is_under(path: text, limit: text) -> bool
 
 # What to send to this place. `near` is true when the page that asks is of the same site, and `opens` when a person goes there.
 fn cookies_for(j: Jar, host: text, path: text, secure: bool, near: bool, opens: bool, safe: bool) -> text
+  let words: [text] = []
+  for c in fitting_cookies(j, host, path, secure, near, opens, safe)
+    if c.name == ""
+      push(words, c.value)
+    else
+      push(words, c.name + "=" + c.value)
+  return join(words, "; ")
+
+fn fitting_cookies(j: Jar, host: text, path: text, secure: bool, near: bool, opens: bool, safe: bool) -> [Cookie]
   let now = seconds_now()
   let out: [Cookie] = []
   for c in j.all
@@ -112,15 +121,10 @@ fn cookies_for(j: Jar, host: text, path: text, secure: bool, near: bool, opens: 
     while at > 0 and length(out[at - 1].path) < length(c.path)
       at -= 1
     insert(out, at, copy(c))
-  let words: [text] = []
-  for c in out
-    if c.name == ""
-      push(words, c.value)
-    else
-      push(words, c.name + "=" + c.value)
-  return join(words, "; ")
+  return out
 
-fn keep_cookie(j: Jar, line: text, host: text, path: text, secure: bool, near: bool)
+# `scripted` is true for one from a script, which can't make or replace one that is hidden from scripts.
+fn keep_cookie(j: Jar, line: text, host: text, path: text, secure: bool, near: bool, scripted: bool)
   if length(line) > 8192
     return
   for i in 0..length(line)
@@ -186,6 +190,8 @@ fn keep_cookie(j: Jar, line: text, host: text, path: text, secure: bool, near: b
       let when = date_in(value)
       if when > 0
         c.until = min(when, seconds_now() + 34560000)
+  if scripted and c.hidden
+    return
   if c.secure and not secure or c.same == "none" and not c.secure
     return
   let small = lower(c.name)
@@ -201,7 +207,7 @@ fn keep_cookie(j: Jar, line: text, host: text, path: text, secure: bool, near: b
     let old = j.all[i]
     if old.name == c.name and old.host == c.host and old.path == c.path and old.alone == c.alone
       # Someone who can change what goes over http must not replace what only goes over https.
-      if old.secure and not secure
+      if old.secure and not secure or scripted and old.hidden
         return
       remove(j.all, i)
       j.changed = true
