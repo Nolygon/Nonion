@@ -11,6 +11,11 @@ fn show(g: Plan, take thing: Drawing)
     pop(g.frames)
   if thing.color >= 0
     thing.color = weaker(thing.color, g.strength)
+    if length(g.tones) > 0
+      if thing.kind == Draw.picture
+        thing.which = toned_picture(g, thing.which)
+      else
+        thing.color = color_after(g.tones, thing.color)
   if thing.color >= 0 and thing.color < 16777216 and thing.kind != Draw.cut and thing.kind != Draw.uncut and thing.kind != Draw.picture
     # Nobody can see it.
     return
@@ -56,12 +61,12 @@ fn is_placed(l: Looks, g: Plan, box: int) -> bool
   if shape == Shape.words or g.boxes[box].count == 0 and g.boxes[box].node == 0
     return false
   let s = style_in(l, g, box)
-  return word_in(s, p_position) != w_static or is_shifted(s) or is_clipped(s) or s.values[p_opacity].size < 1.0 or g.boxes[box].item > 0 and s.values[p_z_index].word != w_auto
+  return word_in(s, p_position) != w_static or is_shifted(s) or is_clipped(s) or s.values[p_opacity].size < 1.0 or s.values[p_filter].word >= own_text or g.boxes[box].item > 0 and s.values[p_z_index].word != w_auto
 
 # Whether everything in a box is drawn together, so that nothing from outside comes between.
 fn is_closed(l: Looks, g: Plan, box: int) -> bool
   let s = style_in(l, g, box)
-  return s.values[p_z_index].word != w_auto or is_shifted(s) or word_in(s, p_position) == w_fixed or s.values[p_opacity].size < 1.0 or is_clipped(s)
+  return s.values[p_z_index].word != w_auto or is_shifted(s) or word_in(s, p_position) == w_fixed or s.values[p_opacity].size < 1.0 or s.values[p_filter].word >= own_text or is_clipped(s)
 
 record Layer box:int32 z:int32
 
@@ -72,6 +77,7 @@ fn paint_page(d: Document, l: Looks, g: Plan)
   g.rings = []
   g.choices = []
   g.strength = 1.0
+  g.tones = []
   if g.root == 0
     return
   # The background of the page covers the whole window. It's the one of `body` when `html` has none.
@@ -108,6 +114,13 @@ fn paint_closed(d: Document, l: Looks, g: Plan, box: int)
   let before = g.strength
   let rings = length(g.rings)
   g.strength *= clamp(s.values[p_opacity].size, 0.0, 1.0)
+  let outer = copy(g.tones)
+  if s.values[p_filter].word >= own_text
+    # Its own steps come first, and then those of the boxes around.
+    let tones = read_tones(l, g, s)
+    push_all(tones, outer)
+    if length(tones) <= most_tones * 12
+      g.tones = tones
   let layers: [Layer] = []
   find_layers(l, g, box, layers)
   sort(layers, by=z)
@@ -125,6 +138,7 @@ fn paint_closed(d: Document, l: Looks, g: Plan, box: int)
     i += 1
   paint_rings(l, g, rings)
   g.strength = before
+  g.tones = outer
   if clipped
     show(g, Drawing(kind=Draw.uncut))
 

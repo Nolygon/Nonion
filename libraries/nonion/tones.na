@@ -1,0 +1,108 @@
+# What `filter` does to colors: https://www.w3.org/TR/filter-effects-1/#ShorthandEquivalents
+#
+# Each step is 12 numbers, 4 for each of red, green and blue: how much of the red, green and blue from before is in it, and what is added.
+
+# How many steps count, with those of all boxes around.
+const most_tones = 12
+
+# The steps that a box takes with everything in it. How solid it stays goes to `g.strength`.
+fn read_tones(l: Looks, g: Plan, s: Style) -> [number]
+  let out: [number] = []
+  for at in tokens_for(l, s, p_filter, 0)
+    if l.cuts[at].sign != Sign.function
+      continue
+    let name = small_letters(cut_text(l, at))
+    let close = l.cuts[at].close
+    let part = after_space(l, at + 1, close)
+    if name == "hue-rotate"
+      if part < close
+        let turn = color_hue(l, part, false)
+        if not turn.bad
+          push_all(out, turned_hue(number(turn.value) * 0.01745329))
+      continue
+    let much = 1.0
+    if part < close
+      let said = color_part(l, part, false, 1.0, 1.0)
+      if said.bad
+        continue
+      much = clamp(number(said.value), 0.0, 1000.0)
+    if name == "opacity"
+      g.strength *= min(much, 1.0)
+    else if name == "invert"
+      much = min(much, 1.0)
+      push_all(out, same_for_all(1.0 - 2.0 * much, much))
+    else if name == "brightness"
+      push_all(out, same_for_all(much, 0.0))
+    else if name == "contrast"
+      push_all(out, same_for_all(much, 0.5 - 0.5 * much))
+    else if name == "grayscale" or name == "saturate"
+      if name == "grayscale"
+        much = 1.0 - min(much, 1.0)
+      push_all(out, mixed_tones([0.2126, 0.7152, 0.0722, 0.2126, 0.7152, 0.0722, 0.2126, 0.7152, 0.0722], much))
+    else if name == "sepia"
+      push_all(out, mixed_tones([0.393, 0.769, 0.189, 0.349, 0.686, 0.168, 0.272, 0.534, 0.131], 1.0 - min(much, 1.0)))
+  return out
+
+fn same_for_all(by: number, added: number) -> [number]
+  return [by, 0.0, 0.0, added, 0.0, by, 0.0, added, 0.0, 0.0, by, added]
+
+# The colors as they were, as much as `much` says, and for the rest what `full` makes of them.
+fn mixed_tones(full: [number], much: number) -> [number]
+  let out: [number] = []
+  for row in 0..3
+    for column in 0..3
+      push(out, full[row * 3 + column] * (1.0 - much) + pick(row == column, much, 0.0))
+    push(out, 0.0)
+  return out
+
+fn turned_hue(turn: number) -> [number]
+  let c = cos(turn)
+  let s = sin(turn)
+  let out = [0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928, 0.0]
+  push_all(out, [0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.14, 0.072 - c * 0.072 - s * 0.283, 0.0])
+  push_all(out, [0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072, 0.0])
+  return out
+
+# A color after all steps. How solid it is stays.
+fn color_after(tones: [number], color: int) -> int
+  let parts = [number(color // 65536 % 256) / 255.0, number(color // 256 % 256) / 255.0, number(color % 256) / 255.0]
+  for step in 0..length(tones) // 12
+    let next = [0.0, 0.0, 0.0]
+    for row in 0..3
+      let at = step * 12 + row * 4
+      next[row] = clamp(tones[at] * parts[0] + tones[at + 1] * parts[1] + tones[at + 2] * parts[2] + tones[at + 3], 0.0, 1.0)
+    parts = next
+  let out = color // 16777216
+  for part in parts
+    out = out * 256 + int(part * 255.0 + 0.5)
+  return out
+
+# The same for the dots of a picture, with 4 bytes each: red, green, blue and how solid it is.
+fn change_dots(tones: [number], dots: bytes, count: int)
+  let before = -1
+  let after = 0
+  for i in 0..count
+    let color = get_byte(dots, i * 4) * 65536 + get_byte(dots, i * 4 + 1) * 256 + get_byte(dots, i * 4 + 2)
+    # Neighbors mostly have the same one.
+    if color != before
+      before = color
+      after = color_after(tones, color)
+    put_byte(dots, i * 4, after // 65536 % 256)
+    put_byte(dots, i * 4 + 1, after // 256 % 256)
+    put_byte(dots, i * 4 + 2, after % 256)
+
+# The number of the picture `which` with the colors that the boxes around it make.
+fn toned_picture(g: Plan, which: int) -> int
+  let key = "tones"
+  for one in g.tones
+    key += f" {one}"
+  key += f" {which}"
+  let place = get(g.picture_at, key, -1)
+  if place < 0
+    if g.changes >= most_changes
+      return which
+    g.changes += 1
+    place = length(g.pictures)
+    g.picture_at[key] = place
+    push(g.pictures, Picture(address=copy(g.pictures[which].address), tones=copy(g.tones)))
+  return place
