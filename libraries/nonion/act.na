@@ -6,7 +6,24 @@ fn grow_stale(d: Document, much: int)
   d.judged = false
   d.stale = max(d.stale, much)
   d.uproots = d.uproots or much > 1
+  if much < 3
+    note_quiet(d, much > 1)
   d.edits += 1
+
+# A change that no style hangs on. `moves` says that something could get another place.
+fn note_quiet(d: Document, moves: bool)
+  if length(d.changed) > most_edits
+    clear(d.changed)
+  let what = 6
+  if moves
+    what = 7
+  push(d.changed, Edit(what=what, at=d.edits + 1))
+  d.noted += 1
+
+# After the mouse or the keys went somewhere else. The styles find out by themselves what that changes, see `restyle`.
+fn grow_state(d: Document, moves: bool)
+  note_quiet(d, moves)
+  grow_stale(d, 3)
 
 # The states whose sheets count: the page is only styled again when one of them asks for it.
 fn asks(l: Looks, bits: int) -> bool
@@ -98,7 +115,7 @@ fn mouse_moves(d: Document, l: Looks, g: Plan, x: number, y: number)
     d.over = node
     d.warm = with_above(d, node)
     if asks(l, 1)
-      grow_stale(d, 3)
+      grow_state(d, false)
 
 # The place in the entries of the first line of the menu that shows.
 fn first_row(d: Document, l: Looks, g: Plan) -> int
@@ -112,7 +129,7 @@ fn first_row(d: Document, l: Looks, g: Plan) -> int
 
 fn mouse_leaves(d: Document, l: Looks)
   if d.over != 0 and asks(l, 1)
-    grow_stale(d, 3)
+    grow_state(d, false)
   d.over = 0
   d.warm = {}
 
@@ -134,7 +151,7 @@ fn mouse_goes_down(d: Document, l: Looks, g: Plan, x: number, y: number, clicks:
   d.held = node
   d.hot = with_above(d, node)
   if asks(l, 2)
-    grow_stale(d, 3)
+    grow_state(d, false)
   d.drags = false
   d.press_x = x
   d.press_y = y
@@ -214,7 +231,7 @@ fn mouse_goes_up(d: Document, l: Looks, g: Plan, x: number, y: number, ctrl: boo
   d.held = 0
   d.hot = {}
   if held > 0 and asks(l, 2)
-    grow_stale(d, 3)
+    grow_state(d, false)
   let drags = d.drags
   d.drags = false
   if held == 0 or drags and type_in(d, held) == "range"
@@ -421,7 +438,7 @@ fn focus_on(d: Document, node: int, by_keys: bool)
     d.kept[before] = d.cursor
     d.kept_mark[before] = d.mark
   if before != 0 or node != 0
-    grow_stale(d, 3)
+    grow_state(d, true)
   d.focused = node
   d.begin = node
   d.by_keys = by_keys

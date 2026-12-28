@@ -177,8 +177,52 @@ const reach_beside = 3
 # Inside of `:has()`, where it can change what stands around it.
 const reach_all = 4
 
+# What an element has to have so that a selector can be for it, as one number, and 0 when it can be any element.
+const any_target = 0
+
+fn target_key(part: Part) -> int
+  if part.check == Check.id
+    return part.name * 4 + 1
+  if part.check == Check.class
+    return part.name * 4 + 2
+  if part.check == Check.tag
+    return part.name * 4 + 3
+  return any_target
+
+# What this selector is for: one kind of element, or each choice of an `:is()`.
+fn targets_of(l: Looks, selector: int) -> [int]
+  let best = target_key(best_part(l, selector))
+  if best != any_target
+    return [best]
+  let out: [int] = []
+  for i in l.selectors[selector].from..l.selectors[selector].to
+    if is_link(l.parts[i].check)
+      break
+    if l.parts[i].check == Check.is
+      let set = l.parts[i].other
+      for m in l.sets[set].from..l.sets[set].to
+        let one = target_key(best_part(l, l.members[m]))
+        if one == any_target
+          return [any_target]
+        push(out, one)
+      if length(out) > 0
+        return out
+  return [any_target]
+
+# The states that this follows from element to element, by a number that no name has.
+fn state_key(state: int) -> int
+  return -100 - state
+
+fn note_name(l: Looks, name: int, reach: int, targets: [int])
+  l.reach[name] = max(reach, get(l.reach, name, 0))
+  if reach == reach_inside or reach == reach_beside
+    if not contains(l.targets, name)
+      l.targets[name] = {}
+    for one in targets
+      l.targets[name][one] = true
+
 # Walks through a selector from its last element to its first one, and through those in `:is()` and others like it.
-fn note_reach(l: Looks, d: Document, selector: int, start: int, seen: {int: bool})
+fn note_reach(l: Looks, selector: int, start: int, targets: [int], seen: {int: bool})
   let reach = start
   for i in l.selectors[selector].from..l.selectors[selector].to
     let part = l.parts[i]
@@ -188,10 +232,12 @@ fn note_reach(l: Looks, d: Document, selector: int, start: int, seen: {int: bool
     else if check == Check.next or check == Check.later
       reach = max(reach, reach_beside)
     else if check == Check.class
-      l.reach[part.name] = max(reach, get(l.reach, part.name, 0))
+      note_name(l, part.name, reach, targets)
     else if check == Check.attribute
-      l.reach[part.name] = max(reach, get(l.reach, part.name, 0))
-      l.reach[part.other] = max(reach, get(l.reach, part.other, 0))
+      note_name(l, part.name, reach, targets)
+      note_name(l, part.other, reach, targets)
+    else if check == Check.state
+      note_name(l, state_key(part.name), reach, targets)
     let inner = -1
     let begin = reach
     if check == Check.is or check == Check.unless
@@ -205,33 +251,91 @@ fn note_reach(l: Looks, d: Document, selector: int, start: int, seen: {int: bool
     if inner >= 0 and not contains(seen, inner * 8 + begin)
       seen[inner * 8 + begin] = true
       for at in l.sets[inner].from..l.sets[inner].to
-        note_reach(l, d, l.members[at], begin, seen)
+        note_reach(l, l.members[at], begin, targets, seen)
 
-# How far this change of an attribute goes, 0 when it changes no style, or -1 when that isn't known.
-fn change_reach(l: Looks, d: Document, node: int, name: int) -> int
+fn count_why(d: Document, why: text, many: int)
+  d.now_why[why] = get(d.now_why, why, 0) + many
+
+# Notes everything that a change of this name at an element can reach: the element itself in `alone`, and what is wanted inside of others in
+# `spreads`.
+fn spread_name(l: Looks, d: Document, node: int, name: int, alone: [int], spreads: {int: {int: bool}})
+  let reach = get(l.reach, name, 0)
+  if reach == 0
+    return
+  push(alone, node)
+  if reach == reach_self
+    return
+  let top = node
+  if reach == reach_beside and node != l.root
+    top = d.nodes[node].parent
+  if not contains(spreads, top)
+    spreads[top] = {}
+  for one, _yes in l.targets[name]
+    spreads[top][one] = true
+
+# Goes through all in an element, tells those that are wanted, and renews what is known about the names above them.
+fn find_wanted(l: Looks, d: Document, top: int, wanted: {int: bool}, alone: [int])
+  let mask = 0
+  for one, _yes in wanted
+    mask = bit_or(mask, name_bit(one // 4))
+  let node = top
+  while node > 0
+    if d.nodes[node].kind == Kind.element
+      read_classes(l, d, node)
+      let name = d.nodes[node].name
+      let id = l.id_of[node]
+      let own = name_bit(name)
+      if id >= 0
+        own = bit_or(own, name_bit(id))
+      let first = l.class_from[node]
+      for i in first..first + l.class_count[node]
+        own = bit_or(own, name_bit(l.classes[i]))
+      l.names_above[node] = bit_or(l.names_above[d.nodes[node].parent], own)
+      if bit_and(own, mask) != 0 and l.style_of[node] > 0
+        let hit = contains(wanted, name * 4 + 3) or id >= 0 and contains(wanted, id * 4 + 1)
+        for i in first..first + l.class_count[node]
+          if contains(wanted, l.classes[i] * 4 + 2)
+            hit = true
+        if hit
+          push(alone, node)
+    node = next_node(d, node, top)
+
+# Those that are in only one of the two.
+fn turned_over(old: {int: bool}, new: {int: bool}) -> [int]
+  let out: [int] = []
+  for node, _yes in old
+    if not contains(new, node)
+      push(out, node)
+  for node, _yes in new
+    if not contains(old, node)
+      push(out, node)
+  return out
+
+# The names that selectors have to look at after this change of an attribute, or false when that isn't known.
+fn changed_names(l: Looks, d: Document, node: int, name: int, names: [int]) -> bool
   if length(d.hosts) > 0 or node >= length(l.style_of) or l.style_of[node] == 0 or l.class_from[node] < 0
-    return -1
+    return false
   let what = d.names[name]
-  let out = get(l.reach, name, 0)
-  if contains(l.shown_names, name)
-    out = max(out, reach_self)
-  if name == l.style_name
-    return max(out, reach_self)
   if what != "class"
-    if what == "hidden" or is_free_attribute(d, node, name)
-      return out
-    return -1
+    if name != l.style_name and what != "hidden" and not is_free_attribute(d, node, name)
+      return false
+    push(names, name)
+    return get(l.reach, name, 0) != reach_all
+  push(names, name)
   let old = slice(l.classes, l.class_from[node], l.class_from[node] + l.class_count[node])
   l.class_from[node] = -1
   read_classes(l, d, node)
   let new = slice(l.classes, l.class_from[node], l.class_from[node] + l.class_count[node])
   for one in old
     if not contains(new, one)
-      out = max(out, get(l.reach, one, 0))
+      push(names, one)
   for one in new
     if not contains(old, one)
-      out = max(out, get(l.reach, one, 0))
-  return out
+      push(names, one)
+  for one in names
+    if get(l.reach, one, 0) == reach_all
+      return false
+  return true
 
 # Whether what the elements inside get from these two styles is the same.
 fn gives_same(l: Looks, one: int, other: int) -> bool
@@ -242,6 +346,12 @@ fn gives_same(l: Looks, one: int, other: int) -> bool
   if a.handed != b.handed or a.size_word != b.size_word or a.even != b.even or a.fixed != b.fixed or a.was_block != b.was_block or a.room_w != b.room_w or a.room_h != b.room_h
     return false
   for i in 0..property_count
+    if a.values[i].word != b.values[i].word or a.values[i].size != b.values[i].size or a.values[i].part != b.values[i].part
+      return false
+  return true
+
+fn same_letters(a: Style, b: Style) -> bool
+  for i in [p_font_size, p_line_height, p_font_family, p_font_weight, p_font_style]
     if a.values[i].word != b.values[i].word or a.values[i].size != b.values[i].size or a.values[i].part != b.values[i].part
       return false
   return true
@@ -267,6 +377,10 @@ fn restyle_alone(l: Looks, d: Document, top: int, lists: Ranks, done: {int: bool
     style_node(l, d, node, lists)
     d.now_elements += 1
     let new = int(l.style_of[node])
+    if node == l.root
+      l.root_style = new
+      if not same_letters(l.styles[old], l.styles[new])
+        return false
     if not based and not contains(l.base_of, node) and gives_same(l, old, new)
       continue
     if l.asks_room and l.styles[old].values[p_container_type].word != l.styles[new].values[p_container_type].word
@@ -303,9 +417,12 @@ fn mark_sheets(l: Looks, d: Document)
       l.asks_style = true
     else if check == Check.checked or check == Check.state
       l.asks_checked = true
+      if check == Check.state and (part.name == st_valid or part.name == st_invalid)
+        l.asks_judged = true
   let seen: {int: bool} = {}
   for i in 0..length(l.selectors)
-    note_reach(l, d, i, reach_self, seen)
+    clear(seen)
+    note_reach(l, i, reach_self, targets_of(l, i), seen)
   l.marks = [length(l.cuts), length(l.homes), length(l.declared), length(l.rules), length(l.customs), length(l.bends), length(l.tracks), length(l.areas), length(l.edges), length(l.contents), length(l.rows), length(l.texts), length(l.sets), length(l.selectors), length(l.parts), length(l.members), length(l.used), length(l.source), length(l.made), length(l.lists)]
 
 fn rewind(l: Looks)
@@ -686,10 +803,18 @@ fn pseudo_style(l: Looks, d: Document, key: int, style: int, base: int, ranks: [
 fn remember_state(l: Looks, d: Document)
   l.raised = copy(d.raised)
   l.done = d.edits
+  l.warm = copy(d.warm)
+  l.hot = copy(d.hot)
+  l.near = copy(d.near)
   l.room_version = d.room_version
   if length(d.hosts) > 0 or length(l.slots_were) > 0
     l.slots_were = copy(d.slot_of)
   l.state = [d.over, d.held, d.focused, d.aimed, d.full]
+
+# Everything has to be done again, and this is why.
+fn give_up(l: Looks, why: text) -> bool
+  l.why = why
+  return false
 
 # Works out only the styles that the changes since the last time can have touched. False when that isn't known, and then everything has to
 # be done again.
@@ -698,22 +823,49 @@ fn restyle(l: Looks, d: Document) -> bool
   l.done_before = l.done
   l.roots_stay = true
   if l.room_version != d.room_version and (length(l.rooms) > 1 or l.asks_room)
-    return false
-  if l.done < 0 or l.state != [d.over, d.held, d.focused, d.aimed, d.full] or l.raised != d.raised
-    return false
+    return give_up(l, "rooms")
+  if l.done < 0 or l.raised != d.raised or l.state[3] != d.aimed or l.state[4] != d.full
+    return give_up(l, "full screen, popups or an aim")
   if length(l.styles) > l.first_styles * 2 + 1000 or length(l.cuts) > l.first_cuts * 2 + 10000
-    return false
+    return give_up(l, "too many old styles")
   # Something that nobody noted, such as a tick in a box, can change anything.
   let noted = 0
   let tops: [int] = []
   let alone: [int] = []
+  let spreads: {int: {int: bool}} = {}
   let again = false
+  if l.state != [d.over, d.held, d.focused, d.aimed, d.full]
+    # The mouse or the keys are somewhere else now.
+    if length(d.hosts) > 0
+      return give_up(l, "mouse or keys")
+    for state in st_hover..st_focus_within + 1
+      if get(l.reach, state_key(state), 0) == 0
+        continue
+      let turned: [int] = []
+      if state == st_hover
+        turned = turned_over(l.warm, d.warm)
+      else if state == st_active
+        turned = turned_over(l.hot, d.hot)
+      else if state == st_focus_within
+        turned = turned_over(l.near, d.near)
+      else if l.state[2] != d.focused
+        turned = [l.state[2], d.focused]
+      for node in turned
+        if node <= 0 or node >= length(l.style_of) or l.style_of[node] == 0 or bit_and(d.nodes[node].flags, flag_inside) == 0
+          continue
+        if l.reach[state_key(state)] == reach_all
+          return give_up(l, "mouse or keys in :has()")
+        spread_name(l, d, node, state_key(state), alone, spreads)
   for edit in d.changed
     if edit.at <= l.done
       continue
     if edit.what != 4
       noted += 1
     let node = int(edit.node)
+    if edit.what == 7
+      l.roots_stay = false
+    if edit.what > 5
+      continue
     if edit.what == 1 or edit.what == 3 or edit.what == 4
       l.roots_stay = false
     else if edit.what == 2 and edit.name != l.style_name and d.names[edit.name] != "class"
@@ -723,24 +875,22 @@ fn restyle(l: Looks, d: Document) -> bool
         continue
     if node >= length(d.nodes) or node > 0 and bit_and(d.nodes[node].flags, flag_inside) == 0
       continue
+    if edit.what == 2
+      let names: [int] = []
+      if changed_names(l, d, node, edit.name, names)
+        for name in names
+          spread_name(l, d, node, name, alone, spreads)
+        if edit.name == l.style_name or contains(l.shown_names, edit.name)
+          push(alone, node)
+        continue
     if node == 0 or node == l.root
-      return false
+      return give_up(l, "the root")
     if edit.what == 1 or edit.what == 3
       let around = node
       if edit.what == 3
         around = d.nodes[node].parent
       if d.nodes[around].name == n_textarea or d.nodes[around].name == n_select or d.nodes[around].name == n_option or d.nodes[around].name == n_optgroup
-        return false
-    if edit.what == 2
-      let reach = change_reach(l, d, node, edit.name)
-      if reach >= 0 and reach < reach_all
-        if reach == reach_self
-          push(alone, node)
-        else if reach == reach_inside
-          push(tops, node)
-        else if reach == reach_beside
-          push(tops, d.nodes[node].parent)
-        continue
+        return give_up(l, "words of a field")
     if edit.what != 3 or l.asks_empty
       again = true
     if edit.what == 4 or edit.what == 5
@@ -756,13 +906,13 @@ fn restyle(l: Looks, d: Document) -> bool
     else if edit.name == l.style_name and not l.asks_style
       push(tops, node)
     else if contains(["checked", "selected", "name", "type", "form", "value", "multiple", "required", "min", "max", "step", "pattern", "minlength", "maxlength", "readonly", "placeholder", "contenteditable"], d.names[edit.name])
-      return false
+      return give_up(l, "attribute " + d.names[edit.name])
     else
       push(tops, up_from(l, d, node))
   if length(d.hosts) > 0
     moved_slots(l, d, tops)
-  if noted != d.edits - l.done or length(tops) > 100
-    return false
+  if noted != d.edits - l.done
+    return give_up(l, "something that nobody noted")
   let count = length(d.nodes)
   while length(l.style_of) < count
     push(l.class_from, -1)
@@ -774,14 +924,20 @@ fn restyle(l: Looks, d: Document) -> bool
     push(l.type_last, 0)
     push(l.style_of, 0)
     push(l.names_above, 0)
+  for top, wanted in spreads
+    if contains(wanted, any_target)
+      push(tops, top)
+  # Again, because the names above count for everything that gets its style below.
+  for top, wanted in spreads
+    find_wanted(l, d, top, wanted, alone)
   l.counted = {}
   # First everything old goes, because an element can ask for what others are.
   let rest = highest(l, d, tops)
   if length(tops) > 0 and length(rest) == 0
-    return false
+    return give_up(l, "all in the root")
   for top in rest
     if not forget_styles(l, d, top)
-      return false
+      return give_up(l, "a choice of fields")
   if l.asks_has and again
     # An element far above can fit a `:has()` now, or not any more.
     let old = take l.has_marks
@@ -800,23 +956,27 @@ fn restyle(l: Looks, d: Document) -> bool
       if value == 1 and key > 0 and not contains(old, key)
         push(tops, up_from(l, d, key % 4294967296))
         turned += 1
-    if turned > 100
-      return false
+    if turned > 1000
+      return give_up(l, "many :has()")
     if turned > 0
       rest = highest(l, d, tops)
       if length(rest) == 0
-        return false
+        return give_up(l, ":has() in the root")
       for top in rest
         if not forget_styles(l, d, top)
-          return false
+          return give_up(l, "a choice of fields")
   let lists = Ranks()
   for top in rest
     let node = top
+    let many = 0
     while node > 0
       if d.nodes[node].kind == Kind.element
         style_node(l, d, node, lists)
-        d.now_elements += 1
+        many += 1
       node = next_seen(d, node, top)
+    d.now_elements += many
+    if many > 200
+      count_why(d, "all in <" + d.names[d.nodes[top].name] + ">", many)
   if length(alone) > 0
     let whole: {int: bool} = {}
     let done: {int: bool} = {}
@@ -828,7 +988,7 @@ fn restyle(l: Looks, d: Document) -> bool
         above = above_seen(d, above)
       if above == 0 and not contains(done, one)
         if not restyle_alone(l, d, one, lists, done)
-          return false
+          return give_up(l, "the letters of the root")
   remember_state(l, d)
   return true
 
@@ -871,8 +1031,9 @@ fn forget_styles(l: Looks, d: Document, top: int) -> bool
     at = d.nodes[at].next
   let node = top
   while node > 0
-    if l.asks_checked and d.nodes[node].kind == Kind.element and (d.nodes[node].name == n_input or d.nodes[node].name == n_option)
-      return false
+    if l.asks_checked and d.nodes[node].kind == Kind.element
+      if d.nodes[node].name == n_option or d.nodes[node].name == n_input and (l.asks_judged or type_in(d, node) == "radio")
+        return false
     forget_style(l, d, node)
     node = next_seen(d, node, top)
   return true
