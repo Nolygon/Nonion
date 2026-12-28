@@ -66,6 +66,8 @@ record Film
   played_from=-1
   shown=0
   has_data=false
+  # Whether it was in the page when the page looked the last time.
+  was_there=false
   # For a file that the page names: what else it offers, the `source` that is being tried, or 0, and only one file. Then the load that is on
   # its way, what the last one asked for, how often that brought nothing, and when to try again.
   choices:[Choice]
@@ -572,6 +574,24 @@ fn load_film(e: Engine, p: Page, d: nonion.Document, f: Film)
     f.offered = source_at(e, p, d, nonion.attribute(d, f.node, "src"))
   note_film_size(p.documents[0], f)
 
+# A film came into the page, together with what it names.
+fn film_arrives(e: Engine, p: Page, d: nonion.Document, n: int)
+  if film_place(p, n) < 0 and nonion.has_attribute(d, n, "src")
+    load_film(e, p, d, film_of(e, p, d, n))
+
+# A `source` came into a film. It counts when the film has nothing else to play.
+fn source_arrives(e: Engine, p: Page, d: nonion.Document, n: int, source: int)
+  if nonion.has_attribute(d, n, "src")
+    return
+  let f = film_of(e, p, d, n)
+  if f.network == 0
+    f.chooses = true
+  else if f.network == 3 and f.error == 0 and length(f.choices) == 0 and f.choice != source
+    if not nonion.has_attribute(d, source, "type") or plays_type(e, nonion.attribute(d, source, "type")) > 0
+      f.network = 2
+      push(f.choices, Choice(node=source, address=nonion.attribute(d, source, "src")))
+      next_choice(e, p, d, f)
+
 # The MediaSource that an address stands for, or undefined.
 fn source_at(e: Engine, p: Page, d: nonion.Document, address: text) -> int
   let to = full_address(p, d, address)
@@ -630,12 +650,19 @@ fn step_films(e: Engine, p: Page, d: nonion.Document) -> bool
   if not e.plays_films
     clear(p.film_orders)
   for f in p.films
+    let there = f.node > 0 and is_connected(p, d, f.node)
+    if f.was_there and not there
+      # What leaves the page goes quiet.
+      pause_film(e, p, f)
+    f.was_there = there
     if f.chooses
       choose_film(e, p, d, f)
       did = true
     if has_source(f) and f.error == 0
       if step_film(e, p, d, f)
         did = true
+    if show_player(e, p, d, f)
+      did = true
   return did
 
 fn step_film(e: Engine, p: Page, d: nonion.Document, f: Film) -> bool
@@ -818,8 +845,8 @@ fn mark_films(e: Engine, p: Page)
     let n = f.node
     if f.source != undefined
       mark_value(e, f.source)
-    if has_source(f)
-      # A film that plays stays, even when it's in no page.
+    if has_source(f) and (not f.paused or f.network == 2)
+      # A film that plays or loads stays, even when it's in no page.
       if n < length(p.objects) and p.objects[n] != 0
         mark_value(e, p.objects[n])
     if f.offered != undefined

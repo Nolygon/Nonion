@@ -1,0 +1,189 @@
+# The buttons of a `<video>` or `<audio>` with `controls`: a row at the bottom with a button that plays, the time, a line to jump on, and
+# the sound. Scripts of the page don't see them. `Document.players` says what they show.
+
+const row_high = 40.0
+const sound_high = 54.0
+const time_size = 13.0
+
+# The room that one digit has. All get the same, so that the time doesn't shake.
+const digit_wide = 7.5
+
+# Where the parts of a row are, from the left and the top of the element. What has no room begins and ends at 0.
+record Buttons top=0.0 middle=0.0 play=0.0 play_end=0.0 time=0.0 line=0.0 line_end=0.0 sound=0.0 sound_end=0.0 volume=0.0 volume_end=0.0
+
+fn has_buttons(d: Document, node: int) -> bool
+  if node <= 0 or d.nodes[node].kind != Kind.element or d.nodes[node].space != Space.html or d.nodes[node].name <= n_none
+    return false
+  let name = d.names[d.nodes[node].name]
+  return (name == "video" or name == "audio") and has_attribute(d, node, "controls")
+
+fn player_at(d: Document, node: int) -> Player
+  if contains(d.players, node)
+    return copy(d.players[node])
+  return Player(quiet=has_attribute(d, node, "muted"))
+
+fn time_words(seconds: int) -> text
+  let s = max(seconds, 0)
+  let out = f"{s // 60 % 60}:"
+  if s >= 3600
+    if s // 60 % 60 < 10
+      out = "0" + out
+    out = f"{s // 3600}:" + out
+  if s % 60 < 10
+    out += "0"
+  return out + f"{s % 60}"
+
+fn time_said(one: Player) -> text
+  if one.long < 0
+    return time_words(one.at // 1000)
+  return time_words(one.at // 1000) + " / " + time_words(one.long // 1000)
+
+fn time_wide(what: text) -> number
+  let out = 0.0
+  for i in 0..length(what)
+    out += pick(is_digit(what[i]), digit_wide, digit_wide / 2.0)
+  return out
+
+fn place_buttons(one: Player, w: number, h: number) -> Buttons
+  let high = min(h, row_high)
+  let out = Buttons(top=h - high, middle=h - high / 2.0)
+  if one.is_sound
+    out.top = 0.0
+    out.middle = h / 2.0
+  let left = pick(one.is_sound, 10.0, 6.0)
+  let right = w - left
+  out.play = left
+  out.play_end = left + 32.0
+  left += 38.0
+  if right - left < 32.0
+    return out
+  out.sound = right - 32.0
+  out.sound_end = right
+  right -= 38.0
+  if w >= 340.0
+    out.volume = right - 48.0
+    out.volume_end = right
+    right -= 62.0
+  let wide = time_wide(time_said(one))
+  if right - left >= wide
+    out.time = left
+    left += wide + 14.0
+  if right - left >= 24.0
+    out.line = left
+    out.line_end = right
+  return out
+
+fn player_part(one: Player, w: number, h: number, x: number, y: number) -> PlayerPart
+  let b = place_buttons(one, w, h)
+  if x < 0.0 or y < 0.0 or x > w or y > h
+    return PlayerPart.nothing
+  if y < b.top or not one.shown
+    return PlayerPart.picture
+  if x >= b.play and x < b.play_end
+    return PlayerPart.play
+  if b.line_end > 0.0 and x >= b.line - 6.0 and x < b.line_end + 6.0
+    return PlayerPart.line
+  if b.volume_end > 0.0 and x >= b.volume - 6.0 and x < b.volume_end + 4.0
+    return PlayerPart.volume
+  if b.sound_end > 0.0 and x >= b.sound and x < b.sound_end
+    return PlayerPart.sound
+  return PlayerPart.row
+
+# How far along the line for jumping or that of the volume a place is, from 0 to 1.
+fn player_share(one: Player, w: number, h: number, part: PlayerPart, x: number) -> number
+  let b = place_buttons(one, w, h)
+  if part == PlayerPart.volume
+    return clamp((x - b.volume) / max(b.volume_end - b.volume, 1.0), 0.0, 1.0)
+  return clamp((x - b.line) / max(b.line_end - b.line, 1.0), 0.0, 1.0)
+
+# The element's place without its lines and padding, which is what the film and its buttons have.
+fn player_room(d: Document, l: Looks, g: Plan, node: int) -> Place
+  let place = place_of_node(d, l, g, node)
+  let s = l.styles[l.style_of[node]]
+  let w = place.w
+  place.left += edge_left(l, s, w)
+  place.top += edge_top(l, s, w)
+  place.w = max(w - edge_left(l, s, w) - edge_right(l, s, w), 0.0)
+  place.h = max(place.h - edge_top(l, s, w) - edge_bottom(l, s, w), 0.0)
+  return place
+
+# The program has to measure the digits before they can be drawn.
+fn grow_buttons(d: Document, l: Looks, g: Plan, node: int)
+  if has_buttons(d, node)
+    let face = face_of(l, g, l.style_of[node])
+    for i in 0..10
+      word_id(g, f"{i}", face)
+    word_id(g, ":", face)
+    word_id(g, "/", face)
+
+fn paint_buttons(d: Document, l: Looks, g: Plan, box: int, x: number, y: number, w: number, h: number)
+  let node = int(g.boxes[box].node)
+  if not has_buttons(d, node)
+    return
+  let one = player_at(d, node)
+  one.is_sound = d.names[d.nodes[node].name] == "audio"
+  if not one.shown and not one.is_sound
+    return
+  let b = place_buttons(one, w, h)
+  let ink = 4294967295
+  let weak = 1728053247
+  let half = 2583691263
+  if one.is_sound
+    ink = 4280295456
+    weak = 1075847200
+    half = 2149589024
+    show(g, Drawing(kind=Draw.box, left=x, top=y, w=w, h=h, radius=min(w, h) / 2.0, color=4294046708))
+  else
+    show(g, Drawing(kind=Draw.box, left=x, top=y + b.top, w=w, h=h - b.top, color=2852126720))
+  show(g, Drawing(kind=Draw.cut, left=x, top=y, w=w, h=h))
+  let middle = y + b.middle
+  let left = x + b.play + 9.0
+  if one.plays
+    show(g, Drawing(kind=Draw.box, left=on_dot(l, left + 1.0), top=on_dot(l, middle - 7.0), w=4.0, h=14.0, color=ink))
+    show(g, Drawing(kind=Draw.box, left=on_dot(l, left + 9.0), top=on_dot(l, middle - 7.0), w=4.0, h=14.0, color=ink))
+  else
+    show(g, Drawing(kind=Draw.shape, left=left + 1.0, top=middle - 8.0, w=13.0, h=16.0, color=ink, part=[0.0, 0.0, 1.0, 0.5, 0.0, 1.0]))
+  if b.time > 0.0
+    paint_time(l, g, int(g.boxes[box].style), time_said(one), x + b.time, middle + time_size * 0.35, ink)
+  if b.line_end > 0.0
+    let long = b.line_end - b.line
+    let share = 0.0
+    if one.long > 0
+      share = clamp(number(one.at) / number(one.long), 0.0, 1.0)
+    paint_line(l, g, x + b.line, middle, long, 1.0, weak)
+    paint_line(l, g, x + b.line, middle, long, clamp(one.loaded, 0.0, 1.0), half)
+    paint_line(l, g, x + b.line, middle, long, share, ink)
+    show(g, Drawing(kind=Draw.box, left=x + b.line + long * share - 6.0, top=middle - 6.0, w=12.0, h=12.0, radius=6.0, color=ink))
+  if b.volume_end > 0.0
+    let long = b.volume_end - b.volume
+    let share = pick(one.quiet, 0.0, clamp(one.volume, 0.0, 1.0))
+    paint_line(l, g, x + b.volume, middle, long, 1.0, weak)
+    paint_line(l, g, x + b.volume, middle, long, share, ink)
+    show(g, Drawing(kind=Draw.box, left=x + b.volume + long * share - 5.0, top=middle - 5.0, w=10.0, h=10.0, radius=5.0, color=ink))
+  if b.sound_end > 0.0
+    let at = x + b.sound + 6.0
+    show(g, Drawing(kind=Draw.box, left=at, top=middle - 3.0, w=5.0, h=6.0, color=ink))
+    show(g, Drawing(kind=Draw.shape, left=at + 4.0, top=middle - 8.0, w=6.0, h=16.0, color=ink, part=[0.0, 0.3, 1.0, 0.0, 1.0, 1.0, 0.0, 0.7]))
+    if one.quiet or one.volume <= 0.0
+      for turn in [45.0, -45.0]
+        show(g, Drawing(kind=Draw.box, left=at + 12.0, top=middle - 0.75, w=9.0, h=1.5, turn=turn, color=ink))
+    else
+      show(g, Drawing(kind=Draw.arc, left=at + 5.0, top=middle - 5.0, w=10.0, h=10.0, thick=1.5, color=ink, part=[-0.14, 0.14]))
+      if one.volume > 0.5
+        show(g, Drawing(kind=Draw.arc, left=at + 1.0, top=middle - 9.0, w=18.0, h=18.0, thick=1.5, color=ink, part=[-0.14, 0.14]))
+  show(g, Drawing(kind=Draw.uncut))
+
+fn paint_line(l: Looks, g: Plan, x: number, middle: number, long: number, share: number, color: int)
+  if share > 0.0
+    show(g, Drawing(kind=Draw.box, left=x, top=on_dot(l, middle - 2.0), w=long * share, h=4.0, radius=min(2.0, long * share / 2.0), color=color))
+
+fn paint_time(l: Looks, g: Plan, style: int, what: text, x: number, base: number, color: int)
+  let face = face_of(l, g, style)
+  let left = x
+  for i in 0..length(what)
+    let room = time_wide(slice(what, i, i + 1))
+    if what[i] != space_letter
+      let word = word_id(g, slice(what, i, i + 1), face)
+      let wide = g.words[word].w * time_size
+      show(g, Drawing(kind=Draw.word, which=word, left=left + (room - wide) / 2.0, top=base, size=time_size, color=color, w=wide))
+    left += room

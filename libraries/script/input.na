@@ -120,6 +120,12 @@ fn mouse_went(e: Engine, x: number, y: number, keys: Keys)
   let moved = x != p.mouse_x or y != p.mouse_y
   p.mouse_x = x
   p.mouse_y = y
+  if p.held_player > 0
+    drag_player(e, p, d, x, y)
+    end_input(e, p)
+    return
+  if moved
+    p.moved_at = page_time(p)
   if d.opened == 0
     let n = under_mouse(p, d, x, y)
     mouse_crosses(e, p, d, n, keys)
@@ -151,6 +157,10 @@ fn button_down(e: Engine, x: number, y: number, button: int, clicks: int, keys: 
   let fine = true
   let menu = d.opened
   let n = under_mouse(p, d, x, y)
+  if menu == 0 and press_player(e, p, d, n, x, y, button)
+    keys_went(e, p, d, d.focused)
+    end_input(e, p)
+    return true
   if menu == 0
     mouse_crosses(e, p, d, n, keys)
     fine = tell_mouse(e, p, d, n, "down", keys, button, clicks)
@@ -188,6 +198,11 @@ fn button_up(e: Engine, x: number, y: number, button: int, clicks: int, keys: Ke
   p.mouse_y = y
   let bit = [1, 4, 2][clamp(button, 0, 2)]
   p.mouse_buttons = bit_and(p.mouse_buttons, 7 - bit)
+  if p.held_player > 0
+    if button == 0
+      release_player(e, p, d)
+    end_input(e, p)
+    return true
   let n = under_mouse(p, d, x, y)
   let fine = true
   tell_mouse(e, p, d, n, "up", keys, button, clicks)
@@ -212,7 +227,8 @@ fn button_up(e: Engine, x: number, y: number, button: int, clicks: int, keys: Ke
     keys_went(e, p, d, old)
     if clicked > 0 and nonion.is_there(d, clicked) and is_element(d, clicked)
       let event = mouse_event(e, p, d, "PointerEvent", "click", keys, 0, clicks, bit_bubbles + bit_cancelable)
-      send_click(e, p, d, event, clicked)
+      if send_click(e, p, d, event, clicked)
+        click_player(e, p, d, clicked, x, y)
       after_callback(e, p)
       if clicks == 2 and nonion.is_there(d, clicked) and is_heard(e, p, "dblclick")
         send_event(e, p, d, mouse_event(e, p, d, "MouseEvent", "dblclick", keys, 0, clicks, bit_bubbles + bit_cancelable), object_of(e, p, clicked))
@@ -366,6 +382,8 @@ fn key_down(e: Engine, key: text, letter: text, keys: Keys, repeats: bool) -> bo
   let writes = letter != "" and not keys.ctrl and not keys.meta or key == "Return"
   if not used and writes and is_heard(e, p, "keypress")
     used = not tell_key(e, p, d, "keypress", key, letter, keys, repeats)
+  if not used and not keys.ctrl and not keys.alt and not keys.meta and key_to_player(e, p, d, key)
+    used = true
   if not used and key == "Escape" and escape_popups(e, p, d)
     used = true
   if not used and (key == "Space" and not writes_in_field(d) or letter == "" or keys.ctrl or key == "Return" or key == "Tab")

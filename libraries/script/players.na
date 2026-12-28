@@ -1,0 +1,147 @@
+# What the buttons of a film with `controls` do. How they look and where they are is in Nonion's `players.na`. A page doesn't hear of clicks
+# on them, as in other browsers, only of what they change.
+
+# The buttons of a film that plays go away so many milliseconds after the mouse moved.
+const buttons_stay: number64 = 3000.0
+
+# How far the keys jump, and how much louder they make it.
+const key_jump = 5 * media.second
+const key_louder: number64 = 0.05
+
+fn millis_of(n: int) -> int
+  if n < 0
+    return -1
+  return n // 10000
+
+# Shows how far a film is. True when something on the screen changes.
+fn show_player(e: Engine, p: Page, d: nonion.Document, f: Film) -> bool
+  if f.node <= 0 or not nonion.has_player(d, f.node)
+    return false
+  let now = film_time(p, f)
+  let one = nonion.Player(plays=not f.paused and not f.ended, quiet=f.muted, is_sound=is_html(d, f.node, "audio"), at=millis_of(now), long=millis_of(f.long), volume=number(f.volume))
+  if p.held_player == f.node and p.held_time >= 0
+    one.at = p.held_time
+  one.shown = one.is_sound or not one.plays or p.held_player == f.node or p.mouse_over == f.node and page_time(p) - p.moved_at < buttons_stay
+  if f.long > 0
+    let end = media.end_of_range(film_ranges(e, p, f), now)
+    one.loaded = number(number64(max(end, 0)) / number64(f.long))
+  let old = nonion.Player(shown=true)
+  if contains(d.players, f.node)
+    old = copy(d.players[f.node])
+  let same = one.plays == old.plays and one.quiet == old.quiet and one.shown == old.shown and one.volume == old.volume and one.long == old.long and one.is_sound == old.is_sound
+  if same and (not one.shown or one.at // 1000 == old.at // 1000 and dots_along(one.at, one.long) == dots_along(old.at, old.long) and abs(one.loaded - old.loaded) < 0.005)
+    return false
+  d.players[f.node] = one
+  d.stale = max(d.stale, 1)
+  return true
+
+# A line for jumping is rarely longer than this many px.
+fn dots_along(at: int, long: int) -> int
+  if long <= 0
+    return 0
+  return at * 1000 // long
+
+fn player_of(p: Page, d: nonion.Document, n: int) -> nonion.Player
+  if contains(d.players, n)
+    return copy(d.players[n])
+  return nonion.Player(is_sound=is_html(d, n, "audio"))
+
+fn part_under(p: Page, d: nonion.Document, n: int, x: number, y: number) -> nonion.PlayerPart
+  if length(p.plans) == 0
+    return nonion.PlayerPart.nothing
+  let room = nonion.room_of_player(d, p.looks[0], p.plans[0], n)
+  return nonion.part_of_player(player_of(p, d, n), room.w, room.h, x - room.left, y + d.top - room.top)
+
+# The button of the mouse goes down. True when that was on a button of a film, so that the page doesn't hear of it.
+fn press_player(e: Engine, p: Page, d: nonion.Document, n: int, x: number, y: number, button: int) -> bool
+  if n <= 0 or not is_element(d, n) or not nonion.has_player(d, n)
+    return false
+  let part = part_under(p, d, n, x, y)
+  if part == nonion.PlayerPart.nothing or part == nonion.PlayerPart.picture
+    return false
+  p.held_player = n
+  p.held_part = nonion.PlayerPart.nothing
+  p.held_time = -1
+  if button != 0
+    return true
+  nonion.give_keys(d, n)
+  let f = film_of(e, p, d, n)
+  match part
+    nonion.PlayerPart.play
+      switch_film(e, p, d, f)
+    nonion.PlayerPart.sound
+      if f.volume == 0.0
+        set_film_sound(e, p, f, false, 0.5)
+      else
+        set_film_sound(e, p, f, not f.muted, f.volume)
+    nonion.PlayerPart.line, nonion.PlayerPart.volume
+      p.held_part = part
+      drag_player(e, p, d, x, y)
+    else
+      return true
+  show_player(e, p, d, f)
+  return true
+
+fn drag_player(e: Engine, p: Page, d: nonion.Document, x: number, y: number)
+  let n = p.held_player
+  if p.held_part == nonion.PlayerPart.nothing or not nonion.is_there(d, n) or not nonion.has_player(d, n) or length(p.plans) == 0
+    return
+  let f = film_of(e, p, d, n)
+  let room = nonion.room_of_player(d, p.looks[0], p.plans[0], n)
+  let share = nonion.share_of_player(player_of(p, d, n), room.w, room.h, p.held_part, x - room.left)
+  if p.held_part == nonion.PlayerPart.volume
+    set_film_sound(e, p, f, false, number64(share))
+  else if f.long > 0 and f.ready > 0
+    # The film itself only jumps when the mouse lets go.
+    p.held_time = int(number64(f.long) * number64(share)) // 10000
+  show_player(e, p, d, f)
+
+fn release_player(e: Engine, p: Page, d: nonion.Document)
+  let n = p.held_player
+  let to = p.held_time
+  p.held_player = 0
+  p.held_part = nonion.PlayerPart.nothing
+  p.held_time = -1
+  if not nonion.is_there(d, n) or not nonion.has_player(d, n)
+    return
+  let f = film_of(e, p, d, n)
+  if to >= 0 and f.ready > 0
+    seek_film(e, p, f, to * 10000)
+  show_player(e, p, d, f)
+
+# A click on the film itself, after the page had nothing against it.
+fn click_player(e: Engine, p: Page, d: nonion.Document, n: int, x: number, y: number)
+  if e.stopped or not nonion.is_there(d, n) or not is_element(d, n) or not nonion.has_player(d, n)
+    return
+  if part_under(p, d, n, x, y) == nonion.PlayerPart.picture
+    let f = film_of(e, p, d, n)
+    switch_film(e, p, d, f)
+    show_player(e, p, d, f)
+
+fn switch_film(e: Engine, p: Page, d: nonion.Document, f: Film)
+  if not f.paused and not f.ended
+    pause_film(e, p, f)
+  else if f.error == 0 and f.network != 3 and (f.muted or f.volume == 0.0 or may_be_heard(e, p))
+    begin_film(e, p, d, f)
+
+# A key for the film that has the keys. False when it does nothing there.
+fn key_to_player(e: Engine, p: Page, d: nonion.Document, key: text) -> bool
+  let n = d.focused
+  if n <= 0 or not nonion.is_there(d, n) or not nonion.has_player(d, n)
+    return false
+  let f = film_of(e, p, d, n)
+  if key == "Space" or key == "Return"
+    switch_film(e, p, d, f)
+  else if key == "Left" and f.ready > 0
+    seek_film(e, p, f, film_time(p, f) - key_jump)
+  else if key == "Right" and f.ready > 0
+    seek_film(e, p, f, film_time(p, f) + key_jump)
+  else if key == "Up" or key == "Down"
+    let by = key_louder
+    if key == "Down"
+      by = -key_louder
+    set_film_sound(e, p, f, false, clamp(f.volume + by, 0.0, 1.0))
+  else
+    return false
+  show_player(e, p, d, f)
+  return true
