@@ -135,7 +135,7 @@ nonion --do steps.txt page.html
 
 `--do` uses a page as a person would, with steps such as `click 40 12`, `type Hello` and `key Tab`, and prints what is in its fields. `main.na` lists all steps.
 
-The window needs Noice 0.1.148 or newer, and Noice needs Noira 0.3.160. Put the folder `libraries/noice` from [its repository](https://github.com/kynthesis/Noice) next to `libraries/nonion`:
+The window needs Noice 0.1.149 or newer, and Noice needs Noira 0.3.160. Put the folder `libraries/noice` from [its repository](https://github.com/kynthesis/Noice) next to `libraries/nonion`:
 
 ```
 noira build view.na --out view
@@ -253,7 +253,7 @@ On Windows, put `-c core.autocrlf=false` behind the `git` words that clone, beca
 - Pages that arrive bit by bit. The parser wants the whole source at once
 - `template` elements that make a shadow tree (`shadowrootmode`) or change another part of the page (`for`)
 - Elements more than 512 deep go next to each other instead of into each other, as in Chrome and Safari
-- `@container` and `@scope`
+- `@container` and `@scope`. Sizes that count from a container, such as `cqw`, count from the window
 - `subgrid`, and boxes with a place of their own that are placed by the lines of a grid
 - Movement, and boxes that are turned or made larger with `transform`. Moving them with `translate` works
 - Slow changes of color work as lines and circles (`linear-gradient`, `radial-gradient` and their repeating forms). `conic-gradient` shows one color from the middle of all of them
