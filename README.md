@@ -97,7 +97,8 @@ It needs the folder `libraries/nonion` next to it, for the addresses. `get.na` i
 | `stop(web, id)` | Ends it, or forgets it after use |
 | `rest(web, time)` | Waits until something happens. For programs without a window |
 | `page_text(page)` | The page as UTF-8. It knows UTF-8, UTF-16 and Windows-1252 |
-| `clear_cookies(web)`, `close(web)` | Forgets all cookies, and ends everything |
+| `clear_cookies(web)`, `close(web)` | Forgets all cookies and which websites only want encryption, and ends everything |
+| `save_sealed_file(path, what)`, `read_sealed_file(path)` | For files that nobody else may read. On Windows only the same account on the same computer can open them, and cookies are kept that way too |
 | `trust(web, certificates)` | Trusts more authorities, such as the one of a company |
 
 What `look` gives has the `address` where it came from in the end, the `status`, the `type`, the `body`, how many bytes came (`got`) and are `expected`, and whether the website wants it saved as a file (`saves`, `name`). When nothing came, `problem` says why in plain words, and `distrusts` is true when it was about the certificate.
@@ -109,10 +110,10 @@ What it takes:
 
 What it doesn't do yet:
 
-- It doesn't ask whether a certificate was taken back before its time
+- It doesn't ask whether a certificate was taken back before its time. Dates that Mozilla and Windows set for an authority do count, and so do the certificates that Windows refuses
 - No keys that are safe from quantum computers
 - No HTTP/2 or HTTP/3, no Brotli, and no proxies
-- It only knows the most common names under which everybody can have a website, such as `co.uk` and `github.io`, and not the whole public list. That matters for who may share cookies
+- Names under which everybody can have a website, such as `co.uk` and `github.io`, come from the [Public Suffix List](https://publicsuffix.org) of December 2026. A newer list needs a newer Nonion
 
 | Tests | Right | Where we differ on purpose |
 |---|---|---|

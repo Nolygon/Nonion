@@ -40,12 +40,43 @@ library "ws2_32.dll"
 library "bcrypt.dll"
   fn w_random(way: int, out: bytes, count: int32, how: int32) -> int32 = "BCryptGenRandom"
 
+library "crypt32.dll"
+  fn w_seal(what: bytes, about: int, more: int, none_: int, ask: int, how: int32, out: bytes) -> int32 = "CryptProtectData"
+  fn w_unseal(what: bytes, about: int, more: int, none_: int, ask: int, how: int32, out: bytes) -> int32 = "CryptUnprotectData"
+
+library "msvcrt.dll"
+  fn w_place_of(to: bytes, from: bytes, size: int) -> int = "memmove"
+  fn w_take(to: bytes, from: int, size: int) -> int = "memmove"
+
 library "kernel32.dll"
+  fn w_let_go(place: int) -> int = "LocalFree"
   fn w_time(out: bytes) = "GetSystemTimeAsFileTime"
 
 fn start_net()
   if platform() == "windows"
     w_start(514, bytes(512))
+
+# What only this account on this computer can read again, and the way back. "" when Windows doesn't do it.
+fn sealed_by_windows(what: text, seals: bool) -> text
+  if platform() != "windows" or what == ""
+    return ""
+  let b = bytes_of(what)
+  let from = bytes(16)
+  let to = bytes(16)
+  put_int32(from, 0, length(b))
+  put_int(from, 8, w_place_of(b, b, 0))
+  let fine = 0
+  if seals
+    fine = w_seal(from, 0, 0, 0, 0, 1, to)
+  else
+    fine = w_unseal(from, 0, 0, 0, 0, 1, to)
+  if fine == 0
+    return ""
+  let size = get_int32(to, 0)
+  let out = bytes(max(size, 1))
+  w_take(out, get_int(to, 8), size)
+  w_let_go(get_int(to, 8))
+  return text_of(out, 0, size)
 
 # The number of the last mistake, as this system has it.
 fn last_error() -> int

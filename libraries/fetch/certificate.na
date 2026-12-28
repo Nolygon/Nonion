@@ -39,6 +39,8 @@ record Certificate
   limits_more=false
   # Why it can't be used, or "".
   wrong=""
+  # For an authority that isn't trusted any more for newer ones: when a website's certificate has to begin at the latest, or 0.
+  until=0
 
 fn read_certificate(b: bytes) -> Certificate
   let c = Certificate(b=copy(b))
@@ -374,7 +376,7 @@ fn may_speak(by: Certificate, one: Certificate) -> bool
   return true
 
 # The authorities that count, by their names.
-record Roots all:{text: [Certificate]} count=0
+record Roots all:{text: [Certificate]} count=0 limits:{text: int}
 
 fn add_root(r: Roots, c: Certificate)
   # The oldest ones can't say yet that they are authorities.
@@ -383,7 +385,12 @@ fn add_root(r: Roots, c: Certificate)
   if not contains(r.all, c.subject)
     let none_yet: [Certificate] = []
     r.all[c.subject] = none_yet
-  push(r.all[c.subject], copy(c))
+  let own = copy(c)
+  let sum = hash_of(256, c.b)
+  let id = text_of(sum, 0, 32)
+  if contains(r.limits, id)
+    own.until = r.limits[id]
+  push(r.all[c.subject], own)
   r.count += 1
 
 # How many signatures one row may cost.
@@ -425,7 +432,7 @@ fn leads_to_root(sent: [Certificate], roots: Roots, row: [int], now: int, s: Sea
   let last = sent[row[length(row) - 1]]
   if contains(roots.all, last.issuer)
     for root in roots.all[last.issuer]
-      if s.left > 0 and may_sign(root, sent, row, now)
+      if s.left > 0 and (root.until == 0 or sent[0].begins <= root.until) and may_sign(root, sent, row, now)
         s.left -= 1
         if is_signed(last, root)
           return true

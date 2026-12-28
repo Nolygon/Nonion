@@ -360,6 +360,13 @@ fn save_quietly(j: Jar)
 fn save_privately(path: text, what: text) or mistake
   try save_closed(path, what)
 
+# The same with a seal on Windows, so that no other account and no other computer can read it. `read_sealed_file` also reads one without.
+fn save_sealed_file(path: text, what: text) or mistake
+  try save_sealed(path, what)
+
+fn read_sealed_file(path: text) -> text
+  return read_sealed(path)
+
 # Ends everything and keeps the cookies. For the end of a program.
 fn close(w: Web)
   if w.house
@@ -389,6 +396,8 @@ fn clear_cookies(w: Web)
   if w.house and w.house.jar
     let j = w.house.jar
     clear(j.all)
+    # These are names of websites that somebody went to.
+    j.strict = {}
     j.changed = true
     save_quietly(j)
 
@@ -1340,6 +1349,10 @@ fn without_body(headers: [text]) -> [text]
 
 # All bytes are there: follows where the website sends us, or unpacks them.
 fn finish(l: Load)
+  # Half of a script can mean something else than all of it. Pages, pictures and films show what is there, as in other browsers.
+  if l.cut and l.asks and not l.asks.opens and is_for_machines(l)
+    fail_load(l, l.host + " stopped in the middle of its answer")
+    return
   let where = value_of(l, "location")
   let how = "follow"
   if l.asks
@@ -1702,3 +1715,11 @@ fn take_kept(k: Keeper) -> [KeptAnswer]
   let out = take k.answers
   k.answers = []
   return out
+
+# Scripts, styles and data.
+fn is_for_machines(l: Load) -> bool
+  let type = lower(value_of(l, "content-type"))
+  for one in ["javascript", "ecmascript", "css", "json", "xml", "wasm"]
+    if contains(type, one)
+      return not contains(type, "svg")
+  return false

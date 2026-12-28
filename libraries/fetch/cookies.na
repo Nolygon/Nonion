@@ -12,7 +12,8 @@ fn read_jar(folder: text) -> Jar
   let j = Jar(folder=folder)
   if folder == ""
     return j
-  let file = read_file(folder + "/cookies.txt") else ""
+  let file = read_sealed(folder + "/cookies.txt")
+  j.changed = platform() == "windows" and file != "" and not is_sealed(folder + "/cookies.txt")
   let now = seconds_now()
   for line in lines(file)
     let p = split(line, "\t")
@@ -20,7 +21,7 @@ fn read_jar(folder: text) -> Jar
       let until = small_int(p[8])
       if until > now
         push(j.all, Cookie(name=p[0], value=p[1], host=p[2], path=p[3], same=p[4], alone=p[5] == "1", secure=p[6] == "1", hidden=p[7] == "1", until=until))
-  let other = read_file(folder + "/https.txt") else ""
+  let other = read_sealed(folder + "/https.txt")
   for line in lines(other)
     let p = split(line, "\t")
     if length(p) == 2 and small_int(p[1]) > now
@@ -47,11 +48,11 @@ fn save_jar(j: Jar) or mistake
   for c in j.all
     if c.until > 0
       push(out, join([c.name, c.value, c.host, c.path, c.same, flag(c.alone), flag(c.secure), flag(c.hidden), f"{c.until}"], "\t") + "\n")
-  try save_closed(j.folder + "/cookies.txt", join(out, ""))
+  try save_sealed(j.folder + "/cookies.txt", join(out, ""))
   clear(out)
   for host, until in j.strict
     push(out, f"{host}\t{until}\n")
-  try save_closed(j.folder + "/https.txt", join(out, ""))
+  try save_sealed(j.folder + "/https.txt", join(out, ""))
 
 fn flag(what: bool) -> text
   if what
@@ -65,30 +66,84 @@ fn save_closed(path: text, what: text) or mistake
   try write_file(path + ".new", what)
   try rename_file(path + ".new", path)
 
-# Whether everybody can get a name below this one, such as "com" or "co.uk". There is a long public list of those, and this only knows
-# how most of them look.
+const seal_words = "sealed by Windows 1\n"
+
+# On Windows, only the account that wrote the file can read it, also when somebody copies it. On other systems it's a plain file that nobody
+# else on this computer may read.
+fn save_sealed(path: text, what: text) or mistake
+  if platform() != "windows"
+    try save_closed(path, what)
+    return
+  let hidden = sealed_by_windows(what, true)
+  if hidden == "" and what != ""
+    fail "Windows can't seal this"
+  try save_closed(path, seal_words + hidden)
+
+fn is_sealed(path: text) -> bool
+  let what = read_file(path) else seal_words
+  return starts_with(what, seal_words)
+
+# "" when there is none, or somebody else sealed it. One from before there was a seal is read too, and gets one when it's saved.
+fn read_sealed(path: text) -> text
+  let what = read_file(path) else ""
+  if not starts_with(what, seal_words)
+    return what
+  if platform() != "windows"
+    return ""
+  return sealed_by_windows(slice(what, length(seal_words), length(what)), false)
+
+# Whether everybody can get a name below this one, such as "com", "co.uk" or "github.io". suffixes.txt has all of these, sorted: a `*` behind a
+# name is for all names right below it, and a `!` for one that isn't shared although such a line says so.
 fn is_shared(host: text) -> bool
-  let parts = split(host, ".")
-  let count = length(parts)
-  if count < 2
+  let at = find(host, ".")
+  if at < 0
     return true
-  if count == 2
-    let words = ["com", "co", "net", "org", "gov", "edu", "ac", "or", "ne", "go", "gob", "gouv", "mil", "info", "biz", "nom", "web", "sch", "ltd", "plc", "me", "id", "in", "name", "pro", "health", "asn", "ad", "ed", "gr", "lg", "io", "art", "blog", "app", "dev"]
-    if length(parts[1]) == 2 and contains(words, parts[0])
+  if is_listed(host)
+    return true
+  return is_listed(slice(host, at + 1, length(host)) + "*") and not is_listed(host + "!")
+
+fn is_listed(what: text) -> bool
+  let all = embed("suffixes.txt")
+  let low = 0
+  let high = length(all)
+  while low < high
+    # The line around the middle.
+    let from = (low + high) // 2
+    while from > low and all[from - 1] != 10
+      from -= 1
+    let i = 0
+    while from + i < length(all) and i < length(what) and all[from + i] == what[i]
+      i += 1
+    let here = 10
+    if from + i < length(all)
+      here = all[from + i]
+    if i == length(what) and here == 10
       return true
-  return contains(["github.io", "gitlab.io", "vercel.app", "netlify.app", "pages.dev", "workers.dev", "web.app", "firebaseapp.com", "herokuapp.com", "blogspot.com", "azurewebsites.net", "cloudfront.net", "appspot.com", "run.app", "fly.dev", "onrender.com", "surge.sh", "glitch.me", "ngrok.io", "ngrok-free.app", "myshopify.com", "githubusercontent.com", "readthedocs.io", "neocities.org", "deno.dev", "repl.co", "replit.app", "r2.dev", "hf.space", "streamlit.app", "s3.amazonaws.com", "trycloudflare.com", "duckdns.org"], host)
+    if i < length(what) and (here == 10 or here < what[i])
+      low = from
+      while low < high and all[low] != 10
+        low += 1
+      low += 1
+    else
+      high = from
+  return false
 
 # The name that someone owns, which is one part longer than a shared one: "example.co.uk" for "www.example.co.uk".
 fn site_of(host: text) -> text
   if number_address(host) != "" or contains(host, ":")
     return copy(host)
-  let parts = split(host, ".")
-  let from = length(parts) - 1
-  let out = parts[from]
-  while from > 0 and is_shared(out)
-    from -= 1
-    out = parts[from] + "." + out
-  return out
+  # The longest shared name counts: "s3.amazonaws.com" is one, and "amazonaws.com" isn't.
+  let from = 0
+  while from < length(host)
+    if is_listed(slice(host, from, length(host)) + "!")
+      return slice(host, from, length(host))
+    let dot = find(slice(host, from, length(host)), ".")
+    if dot < 0
+      return copy(host)
+    if is_shared(slice(host, from + dot + 1, length(host)))
+      return slice(host, from, length(host))
+    from += dot + 1
+  return copy(host)
 
 fn goes_to(limit: text, host: text) -> bool
   return host == limit or ends_with(host, "." + limit) and number_address(host) == ""
