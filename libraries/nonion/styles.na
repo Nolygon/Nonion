@@ -297,6 +297,8 @@ const any_target = 0
 # Any element, but only right inside of the one that changes, or beside it.
 const any_child = -1
 const any_beside = -2
+# From here on down, all that fit the last step of a selector, by the number of it.
+const by_selector = -10
 
 fn target_key(part: Part) -> int
   if part.check == Check.id
@@ -321,11 +323,41 @@ fn targets_of(l: Looks, selector: int) -> [int]
       for m in l.sets[set].from..l.sets[set].to
         let one = target_key(best_part(l, l.members[m]))
         if one == any_target
-          return [any_target]
+          return [last_step(l, selector)]
         push(out, one)
       if length(out) > 0
         return out
-  return [any_target]
+  return [last_step(l, selector)]
+
+fn last_step(l: Looks, selector: int) -> int
+  for i in l.selectors[selector].from..l.selectors[selector].to
+    let check = l.parts[i].check
+    if is_link(check)
+      break
+    if check != Check.any and check != Check.always
+      return by_selector - selector
+  return any_target
+
+# Whether an element fits the last step of one of these selectors.
+fn fits_steps(l: Looks, d: Document, node: int, steps: [int]) -> bool
+  for one in steps
+    let selector = by_selector - one
+    let fits = true
+    for i in l.selectors[selector].from..l.selectors[selector].to
+      let part = copy(l.parts[i])
+      if is_link(part.check) or not fits
+        break
+      fits = fits_part(l, d, part, node)
+    if fits
+      return true
+  return false
+
+fn steps_in(wanted: {int: bool}) -> [int]
+  let out: [int] = []
+  for one, _yes in wanted
+    if one <= by_selector
+      push(out, one)
+  return out
 
 # The states that this follows from element to element, by a number that no name has.
 fn state_key(state: int) -> int
@@ -352,9 +384,9 @@ fn note_name(l: Looks, name: int, reach: int, way: Way, targets: [int])
     if not contains(l.targets, name)
       l.targets[name] = {}
     for one in targets
-      if one == any_target and way == Way.child
+      if one <= any_target and way == Way.child
         l.targets[name][any_child] = true
-      else if one == any_target and way == Way.beside
+      else if one <= any_target and way == Way.beside
         l.targets[name][any_beside] = true
       else
         l.targets[name][one] = true
@@ -454,8 +486,12 @@ fn spread_name(l: Looks, d: Document, node: int, name: int, alone: [int], spread
     return
   if not contains(spreads, top)
     spreads[top] = {}
+  if contains(l.targets[name], any_target)
+    l.any_from = f"state {name}"
+    if name >= 0
+      l.any_from = d.names[name]
   for one, _yes in l.targets[name]
-    if one >= 0
+    if one >= 0 or one <= by_selector
       spreads[top][one] = true
 
 # This element and all behind it.
@@ -469,10 +505,14 @@ fn push_elements(d: Document, first: int, out: [int])
 # Goes through all in an element, tells those that are wanted, and renews what is known about the names above them.
 fn find_wanted(l: Looks, d: Document, top: int, wanted: {int: bool}, alone: [int])
   let mask = 0
+  let steps = steps_in(wanted)
+  if contains(wanted, any_target)
+    steps = []
   # Where any element counts, all of it gets new styles anyway, see `restyle`.
   if not contains(wanted, any_target)
     for one, _yes in wanted
-      mask = bit_or(mask, name_bit(one // 4))
+      if one > 0
+        mask = bit_or(mask, name_bit(one // 4))
   let node = top
   while node > 0
     if d.nodes[node].kind == Kind.element
@@ -486,7 +526,7 @@ fn find_wanted(l: Looks, d: Document, top: int, wanted: {int: bool}, alone: [int
       for i in first..first + l.class_count[node]
         own = bit_or(own, name_bit(l.classes[i]))
       l.names_above[node] = bit_or(l.names_above[d.nodes[node].parent], own)
-      if bit_and(own, mask) != 0 and l.style_of[node] > 0 and is_wanted(l, d, node, wanted)
+      if l.style_of[node] > 0 and (bit_and(own, mask) != 0 and is_wanted(l, d, node, wanted) or length(steps) > 0 and fits_steps(l, d, node, steps))
         push(alone, node)
     node = next_node(d, node, top)
 
@@ -504,11 +544,18 @@ fn is_wanted(l: Looks, d: Document, node: int, wanted: {int: bool}) -> bool
 # After the children of an element changed: those of them whose place among the others counts, and what is in them.
 fn spread_order(l: Looks, d: Document, node: int, alone: [int], spreads: {int: {int: bool}})
   let sorted = contains(l.targets, order_key)
+  let steps: [int] = []
+  if sorted
+    steps = steps_in(l.targets[order_key])
   let at = d.nodes[node].first
   while at > 0
+    forget_place(l, at)
+    at = d.nodes[at].next
+  at = d.nodes[node].first
+  while at > 0
     if d.nodes[at].kind == Kind.element
-      forget_place(l, at)
-      if sorted and l.style_of[at] > 0 and is_wanted(l, d, at, l.targets[order_key])
+      # Whether it is the first one now doesn't say whether it was, so only what else a step asks for would count. That is rare enough.
+      if sorted and l.style_of[at] > 0 and (length(steps) > 0 or is_wanted(l, d, at, l.targets[order_key]))
         push(alone, at)
     at = d.nodes[at].next
   if contains(l.targets, order_above_key)
@@ -1253,7 +1300,10 @@ fn restyle(l: Looks, d: Document) -> bool
     l.fresh = {}
     if contains(fresh, any_target)
       return give_up(l, "new rules for any element")
-    find_wanted(l, d, l.root, fresh, alone)
+    if not contains(spreads, l.root)
+      spreads[l.root] = {}
+    for one, _yes in fresh
+      spreads[l.root][one] = true
   for top, _yes in mixed
     spread_order(l, d, top, alone, spreads)
   for top, wanted in spreads
@@ -1263,7 +1313,7 @@ fn restyle(l: Looks, d: Document) -> bool
   # First everything old goes, because an element can ask for what others are.
   let rest = highest(l, d, tops)
   if length(tops) > 0 and length(rest) == 0
-    return give_up(l, "all in the root")
+    return give_up(l, "all in the root after " + l.any_from)
   for top in rest
     if not forget_styles(l, d, top)
       return give_up(l, "a choice of fields")
@@ -1329,8 +1379,11 @@ fn restyle(l: Looks, d: Document) -> bool
       while above > 0 and not contains(whole, above)
         above = above_seen(d, above)
       if above == 0 and not get(done, one, false)
+        let before = d.now_elements
         if not restyle_alone(l, d, one, lists, done)
           return give_up(l, "the letters of the root")
+        if d.now_elements - before > 200
+          count_why(d, "what is inherited from <" + d.names[d.nodes[one].name] + ">", d.now_elements - before)
   remember_state(l, d)
   return true
 
