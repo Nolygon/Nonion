@@ -64,6 +64,59 @@ fn filled_in(source: text, path: text) -> text
     out = replace(out, pair[0], pair[1])
   return out
 
+# What stands behind `?` in the address, where a file wants it.
+fn filled_query(source: text, path: text, address: text) -> text
+  if not contains(path, ".sub.") or not contains(source, "{{GET[")
+    return source
+  let out = source
+  let query = split(split(address, "#")[0] + "?", "?")[1]
+  for part in split(query, "&")
+    let at = find(part, "=")
+    if at > 0
+      out = replace(out, "{{GET[" + slice(part, 0, at) + "]}}", script.plain_words(slice(part, at + 1, length(part))))
+  let parts = split(out, "{{GET[")
+  for i in 1..length(parts)
+    parts[i] = slice(parts[i], find(parts[i], "]}}") + 3, length(parts[i]))
+  return join(parts, "")
+
+# The headers that a file of web-platform-tests is sent with: names and values in turn, out of the file beside it and of `pipe` in the address.
+fn sent_headers(root: text, address: text) -> [text]
+  let out: [text] = []
+  let path = path_on_server(address)
+  let file = root + path
+  for site in ["https://example.test/dir", "https://other.test/dir"]
+    if starts_with(address, site + "/")
+      file = "tests/scripts" + split(split(slice(address, length(site), length(address)), "#")[0], "?")[0]
+  for end in [".headers", ".sub.headers"]
+    if exists(file + end)
+      let all = read_file(file + end) else ""
+      for line in split(filled_query(filled_in(all, "x.sub."), "x.sub.", address), "\n")
+        let at = find(line, ":")
+        if at > 0
+          push(out, lower(trim(slice(line, 0, at))), trim(slice(line, at + 1, length(line))))
+  let query = script.plain_words(address)
+  let at = find(query, "pipe=")
+  while at >= 0
+    let from = find(slice(query, at, length(query)), "header(")
+    if from < 0
+      break
+    at += from + 7
+    let end = find(slice(query, at, length(query)), ")")
+    let comma = find(slice(query, at, length(query)), ",")
+    if end < 0 or comma < 0 or comma > end
+      break
+    push(out, lower(trim(slice(query, at, at + comma))), trim(replace(slice(query, at + comma + 1, at + end), "\\,", ",")))
+    at += end
+  return out
+
+fn give_policies(page: nonion.Document, root: text, address: text)
+  let all = sent_headers(root, address)
+  for i in 0..length(all) // 2
+    if all[i * 2] == "content-security-policy"
+      push(page.policies, all[i * 2 + 1])
+    else if all[i * 2] == "content-security-policy-report-only"
+      push(page.watched_policies, all[i * 2 + 1])
+
 # The path of a file on one of the servers of web-platform-tests, which all have the same files, or "".
 fn path_on_server(address: text) -> text
   let path = script.plain_words(address)
@@ -148,7 +201,9 @@ fn from_server(root: text, address: text) -> Came
     return out
   let body = read_file(file) else ""
   out.headers = ["Content-Type", type_of(path)]
-  out.body = filled_in(body, path)
+  for one in sent_headers(root, address)
+    push(out.headers, one)
+  out.body = filled_query(filled_in(body, path), path, address)
   return out
 
 # What a script waits for in the middle of a function.
@@ -329,6 +384,7 @@ fn answer_with(e: script.Engine, want: script.Want, came: Came)
 fn answer_frame(e: script.Engine, root: text, want: script.Want)
   let page = nonion.begin_reading(page_at(root, want.address))
   page.address = want.address
+  give_policies(page, root, want.address)
   script.begin_frame_page(e, want.number, want.by, page)
 
 fn page_at(root: text, address: text) -> text
@@ -346,7 +402,7 @@ fn page_at(root: text, address: text) -> text
     return "<title>Not found</title>"
   let words = read_file(file) else ""
   if root != ""
-    words = filled_in(words, path)
+    words = filled_query(filled_in(words, path), path, address)
   if not contains(type_of(file), "html") and not contains(type_of(file), "xml")
     words = "<pre>" + words + "</pre>"
   return words
@@ -588,6 +644,7 @@ fn begin_engine(page: nonion.Document, root: text) -> script.Engine
 fn run_whole(source: text, address: text, root: text, most: int, site: Site) -> World or mistake
   let page = nonion.begin_reading(source)
   page.address = address
+  give_policies(page, root, address)
   let world = World(root=root)
   push(world.site, copy(site))
   push(world.engines, begin_engine(page, root))
@@ -786,6 +843,7 @@ fn begin_elsewhere(world: World, k: int, want: script.Want)
   let page = nonion.begin_reading(words)
   page.address = want.address
   page.base_from = want.base
+  give_policies(page, world.root, want.address)
   let link = Link(parent=k, frame=want.number, turn=want.by, origin=origin_of(want.address), depth=world.links[k].depth + 1)
   if want.is_alone
     link.origin = "null"
@@ -912,6 +970,14 @@ fn answer(e: script.Engine, p: script.Page, root: text, site: Site, want: script
     cut_range(want, came)
     answer_with(e, want, came)
   else if want.what == script.Wants.sheet
+    let place = nonion.resolve(nonion.base(p.documents[0]), want.address)
+    if path_on_server(place) != ""
+      let came = from_server(root, place)
+      if came.failed or came.status >= 400
+        script.got_sheet(e, want.address, "", false)
+      else
+        script.got_sheet_from(e, want.address, came.body, came.address, came.headers)
+      return
     let sheet = local_sheet(root, nonion.base(p.documents[0]), want.address)
     script.got_sheet(e, want.address, sheet, sheet != "\n")
   else if want.what == script.Wants.picture

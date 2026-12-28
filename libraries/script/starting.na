@@ -58,9 +58,15 @@ fn begin_script(e: Engine, p: Page, d: nonion.Document, n: int)
   if kind == 1 and nonion.has_attribute(d, n, "nomodule")
     return
   if kind == 3
-    read_import_map(e, p, d, words)
+    if may_say(e, p, d, Asked(kind="script-src-elem", nonce=usable_nonce(p, d, n), node=n, by_page=from_page), words)
+      read_import_map(e, p, d, words)
+    return
+  let asked = Asked(kind="script-src-elem", nonce=usable_nonce(p, d, n), node=n, by_page=from_page)
+  if not has_source and not may_say(e, p, d, asked, words)
     return
   let one = Waiting(node=n, words=words, address=page_address(d), is_module=kind == 2)
+  if not has_source
+    keep_nonce(p, asked)
   let is_async = nonion.has_attribute(d, n, "async") or state == 0
   if is_async
     one.how = How.any_time
@@ -80,6 +86,12 @@ fn begin_script(e: Engine, p: Page, d: nonion.Document, n: int)
       fire_later(e, p, object_of(e, p, n), "error")
       return
     one.address = address_text(to)
+    asked.address = copy(one.address)
+    asked.sums = nonion.attribute(d, n, "integrity")
+    if not may_get(e, p, d, asked)
+      fire_later(e, p, object_of(e, p, n), "error")
+      return
+    keep_nonce(p, asked)
     one.has_file = true
     one.words = ""
     if kind == 1
@@ -89,9 +101,9 @@ fn begin_script(e: Engine, p: Page, d: nonion.Document, n: int)
         mode = "cors"
         if lower_ascii(nonion.attribute(d, n, "crossorigin")) != "use-credentials"
           credentials = "same-origin"
-      one.number = begin_load(e, p, d, Transfer(what=Transfers.script, target=object_of(e, p, n), value=undefined), "GET", one.address, [], "", mode, credentials, "follow")
+      one.number = begin_load(e, p, d, Transfer(what=Transfers.script, target=object_of(e, p, n), value=undefined, asked=[copy(asked)]), "GET", one.address, [], "", mode, credentials, "follow")
     else
-      want_module(e, p, d, one.address, "")
+      want_module(e, p, d, one.address, "", asked.sums)
       one.is_there = true
   else
     one.is_there = true
@@ -176,7 +188,13 @@ fn see_new_nodes(e: Engine, p: Page, d: nonion.Document, from: int)
         p.has_named = true
         add_flag(e, object_of(e, p, 0), is_strange)
       if d.nodes[n].attributes > 0
+        if name == "meta"
+          meta_policy(e, p, d, n)
+        else if name == "base"
+          check_base(e, p, d, n)
         find_handlers(e, p, d, n)
+        if nonion.has_attribute(d, n, "nonce")
+          hide_nonce(e, p, d, n)
       if length(p.definitions) > 0 and definition_for(p, d, n) >= 0
         push(own, n)
     n += 1
@@ -248,6 +266,10 @@ fn element_arrived(e: Engine, p: Page, d: nonion.Document, n: int)
   let name = d.names[d.nodes[n].name]
   if name == "img"
     want_picture(e, p, d, n)
+  else if name == "meta"
+    meta_policy(e, p, d, n)
+  else if name == "base"
+    check_base(e, p, d, n)
   else if name == "video" or name == "audio"
     film_arrives(e, p, d, n)
   else if name == "source" and is_film(d, int(d.nodes[n].parent))
@@ -275,14 +297,21 @@ fn element_arrived(e: Engine, p: Page, d: nonion.Document, n: int)
         if has_word(rel, "modulepreload")
           let to = Address()
           if address_from(trim(nonion.attribute(d, n, "href")), base_of(p, d), to)
-            want_module(e, p, d, address_text(to), "")
+            want_module(e, p, d, address_text(to), "", nonion.attribute(d, n, "integrity"))
         fire_later(e, p, object_of(e, p, n), "load")
 
 fn want_sheet(e: Engine, p: Page, d: nonion.Document, n: int, name: text)
   let state = get(p.sheet_states, name, 0)
+  let to = Address()
+  if address_from(name, base_of(p, d), to) and not may_get(e, p, d, Asked(kind="style-src-elem", address=address_text(to), nonce=usable_nonce(p, d, n), node=n))
+    fire_later(e, p, object_of(e, p, n), "error")
+    return
   if state == 0
     p.sheet_states[name] = sheet_wanted
     let want = Want(what=Wants.sheet, address=name)
+    let sums = nonion.attribute(d, n, "integrity")
+    if best_sum(sums) >= 0
+      p.sheet_sums[name] = sums
     if nonion.has_attribute(d, n, "crossorigin")
       want.asks_leave = true
       want.sends_cookies = lower_ascii(nonion.attribute(d, n, "crossorigin")) == "use-credentials"
@@ -351,6 +380,9 @@ fn want_picture(e: Engine, p: Page, d: nonion.Document, n: int)
       fire_later(e, p, object_of(e, p, n), "error")
     return
   let to = full_address(p, d, what)
+  if not contains(p.pictures, to) and not may_get(e, p, d, Asked(kind="img-src", address=to, node=n))
+    fire_later(e, p, object_of(e, p, n), "error")
+    return
   if not contains(p.pictures, to)
     p.pictures[to] = Shot(address=to)
     let asks = to
@@ -423,12 +455,24 @@ const module_wanted = 1
 const module_there = 2
 const module_lost = 3
 
-fn want_module(e: Engine, p: Page, d: nonion.Document, to: text, type: text)
+fn module_kind(type: text) -> text
+  if type == "json"
+    return "connect-src"
+  if type == "css"
+    return "style-src-elem"
+  return "script-src-elem"
+
+# What a script imports has the nonce of the script. We only know the last one that was allowed, which is the same for nearly every page.
+fn keep_nonce(p: Page, asked: Asked)
+  if asked.nonce != ""
+    p.module_nonce = copy(asked.nonce)
+
+fn want_module(e: Engine, p: Page, d: nonion.Document, to: text, type: text, sums: text)
   let key = type + " " + to
   if contains(p.module_states, key)
     return
   p.module_states[key] = module_wanted
-  begin_load(e, p, d, Transfer(what=Transfers.module, target=undefined, value=undefined, words=key), "GET", to, [], "", "cors", "same-origin", "follow")
+  begin_load(e, p, d, Transfer(what=Transfers.module, target=undefined, value=undefined, words=key, asked=[Asked(kind=module_kind(type), nonce=copy(p.module_nonce), sums=copy(sums), address=copy(to))]), "GET", to, [], "", "cors", "same-origin", "follow")
 
 # https://html.spec.whatwg.org/multipage/webappapis.html#import-maps
 fn read_import_map(e: Engine, p: Page, d: nonion.Document, words: text)
@@ -512,7 +556,7 @@ fn answer_modules(e: Engine, p: Page, d: nonion.Document) -> bool
     let key = type + " " + to
     let state = get(p.module_states, key, 0)
     if state == 0
-      want_module(e, p, d, to, type)
+      want_module(e, p, d, to, type, "")
       any = true
     if state == module_there
       let m = find_module(e, to, type)

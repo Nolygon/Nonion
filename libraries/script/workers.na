@@ -23,7 +23,7 @@ fn is_for_worker(name: text) -> bool
   return find(for_workers, " " + name + " ") >= 0 or starts_with(name, "Performance") or starts_with(name, "Readable") or starts_with(name, "Writable") or ends_with(name, "Stream") or ends_with(name, "StreamDefaultController") or ends_with(name, "QueuingStrategy")
 
 # A worker that is to begin once its script is there.
-record NewWorker object=0 owner=0 address="" words="" is_module=false name=""
+record NewWorker object=0 owner=0 address="" words="" is_module=false name="" policies:[text]
 
 # Whether something runs in this place of `e.pages`, a page or a worker. `has_page` is only about pages.
 fn is_at_work(e: Engine, i: int) -> bool
@@ -149,7 +149,7 @@ fn worker_arrived(e: Engine, p: Page, d: nonion.Document, t: Transfer, one: Arri
     fire(e, p, d, t.target, "error", bit_cancelable)
     return
   let cut = find(t.words, " ")
-  push(e.new_workers, NewWorker(object=t.target, owner=p.number, address=one.address, words=script_letters(one), is_module=slice(t.words, 0, cut) == "module", name=slice(t.words, cut + 1, length(t.words))))
+  push(e.new_workers, NewWorker(object=t.target, owner=p.number, address=one.address, words=script_letters(one), is_module=slice(t.words, 0, cut) == "module", name=slice(t.words, cut + 1, length(t.words)), policies=[arrival_header(one, "content-security-policy")]))
 
 # Between two steps: gives new workers a place. False when none is free.
 fn start_worker(e: Engine, one: NewWorker) -> bool
@@ -166,6 +166,7 @@ fn start_worker(e: Engine, one: NewWorker) -> bool
   q.is_worker = true
   q.owner = one.owner
   q.worker_object = one.object
+  q.documents[0].policies = copy(one.policies)
   e.worker_count += 1
   q.worker = e.worker_count
   q.window_name = one.name
@@ -188,6 +189,11 @@ fn start_worker(e: Engine, one: NewWorker) -> bool
   enter_realm(e, j)
   fill_page(e, q)
   q.is_module_worker = one.is_module
+  know_policies(e, q)
+  if starts_with(one.address, "blob:") or starts_with(one.address, "data:")
+    know_policies(e, p)
+    for policy in p.policies
+      push(q.policies, copy(policy))
   if one.is_module
     let key = " " + one.address
     q.module_words[key] = one.words

@@ -766,6 +766,9 @@ fn start_fetch(e: Engine, p: Page, d: nonion.Document, f: int) -> int
     reject_promise(e, out, field(e, signal, 1))
     return out
   let one = Transfer(what=Transfers.fetch, target=out, value=request)
+  let sums = text_from(e, field(e, request, 12))
+  if sums != ""
+    one.asked = [Asked(kind="connect-src", address=text_from(e, field(e, request, 1)), sums=sums)]
   let method = text_from(e, field(e, request, 0))
   let headers: [text] = []
   let all = items_of(e, field(e, field(e, request, 2), 0))
@@ -848,6 +851,13 @@ fn begin_load(e: Engine, p: Page, d: nonion.Document, take one: Transfer, method
   one.number = number
   one.address = to
   one.mode = mode
+  let kind = policy_kind(one.what)
+  if kind != "" and length(one.asked) == 0
+    push(one.asked, Asked(kind=kind, address=copy(to)))
+  if kind != "" and not may_get(e, p, d, one.asked[0])
+    push(p.arrivals, Arrival(number=number, failed=true, is_final=true))
+    push(p.transfers, one)
+    return number
   let answer = Arrival(number=number)
   if local_answer(e, p, to, answer)
     if method != "GET" and starts_with(to, "blob:")
@@ -866,7 +876,7 @@ fn begin_load(e: Engine, p: Page, d: nonion.Document, take one: Transfer, method
     return number
   let sends = credentials == "include" or credentials == "same-origin" and not other
   one.with_cookies = sends
-  let want = Want(what=Wants.load, number=number, address=address_text(there), method=method, headers=copy(headers), body=body, words=one_word(one.what), sends_cookies=sends, redirects=redirects, in_pieces=one.what == Transfers.fetch or one.what == Transfers.events)
+  let want = Want(what=Wants.load, number=number, address=address_text(there), method=method, headers=copy(headers), body=body, words=one_word(one.what), sends_cookies=sends, redirects=redirects, in_pieces=(one.what == Transfers.fetch and one.asked[0].sums == "") or one.what == Transfers.events)
   if other and mode == "cors" or method != "GET" and method != "HEAD"
     push(want.headers, "origin", origin_text(here))
   let special: [text] = []
@@ -984,6 +994,15 @@ fn arrive(e: Engine, p: Page, d: nonion.Document, take one: Arrival)
     more_arrived(e, p, t, one)
     return
   if not one.failed and one.address != "" and not starts_with(one.address, "data:") and not starts_with(one.address, "blob:")
+    if length(t.asked) > 0 and before_hash(one.address) != before_hash(t.address)
+      # The place that it led to has to be allowed too.
+      let asked = copy(t.asked[0])
+      asked.address = copy(one.address)
+      asked.moved = true
+      if not may_get(e, p, d, asked)
+        one.failed = true
+        one.is_final = true
+        drop_transfer(p, one.number)
     if not t.is_other and is_elsewhere(p, d, one.address)
       # Our own website led to another one, which gets no cookies then.
       t.is_other = true
@@ -993,6 +1012,11 @@ fn arrive(e: Engine, p: Page, d: nonion.Document, take one: Arrival)
       one.is_final = true
       drop_transfer(p, one.number)
       say(p, "error", "the server doesn't let this page read " + one.address)
+  if not one.failed and length(t.asked) > 0 and best_sum(t.asked[0].sums) >= 0 and one.stage == Stages.whole
+    if t.mode == "no-cors" and t.is_other or not fits_sums(t.asked[0].sums, one.body)
+      one.failed = true
+      one.is_final = true
+      say(p, "error", "the hash in `integrity` doesn't fit " + one.address)
   match t.what
     Transfers.fetch
       if one.failed

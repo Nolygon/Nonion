@@ -7,7 +7,7 @@ enum ElementDo
   innerHTML outerHTML getHTML setHTMLUnsafe
   getBoundingClientRect getClientRects checkVisibility scrollIntoView scrollTo scrollBy scrollTop scrollLeft scrollWidth scrollHeight
   clientTop clientLeft clientWidth clientHeight setPointerCapture releasePointerCapture hasPointerCapture
-  elementDir dataset innerText outerText draggable spellcheck contentEditable isContentEditable tabIndex
+  elementNonce elementDir dataset innerText outerText draggable spellcheck contentEditable isContentEditable tabIndex
   offsetParent offsetTop offsetLeft offsetWidth offsetHeight style click focus blur
   ownerSVGElement viewportElement svgById svgNothing
   assignedNodes assignedElements assignSlot templateContent ownText
@@ -49,6 +49,8 @@ fn element_do(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, n
       if shadow == 0 or not p.shadow_hosts[shadow]
         return null_value
       return object_of(e, p, shadow)
+    ElementDo.elementNonce
+      return text_value(e, nonce_of(p, d, n))
     ElementDo.attributes
       return traits_of(e, p, o)
     ElementDo.hasAttributes
@@ -431,6 +433,8 @@ fn element_set(e: Engine, p: Page, d: nonion.Document, what: ElementDo, o: int, 
       set_from(e, p, d, n, "sandbox", v)
     ElementDo.outputFor
       set_from(e, p, d, n, "for", v)
+    ElementDo.elementNonce
+      p.nonces[n] = text_from(e, to_text(e, v))
     ElementDo.elementDir
       set_from(e, p, d, n, "dir", v)
     ElementDo.draggable, ElementDo.spellcheck
@@ -622,7 +626,12 @@ fn attribute_changed(e: Engine, p: Page, d: nonion.Document, n: int, name: text,
     else
       drop_handler(e, p, n, slice(name, 2, length(name)))
   else if name == "src" or name == "href" or name == "srcset" or name == "data"
+    if name == "href" and is_html(d, n, "base")
+      check_base(e, p, d, n)
     source_changed(e, p, d, n)
+  else if name == "nonce"
+    if contains(p.nonces, n)
+      remove(p.nonces, n)
   else if name == "srcdoc"
     if is_html(d, n, "iframe")
       source_changed(e, p, d, n)

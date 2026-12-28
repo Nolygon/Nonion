@@ -220,6 +220,12 @@ fn page_named(e: Engine, p: Page, name: text) -> int
       return i
   return -1
 
+# Lets a page run an address such as `javascript:...`, if the policy of the page that sends it there is for it.
+fn send_script(e: Engine, by: Page, q: Page, to: text)
+  let words = percent_bytes(slice(to, 11, length(to)))
+  if may_say(e, by, by.documents[0], Asked(kind="script-src-elem"), "javascript:" + words)
+    push(q.tasks, Task(what=Tasks.address, target=undefined, words=words))
+
 # An address such as `javascript:...`. A text that comes out is the next page of the frame.
 fn run_address(e: Engine, p: Page, d: nonion.Document, words: text)
   if not may_do(p, "allow-scripts")
@@ -302,9 +308,12 @@ fn frame_goes_to(e: Engine, q: Page, to: text, how: Want)
     # It would run in the empty page, which is one of this website.
     frame_is_loaded(e, q)
   else if starts_with(to, "javascript:")
-    push(q.tasks, Task(what=Tasks.address, target=undefined, words=percent_bytes(slice(to, 11, length(to)))))
+    send_script(e, by, q, to)
     if q.is_first
       frame_is_loaded(e, q)
+  else if q.parent >= 0 and (starts_with(to, "http") or starts_with(to, "data:") or starts_with(to, "blob:")) and not may_get(e, e.pages[q.parent], e.pages[q.parent].documents[0], Asked(kind="frame-src", address=to))
+    # It stays as it is, and only the page hears why.
+    frame_is_loaded(e, q)
   else if not e.takes_frames
     frame_is_loaded(e, q)
   else
@@ -356,8 +365,11 @@ fn settle_wishes(e: Engine, p: Page, d: nonion.Document)
       frame_goes_to(e, e.pages[place], one.address, Want(method=wish_method(one), headers=["Content-Type", one.type], body=one.body))
       continue
     let was = e.realm
-    enter_realm(e, place)
     let q = e.pages[place]
+    if starts_with(one.address, "javascript:")
+      send_script(e, p, q, one.address)
+      continue
+    enter_realm(e, place)
     if one.errand == nonion.Errand.open
       go_to_address(e, q, q.documents[0], one.address, "", false)
     else if q.parent < 0
@@ -469,6 +481,7 @@ fn replace_page(e: Engine, one: NewFrame)
     return
   e.next_global = e.realms[i].global
   take_place(e, p, p.documents[0], n, q)
+  know_policies(e, q)
   # What was the window has the old page now, for functions of that page that somebody still has.
   let was = e.next_global
   e.next_global = 0

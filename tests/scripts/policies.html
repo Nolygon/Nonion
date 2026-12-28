@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<meta http-equiv="Content-Security-Policy" content="script-src 'nonce-abc' 'sha256-5Iadw1pKcgNYGHFsjhNBjazsGVlZ57q+Pco99f6Fkfc=' 'sha384-RN575MH4ycUEOhmyKsQJ6UkLYZ14D3NETXS40Pc1k1X06H98ew/qB03eIngV92yB'; img-src data:; base-uri 'none'; frame-src 'none'; connect-src http://example.com/there/">
+<base href="http://example.com/elsewhere/">
+<title>What a policy lets a page do</title>
+<script nonce="abc">
+const all = [];
+function say(...what) { all.push(what.join(" ")); }
+document.addEventListener("securitypolicyviolation", e => say("refused", e.effectiveDirective, e.blockedURI.split("/").pop(), e.disposition, e.target.nodeName));
+window.onload = () => setTimeout(() => {
+  for (const one of all.sort()) console.log(one);
+  console.log("base", document.baseURI.includes("elsewhere"));
+}, 50);
+</script>
+<script>say("no nonce");</script>
+<script nonce="xyz">say("wrong nonce");</script>
+<script <script nonce="abc">say("damaged tag");</script>
+<script class class nonce="abc">say("double attribute");</script>
+<script>say("hash")</script>
+<script nonce="abc" src="data:text/javascript,say('file')" integrity="sha384-RN575MH4ycUEOhmyKsQJ6UkLYZ14D3NETXS40Pc1k1X06H98ew/qB03eIngV92yB"></script>
+<script nonce="abc" src="data:text/javascript,say('file')//2" integrity="sha256-AAAA"></script>
+<script src="data:text/javascript,say('file')" integrity="sha384-RN575MH4ycUEOhmyKsQJ6UkLYZ14D3NETXS40Pc1k1X06H98ew/qB03eIngV92yB"></script>
+<script src="data:text/javascript,say('file')//4"></script>
+<body>
+<p onclick="say('handler')">Text</p>
+<script nonce="abc">
+document.querySelector("p").click();
+try { eval("say('eval')"); } catch (e) { say("eval", e.name); }
+try { new Function("say('function')"); } catch (e) { say("function", e.name); }
+say("timer", setTimeout("say('text in a timer')", 0));
+setTimeout(() => say("function in a timer"), 0);
+location.href = "javascript:say('address')";
+fetch("http://example.com/other/").catch(e => say("fetch", e.name));
+const frame = document.createElement("iframe");
+frame.src = "http://example.com/frame.html";
+document.body.append(frame);
+const picture = new Image();
+picture.onerror = () => say("picture failed");
+picture.src = "http://example.com/one.png";
+const made = document.createElement("script");
+made.textContent = "say('made without a nonce')";
+document.body.append(made);
+const later = document.createElement("script");
+later.nonce = "abc";
+later.textContent = "say('made with a nonce')";
+document.body.append(later);
+say("seen by styles", later.getAttribute("nonce"), document.querySelector("script[nonce=abc]") != null);
+</script>

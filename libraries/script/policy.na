@@ -1,0 +1,465 @@
+# What a website lets run and load in its own pages, which it says with `Content-Security-Policy`: https://w3c.github.io/webappsec-csp/
+use fetch
+use nonion
+
+# One policy: the words of each directive by its name, and where its page is from.
+record Policy text="" directives:{text: [text]} own:[Address] only_tells=false
+
+# Something that a policy may be against. `nonce` and `sums` are what its element has, and `by_page` says that the page itself had it, and no
+# script made it. `moved` is true after a website led to another place.
+record Asked kind="" address="" nonce="" sums="" by_page=false moved=false node=0 sample=""
+
+fn read_policies(p: Page, all: text, own: Address, in_page: bool, only_tells: bool)
+  for one in split(all, ",")
+    let policy = Policy(text=trim(one), own=[copy(own)], only_tells=only_tells)
+    for part in split(one, ";")
+      let words = policy_words(part)
+      if length(words) == 0
+        continue
+      let name = lower_ascii(words[0])
+      # A page can't say these about itself.
+      if contains(policy.directives, name) or in_page and contains(["frame-ancestors", "sandbox", "report-uri"], name)
+        continue
+      remove(words, 0)
+      policy.directives[name] = copy(words)
+    if length(policy.directives) > 0
+      push(p.policies, policy)
+
+# The words of one directive. One with letters outside of ASCII counts as if it weren't there.
+fn policy_words(part: text) -> [text]
+  let out: [text] = []
+  let from = 0
+  for i in 0..length(part) + 1
+    if i < length(part) and part[i] >= 128
+      return []
+    if i == length(part) or part[i] == 32 or part[i] >= 9 and part[i] <= 13 and part[i] != 11
+      if i > from
+        push(out, slice(part, from, i))
+      from = i + 1
+  return out
+
+# Reads those of the page when somebody first asks. One without a website of its own has those of the page around it.
+fn know_policies(e: Engine, p: Page)
+  if p.knows_policies
+    return
+  p.knows_policies = true
+  let d = p.documents[0]
+  for one in d.policies
+    read_policies(p, one, page_parts(d), false, false)
+  for one in d.watched_policies
+    read_policies(p, one, page_parts(d), false, true)
+  p.hides_nonces = length(p.policies) > 0
+  if p.parent >= 0 and not p.is_worker and (d.address == "" or starts_with(d.address, "about:") or starts_with(d.address, "blob:"))
+    let q = e.pages[p.parent]
+    know_policies(e, q)
+    for one in q.policies
+      push(p.policies, copy(one))
+  for one in p.policies
+    if contains(one.directives, "sandbox") and not one.only_tells
+      let both: [text] = []
+      for word in one.directives["sandbox"]
+        if not p.is_sandboxed or has_word(p.sandbox, lower_ascii(word))
+          push(both, lower_ascii(word))
+      p.is_sandboxed = true
+      p.sandbox = join(both, " ")
+
+# What `'self'` means in the page itself. One without an address counts as the page around it.
+fn policy_origin(e: Engine, p: Page, d: nonion.Document) -> Address
+  if p.parent >= 0 and not p.is_worker and (d.address == "" or starts_with(d.address, "about:"))
+    return policy_origin(e, e.pages[p.parent], e.pages[p.parent].documents[0])
+  return page_parts(d)
+
+# A `meta` element of the page has another one. It counts for what comes behind it.
+fn meta_policy(e: Engine, p: Page, d: nonion.Document, n: int)
+  if lower_ascii(trim(nonion.attribute(d, n, "http-equiv"))) != "content-security-policy"
+    return
+  let up = int(d.nodes[n].parent)
+  if up > 0 and is_html(d, up, "head")
+    know_policies(e, p)
+    read_policies(p, nonion.attribute(d, n, "content"), policy_origin(e, p, d), true, false)
+
+# The names of the directives that can be about something, the first one that is there counts.
+fn directives_for(kind: text) -> [text]
+  if kind == "script-src-elem" or kind == "script-src-attr" or kind == "style-src-elem" or kind == "style-src-attr"
+    return [copy(kind), slice(kind, 0, length(kind) - 5), "default-src"]
+  if kind == "worker-src"
+    return ["worker-src", "child-src", "script-src", "default-src"]
+  if kind == "frame-src"
+    return ["frame-src", "child-src", "default-src"]
+  if kind == "base-uri" or kind == "form-action"
+    return [copy(kind)]
+  return [copy(kind), "default-src"]
+
+# The directive of a policy that is about it, or "".
+fn directive_of(one: Policy, kind: text) -> text
+  for name in directives_for(kind)
+    if contains(one.directives, name)
+      return name
+  return ""
+
+fn lists_word(list: [text], word: text) -> bool
+  for one in list
+    if lower_ascii(one) == word
+      return true
+  return false
+
+fn starts_as_hash(one: text) -> bool
+  let low = lower_ascii(slice(one, 0, min(8, length(one))))
+  return starts_with(low, "'sha256-") or starts_with(low, "'sha384-") or starts_with(low, "'sha512-")
+
+fn has_nonce(list: [text], nonce: text) -> bool
+  if nonce == ""
+    return false
+  for one in list
+    if length(one) > 8 and lower_ascii(slice(one, 0, 7)) == "'nonce-" and slice(one, 7, length(one) - 1) == nonce
+      return true
+  return false
+
+fn usual_base64(what: text) -> text
+  return replace(replace(what, "-", "+"), "_", "/")
+
+fn same_hash(a: text, b: text) -> bool
+  return length(a) == length(b) and lower_ascii(slice(a, 0, 7)) == lower_ascii(slice(b, 0, 7)) and usual_base64(slice(a, 7, length(a))) == usual_base64(slice(b, 7, length(b)))
+
+fn has_hash(list: [text], words: text) -> bool
+  let made = ["", "", ""]
+  for one in list
+    if not starts_as_hash(one)
+      continue
+    let i = find(["256", "384", "512"], slice(one, 4, 7))
+    if made[i] == ""
+      let size = [256, 384, 512]
+      made[i] = web_base64_of(fetch.digest_of(size[i], whole_letters(words)))
+    if usual_base64(slice(one, 8, length(one) - 1)) == made[i]
+      return true
+  return false
+
+# Whether what came is what `integrity` says: https://w3c.github.io/webappsec-subresource-integrity/
+# Of several hashes only those of the best kind count, and one of them has to fit. Without any that we know, everything does.
+fn fits_sums(sums: text, what: text) -> bool
+  let best = best_sum(sums)
+  if best < 0
+    return true
+  let sizes = [256, 384, 512]
+  let made = ["sha256-", "sha384-", "sha512-"][best] + web_base64_of(fetch.digest_of(sizes[best], plain_block(what)))
+  for sum in split(sums)
+    if same_hash(split(sum, "?")[0], made)
+      return true
+  return false
+
+# The best kind of hash in there, or -1.
+fn best_sum(sums: text) -> int
+  let best = -1
+  for sum in split(sums)
+    let start = min(7, length(sum))
+    let hash = split(slice(sum, start, length(sum)) + "?", "?")[0]
+    if hash != "" and is_base64(hash)
+      best = max(best, find(["sha256-", "sha384-", "sha512-"], lower_ascii(slice(sum, 0, start))))
+  return best
+
+fn is_base64(what: text) -> bool
+  for i in 0..length(what)
+    let c = what[i]
+    if not (c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 43 or c == 45 or c == 47 or c == 95 or c == 61)
+      return false
+  return true
+
+# As `block_of`, but nothing stays nothing.
+fn plain_block(what: text) -> bytes
+  let out = bytes(length(what))
+  for i in 0..length(what)
+    put_byte(out, i, what[i])
+  return out
+
+# The same with halves of letters replaced, as when they are sent somewhere.
+fn whole_letters(what: text) -> bytes
+  let out = plain_block(what)
+  for i in 0..length(what) - 2
+    if what[i] == 237 and what[i + 1] >= 160
+      put_byte(out, i, 239)
+      put_byte(out, i + 1, 191)
+      put_byte(out, i + 2, 189)
+  return out
+
+fn web_base64_of(b: bytes) -> text
+  let all: [int] = []
+  for i in 0..length(b)
+    push(all, get_byte(b, i))
+  return base64_text(all)
+
+# Whether words in the page itself may count: a script, a style or a handler.
+fn takes_words(list: [text], one: Asked, words: text) -> bool
+  # An address such as `javascript:...` has no element.
+  let is_element = ends_with(one.kind, "-elem") and one.node > 0
+  if is_element and has_nonce(list, one.nonce)
+    return true
+  if (is_element or lists_word(list, "'unsafe-hashes'")) and has_hash(list, words)
+    return true
+  if is_element and starts_with(one.kind, "script") and not one.by_page and lists_word(list, "'strict-dynamic'")
+    return true
+  if not lists_word(list, "'unsafe-inline'")
+    return false
+  # The old word doesn't count for browsers that know the better ones.
+  for source in list
+    let low = lower_ascii(source)
+    if starts_as_hash(source) or starts_with(low, "'nonce-") or low == "'strict-dynamic'" and starts_with(one.kind, "script")
+      return false
+  return true
+
+fn takes_address(list: [text], one: Asked, own: Address) -> bool
+  let is_script = one.kind == "script-src-elem" or one.kind == "worker-src"
+  if (one.kind == "script-src-elem" or one.kind == "style-src-elem") and has_nonce(list, one.nonce)
+    return true
+  if one.kind == "script-src-elem" and one.sums != ""
+    # Files whose hash the page knows, when the policy knows all of these too.
+    let all = true
+    let any = false
+    for sum in split(one.sums)
+      if not starts_as_hash("'" + sum)
+        continue
+      any = true
+      let known = false
+      for source in list
+        known = known or starts_as_hash(source) and same_hash(slice(source, 1, length(source) - 1), split(sum, "?")[0])
+      all = all and known
+    if any and all
+      return true
+  if is_script and lists_word(list, "'strict-dynamic'")
+    return not one.by_page
+  let to = Address()
+  if not read_address(one.address, [], to)
+    return false
+  for source in list
+    if fits_source(source, to, own, one.moved)
+      return true
+  return false
+
+fn fits_scheme(wants: text, has: text) -> bool
+  return wants == has or wants == "http" and has == "https" or wants == "ws" and (has == "wss" or has == "http" or has == "https") or wants == "wss" and has == "https"
+
+fn plain_port(scheme: text) -> int
+  if scheme == "https" or scheme == "wss"
+    return 443
+  if scheme == "http" or scheme == "ws"
+    return 80
+  return -1
+
+fn port_there(a: Address) -> int
+  if a.port >= 0
+    return a.port
+  return plain_port(a.scheme)
+
+fn fits_source(given: text, to: Address, own: Address, moved: bool) -> bool
+  let source = lower_ascii(given)
+  if source == "*"
+    return contains(["http", "https", "ws", "wss"], to.scheme) or to.scheme == own.scheme and to.scheme != "data" and to.scheme != "blob"
+  if source == "'self'"
+    if own.host == "" or to.host != own.host
+      return false
+    if to.scheme == own.scheme and to.port == own.port
+      return true
+    # The same website with encryption, or a line to it.
+    let usual = port_there(to) == port_there(own) or to.port < 0 and own.port < 0
+    return usual and (to.scheme == "https" or to.scheme == "wss" or own.scheme == "http" and to.scheme == "ws")
+  if starts_with(source, "'")
+    return false
+  if ends_with(source, ":") and not contains(source, "/")
+    return fits_scheme(slice(source, 0, length(source) - 1), to.scheme)
+  let rest = given
+  let scheme = own.scheme
+  let at = find(rest, "://")
+  if at >= 0
+    scheme = lower_ascii(slice(rest, 0, at))
+    rest = slice(rest, at + 3, length(rest))
+  if to.host == "" or not fits_scheme(scheme, to.scheme) and not (at < 0 and scheme == "http" and (to.scheme == "ws" or to.scheme == "wss")) and not (at < 0 and scheme == "https" and to.scheme == "wss")
+    return false
+  let path = ""
+  at = find(rest, "/")
+  if at >= 0
+    path = slice(rest, at, length(rest))
+    rest = slice(rest, 0, at)
+  let port = ""
+  at = find(rest, ":")
+  if at >= 0
+    port = slice(rest, at + 1, length(rest))
+    rest = slice(rest, 0, at)
+  rest = lower_ascii(rest)
+  if starts_with(rest, "*.")
+    if not ends_with(to.host, slice(rest, 1, length(rest)))
+      return false
+  else if rest != "*" and rest != to.host
+    return false
+  if port == ""
+    if port_there(to) != plain_port(to.scheme)
+      return false
+  else if port != "*"
+    let number = int(port) else -2
+    if number != port_there(to) and not (number == 80 and port_there(to) == 443)
+      return false
+  if path == "" or path == "/" or moved
+    return true
+  # A folder ends with a line, and everything else is a file.
+  let have = percent_bytes(path_text(to))
+  path = percent_bytes(split(path, "?")[0])
+  if ends_with(path, "/")
+    return starts_with(have, path)
+  return have == path
+
+# Asks all policies of a page whether an address may be loaded. Each one that is against it is told to the page.
+fn may_get(e: Engine, p: Page, d: nonion.Document, one: Asked) -> bool
+  know_policies(e, p)
+  let out = true
+  for i in 0..length(p.policies)
+    let name = directive_of(p.policies[i], one.kind)
+    if name == ""
+      continue
+    if not takes_address(p.policies[i].directives[name], one, p.policies[i].own[0])
+      if not p.policies[i].only_tells
+        out = false
+      let blocked = blocked_name(one.address)
+      let to = Address()
+      if one.kind == "frame-src" and read_address(blocked, [], to) and origin_text(to) != origin_text(page_parts(d)) and to.host != ""
+        # Where a frame goes on another website stays with that website.
+        blocked = origin_text(to)
+      tell_refused(e, p, d, p.policies[i], one, name, blocked)
+  return out
+
+# The same for words in the page.
+fn may_say(e: Engine, p: Page, d: nonion.Document, one: Asked, words: text) -> bool
+  know_policies(e, p)
+  let out = true
+  for i in 0..length(p.policies)
+    let name = directive_of(p.policies[i], one.kind)
+    if name == "" or takes_words(p.policies[i].directives[name], one, words)
+      continue
+    if not p.policies[i].only_tells
+      out = false
+    one.sample = sample_of(words, 40)
+    tell_refused(e, p, d, p.policies[i], one, name, "inline")
+  return out
+
+# Whether words may become a script. Throws when not.
+fn may_eval(e: Engine, words: text) -> bool
+  let out = lets_eval(e, words)
+  if not out and not e.thrown
+    throw_value(e, new_error(e, Built.eval_error_proto, "the policy of this page doesn't let texts run as scripts"))
+  return out
+
+fn lets_eval(e: Engine, words: text) -> bool
+  if e.realm >= length(e.pages) or length(e.pages) == 0
+    return true
+  let p = e.pages[e.realm]
+  know_policies(e, p)
+  let out = true
+  for i in 0..length(p.policies)
+    let name = directive_of(p.policies[i], "script-src")
+    if name == "" or lists_word(p.policies[i].directives[name], "'unsafe-eval'")
+      continue
+    if not p.policies[i].only_tells
+      out = false
+    tell_refused(e, p, p.documents[0], p.policies[i], Asked(kind="script-src", sample=sample_of(words, 40)), name, "eval")
+  return out
+
+fn sample_of(what: text, count: int) -> text
+  let end = min(count, length(what))
+  while end < length(what) and end > 0 and what[end] >= 128 and what[end] < 192
+    end -= 1
+  return slice(what, 0, end)
+
+fn blocked_name(address: text) -> text
+  if starts_with(address, "http") or starts_with(address, "ws")
+    return before_hash(address)
+  return split(address, ":")[0]
+
+# The event `securitypolicyviolation`, and a line for the console.
+fn tell_refused(e: Engine, p: Page, d: nonion.Document, policy: Policy, one: Asked, name: text, blocked: text)
+  let verb = "refused"
+  if policy.only_tells
+    verb = "would refuse"
+  say(p, "error", f"the policy of this page {verb} {blocked}, because of " + name)
+  let event = new_event(e, p, "SecurityPolicyViolationEvent", "securitypolicyviolation", bit_trusted + bit_bubbles + bit_composed)
+  keep(e, event)
+  let to = Address()
+  let here = page_address(d)
+  if read_address(here, [], to)
+    here = before_hash(address_text(to))
+  set_event_more(e, event, EventDo.documentURI, text_value(e, here))
+  set_event_more(e, event, EventDo.eventReferrer, text_value(e, p.referrer))
+  set_event_more(e, event, EventDo.blockedURI, text_value(e, blocked))
+  set_event_more(e, event, EventDo.violatedDirective, text_value(e, one.kind))
+  set_event_more(e, event, EventDo.effectiveDirective, text_value(e, one.kind))
+  set_event_more(e, event, EventDo.originalPolicy, text_value(e, policy.text))
+  let how = "enforce"
+  if policy.only_tells
+    how = "report"
+  set_event_more(e, event, EventDo.disposition, text_value(e, how))
+  if one.sample != "" and lists_word(policy.directives[name], "'report-sample'")
+    set_event_more(e, event, EventDo.sample, text_value(e, one.sample))
+  set_event_more(e, event, EventDo.statusCode, whole_0 + 200)
+  let target = e.global
+  if not p.is_worker
+    target = object_of(e, p, 0)
+    # What a page loads is told to the page, and what is written in it to its element.
+    if one.node > 0 and blocked == "inline" and is_connected(p, d, one.node)
+      target = object_of(e, p, one.node)
+  push(p.tasks, Task(what=Tasks.send, target=target, value=event))
+
+# The nonce of an element. Once a page with a policy has it, styles can't read it out of the attribute any more.
+fn nonce_of(p: Page, d: nonion.Document, n: int) -> text
+  if contains(p.nonces, n)
+    return p.nonces[n]
+  return nonion.attribute(d, n, "nonce")
+
+# The nonce that counts when an element wants to load or run something. Words that somebody put in front of it may have made it part of
+# another tag, which shows in tags inside of its attributes: https://w3c.github.io/webappsec-csp/#is-element-nonceable
+fn usable_nonce(p: Page, d: nonion.Document, n: int) -> text
+  let nonce = trim(nonce_of(p, d, n))
+  if nonce == "" or d.names[d.nodes[n].name] != "script"
+    return nonce
+  let at = int(d.nodes[n].attributes)
+  if contains(d.doubled, at)
+    return ""
+  while at > 0
+    let words = lower_ascii(d.names[d.attributes[at].name] + " " + nonion.attribute_value(d, at))
+    if contains(words, "<script") or contains(words, "<style") or contains(words, "<link")
+      return ""
+    at = d.attributes[at].next
+  return nonce
+
+fn hide_nonce(e: Engine, p: Page, d: nonion.Document, n: int)
+  know_policies(e, p)
+  let nonce = nonion.attribute(d, n, "nonce")
+  if nonce == "" or not p.hides_nonces
+    return
+  nonion.put_attribute(d, n, "nonce", nonion.Space.plain, "")
+  p.nonces[n] = nonce
+
+# What Transfers count as.
+fn policy_kind(what: Transfers) -> text
+  match what
+    Transfers.fetch, Transfers.ask, Transfers.events, Transfers.nothing
+      return "connect-src"
+    Transfers.module, Transfers.imported
+      return "script-src-elem"
+    Transfers.worker
+      return "worker-src"
+    Transfers.film
+      return "media-src"
+    else
+      return ""
+
+# A `base` element that may not say where addresses count from.
+fn check_base(e: Engine, p: Page, d: nonion.Document, n: int)
+  if not nonion.has_attribute(d, n, "href")
+    return
+  know_policies(e, p)
+  if length(p.policies) == 0
+    return
+  let words = nonion.attribute(d, n, "href")
+  let to = Address()
+  let own = page_address(d)
+  if d.base_from != ""
+    own = d.base_from
+  if address_from(words, own, to) and not may_get(e, p, d, Asked(kind="base-uri", address=address_text(to), node=n))
+    d.bad_bases[words] = true
+    p.base_for = -1

@@ -79,6 +79,7 @@ use intl
 use people
 use wordings
 use calendar
+use policy
 use popups
 use geometry
 use drawings
@@ -523,6 +524,8 @@ record Transfer
   with_cookies=false
   asks_first=false
   later:[Want]
+  # What the policies of the page were asked about it.
+  asked:[Asked]
 
 # What a script asks for and waits for, see `question_at`: a file, or with `Wants.alert` something for the person. `own` is what `asks_with` was,
 # and `page` the page that wants it, the same as for `enter_page`.
@@ -859,7 +862,15 @@ record Page
   # those can have words of the file in them.
   closed_sheets: {text: bool}
   leave_sheets: {text: bool}
+  # What `integrity` says of a sheet, by its name.
+  sheet_sums:{text: text}
   closed_scripts: {text: bool}
+  # See policy.na. `module_asked` is what the last module in the page was asked with, for those that it needs.
+  policies: [Policy]
+  knows_policies = false
+  hides_nonces = false
+  nonces: {int: text}
+  module_nonce = ""
   hides_mistakes = false
   sheet_links: [int]
   pictures: {text: Shot}
@@ -1070,6 +1081,22 @@ fn tidy(e: Engine)
 
 fn has_page(e: Engine, i: int) -> bool
   return is_at_work(e, i) and not e.pages[i].is_worker
+
+# Whether the website lets this page load an address, for what the program gets by itself. `kind` is "sheet", "picture", "font", "film",
+# "frame", "form" for where a form goes, or "object". `moved` is true for an address that another one led to. When not, the page hears of it,
+# so ask only once for each load. Scripts and what they ask for have been through this already.
+fn may_load(e: Engine, kind: text, address: text, moved: bool) -> bool
+  let name = "img-src"
+  if kind == "sheet"
+    name = "style-src-elem"
+  else if kind == "font" or kind == "frame" or kind == "object"
+    name = kind + "-src"
+  else if kind == "film"
+    name = "media-src"
+  else if kind == "form"
+    name = "form-action"
+  let p = e.pages[e.realm]
+  return may_get(e, p, p.documents[0], Asked(kind=name, address=address, moved=moved))
 
 fn enter_page(e: Engine, i: int)
   enter_realm(e, i)
@@ -1305,6 +1332,10 @@ fn bases_are(e: Engine, number: int, names: [text], versions: [int])
 fn got_sheet(e: Engine, name: text, words: text, there: bool)
   let p = e.pages[e.realm]
   let d = p.documents[0]
+  if there and contains(p.sheet_sums, name) and not fits_sums(p.sheet_sums[name], words)
+    say(p, "error", "the hash in `integrity` doesn't fit " + name)
+    got_sheet(e, name, "", false)
+    return
   p.looks[0].files[name] = words
   styles_changed(d)
   close_sheet(p, d, name, full_address(p, d, name))
@@ -1315,6 +1346,16 @@ fn got_sheet_from(e: Engine, name: text, words: text, address: text, headers: [t
   let d = p.documents[0]
   if not opens_sheet(p, d, name, address, headers)
     say(p, "error", "the server doesn't let this page read " + address)
+    got_sheet(e, name, "", false)
+    return
+  if contains(p.sheet_sums, name) and not contains(p.leave_sheets, name) and is_elsewhere(p, d, address)
+    # Without `crossorigin`, nobody may learn anything about it.
+    say(p, "error", "`integrity` needs `crossorigin` for " + address)
+    got_sheet(e, name, "", false)
+    return
+  let type = lower_ascii(trim(split(arrival_header(Arrival(headers=copy(headers)), "content-type"), ";")[0]))
+  if type != "" and type != "text/css" and (d.quirks != nonion.Quirks.full or is_elsewhere(p, d, address))
+    say(p, "error", f"a style sheet can't be `{type}`: " + address)
     got_sheet(e, name, "", false)
     return
   let opened = get(p.closed_sheets, name, true) == false
