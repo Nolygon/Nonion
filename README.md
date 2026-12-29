@@ -1,14 +1,14 @@
-<p align="center"><img src="https://raw.githubusercontent.com/kynthesis/Nonion/main/assets/logo/nonion_logo.png" alt="Nonion logo: a cream cat sitting inside a grey onion, cut open to show its layers" width="320"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/Nolygon/Nonion/main/assets/logo/nonion_logo.png" alt="Nonion logo: a cream cat sitting inside a grey onion, cut open to show its layers" width="320"></p>
 
 # Nonion
 
-An open-source web engine, made for AI first and written in [Noira](https://github.com/kynthesis/Noira).
+An open-source web engine, made for AI first and written in [Noira](https://github.com/Nolygon/Noira).
 
 **Status:** early. Nonion shows simple pages with text, tables, pictures, flexible boxes and grids in a window. You can follow links between saved pages, and fill in and send forms. It can get pages from the internet, over connections that it encrypts itself. It has an engine for JavaScript of its own, and pages can run their scripts since version 0.0.30, but its window doesn't do that yet, so most websites don't look right. Names can still change.
 
-<p align="center"><img src="https://raw.githubusercontent.com/kynthesis/Nonion/main/assets/article.png" alt="An article about onions in a Nonion window, with a picture at the side, lists, a table and a piece of code" width="560"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/Nolygon/Nonion/main/assets/article.png" alt="An article about onions in a Nonion window, with a picture at the side, lists, a table and a piece of code" width="560"></p>
 
-`view.na` shows a page like this one in a [Noice](https://github.com/kynthesis/Noice) window. The page is in `tests/pages`. Alt with the arrows left and right goes back and forward, and a page is still as you left it, with what you typed.
+`view.na` shows a page like this one in a [Noice](https://github.com/Nolygon/Noice) window. The page is in `tests/pages`. Alt with the arrows left and right goes back and forward, and a page is still as you left it, with what you typed.
 
 ## What it looks like
 
@@ -60,7 +60,7 @@ All nodes are in the list `page.nodes`. Each one has `kind`, `parent`, `first`, 
 
 After the mouse or a key did something, `page.stale` says what to do again: 0 for nothing, 1 for `paint`, 2 for everything from `make_plan` on, and 3 for everything from `dress` on. Set it back to 0 afterwards. `page.wishes` has what the page wants of the program: to open an address, to send a form, to scroll somewhere, or to show a warning at a field. `page.copied` is what goes onto the clipboard.
 
-It doesn't draw or read fonts either. After `make_plan`, the program says how large the letters of each font in `plan.faces` are and how wide they are on average, how wide each word in `plan.words` is and how large each picture in `plan.pictures` is. Then come `lay_out` and `paint`. A picture that can't be loaded gets the width -2, so that its text shows instead. SVG drawings in the page come as pictures whose address begins with `data:`. Text in them is a `<letters>` there, and `letters_drawn` of `libraries/canvas` turns those into lines with the fonts of the program. When a picture has `shape`, all of its dots have to be white, because `Draw.tinted` draws it in a color of the page. `view.na` does all of it, except for the fonts that a page brings along. [Nofu](https://github.com/kynthesis/Nofu) loads those too. `font_choices` says which files a page needs, and `font_from` unpacks them (WOFF2 with Brotli, and WOFF) and takes one weight out of a file that has them all.
+It doesn't draw or read fonts either. After `make_plan`, the program says how large the letters of each font in `plan.faces` are and how wide they are on average, how wide each word in `plan.words` is and how large each picture in `plan.pictures` is. Then come `lay_out` and `paint`. A picture that can't be loaded gets the width -2, so that its text shows instead. SVG drawings in the page come as pictures whose address begins with `data:`. Text in them is a `<letters>` there, and `letters_drawn` of `libraries/canvas` turns those into lines with the fonts of the program. When a picture has `shape`, all of its dots have to be white, because `Draw.tinted` draws it in a color of the page. `view.na` does all of it, except for the fonts that a page brings along. [Nofu](https://github.com/Nolygon/Nofu) loads those too. `font_choices` says which files a page needs, and `font_from` unpacks them (WOFF2 with Brotli, and WOFF) and takes one weight out of a file that has them all.
 
 ## Opening websites
 
@@ -174,7 +174,7 @@ Streams work too, with 1,214 of 1,312 public tests right. That includes streams 
 
 Elements can move with `moveBefore`, which keeps focus and doesn't load frames again. Forms send the `formdata` event, and what a script changes there is what gets sent.
 
-`Worker` and `BroadcastChannel` work, with 1,006 of 1,301 public tests right. A worker doesn't run on a thread of its own. It takes turns with its page, one step after the other, so it can't use more than one core, but the page and the program need nothing new for it. `SharedWorker` is missing.
+`Worker` and `BroadcastChannel` work, with 1,006 of 1,301 public tests right. A worker doesn't run on a thread of its own. It takes turns with its page, one step after the other, so it can't use more than one core, but the page and the program need nothing new for it.
 
 `SharedWorker` works between the frames of one page. Two tabs don't share one yet, because each tab is a process of its own. Messages arrive in the order in which they were sent, also between frames, workers and ports.
 
@@ -257,7 +257,7 @@ What is missing: `Temporal`, `Intl.DurationFormat`, tail calls, and threads for 
 
 ## Try it
 
-Nonion needs Noira 0.3.131 or newer. The latest release of Noira is older than that, so [build Noira yourself](https://github.com/kynthesis/Noira#install) for now.
+Nonion needs Noira 0.3.131 or newer. The latest release of Noira is older than that, so [build Noira yourself](https://github.com/Nolygon/Noira#install) for now.
 
 ```
 noira build main.na --out nonion
@@ -269,7 +269,7 @@ nonion --do steps.txt page.html
 
 `--do` uses a page as a person would, with steps such as `click 40 12`, `type Hello` and `key Tab`, and prints what is in its fields. `main.na` lists all steps.
 
-The window needs Noice 0.1.149 or newer, and Noice needs Noira 0.3.160. Put the folder `libraries/noice` from [its repository](https://github.com/kynthesis/Noice) next to `libraries/nonion`:
+The window needs Noice 0.1.149 or newer, and Noice needs Noira 0.3.160. Put the folder `libraries/noice` from [its repository](https://github.com/Nolygon/Noice) next to `libraries/nonion`:
 
 ```
 noira build view.na --out view
@@ -418,6 +418,6 @@ If you want to see Nonion happen, you can [sponsor its development on GitHub](ht
 
 ## License
 
-[Apache 2.0](https://github.com/kynthesis/Nonion/blob/main/LICENSE). Some tables come from the HTML standard, and [NOTICES.txt](https://github.com/kynthesis/Nonion/blob/main/libraries/nonion/NOTICES.txt) has its license, and the one for the list of words that is part of Brotli. The list of authorities in `libraries/fetch/roots.pem` comes from Mozilla and has [a license of its own](https://github.com/kynthesis/Nonion/blob/main/libraries/fetch/NOTICES.txt). [Another file](https://github.com/kynthesis/Nonion/blob/main/libraries/script/NOTICES.txt) has the notices for the parts of `libraries/script` that come from others.
+[Apache 2.0](https://github.com/Nolygon/Nonion/blob/main/LICENSE). Some tables come from the HTML standard, and [NOTICES.txt](https://github.com/Nolygon/Nonion/blob/main/libraries/nonion/NOTICES.txt) has its license, and the one for the list of words that is part of Brotli. The list of authorities in `libraries/fetch/roots.pem` comes from Mozilla and has [a license of its own](https://github.com/Nolygon/Nonion/blob/main/libraries/fetch/NOTICES.txt). [Another file](https://github.com/Nolygon/Nonion/blob/main/libraries/script/NOTICES.txt) has the notices for the parts of `libraries/script` that come from others.
 
-A changed version needs a name of its own, and [NAMES.md](https://github.com/kynthesis/Nonion/blob/main/NAMES.md) says how you can use ours.
+A changed version needs a name of its own, and [NAMES.md](https://github.com/Nolygon/Nonion/blob/main/NAMES.md) says how you can use ours.
