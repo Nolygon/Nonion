@@ -53,7 +53,9 @@ record Known
   inherited=true
   # What `syntax` says when that is a single kind of value, such as "<angle>". Then it's worked out like any other property.
   kind=""
-record Customs items:{int: Custom}
+# The custom properties of a style: only what differs from those at `above` in `customs`, or all of them when that is -1. One that is gone
+# here has a `from` below 0.
+record Customs items:{int: Custom} above=-1
 
 fn new_looks_of(width: number, height: number) -> Looks
   let l = Looks(width=width, height=height)
@@ -2008,12 +2010,13 @@ fn block_like(display: int) -> int
 
 const most_cuts = 20000
 
+# Pages have thousands of custom properties at the top, and many elements add a few. So those only keep what they add.
 fn add_customs(l: Looks, d: Document, s: Style, own: {int: int})
-  let all = copy(l.customs[s.customs])
-  let above = l.customs[s.customs]
+  let all = Customs(above=int(s.customs))
   let open: {int: int} = {}
-  for name, declared in own
-    settle_custom(l, d, all, above, own, name, open, 0)
+  for name, _declared in own
+    settle_custom(l, d, all, own, name, open, 0)
+  join_customs(l, all)
   push(l.customs, all)
   s.customs = length(l.customs) - 1
   s.handed = s.customs
@@ -2023,19 +2026,42 @@ fn add_customs(l: Looks, d: Document, s: Style, own: {int: int})
       if not l.known[name].inherited
         push(kept, name)
   if length(kept) > 0
-    let rest = copy(l.customs[s.customs])
+    let rest = Customs(above=int(s.customs))
     for name in kept
       drop_custom(rest, name)
+    join_customs(l, rest)
     push(l.customs, rest)
     s.handed = length(l.customs) - 1
 
-fn drop_custom(all: Customs, name: int)
+# Takes in those above as long as they are few, so that nobody has to look in more than a few places: each has more than twice as many as
+# the one below it.
+fn join_customs(l: Looks, all: Customs)
+  while all.above >= 0
+    let above = all.above
+    if length(l.customs[above].items) > max(32, 2 * length(all.items))
+      return
+    for name, one in l.customs[above].items
+      if not contains(all.items, name)
+        all.items[name] = Custom(from=one.from, to=one.to)
+    all.above = l.customs[above].above
+
+# What a custom property is, with a `from` below 0 when nobody set it.
+fn custom_of(l: Looks, all: Customs, name: int) -> Custom
   if contains(all.items, name)
-    remove(all.items, name)
+    return Custom(from=all.items[name].from, to=all.items[name].to)
+  let at = all.above
+  while at >= 0
+    if contains(l.customs[at].items, name)
+      return Custom(from=l.customs[at].items[name].from, to=l.customs[at].items[name].to)
+    at = l.customs[at].above
+  return Custom(from=-1, to=-1)
+
+fn drop_custom(all: Customs, name: int)
+  all.items[name] = Custom(from=-1, to=-1)
 
 # Fills one of an element's own custom properties, after the ones that it needs. `open` has 1 for what is being filled and 2 for what
 # is done, so a property that needs itself is found.
-fn settle_custom(l: Looks, d: Document, all: Customs, above: Customs, own: {int: int}, name: int, open: {int: int}, depth: int)
+fn settle_custom(l: Looks, d: Document, all: Customs, own: {int: int}, name: int, open: {int: int}, depth: int)
   if get(open, name, 0) == 2
     return
   if get(open, name, 0) == 1 or depth > 100
@@ -2063,7 +2089,7 @@ fn settle_custom(l: Looks, d: Document, all: Customs, above: Customs, own: {int:
         if l.cuts[word].sign == Sign.ident
           let other = name_id(d, cut_text(l, word))
           if contains(own, other)
-            settle_custom(l, d, all, above, own, other, open, depth + 1)
+            settle_custom(l, d, all, own, other, open, depth + 1)
     if get(open, name, 0) == 2
       # It needed itself.
       return
@@ -2100,13 +2126,13 @@ fn put_values(l: Looks, d: Document, all: Customs, from: int, to: int, first: in
       if next < end and l.cuts[next].sign != Sign.comma
         return false
       let name = name_id(d, cut_text(l, word))
-      if contains(all.items, name)
-        let value = all.items[name]
+      let value = custom_of(l, all, name)
+      if value.from >= 0
         for i in value.from..value.to
           push(l.cuts, copy(l.cuts[i]))
       else if begins_known(l, name)
-        let value = l.known[name]
-        for i in value.from..value.to
+        let first_one = l.known[name]
+        for i in first_one.from..first_one.to
           push(l.cuts, copy(l.cuts[i]))
       else
         if next >= end or not put_values(l, d, all, next + 1, end, first, depth + 1)
