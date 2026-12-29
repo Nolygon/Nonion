@@ -207,6 +207,10 @@ fn watch_cache_promise(e: Engine, promise: int)
   never_mind(e, promise)
 
 fn cache_body(e: Engine, p: Page, pair: CachePair, response: int, fetched: bool) -> int
+  # An opaque response keeps its bytes behind the filter, including across cache storage.
+  pair.kind = text_from(e, field(e, response, 5))
+  if not fetched and pair.kind == "opaque" and is_object(field(e, response, 8))
+    response = field(e, response, 8)
   pair.status = field_int(e, response, 0)
   if pair.status == 206 or fetched and (pair.status < 200 or pair.status >= 300)
     throw_type(e, "this answer can't go into a cache")
@@ -220,7 +224,6 @@ fn cache_body(e: Engine, p: Page, pair: CachePair, response: int, fetched: bool)
     throw_type(e, "somebody reads this answer already")
     return 0
   pair.address = text_from(e, field(e, response, 1))
-  pair.kind = text_from(e, field(e, response, 5))
   pair.words = text_from(e, field(e, response, 6))
   pair.redirected = field(e, response, 7) == true_value
   pair.headers = cache_headers(e, response)
@@ -288,6 +291,11 @@ fn cached_response(e: Engine, p: Page, pair: CachePair, body_bytes: text) -> int
   set_field(e, out, 5, text_value(e, pair.kind))
   set_field(e, out, 7, truth(pair.redirected))
   restore_headers(e, out, pair.headers)
+  if pair.kind == "opaque"
+    let filtered = new_response(e, p, 0, "", null_value)
+    set_field(e, filtered, 5, text_value(e, "opaque"))
+    set_field(e, filtered, 8, out)
+    return filtered
   return out
 
 fn cached_request(e: Engine, p: Page, pair: CachePair) -> int

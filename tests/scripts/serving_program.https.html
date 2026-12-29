@@ -1,0 +1,38 @@
+<!doctype html>
+<body><div id="target"></div><script>
+// All output lines measured in headless Edge on loopback. Only the harness forces
+// a new engine for the frame and assigns load numbers. Edge did not check those steps.
+(async () => {
+  const sw = navigator.serviceWorker;
+  const reg = await sw.register('serving-program.js');
+  await sw.ready;
+  if (!sw.controller) await new Promise(done => sw.oncontrollerchange = done);
+  const sheet = name => new Promise(done => {
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.onload = () => done('loaded');
+    link.onerror = () => done('error');
+    if (name.endsWith('?bad')) link.integrity = 'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+    link.href = name;
+    document.head.appendChild(link);
+  });
+  console.log('sheet', await sheet('program.css'), getComputedStyle(document.getElementById('target')).width);
+  console.log('failure', await sheet('program-error.css'));
+  console.log('integrity', await sheet('program.css?bad'));
+  const picture = name => new Promise(done => {
+    const img = new Image();
+    img.onload = () => done(img.naturalWidth);
+    img.onerror = () => done('error');
+    img.src = name;
+    document.body.appendChild(img);
+  });
+  console.log('pictures', ...await Promise.all([picture('program.png'), picture('program-miss.png')]));
+  const message = new Promise(done => window.onmessage = e => done(e.data));
+  const frame = document.createElement('iframe');
+  frame.src = 'program-frame';
+  document.body.appendChild(frame);
+  console.log('frame', ...await message);
+  frame.remove();
+  console.log('removed', await reg.unregister());
+})();
+</script>

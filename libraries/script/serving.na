@@ -1,5 +1,4 @@
-# Service workers. They answer the loads that scripts make in their pages. Pages themselves, pictures, style sheets and frames are loaded by the
-# program and don't go through them yet. That's why the program has to turn them on, with `Engine.serves`.
+# Service workers share fetch dispatch and body reading between scripts and the program.
 
 # How long the start of a page waits for one that was kept, in milliseconds.
 const most_restoring = 2000.0
@@ -45,6 +44,12 @@ record ServiceJob
   imports:{text: Imported}
 
 record Interception
+  program=false
+  mode=""
+  destination=""
+  referrer=""
+  resulting=""
+  signal=undefined
   worker=undefined
   number=0
   until:number64
@@ -72,6 +77,7 @@ fn mark_serving(e: Engine, p: Page)
     mark_value(e, job.worker)
   for load in p.interceptions
     mark_value(e, load.worker)
+    mark_value(e, load.signal)
     mark_value(e, load.event)
     mark_value(e, load.reading)
     mark_value(e, load.stream)
@@ -210,7 +216,10 @@ fn serve_do(e: Engine, p: Page, d: nonion.Document, what: ServeDo, o: int, f: in
       return field(e, o, 3)
     ServeDo.swState
       return field(e, o, 4)
-    ServeDo.swEnable, ServeDo.swDisable
+    ServeDo.swEnable
+      throw_dom(e, p, "NotSupportedError", "navigation preload is unavailable")
+      return as_promise(e)
+    ServeDo.swDisable
       return fine_promise(e, undefined)
     ServeDo.swHeader
       let value = text_arg(e, f, 0)
@@ -342,15 +351,15 @@ fn service_client_call(e: Engine, p: Page, what: ServeDo, f: int) -> int
     if p.service_phase != "activating" and p.service_phase != "activated"
       throw_dom(e, p, "InvalidStateError", "only an active worker can claim clients")
       return as_promise(e)
-    if service_match(e, q, page_address(q.documents[0])) == field(e, p.worker_object, 5)
+    if not q.before_page and service_match(e, q, page_address(q.documents[0])) == field(e, p.worker_object, 5)
       service_control(e, q, p.worker_object)
     return fine_promise(e, undefined)
   if what == ServeDo.swClient
-    if id == q.client_id
+    if not q.before_page and id == q.client_id
       return fine_promise(e, p.service_client)
     return fine_promise(e, undefined)
   let list = new_list_with(e, 0)
-  if (include or q.controller == p.worker_object) and (kind == "window" or kind == "all")
+  if not q.before_page and (include or q.controller == p.worker_object) and (kind == "window" or kind == "all")
     push_to_list(e, list, p.service_client)
   return fine_promise(e, list)
 
@@ -834,23 +843,41 @@ fn intercept_service(e: Engine, p: Page, number: int, credentials: text)
 
 fn service_fetch(e: Engine, p: Page, q: Page, load: Interception, want: Want, mode: text)
   let pair = CachePair(url=want.address, sent=copy(want.headers), options=[mode, load.credentials, want.redirects, "default", "", "about:client"])
-  let t = p.transfers[transfer_at(p, load.number)]
-  if t.what == Transfers.fetch
-    for i in 0..3
-      pair.options[i + 3] = text_from(e, field(e, t.value, i + 11))
+  let body = undefined
+  if load.program
+    pair.options[5] = load.referrer
+  else
+    let t = p.transfers[transfer_at(p, load.number)]
+    if t.what == Transfers.script or t.what == Transfers.module
+      load.destination = "script"
+    if t.what == Transfers.fetch
+      for i in 0..3
+        pair.options[i + 3] = text_from(e, field(e, t.value, i + 11))
+      if t.hops == 0
+        body = field(e, t.value, 3)
   let request = cached_request(e, q, pair)
   keep(e, request)
   set_field(e, request, 0, text_value(e, want.method))
-  if t.what == Transfers.fetch and t.hops == 0
-    set_field(e, request, 3, field(e, t.value, 3))
+  if load.destination != ""
+    set_field(e, request, 6, text_value(e, load.destination))
+  if load.program
+    load.signal = new_signal(e, q)
+    set_field(e, request, 8, load.signal)
+  if body != undefined
+    set_field(e, request, 3, body)
   else if want.body != ""
     set_field(e, request, 3, byte_letters(e, want.body))
   let event = new_event(e, q, "FetchEvent", "fetch", bit_trusted + bit_cancelable)
   load.event = event
+  keep(e, event)
   let handled = new_promise(e)
   watch_cache_promise(e, handled)
   set_event_more(e, event, EventDo.eventRequest, request)
-  set_event_more(e, event, EventDo.eventClientId, text_value(e, p.client_id))
+  let client = p.client_id
+  if mode == "navigate"
+    client = ""
+  set_event_more(e, event, EventDo.eventClientId, text_value(e, client))
+  set_event_more(e, event, EventDo.eventResultingClientId, text_value(e, load.resulting))
   set_event_more(e, event, EventDo.eventHandled, handled)
   set_event_more(e, event, EventDo.eventPreloadResponse, fine_promise(e, undefined))
   let deadline = e.until
@@ -885,8 +912,14 @@ fn service_answer(e: Engine, q: Page, load: Interception, mode: text, redirect: 
   let redirected = field(e, response, 7) == true_value
   if kind == "error" or kind == "opaque" and mode != "no-cors" or kind == "opaqueredirect" and redirect != "manual" or kind == "cors" and mode == "same-origin" or redirected and redirect != "follow"
     return
+  if load.program and kind == "opaqueredirect"
+    return
+  if load.program and kind == "opaque"
+    response = field(e, response, 8)
+    if not is_object(response)
+      return
   let status = field_int(e, response, 0)
-  if status == 0 and kind != "opaque" and kind != "opaqueredirect"
+  if status == 0 and (load.program or kind != "opaque" and kind != "opaqueredirect")
     return
   let answer = load.answer[0]
   answer.failed = false
@@ -896,12 +929,15 @@ fn service_answer(e: Engine, q: Page, load: Interception, mode: text, redirect: 
   if answer.address == ""
     answer.address = url
   answer.words = text_from(e, field(e, response, 6))
-  if kind == "opaque" or kind == "opaqueredirect"
+  if not load.program and (kind == "opaque" or kind == "opaqueredirect")
     answer.status = 0
     return
   answer.redirected = redirected
   answer.headers = cache_headers(e, response)
-  if contains([301, 302, 303, 307, 308], status)
+  if load.program and mode == "navigate" and contains([301, 302, 303, 307, 308], status)
+    answer.failed = true
+    return
+  if not load.program and contains([301, 302, 303, 307, 308], status)
     if redirect == "error"
       answer.failed = true
       return
@@ -963,9 +999,16 @@ fn follow_service(e: Engine, p: Page, i: int, load: Interception)
 fn step_interception(e: Engine, p: Page) -> bool
   for at in 0..length(p.interceptions)
     let pending = p.interceptions[at]
-    let i = transfer_at(p, pending.number)
+    let i = -1
+    if not pending.program
+      i = transfer_at(p, pending.number)
     let j = worker_page(e, pending.worker)
-    if i < 0
+    if pending.program and (j < 0 or page_time(p) >= pending.until)
+      let expired = remove(p.interceptions, at)
+      push(e.service_done, ServiceAnswer(number=expired.number, network=true))
+      abort_service_load(e, expired)
+      return true
+    if not pending.program and i < 0
       let gone = remove(p.interceptions, at)
       if j >= 0 and gone.stream != undefined
         keep(e, gone.stream)
@@ -991,6 +1034,8 @@ fn step_interception(e: Engine, p: Page) -> bool
     keep(e, load.worker)
     keep(e, load.event)
     keep(e, load.reading)
+    keep(e, load.stream)
+    keep(e, load.signal)
     if j < 0
       p.transfers[i].asks_first = false
       push(p.arrivals, Arrival(number=load.number, failed=true))
@@ -998,11 +1043,15 @@ fn step_interception(e: Engine, p: Page) -> bool
     let q = e.pages[j]
     enter_realm(e, j)
     if load.event == undefined
-      if p.transfers[i].asks_first
+      if load.program
+        service_fetch(e, p, q, load, load.network[0], load.mode)
+      else if p.transfers[i].asks_first
         let want = copy(p.transfers[i].later[0])
         service_fetch(e, p, q, load, want, p.transfers[i].mode)
       else
         service_fetch(e, p, q, load, load.network[0], p.transfers[i].mode)
+    else if load.program and load.reading == undefined
+      service_answer(e, q, load, load.mode, load.network[0].redirects, load.network[0].address)
     else if load.reading == undefined
       let redirect = load.network[0].redirects
       if p.transfers[i].asks_first
@@ -1026,8 +1075,20 @@ fn step_interception(e: Engine, p: Page) -> bool
     keep(e, load.reading)
     keep(e, load.stream)
     keep(e, load.event)
+    keep(e, load.signal)
     after_callback(e, q)
     enter_realm(e, p.number)
+    if load.program
+      if not p.in_use or page_time(p) >= load.until or e.stopped
+        push(e.service_done, ServiceAnswer(number=load.number, network=true))
+        abort_service_load(e, load)
+      else if done
+        finish_program_load(e, p, load)
+      else if load.event == undefined
+        push(e.service_done, ServiceAnswer(number=load.number, network=true))
+      else
+        push(p.interceptions, load)
+      return true
     i = transfer_at(p, load.number)
     if not p.in_use or i < 0
       if p.in_use and load.reading != undefined
@@ -1047,6 +1108,54 @@ fn step_interception(e: Engine, p: Page) -> bool
       push(p.interceptions, load)
     return true
   return false
+
+fn abort_service_load(e: Engine, load: Interception)
+  let i = worker_page(e, load.worker)
+  if i < 0 or load.signal == undefined
+    return
+  let was = e.realm
+  keep(e, load.signal)
+  keep(e, load.stream)
+  keep(e, load.event)
+  enter_realm(e, i)
+  let q = e.pages[i]
+  begin_clock(e)
+  if e.until == 0.0 or e.most_time > 30000.0
+    e.until = time_now() + 30000.0
+  let reason = new_mistake(e, q, "AbortError", "the load ended")
+  keep(e, reason)
+  if load.event != undefined
+    let at = find(q.service_wait, load.event)
+    if at >= 0
+      remove(q.service_wait, at)
+    let handled = event_more(e, load.event, EventDo.eventHandled)
+    if own_cell(e, handled, 0) == whole_0
+      reject_promise(e, handled, reason)
+  abort_signal(e, q, q.documents[0], load.signal, reason)
+  if load.stream != undefined
+    watch_cache_promise(e, cancel_readable(e, load.stream, undefined))
+  after_callback(e, q)
+  enter_realm(e, was)
+
+fn finish_program_load(e: Engine, p: Page, load: Interception)
+  let one = load.answer[0]
+  let readable = one.kind != "opaque"
+  if not one.failed and load.destination == "style"
+    for name, sums in p.sheet_sums
+      if full_address(p, p.documents[0], name) == load.network[0].address and (not readable or not fits_all(sums, one.body))
+        one.failed = true
+        break
+  if not one.failed and before_hash(one.address) != before_hash(load.network[0].address) and load.destination != "document"
+    let kind = load.destination
+    if kind == "style"
+      kind = "sheet"
+    else if kind == "iframe"
+      kind = "frame"
+    one.failed = not may_load(e, kind, one.address, true)
+  if one.failed
+    push(e.service_done, ServiceAnswer(number=load.number, failed=true))
+  else
+    push(e.service_done, ServiceAnswer(number=load.number, status=one.status, words=one.words, headers=copy(one.headers), address=one.address, readable=readable, body=one.body))
 
 # One snapshot per origin. A write reopens exclusively and merges only changed scopes.
 record ServiceSite
@@ -1074,9 +1183,10 @@ fn open_services(e: Engine, p: Page)
   if p.service_container != undefined
     return
   p.service_container = new_thing(e, p, "ServiceWorkerContainer", 0)
-  p.client_id = random_id(e)
-  if e.thrown
-    e.thrown = false
+  if p.client_id == ""
+    p.client_id = random_id(e)
+    if e.thrown
+      e.thrown = false
   p.service_origin = origin_text(own_parts(p, p.documents[0]))
   let site = service_site(e, p.service_origin)
   if not e.keeps_bases

@@ -467,6 +467,7 @@ fn quoted_after(what: text, mark: text) -> text
 # Requests and answers: 0 the method or the status, 1 the address, 2 the headers, 3 the bytes of the body or null, 4 whether it was read, 5 the
 # type of an answer or the mode of a request, 6 the words of the status, 7 whether it went over another address, 8 a signal, 9 whether cookies go
 # along, 10 what to do when the server names another address, 11 how to use what was kept, 12 a hash, 13 the referrer.
+# Requests use 6 for destination. An opaque Response keeps its private response in 8.
 const request_fields = 15
 # The body as a stream, once somebody asked for it or gave it.
 const body_field = 14
@@ -889,7 +890,7 @@ fn begin_load(e: Engine, p: Page, d: nonion.Document, take one: Transfer, method
     return number
   let sends = credentials == "include" or credentials == "same-origin" and not other
   one.with_cookies = sends
-  let want = Want(what=Wants.load, number=number, address=address_text(there), method=method, headers=copy(headers), body=body, words=one_word(one.what), sends_cookies=sends, redirects=redirects, in_pieces=(one.what == Transfers.fetch and one.asked[0].sums == "") or one.what == Transfers.events)
+  let want = Want(what=Wants.load, number=number, address=address_text(there), method=method, headers=copy(headers), body=body, words=one_word(one.what), sends_cookies=sends, redirects=redirects, in_pieces=(one.what == Transfers.fetch and one.asked[0].sums == "" and not (e.serves and other and mode == "no-cors")) or one.what == Transfers.events)
   if other and mode == "cors" or method != "GET" and method != "HEAD"
     push(want.headers, "origin", origin_text(here))
   let special: [text] = []
@@ -1079,6 +1080,12 @@ fn arrive(e: Engine, p: Page, d: nonion.Document, take one: Arrival)
           p.transfers[at].what = Transfers.stream
           p.transfers[at].target = stream
       if opaque
+        if e.serves and one.kind != "opaqueredirect"
+          let inner = new_response(e, p, one.status, one.words, byte_letters(e, one.body))
+          set_field(e, inner, 1, text_value(e, one.address))
+          set_field(e, inner, 7, truth(t.hops > 0 or one.redirected))
+          take_headers(e, p, field(e, field(e, inner, 2), 0), one, false)
+          set_field(e, out, 8, inner)
         set_field(e, out, 0, whole_0)
         set_field(e, out, 5, text_value(e, "opaque"))
         if one.kind == "opaqueredirect"
@@ -1216,6 +1223,8 @@ fn load_do(e: Engine, p: Page, d: nonion.Document, what: WindowDo, o: int, n: in
     WindowDo.requestReferrer
       return field(e, o, 13)
     WindowDo.destination
+      if field(e, o, 6) != undefined
+        return field(e, o, 6)
       return letters_of_nothing(e)
     WindowDo.keepalive
       return false_value

@@ -312,6 +312,7 @@ record Engine
   serves=false
   bases: [Database]
   service_sites: [ServiceSite]
+  service_done: [ServiceAnswer]
   cache_sites: [CacheSite]
   cache_jobs: [CacheJob]
   packings: {int: fetch.Repacker}
@@ -724,6 +725,8 @@ record Page
   service_jobs: [ServiceJob]
   interceptions: [Interception]
   client_id = ""
+  next_client = ""
+  before_page = false
   service = undefined
   service_phase = ""
   service_event = undefined
@@ -1303,6 +1306,8 @@ fn may_load(e: Engine, kind: text, address: text, moved: bool) -> bool
   let name = "img-src"
   if kind == "sheet"
     name = "style-src-elem"
+  else if kind == "script"
+    name = "script-src-elem"
   else if kind == "font" or kind == "frame" or kind == "object"
     name = kind + "-src"
   else if kind == "film"
@@ -1361,7 +1366,7 @@ fn next_time(e: Engine) -> number64
         if best < 0.0 or left < best
           best = left
       for load in p.interceptions
-        if load.event == undefined
+        if load.event == undefined or load.program
           let left = max(load.until - now, 0.0)
           if best < 0.0 or left < best
             best = left
@@ -1656,3 +1661,142 @@ fn got_picture(e: Engine, address: text, w: number, h: number)
         picture_for_worker(e, q, join(slice(parts, 2, length(parts)), " "), w, h)
     return
   picture_came(e, p, p.documents[0], address, w, h)
+
+# Loads made by the program. Numbers are unique among outstanding asks in this engine.
+# A network answer means do the original load. A failed answer is a network error.
+# Otherwise body holds bytes as in got_load. Never expose unreadable bytes or headers to scripts.
+record ServiceAnswer
+  number=0
+  network=false
+  failed=false
+  status=0
+  words=""
+  headers:[text]
+  address=""
+  readable=false
+  body=""
+
+# Start with new_engine, serves and keeps_bases. Use the origin's already known database
+# names. With no worker file, go straight to the ordinary network load and begin_page.
+fn has_service_file(origin: text, names: [text]) -> bool
+  return contains(names, service_file(origin))
+
+# Only for an origin with a worker file. Reserve the destination window and its client id
+# before reading any HTML. Pump run_page, next_time and the usual wants (including bases)
+# until service_page_ready. Then ask_service with navigate, document (or iframe) and 0.
+fn begin_service_page(e: Engine, address: text, take looks: nonion.Looks, around: PagesAround)
+  if not e.serves or length(e.pages) != 0
+    return
+  let page = nonion.begin_reading("")
+  page.address = address
+  begin_page_in_frame(e, page, looks, around)
+  let p = e.pages[0]
+  p.before_page = true
+  if may_cache(e, p)
+    p.service_starting = true
+    open_services(e, p)
+
+fn service_page_ready(e: Engine) -> bool
+  return e.serves and has_page(e, 0) and e.pages[0].before_page and not e.pages[0].service_starting
+
+# Once the answer (or the network) supplies a document, set its address and policies as
+# usual and finish instead of calling begin_page. Start over for a different navigation URL.
+fn finish_service_page(e: Engine, take page: nonion.Document) -> bool
+  if not service_page_ready(e) or page.address != e.pages[0].documents[0].address
+    return false
+  enter_realm(e, 0)
+  let p = e.pages[0]
+  page.scripted = true
+  page.keeps_styles = true
+  page.asks_first = true
+  p.documents[0] = page
+  p.knows_policies = false
+  know_policies(e, p)
+  p.before_page = false
+  return true
+
+# For subresources client is the page number. Use the controller even for resources
+# outside its scope. For an in-engine iframe pass the frame
+# number from Wants.frame. Use absolute URLs, header name/value pairs without cookies,
+# and Fetch mode and destination strings. Run the usual initial policy checks first.
+# False goes straight to the network. Otherwise pump as above and drain service_answers.
+# Call end_service_ask before discarding a pending load or replacing its client.
+fn ask_service(e: Engine, number: int, address: text, mode: text, destination: text, method: text, headers: [text], referrer: text, client: int) -> bool
+  if not e.serves or length(headers) % 2 != 0 or not (starts_with(address, "https://") or starts_with(address, "http://"))
+    return false
+  let owner = client
+  let frame = -1
+  if mode == "navigate" and destination == "iframe" and client > 0
+    frame = page_of_frame(e, client)
+    if frame < 0 or e.pages[frame].is_alone
+      return false
+    owner = e.pages[frame].parent
+  if not has_page(e, owner)
+    return false
+  let p = e.pages[owner]
+  if p.before_page and mode != "navigate"
+    return false
+  let w = p.controller
+  if mode == "navigate"
+    if frame < 0 and (not p.before_page or p.service_starting or address != p.documents[0].address)
+      return false
+    let r = service_match(e, p, address)
+    if r == undefined
+      return false
+    w = field(e, r, 2)
+  if w == null_value or w == undefined
+    return false
+  let i = worker_page(e, w)
+  if i < 0 or not service_listens(e, i)
+    return false
+  let load = Interception(program=true, worker=w, number=number, mode=mode, destination=destination, referrer=referrer, credentials="same-origin", until=page_time(p) + 30000.0)
+  let to = Address()
+  if not read_address(address, [], to) or to.user != "" or to.password != "" or not is_header_name(method)
+    return false
+  let want = Want(address=before_hash(address_text(to)), method=method)
+  for at in 0..length(headers) // 2
+    let name = lower_ascii(headers[at * 2])
+    let value = trim_header(headers[at * 2 + 1])
+    if not is_header_name(name) or contains(value, "\n") or contains(value, "\r")
+      return false
+    if name != "cookie" and name != "cookie2" and name != "proxy-authorization"
+      push(want.headers, name, value)
+  if mode == "navigate"
+    want.redirects = "manual"
+    load.credentials = "include"
+    load.resulting = p.client_id
+    if frame >= 0
+      load.resulting = random_id(e)
+      if e.thrown
+        e.thrown = false
+        return false
+      e.pages[frame].next_client = load.resulting
+  else if mode == "no-cors"
+    load.credentials = "include"
+  push(load.network, want)
+  push(p.interceptions, load)
+  return true
+
+# Apply the normal MIME, redirect and integrity checks before using the bytes. For a
+# sheet still use got_sheet_from. Pass any integrity metadata held by the program here.
+fn service_integrity(one: ServiceAnswer, sums: text) -> bool
+  return not one.network and not one.failed and (best_sum(sums) < 0 or one.readable and fits_sums(sums, one.body))
+
+fn service_answers(e: Engine) -> [ServiceAnswer]
+  if not e.serves
+    return []
+  return take e.service_done
+
+fn end_service_ask(e: Engine, number: int)
+  if not e.serves
+    return
+  for i, one in e.service_done
+    if one.number == number
+      remove(e.service_done, i)
+      return
+  for p in e.pages
+    for i, load in p.interceptions
+      if load.program and load.number == number
+        let gone = remove(p.interceptions, i)
+        abort_service_load(e, gone)
+        return
