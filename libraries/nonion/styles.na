@@ -55,6 +55,7 @@ record Known
   kind=""
 # The custom properties of a style: only what differs from those at `above` in `customs`, or all of them when that is -1. One that is gone
 # here has a `from` below 0.
+record CustomsMade customs:int32 handed:int32
 record Customs items:{int: Custom} above=-1
 
 fn new_looks_of(width: number, height: number) -> Looks
@@ -275,7 +276,7 @@ fn sheets_sign(l: Looks, d: Document) -> text
 # The same without what the sheets of the page say.
 fn sign_around(l: Looks, d: Document) -> text
   # What the program hides only ever gets more.
-  let out = f"{l.width} {l.height} {l.dots} {l.dark} {d.quirks == Quirks.full} {length(d.letter_sizes)} {length(d.hides)}"
+  let out = f"{l.width} {l.height} {l.dots} {l.dark} {d.quirks == Quirks.full} {length(d.letter_sizes)} {d.letter_rounds} {length(d.hides)}"
   for address, sheet in l.files
     out += f"\n{address} {length(sheet)}"
   return out
@@ -787,6 +788,8 @@ fn reaches_shadow(l: Looks, selector: int) -> bool
   return false
 
 fn rewind(l: Looks)
+  clear(l.customs_made)
+  clear(l.settled_as)
   while length(l.cuts) > l.marks[0]
     pop(l.cuts)
   while length(l.homes) > l.marks[1]
@@ -2009,9 +2012,20 @@ fn block_like(display: int) -> int
 # Custom properties and `var()`: https://www.w3.org/TR/css-variables-1/
 
 const most_cuts = 20000
+const most_known_own = 40
 
 # Pages have thousands of custom properties at the top, and many elements add a few. So those only keep what they add.
 fn add_customs(l: Looks, d: Document, s: Style, own: {int: int})
+  # An element that moves gets a new style for each frame, mostly with the same custom properties.
+  let key = ""
+  if length(own) <= most_known_own
+    key = f"{s.customs}"
+    for _name, declared in own
+      key += f" {declared}"
+    if contains(l.customs_made, key)
+      s.customs = l.customs_made[key].customs
+      s.handed = l.customs_made[key].handed
+      return
   let all = Customs(above=int(s.customs))
   let open: {int: int} = {}
   for name, _declared in own
@@ -2032,6 +2046,8 @@ fn add_customs(l: Looks, d: Document, s: Style, own: {int: int})
     join_customs(l, rest)
     push(l.customs, rest)
     s.handed = length(l.customs) - 1
+  if key != ""
+    l.customs_made[key] = CustomsMade(customs=s.customs, handed=s.handed)
 
 # Takes in those above as long as they are few, so that nobody has to look in more than a few places: each has more than twice as many as
 # the one below it.
@@ -2145,6 +2161,9 @@ fn put_values(l: Looks, d: Document, all: Customs, from: int, to: int, first: in
 
 # The declaration that a property gets out of one with `var()`, or -1 when that makes no sense.
 fn settled(l: Looks, d: Document, s: Style, property: int, declared: int, found: {int: int}) -> int
+  let known_as = declared * 16777216 + s.customs
+  if not contains(found, declared) and contains(l.settled_as, known_as)
+    found[declared] = l.settled_as[known_as]
   if not contains(found, declared)
     let from = l.declared[declared].from
     let to = l.declared[declared].to
@@ -2161,6 +2180,7 @@ fn settled(l: Looks, d: Document, s: Style, property: int, declared: int, found:
       if not waits(l, start, end) and read_worth(l, whole_property, start, end)
         found[declared] = begin
         push(l.declared, Declared(property=-1))
+    l.settled_as[known_as] = found[declared]
   let at = found[declared]
   if at < 0
     return -1

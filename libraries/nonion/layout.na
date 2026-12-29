@@ -448,7 +448,8 @@ fn lay_block(d: Document, l: Looks, g: Plan, box: int, base: number, high: numbe
         # Then only the letters count, not the height of the line.
         let gap_of_face = round(g.faces[ink.face].gap * ink.size)
         shift = inner_top + (room - ink.up - ink.down - gap_of_face) / 2.0 + ink.up + floor(gap_of_face / 2.0) - g.boxes[box].base
-    if d.nodes[g.boxes[box].node].name == n_button
+    if d.nodes[g.boxes[box].node].name == n_button or g.controls[control].field == Field.choice and not g.controls[control].shaped
+      # A line that is higher than the room begins at its top.
       shift = max(shift, 0.0)
     move_box(g, box, 0.0, shift)
     g.boxes[box].top -= shift
@@ -867,16 +868,25 @@ fn learn_rooms(d: Document, l: Looks, g: Plan)
   d.stale = 3
   d.uproots = true
 
+# How often a page works out its styles again because its letters got other sizes.
+const most_letter_rounds = 20
+
 # Remembers what only a plan shows and the styles need. See `lay_out`.
 fn learn(d: Document, l: Looks, g: Plan)
   if length(l.rooms) > 1 or l.asks_room
     learn_rooms(d, l, g)
   for key, asked in l.asks_sizes
-    if contains(d.letter_sizes, key)
+    let known = contains(d.letter_sizes, key)
+    if known and d.letter_rounds >= most_letter_rounds
       continue
     let face = face_for(l, g, asked[0], asked[1], asked[2] != 0)
     let word = get(g.shelves[face].places, "0", 0)
     if word > 0 and g.words[word].w > 0.0
+      if known
+        # The font of the website came only now.
+        if abs(d.letter_sizes[key][0] - g.words[word].w) < 0.002 and abs(d.letter_sizes[key][1] - g.faces[face].low) < 0.002
+          continue
+        d.letter_rounds += 1
       d.letter_sizes[key] = [g.words[word].w, g.faces[face].low]
       d.stale = 3
       d.uproots = true
