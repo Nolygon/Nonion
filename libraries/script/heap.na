@@ -48,7 +48,8 @@ fn new_block(e: Engine, kind: int, size: int) -> int
   let at = e.next
   if at + size > e.end
     at = other_place(e, size)
-  e.next = at + size
+  else
+    e.next = at + size
   e.used += size
   e.cells[at] = size + shift_left(kind, 32)
   keep_place(e, at)
@@ -68,7 +69,16 @@ fn keep(e: Engine, v: int)
   if v < 0 and kind != -1 and kind != -5 and kind != -6 and kind >= -8 and v != block_0
     keep_place(e, bit_and(v, 281474976710655))
 
+# Blocks larger than this don't move `next`, see `large_place`.
+const large_block = 64
+
+# How many of the next free places a large block looks at, besides the last one.
+const most_looked_at = 32
+
+# Sets `next` and `end` itself.
 fn other_place(e: Engine, size: int) -> int
+  if size > large_block
+    return large_place(e, size)
   if e.next < e.end
     e.cells[e.next] = e.end - e.next
   while e.run_at < length(e.runs)
@@ -76,15 +86,42 @@ fn other_place(e: Engine, size: int) -> int
     let end = e.runs[e.run_at + 1]
     e.run_at += 2
     if end - from >= size
-      e.next = from
+      e.next = from + size
       e.end = end
       return from
   # Behind everything else.
   let from = length(e.cells)
   let more = max(size, max(4096, min(from // 4, 1048576)))
   grow_cells(e.cells, from + more)
-  e.next = from
+  e.next = from + size
   e.end = from + more
+  return from
+
+# Takes a large block from the front of a free place that comes next or of the last one, and leaves `next` and all other free places as
+# they are. When it went to `next`, a single long text or list would make all free places before one as large as it count for nothing
+# until the next cleaning, and the heap would grow while they stay empty.
+fn large_place(e: Engine, size: int) -> int
+  let count = length(e.runs)
+  let i = e.run_at
+  let last = min(count, i + 2 * most_looked_at)
+  while i < count
+    let from = e.runs[i]
+    let end = e.runs[i + 1]
+    # Something stays behind it, so that no free place is ever empty.
+    if end - from > size
+      e.runs[i] = from + size
+      e.cells[from + size] = end - from - size
+      return from
+    i += 2
+    if i == last and i < count - 2
+      # Mostly the end that the last large block made, so that the next one doesn't make yet another.
+      i = count - 2
+  # Behind everything else, and what is left of that is the last free place.
+  let from = length(e.cells)
+  let more = max(size + 1, max(4096, min(from // 4, 1048576)))
+  grow_cells(e.cells, from + more)
+  e.cells[from + size] = more - size
+  push(e.runs, from + size, from + more)
   return from
 
 fn grow_cells(cells: [int], count: int)
@@ -446,7 +483,8 @@ fn follow_weak(e: Engine)
       k += 2
   e.follows = false
 
-# What `heap_weight` in `script.na` says.
+# What `heap_weight` in `script.na` says. Free blocks that aren't among the free places still to come were skipped or are too short, and
+# only the next cleaning finds them. Blocks that came since the last cleaning are counted in `used`, so the rest of them stayed then.
 fn weigh_cells(e: Engine) -> text
   let runs: {int: bool} = {}
   let free = 0
@@ -463,6 +501,12 @@ fn weigh_cells(e: Engine) -> text
     free += e.end - e.next
   let sizes = filled(6, 0)
   let counts = filled(6, 0)
+  # Objects by their class, room for values in objects that no value has, the bytes of buffers, and blocks too large to move.
+  let class_sizes = filled(256, 0)
+  let class_counts = filled(256, 0)
+  let unused = 0
+  let buffers = 0
+  let large = 0
   let at = 1
   while at < length(e.cells)
     let size = size_at(e, at)
@@ -470,11 +514,37 @@ fn weigh_cells(e: Engine) -> text
       let kind = min(kind_at(e, at), 5)
       sizes[kind] += size
       counts[kind] += 1
+      if kind != free_kind and size > most_moved
+        large += size
+      if kind == object_kind
+        let class = class_at(e, at)
+        class_sizes[class] += size
+        class_counts[class] += 1
+        let own = at + 4 + cells_of_class(class)
+        let places = e.cells[e.cells[at + 1] + 5]
+        let slots = e.cells[at + 2]
+        if slots > at and slots <= at + size
+          unused += max(at + size - slots - places, 0)
+        else
+          unused += at + size - own + max(size_at(e, slots - 1) - 1 - places, 0)
+        if (class == buffer_class or class == shared_class) and leads_somewhere(e.cells[own])
+          buffers += size_at(e, bit_and(e.cells[own], 281474976710655))
     at += size
+  let blocks = sizes[1] + sizes[2] + sizes[3] + sizes[4] + sizes[5]
   let out = [f"all {megabytes(length(e.cells))}, free {megabytes(free + sizes[0])}, of that given back up to {megabytes(back)}"]
+  push(out, f"made since the last cleaning {megabytes(e.used)} of {megabytes(e.used_most)} before the next, so it kept {megabytes(max(blocks - e.used, 0))}")
+  push(out, f"free where new blocks go {megabytes(free)}, skipped or too short until the next cleaning {megabytes(sizes[0])} in {counts[0]}")
   for i, name in ["", "texts and bytes", "values", "objects", "joined texts", "weak"]
     if counts[i] > 0 and i > 0
       push(out, f"{name} {megabytes(sizes[i])} in {counts[i]}")
+  push(out, f"too large to move {megabytes(large)}, room in objects that no value has {megabytes(unused)}, bytes of buffers {megabytes(buffers)}")
+  for i, name in ["plain objects", "lists", "functions", "built-in functions", "bound functions", "errors", "booleans", "numbers", "texts", "symbols", "bigints", "dates", "patterns", "arguments", "linked", "maps", "sets", "weak maps", "weak sets", "weak refs", "promises", "proxies", "generators", "async generators", "buffers", "shared buffers", "typed lists", "views", "walks", "spaces", "registries", "helpers", "raw JSON", "hosts", "disposers", "objects of pages", "intl", "WebAssembly"]
+    if class_sizes[i] >= 12500
+      push(out, f"{name} {megabytes(class_sizes[i])} in {class_counts[i]}")
+  let source_bytes = 0
+  for s in e.sources
+    source_bytes += length(s.letters)
+  push(out, f"names {e.atom_count}, and not in cells: steps {megabytes(length(e.steps))} for {length(e.codes)} functions, sources {megabytes(source_bytes // 8)}, caches {megabytes(length(e.caches) + length(e.more_caches))}")
   return join(out, ", ")
 
 fn megabytes(cells: int) -> text
