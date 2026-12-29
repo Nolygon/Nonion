@@ -170,6 +170,8 @@ jQuery, React, Vue and D3 work on our test pages. Of the browsers' own tests in 
 
 Streams work too, with 1,214 of 1,312 public tests right. That includes streams of bytes, whose readers can bring their own memory.
 
+`IntersectionObserver` counts `rootMargin` in `px` and `%`, scrolling boxes between an element and its root, and thresholds as Chrome does. It doesn't have `scrollMargin` or `trackVisibility` yet.
+
 Elements can move with `moveBefore`, which keeps focus and doesn't load frames again. Forms send the `formdata` event, and what a script changes there is what gets sent.
 
 `Worker` and `BroadcastChannel` work, with 1,006 of 1,301 public tests right. A worker doesn't run on a thread of its own. It takes turns with its page, one step after the other, so it can't use more than one core, but the page and the program need nothing new for it. `SharedWorker` is missing.

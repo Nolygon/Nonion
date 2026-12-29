@@ -304,7 +304,17 @@ fn make_observer(e: Engine, p: Page, name: text, f: int) -> int
   let said = option(e, how, "rootMargin")
   if said != undefined
     margin = text_from(e, to_text(e, said))
+    if e.thrown
+      return undefined
   let sides = split(margin)
+  if length(sides) == 0
+    push(sides, "0px")
+  for i, side in sides
+    sides[i] = margin_word(side)
+    if i > 3 or sides[i] == ""
+      throw_dom(e, p, "SyntaxError", "`rootMargin` takes up to four lengths in `px` or `%`")
+      return undefined
+  margin = join(sides, " ")
   if length(sides) == 1
     margin = sides[0] + " " + sides[0] + " " + sides[0] + " " + sides[0]
   else if length(sides) == 2
@@ -319,6 +329,8 @@ fn make_observer(e: Engine, p: Page, name: text, f: int) -> int
     spread_into(e, list, limits)
     for one in items_of(e, list)
       push(all, number_value(to_number(e, one)))
+      if e.thrown
+        return undefined
   else if limits != undefined
     push(all, number_value(to_number(e, limits)))
   if length(all) == 0
@@ -327,11 +339,34 @@ fn make_observer(e: Engine, p: Page, name: text, f: int) -> int
     return undefined
   for one in all
     let v = to_number(e, one)
-    if v != v or v < 0.0 or v > 1.0
+    if v != v or is_infinite(v)
+      throw_type(e, "a threshold is a number")
+      return undefined
+    if v < 0.0 or v > 1.0
       throw_range(e, "a threshold is between 0 and 1")
       return undefined
+  for i in 1..length(all)
+    # They go up.
+    let at = i
+    while at > 0 and as_number64(all[at - 1]) > as_number64(all[at])
+      let one = all[at]
+      all[at] = all[at - 1]
+      all[at - 1] = one
+      at -= 1
   set_field(e, out, 5, new_list_object(e, all))
   return out
+
+# One length of `rootMargin` as it's told, or "".
+fn margin_word(what: text) -> text
+  let unit = "px"
+  if ends_with(what, "%")
+    unit = "%"
+  else if not ends_with(lower_ascii(what), "px")
+    return ""
+  let v = number64(slice(what, 0, length(what) - length(unit))) else 9999999999999999.0
+  if v != v or abs(v) > 999999999999999.0
+    return ""
+  return shown_number(v) + unit
 
 # `new FormDataEvent(type, {formData, ...})`.
 fn make_form_data_event(e: Engine, p: Page, f: int) -> int

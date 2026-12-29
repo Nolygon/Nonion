@@ -572,26 +572,28 @@ fn look_around(e: Engine, p: Page, d: nonion.Document)
       let x = extent_of(p, d, n)
       if is_sight
         let place = seen_place(p, d, n)
-        x.left = place.left
+        x.left = place.left - window_left(d)
         x.top = place.top
         x.w = place.w
         x.h = place.h
-        let more = pixels(first_word(text_from(e, field(e, o, 4))))
-        let top = -more
-        let bottom = p.looks[0].height + more
-        let left = -more
-        let right = p.looks[0].width + more
+        let edges = Edges(right=p.looks[0].width, bottom=p.looks[0].height)
         let root = node_in(e, field(e, o, 3))
         if root > 0
-          let around = seen_place(p, d, root)
-          left = around.left - more
-          right = around.left + around.w + more
-          top = around.top - d.top - more
-          bottom = around.top - d.top + around.h + more
+          edges = inner_edges(p, d, root)
+        let sides = split(text_from(e, field(e, o, 4)))
+        let root_w = edges.right - edges.left
+        let root_h = edges.bottom - edges.top
+        let top = edges.top - side_length(sides[0], root_h)
+        let right = edges.right + side_length(sides[1], root_w)
+        let bottom = edges.bottom + side_length(sides[2], root_h)
+        let left = edges.left - side_length(sides[3], root_w)
         let y = x.top - d.top
-        let seen_w = min(x.left + x.w, right) - max(x.left, left)
-        let seen_h = min(y + x.h, bottom) - max(y, top)
-        let is_seen = x.shown and seen_w >= 0.0 and seen_h >= 0.0
+        let seen = Edges(left=max(x.left, left), top=max(y, top), right=min(x.left + x.w, right), bottom=min(y + x.h, bottom))
+        let is_seen = x.shown and seen.right >= seen.left and seen.bottom >= seen.top
+        if is_seen
+          is_seen = clip_to_boxes(p, d, n, root, seen)
+        let seen_w = seen.right - seen.left
+        let seen_h = seen.bottom - seen.top
         let part = 0.0
         if is_seen
           if x.w * x.h > 0.0
@@ -602,19 +604,23 @@ fn look_around(e: Engine, p: Page, d: nonion.Document)
         for v in items_of(e, field(e, o, 5))
           if is_seen and part >= number(as_number64(v))
             step += 1
-        let sign = whole_0 + step * 2 + as_int(is_seen)
+        # What shows of it counts once it reaches the smallest threshold, as in Chrome.
+        let sign = whole_0 + step
         if last[i] == sign
           continue
         last[i] = sign
         let entry = new_thing(e, p, "IntersectionObserverEntry", 7)
         set_field(e, entry, 0, target)
-        set_field(e, entry, 1, truth(is_seen))
+        set_field(e, entry, 1, truth(step > 0))
         set_field(e, entry, 2, number_value(number64(part)))
         set_field(e, entry, 3, number_value(page_time(p)))
         set_field(e, entry, 4, new_rect(e, p, x.left, y, x.w, x.h))
-        set_field(e, entry, 5, new_rect(e, p, left, top, right - left, bottom - top))
+        if x.shown
+          set_field(e, entry, 5, new_rect(e, p, left, top, right - left, bottom - top))
+        else
+          set_field(e, entry, 5, new_rect(e, p, 0.0, 0.0, 0.0, 0.0))
         if is_seen
-          set_field(e, entry, 6, new_rect(e, p, max(x.left, left), max(y, top), seen_w, seen_h))
+          set_field(e, entry, 6, new_rect(e, p, seen.left, seen.top, seen_w, seen_h))
         else
           set_field(e, entry, 6, new_rect(e, p, 0.0, 0.0, 0.0, 0.0))
         push_to_list(e, entries, entry)
@@ -649,11 +655,57 @@ fn look_around(e: Engine, p: Page, d: nonion.Document)
         report(e, p, e.error)
       after_callback(e, p)
 
-fn first_word(what: text) -> text
-  let parts = split(what)
-  if length(parts) == 0
-    return ""
-  return parts[0]
+record Edges left=0.0 top=0.0 right=0.0 bottom=0.0
+
+# Where the content of a box can show in the window, inside of its borders.
+fn inner_edges(p: Page, d: nonion.Document, n: int) -> Edges
+  let place = seen_place(p, d, n)
+  place.left -= window_left(d)
+  place.top -= d.top
+  if style_now(p, d, n, "overflow-x") == "visible" or style_now(p, d, n, "display") == "table"
+    return Edges(left=place.left, top=place.top, right=place.left + place.w, bottom=place.top + place.h)
+  let x = extent_of(p, d, n)
+  let left = place.left + x.line_left
+  let top = place.top + x.line_top
+  return Edges(left=left, top=top, right=left + x.inner_w, bottom=top + x.inner_h)
+
+# One word of `rootMargin`, where `%` is a part of the root.
+fn side_length(what: text, whole: number) -> number
+  if ends_with(what, "%")
+    let part = number(slice(what, 0, length(what) - 1)) else 0.0
+    return part * whole / 100.0
+  return pixels(what)
+
+# Cuts what shows of `n` at each box between it and `root` that hides what sticks out. False when nothing is left, or when `n` isn't
+# in `root` at all.
+fn clip_to_boxes(p: Page, d: nonion.Document, n: int, root: int, seen: Edges) -> bool
+  let how = style_now(p, d, n, "position")
+  let at = n
+  while true
+    let up = int(d.nodes[at].parent)
+    if up <= 0
+      up = get(p.hosts, at, 0)
+    at = up
+    if at <= 0
+      return root <= 0
+    if at == root
+      return how != "fixed" and (how != "absolute" or style_now(p, d, at, "position") != "static")
+    if d.nodes[at].kind != nonion.Kind.element
+      continue
+    # A box that is placed by another one only stops at that one.
+    let own = style_now(p, d, at, "position")
+    if how == "fixed" or how == "absolute" and own == "static"
+      continue
+    how = own
+    if is_view_root(d, at) or is_html(d, at, "body") or style_now(p, d, at, "overflow-x") == "visible"
+      continue
+    let edges = inner_edges(p, d, at)
+    seen.left = max(seen.left, edges.left)
+    seen.right = min(seen.right, edges.right)
+    seen.top = max(seen.top, edges.top)
+    seen.bottom = min(seen.bottom, edges.bottom)
+    if seen.right < seen.left or seen.bottom < seen.top
+      return false
 
 fn size_list(e: Engine, w: number, h: number) -> int
   let one = plain_object(e)
