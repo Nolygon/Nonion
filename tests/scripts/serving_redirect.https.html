@@ -1,0 +1,48 @@
+<!doctype html>
+<body><div id="target"></div><script>
+(async () => {
+  const sw = navigator.serviceWorker;
+  const reg = await sw.register('serving-redirect.js');
+  await sw.ready;
+  if (!sw.controller) await new Promise(done => sw.oncontrollerchange = done);
+  const message = () => new Promise(done => window.onmessage = e => done(e.data));
+  const frame = document.createElement('iframe');
+  frame.name = 'postTarget';
+  frame.src = '/sw-test/direct#keep';
+  document.body.appendChild(frame);
+  console.log('direct', await message());
+  frame.src = '/sw-test/network#old';
+  console.log('network', await message());
+  frame.src = '/sw-test/clear#old';
+  console.log('empty fragment', await message());
+  frame.src = '/sw-test/plain';
+  console.log('no location', await message());
+  const form = document.createElement('form');
+  form.method = 'POST';
+  form.target = frame.name;
+  form.action = '/sw-test/post';
+  form.innerHTML = '<input name="word" value="a b">';
+  document.body.appendChild(form);
+  form.submit();
+  console.log('post', await message());
+  frame.remove();
+  const sheet = name => new Promise(done => {
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.onload = () => {
+      const width = getComputedStyle(document.getElementById('target')).width;
+      link.remove();
+      done(width);
+    };
+    link.onerror = () => done('error');
+    link.href = name;
+    document.head.appendChild(link);
+  });
+  console.log('redirect', await sheet('move.css'));
+  const saved = new Promise(done => sw.onmessage = e => done(e.data));
+  console.log('opaque', await sheet('first.css'), await saved);
+  console.log('cached', await sheet('again.css'));
+  await caches.delete('sw-copy');
+  await reg.unregister();
+})().catch(e => console.log('failed', e.name));
+</script>

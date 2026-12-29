@@ -45,6 +45,7 @@ record ServiceJob
 
 record Interception
   program=false
+  is_lost=false
   mode=""
   destination=""
   referrer=""
@@ -216,10 +217,7 @@ fn serve_do(e: Engine, p: Page, d: nonion.Document, what: ServeDo, o: int, f: in
       return field(e, o, 3)
     ServeDo.swState
       return field(e, o, 4)
-    ServeDo.swEnable
-      throw_dom(e, p, "NotSupportedError", "navigation preload is unavailable")
-      return as_promise(e)
-    ServeDo.swDisable
+    ServeDo.swEnable, ServeDo.swDisable
       return fine_promise(e, undefined)
     ServeDo.swHeader
       let value = text_arg(e, f, 0)
@@ -845,6 +843,8 @@ fn service_fetch(e: Engine, p: Page, q: Page, load: Interception, want: Want, mo
   let pair = CachePair(url=want.address, sent=copy(want.headers), options=[mode, load.credentials, want.redirects, "default", "", "about:client"])
   let body = undefined
   if load.program
+    # Only the redirect algorithm needs the original fragment.
+    pair.url = before_hash(want.address)
     pair.options[5] = load.referrer
   else
     let t = p.transfers[transfer_at(p, load.number)]
@@ -912,11 +912,11 @@ fn service_answer(e: Engine, q: Page, load: Interception, mode: text, redirect: 
   let redirected = field(e, response, 7) == true_value
   if kind == "error" or kind == "opaque" and mode != "no-cors" or kind == "opaqueredirect" and redirect != "manual" or kind == "cors" and mode == "same-origin" or redirected and redirect != "follow"
     return
-  if load.program and kind == "opaqueredirect"
-    return
-  if load.program and kind == "opaque"
+  if load.program and (kind == "opaque" or kind == "opaqueredirect")
     response = field(e, response, 8)
     if not is_object(response)
+      # It was kept before the page had a worker, so nobody has its bytes. The network still does.
+      load.is_lost = true
       return
   let status = field_int(e, response, 0)
   if status == 0 and (load.program or kind != "opaque" and kind != "opaqueredirect")
@@ -934,14 +934,11 @@ fn service_answer(e: Engine, q: Page, load: Interception, mode: text, redirect: 
     return
   answer.redirected = redirected
   answer.headers = cache_headers(e, response)
-  if load.program and mode == "navigate" and contains([301, 302, 303, 307, 308], status)
-    answer.failed = true
-    return
-  if not load.program and contains([301, 302, 303, 307, 308], status)
+  if contains([301, 302, 303, 307, 308], status)
     if redirect == "error"
       answer.failed = true
       return
-    if redirect == "manual"
+    if not load.program and redirect == "manual"
       answer.status = 0
       answer.kind = "opaqueredirect"
       clear(answer.headers)
@@ -952,6 +949,10 @@ fn service_answer(e: Engine, q: Page, load: Interception, mode: text, redirect: 
         if not address_from(arrival_header(answer, "location"), answer.address, to) or to.scheme != "http" and to.scheme != "https" or to.user != "" or to.password != ""
           answer.failed = true
         else
+          let from = Address()
+          if not to.has_fragment and read_address(url, [], from)
+            to.has_fragment = from.has_fragment
+            to.fragment = from.fragment
           load.location = address_text(to)
         return
   let bytes = field(e, response, 3)
@@ -1003,9 +1004,11 @@ fn step_interception(e: Engine, p: Page) -> bool
     if not pending.program
       i = transfer_at(p, pending.number)
     let j = worker_page(e, pending.worker)
-    if pending.program and (j < 0 or page_time(p) >= pending.until)
+    if pending.program and (j < 0 or pending.event == undefined and page_time(p) >= pending.until)
       let expired = remove(p.interceptions, at)
-      push(e.service_done, ServiceAnswer(number=expired.number, network=true))
+      # What a worker may have sent already isn't sent once more.
+      let is_safe = expired.event == undefined or expired.network[0].method == "GET" or expired.network[0].method == "HEAD"
+      push(e.service_done, ServiceAnswer(number=expired.number, network=is_safe, failed=not is_safe))
       abort_service_load(e, expired)
       return true
     if not pending.program and i < 0
@@ -1018,7 +1021,7 @@ fn step_interception(e: Engine, p: Page) -> bool
         enter_realm(e, p.number)
       return true
     if pending.event == undefined
-      if j < 0 or page_time(p) >= pending.until
+      if not pending.program and (j < 0 or page_time(p) >= pending.until)
         let expired = remove(p.interceptions, at)
         push(p.wants, remove(expired.network, 0))
         return true
@@ -1079,7 +1082,7 @@ fn step_interception(e: Engine, p: Page) -> bool
     after_callback(e, q)
     enter_realm(e, p.number)
     if load.program
-      if not p.in_use or page_time(p) >= load.until or e.stopped
+      if not p.in_use or e.stopped
         push(e.service_done, ServiceAnswer(number=load.number, network=true))
         abort_service_load(e, load)
       else if done
@@ -1139,21 +1142,38 @@ fn abort_service_load(e: Engine, load: Interception)
 
 fn finish_program_load(e: Engine, p: Page, load: Interception)
   let one = load.answer[0]
-  let readable = one.kind != "opaque"
-  if not one.failed and load.destination == "style"
+  let readable = one.kind != "opaque" and one.kind != "opaqueredirect"
+  if not one.failed and load.location == "" and load.destination == "style"
     for name, sums in p.sheet_sums
       if full_address(p, p.documents[0], name) == load.network[0].address and (not readable or not fits_all(sums, one.body))
         one.failed = true
         break
-  if not one.failed and before_hash(one.address) != before_hash(load.network[0].address) and load.destination != "document"
-    let kind = load.destination
-    if kind == "style"
+  if not one.failed and before_hash(one.address) != before_hash(load.network[0].address) and load.destination != "document" and load.destination != "report"
+    let dest = load.destination
+    let kind = "connect"
+    if dest == "style"
       kind = "sheet"
-    else if kind == "iframe"
+    else if dest == "iframe" or dest == "frame"
       kind = "frame"
+    else if dest == "image"
+      kind = "picture"
+    else if dest == "font" or dest == "manifest"
+      kind = dest
+    else if dest == "object" or dest == "embed"
+      kind = "object"
+    else if contains(["audio", "video", "track"], dest)
+      kind = "film"
+    else if contains(["script", "xslt", "audioworklet", "paintworklet"], dest)
+      kind = "script"
+    else if contains(["worker", "sharedworker", "serviceworker"], dest)
+      kind = "worker"
     one.failed = not may_load(e, kind, one.address, true)
-  if one.failed
+  if load.is_lost and (load.network[0].method == "GET" or load.network[0].method == "HEAD")
+    push(e.service_done, ServiceAnswer(number=load.number, network=true))
+  else if one.failed
     push(e.service_done, ServiceAnswer(number=load.number, failed=true))
+  else if load.location != ""
+    push(e.service_done, ServiceAnswer(number=load.number, status=one.status, redirect=load.location))
   else
     push(e.service_done, ServiceAnswer(number=load.number, status=one.status, words=one.words, headers=copy(one.headers), address=one.address, readable=readable, body=one.body))
 

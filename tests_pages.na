@@ -553,6 +553,10 @@ record Link
   ended=false
   may_full=true
   navigation=""
+  method="GET"
+  headers:[text]
+  body=""
+  hops=0
   asked=false
   next_ask=0
   asks:{int: Late}
@@ -786,7 +790,7 @@ fn one_turn(world: World, k: int) -> bool or mistake
   let link = world.links[k]
   if link.navigation != "" and not link.asked and script.service_page_ready(e)
     link.asked = true
-    if not script.ask_service(e, 0, link.navigation, "navigate", "iframe", "GET", [], e.pages[0].referrer, 0)
+    if not script.ask_service(e, 0, link.navigation, "navigate", "iframe", link.method, link.headers, link.body, e.pages[0].referrer, 0)
       finish_navigation(world, k, script.ServiceAnswer(network=true))
     more = true
   for reply in script.service_answers(e)
@@ -804,6 +808,12 @@ fn one_turn(world: World, k: int) -> bool or mistake
         let fine = not reply.failed and reply.status >= 200 and reply.status < 300
         if reply.network
           answer(e, e.pages[pending.page], world.root, world.site[0], want)
+        else if reply.redirect != "" and want.what == script.Wants.sheet
+          let came = from_server(world.root, reply.redirect)
+          if came.failed or came.status != 200
+            script.got_sheet(e, want.address, "", false)
+          else
+            script.got_sheet_from(e, want.address, came.body, came.address, came.headers)
         else if want.what == script.Wants.picture
           if fine
             picture_bytes(e, want.address, reply.body, not reply.readable)
@@ -861,17 +871,17 @@ fn one_turn(world: World, k: int) -> bool or mistake
       if want.what == script.Wants.frame_gone or want.what == script.Wants.frame and want.number < 0
         # Nothing to do here.
         more = true
-      else if (want.what == script.Wants.sheet or want.what == script.Wants.picture) and ends_with(p.documents[0].address, "/serving_program.https.html")
+      else if (want.what == script.Wants.sheet or want.what == script.Wants.picture) and (ends_with(p.documents[0].address, "/serving_program.https.html") or ends_with(p.documents[0].address, "/serving_redirect.https.html"))
         let address = nonion.resolve(nonion.base(p.documents[0]), want.address)
         let destination = "style"
         if want.what == script.Wants.picture
           destination = "image"
         link.next_ask += 1
-        if script.ask_service(e, link.next_ask, address, "no-cors", destination, "GET", [], p.documents[0].address, i)
+        if script.ask_service(e, link.next_ask, address, "no-cors", destination, "GET", [], "", p.documents[0].address, i)
           link.asks[link.next_ask] = Late(page=i, want=copy(want))
         else
           answer(e, p, world.root, world.site[0], want)
-      else if want.what == script.Wants.frame and want.number > 0 and (want.is_alone or origin_of(want.address) != world.links[k].origin and want.address != "about:srcdoc" or want.address == safe_server + "/program-frame")
+      else if want.what == script.Wants.frame and want.number > 0 and (want.is_alone or origin_of(want.address) != world.links[k].origin and want.address != "about:srcdoc" or want.address == safe_server + "/program-frame" or starts_with(want.address, safe_server + "/sw-test/"))
         push(world.wanted, want)
         push(world.wanted_by, k)
       else if want.what == script.Wants.frame and want.number == 0
@@ -940,7 +950,17 @@ fn carry(world: World, k: int, page: int, want: script.Want)
   script.enter_page(e, 0)
 
 fn finish_navigation(world: World, k: int, reply: script.ServiceAnswer)
-  let address = world.links[k].navigation
+  let link = world.links[k]
+  if reply.redirect != "" and link.hops < 20
+    let next = script.Want(what=script.Wants.frame, number=link.frame, by=link.turn, address=reply.redirect, method=link.method, headers=copy(link.headers), body=link.body)
+    if (reply.status == 301 or reply.status == 302) and next.method == "POST" or reply.status == 303 and next.method != "HEAD"
+      next.method = "GET"
+      next.body = ""
+      clear(next.headers)
+    push(world.wanted, next)
+    push(world.wanted_by, link.parent)
+    return
+  let address = link.navigation
   let words = reply.body
   if reply.network
     words = page_at(world.root, address)
@@ -956,8 +976,11 @@ fn finish_navigation(world: World, k: int, reply: script.ServiceAnswer)
 
 # A frame gets a page of another website.
 fn begin_elsewhere(world: World, k: int, want: script.Want)
+  let hops = 0
   for i, one in world.links
     if one.parent == k and one.frame == want.number
+      if not one.ended and one.turn == want.by and one.navigation != ""
+        hops = one.hops + 1
       one.ended = true
       for keeper in world.keepers
         fetch.leave_kept(keeper, i)
@@ -965,7 +988,10 @@ fn begin_elsewhere(world: World, k: int, want: script.Want)
   let e = world.engines[k]
   script.frame_elsewhere(e, want.number, want.by)
   let words = want.body
-  if want.address != "about:srcdoc" and want.address != safe_server + "/program-frame"
+  let served = want.address == safe_server + "/program-frame" or starts_with(want.address, safe_server + "/sw-test/")
+  if served
+    words = ""
+  else if want.address != "about:srcdoc"
     words = page_at(world.root, want.address)
   let page = nonion.begin_reading(words)
   page.address = want.address
@@ -988,9 +1014,13 @@ fn begin_elsewhere(world: World, k: int, want: script.Want)
       h = p.looks[0].height
   let around = script.PagesAround(depth=link.depth, is_sandboxed=want.is_alone or want.words != "", sandbox=want.words, origins=copy(link.origins), name=want.window, referrer=referrer, may_full=want.may_full, policies=copy(want.policies))
   let new = begin_engine(page, world.root)
-  if want.address == safe_server + "/program-frame"
+  if served
     # Give this navigation a fresh engine so it can only find the registration through the keeper.
     link.navigation = want.address
+    link.hops = hops
+    link.method = want.method
+    link.headers = copy(want.headers)
+    link.body = want.body
     script.begin_service_page(new, want.address, nonion.new_looks(w, h), around)
   else
     script.begin_page_in_frame(new, page, nonion.new_looks(w, h), around)
@@ -1099,6 +1129,16 @@ fn answer(e: script.Engine, p: script.Page, root: text, site: Site, want: script
     script.load_ended(e, want.number, not ends_with(want.address, "-broken"))
   else if want.what == script.Wants.load
     let came = from_server(root, want.address)
+    if want.address == safe_server + "/sw-test/network"
+      came = Came(failed=false, status=302, address=want.address, headers=["Location", "there#new"])
+    else if want.address == safe_server + "/sw-test/post"
+      let type = ""
+      for i in 0..length(want.headers) // 2
+        if lower(want.headers[i * 2]) == "content-type"
+          type = want.headers[i * 2 + 1]
+      let words = want.method + " " + type + " " + want.body
+      let echo = replace(replace(words, "&", "&amp;"), "<", "&lt;")
+      came = Came(failed=false, status=200, address=want.address, headers=["Content-Type", "text/html"], body="<p>" + echo + "</p><script>parent.postMessage(document.querySelector('p').textContent, '*')</script>")
     cut_range(want, came)
     answer_with(e, want, came)
   else if want.what == script.Wants.sheet

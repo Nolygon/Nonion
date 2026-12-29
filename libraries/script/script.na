@@ -1300,7 +1300,8 @@ fn may_lead(e: Engine, number: int, address: text) -> bool
   return allows_lead(e, e.realm, number, address)
 
 # Whether the website lets this page load an address, for what the program gets by itself. `kind` is "sheet", "picture", "font", "film",
-# "frame", "form" for where a form goes, or "object". `moved` is true for an address that another one led to. When not, the page hears of it,
+# "frame", "form" for where a form goes, "object", "script", "worker", "manifest" or "connect".
+# `moved` is true for an address that another one led to. When not, the page hears of it,
 # but only once for each address. Scripts and what they ask for have been through this already.
 fn may_load(e: Engine, kind: text, address: text, moved: bool) -> bool
   let name = "img-src"
@@ -1308,7 +1309,7 @@ fn may_load(e: Engine, kind: text, address: text, moved: bool) -> bool
     name = "style-src-elem"
   else if kind == "script"
     name = "script-src-elem"
-  else if kind == "font" or kind == "frame" or kind == "object"
+  else if contains(["font", "frame", "object", "worker", "manifest", "connect"], kind)
     name = kind + "-src"
   else if kind == "film"
     name = "media-src"
@@ -1366,7 +1367,7 @@ fn next_time(e: Engine) -> number64
         if best < 0.0 or left < best
           best = left
       for load in p.interceptions
-        if load.event == undefined or load.program
+        if load.event == undefined
           let left = max(load.until - now, 0.0)
           if best < 0.0 or left < best
             best = left
@@ -1664,10 +1665,13 @@ fn got_picture(e: Engine, address: text, w: number, h: number)
 
 # Loads made by the program. Numbers are unique among outstanding asks in this engine.
 # A network answer means do the original load. A failed answer is a network error.
+# For redirect, restart the navigation or resource load at that URL with the usual
+# redirect count, method changes and policy checks. Keep the target private from scripts.
 # Otherwise body holds bytes as in got_load. Never expose unreadable bytes or headers to scripts.
 record ServiceAnswer
   number=0
   network=false
+  redirect=""
   failed=false
   status=0
   words=""
@@ -1718,10 +1722,11 @@ fn finish_service_page(e: Engine, take page: nonion.Document) -> bool
 # For subresources client is the page number. Use the controller even for resources
 # outside its scope. For an in-engine iframe pass the frame
 # number from Wants.frame. Use absolute URLs, header name/value pairs without cookies,
-# and Fetch mode and destination strings. Run the usual initial policy checks first.
+# the body bytes with their Content-Type in headers, and Fetch mode and destination strings.
+# Run the usual initial policy checks first.
 # False goes straight to the network. Otherwise pump as above and drain service_answers.
 # Call end_service_ask before discarding a pending load or replacing its client.
-fn ask_service(e: Engine, number: int, address: text, mode: text, destination: text, method: text, headers: [text], referrer: text, client: int) -> bool
+fn ask_service(e: Engine, number: int, address: text, mode: text, destination: text, method: text, headers: [text], body: text, referrer: text, client: int) -> bool
   if not e.serves or length(headers) % 2 != 0 or not (starts_with(address, "https://") or starts_with(address, "http://"))
     return false
   let owner = client
@@ -1753,7 +1758,7 @@ fn ask_service(e: Engine, number: int, address: text, mode: text, destination: t
   let to = Address()
   if not read_address(address, [], to) or to.user != "" or to.password != "" or not is_header_name(method)
     return false
-  let want = Want(address=before_hash(address_text(to)), method=method)
+  let want = Want(address=address_text(to), method=method, body=body)
   for at in 0..length(headers) // 2
     let name = lower_ascii(headers[at * 2])
     let value = trim_header(headers[at * 2 + 1])

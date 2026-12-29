@@ -681,6 +681,11 @@ fn copy_thing(e: Engine, p: Page, o: int, name: text) -> int
   let out = new_thing(e, p, name, request_fields)
   for i in 0..request_fields
     set_field(e, out, i, field(e, o, i))
+  if name == "Response" and is_object(field(e, o, 8))
+    let inner = copy_thing(e, p, field(e, o, 8), name)
+    if e.thrown
+      return undefined
+    set_field(e, out, 8, inner)
   let pairs = new_list_with(e, 4)
   push_all_to(e, pairs, items_of(e, field(e, field(e, o, 2), 0)))
   set_field(e, out, 2, new_headers(e, p, pairs))
@@ -856,6 +861,9 @@ fn local_answer(e: Engine, p: Page, to: text, out: Arrival) -> bool
   out.words = "OK"
   return true
 
+fn keeps_opaque(e: Engine, p: Page) -> bool
+  return e.serves and (p.service != undefined or p.controller != null_value and p.controller != undefined)
+
 # Hands a load to the program. What stands in the address itself or in a Blob needs no program.
 fn begin_load(e: Engine, p: Page, d: nonion.Document, take one: Transfer, method: text, to: text, headers: [text], body: text, mode: text, credentials: text, redirects: text) -> int
   if one.hops == 0
@@ -890,7 +898,8 @@ fn begin_load(e: Engine, p: Page, d: nonion.Document, take one: Transfer, method
     return number
   let sends = credentials == "include" or credentials == "same-origin" and not other
   one.with_cookies = sends
-  let want = Want(what=Wants.load, number=number, address=address_text(there), method=method, headers=copy(headers), body=body, words=one_word(one.what), sends_cookies=sends, redirects=redirects, in_pieces=(one.what == Transfers.fetch and one.asked[0].sums == "" and not (e.serves and other and mode == "no-cors")) or one.what == Transfers.events)
+  let private_body = keeps_opaque(e, p) and (other and mode == "no-cors" or mode == "navigate" and redirects == "manual")
+  let want = Want(what=Wants.load, number=number, address=address_text(there), method=method, headers=copy(headers), body=body, words=one_word(one.what), sends_cookies=sends, redirects=redirects, in_pieces=(one.what == Transfers.fetch and one.asked[0].sums == "" and not private_body) or one.what == Transfers.events)
   if other and mode == "cors" or method != "GET" and method != "HEAD"
     push(want.headers, "origin", origin_text(here))
   let special: [text] = []
@@ -1050,6 +1059,9 @@ fn arrive(e: Engine, p: Page, d: nonion.Document, take one: Arrival)
       drop_transfer(p, one.number)
       say(p, "error", "the server doesn't let this page read " + one.address)
   let opaque = t.mode == "no-cors" and t.is_other
+  if not one.served and t.what == Transfers.fetch and contains([301, 302, 303, 307, 308], one.status) and text_from(e, field(e, t.value, 10)) == "manual"
+    one.kind = "opaqueredirect"
+    opaque = true
   if one.served
     opaque = one.kind == "opaque" or one.kind == "opaqueredirect"
   if not one.failed and length(t.asked) > 0 and best_sum(t.asked[0].sums) >= 0 and one.stage == Stages.whole
@@ -1080,7 +1092,7 @@ fn arrive(e: Engine, p: Page, d: nonion.Document, take one: Arrival)
           p.transfers[at].what = Transfers.stream
           p.transfers[at].target = stream
       if opaque
-        if e.serves and one.kind != "opaqueredirect"
+        if keeps_opaque(e, p) and one.status != 0
           let inner = new_response(e, p, one.status, one.words, byte_letters(e, one.body))
           set_field(e, inner, 1, text_value(e, one.address))
           set_field(e, inner, 7, truth(t.hops > 0 or one.redirected))
