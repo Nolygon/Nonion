@@ -184,7 +184,7 @@ Elements can move with `moveBefore`, which keeps focus and doesn't load frames a
 
 `cookieStore` works in windows over a safe connection, on top of `document.cookie`. Its `change` event only comes for changes that the page makes itself. `document.startViewTransition` runs the update but doesn't animate it yet, so `ready` always rejects. `document.caretPositionFromPoint` and `caretRangeFromPoint` give the letter that a click would put the cursor at. The Navigation API isn't there yet.
 
-Service workers are there but turned off, because they only do half of their work. With `Engine.serves`, pages can register them, talk to them and let them answer `fetch`, `XMLHttpRequest` and modules, and they are kept for the next start. Pages themselves, pictures, style sheets and frames are loaded by the program and don't go through them yet, and each tab runs a worker of its own.
+Service workers work when the program turns them on with `Engine.serves`, as Nofu does. They answer pages, frames, pictures, style sheets, `fetch`, `XMLHttpRequest` and modules, and they are kept for the next start. The program hands over what it loads itself with `script.ask_service`. Each tab runs a worker of its own, and push messages and background sync aren't there.
 
 `Notification`, `navigator.permissions`, `navigator.storage`, `navigator.mediaDevices`, `navigator.geolocation`, `navigator.mediaSession` and `navigator.mediaCapabilities` are there because websites use them without asking first. Nonion can't show notifications, use a camera or know the place of a person yet, so it says "denied" or "not allowed" there. `navigator.storage.estimate` doesn't know yet how much a website keeps and says 0.
 
