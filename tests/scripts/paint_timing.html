@@ -1,0 +1,69 @@
+<!doctype html>
+<body>
+<p>hello paint timing</p>
+<script>
+const log = (...v) => console.log(...v);
+function tryMeasure(...args) {
+  try {
+    const m = performance.measure(...args);
+    return `ok:${m.entryType}:${m.name}:${m.startTime >= 0}:${typeof m.duration}`;
+  } catch (e) {
+    return e.name;
+  }
+}
+
+log('supported', PerformanceObserver.supportedEntryTypes.includes('paint'));
+log('before paint',
+  performance.getEntriesByType('paint').length,
+  tryMeasure('m1', 'first-contentful-paint'),
+  tryMeasure('m2', 'first-paint'),
+  tryMeasure('m3', {start: 'first-contentful-paint'}),
+  tryMeasure('m4', undefined, 'first-contentful-paint'));
+
+let done = false;
+const obs = new PerformanceObserver(list => {
+  const entries = list.getEntries();
+  if (done) return;
+  const fp = performance.getEntriesByName('first-paint', 'paint')[0];
+  const fcp = performance.getEntriesByName('first-contentful-paint', 'paint')[0];
+  if (!fp || !fcp) return;
+  done = true;
+  obs.disconnect();
+
+  log('entries',
+    fp instanceof PerformancePaintTiming,
+    fp instanceof PerformanceEntry,
+    fp.name, fp.entryType, fp.duration, fp.startTime >= 0,
+    fcp instanceof PerformancePaintTiming,
+    fcp.name, fcp.entryType, fcp.duration, fcp.startTime >= fp.startTime);
+
+  const json = fcp.toJSON();
+  log('json', json.name, json.entryType, json.duration, json.startTime === fcp.startTime);
+
+  // After paint, performance.measure still throws SyntaxError for paint entry names unless marked
+  log('after measure',
+    tryMeasure('m5', 'first-contentful-paint'),
+    tryMeasure('m6', 'first-paint'),
+    tryMeasure('m7', {start: 'first-contentful-paint'}),
+    tryMeasure('m8', undefined, 'first-contentful-paint'),
+    tryMeasure('m9', {start: fcp.startTime}));
+
+  // Creating a mark with the same name makes measure succeed, while getEntriesByName(..., 'paint') filters by type
+  performance.mark('first-contentful-paint');
+  log('with mark',
+    tryMeasure('m10', 'first-contentful-paint'),
+    performance.getEntriesByName('first-contentful-paint').length,
+    performance.getEntriesByName('first-contentful-paint', 'paint').length,
+    performance.getEntriesByName('first-contentful-paint', 'mark').length);
+
+  // Buffered observer sees both paint entries
+  const obs2 = new PerformanceObserver(list2 => {
+    obs2.disconnect();
+    log('buffered', list2.getEntries().map(x => x.name).join(','));
+    log('end');
+  });
+  obs2.observe({type: 'paint', buffered: true});
+});
+obs.observe({type: 'paint', buffered: true});
+</script>
+</body>

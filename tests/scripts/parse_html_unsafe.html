@@ -1,0 +1,55 @@
+<!doctype html>
+<head>
+<meta http-equiv="Content-Security-Policy" content="require-trusted-types-for 'script'">
+</head>
+<body>
+<script>
+const log = (...v) => console.log(...v);
+function thr(fn) { try { fn(); return 'ok'; } catch (e) { return e.name; } }
+
+const p = trustedTypes.createPolicy('p', { createHTML: s => s });
+const h = s => p.createHTML(s);
+
+log('iface',
+  typeof Document.parseHTMLUnsafe, Document.parseHTMLUnsafe.length,
+  typeof document.parseHTMLUnsafe,
+  thr(() => Document.parseHTMLUnsafe()),
+  thr(() => Document.parseHTMLUnsafe('<p>raw</p>')));
+
+let seenType = '';
+let seenSink = '';
+trustedTypes.createPolicy('default', {
+  createHTML(input, type, sink) {
+    seenType = type;
+    seenSink = sink;
+    return input + '<b>def</b>';
+  }
+});
+
+const doc1 = Document.parseHTMLUnsafe('<div id="x">hi</div>');
+log('default policy', seenType, seenSink, doc1 instanceof Document, doc1.contentType, doc1.body.innerHTML);
+
+const fn = Document.parseHTMLUnsafe;
+const doc2 = fn(h('<!doctype html><title>T</title><p>ok</p>'));
+log('detached', doc2.URL, doc2.compatMode, doc2.title, doc2.querySelector('p').textContent);
+
+const doc3 = Document.parseHTMLUnsafe(h('<div id="host"><template shadowrootmode="open"><span id="inner"><template shadowrootmode="open"><em>deep</em></template></span></template></div>'));
+const host = doc3.getElementById('host');
+const inner = host.shadowRoot && host.shadowRoot.getElementById('inner');
+log('declarative shadow',
+  Boolean(host.shadowRoot),
+  host.shadowRoot ? host.shadowRoot.mode : 'none',
+  Boolean(inner && inner.shadowRoot),
+  inner && inner.shadowRoot ? inner.shadowRoot.textContent : 'none');
+
+window.ran = false;
+const doc4 = Document.parseHTMLUnsafe(h('<script>window.ran = true;</scr' + 'ipt><p>s</p>'));
+document.body.appendChild(doc4.querySelector('script'));
+log('script', window.ran, doc4.querySelector('p').textContent);
+
+const doc5 = Document.parseHTMLUnsafe(h('<p>no doctype</p>'));
+log('quirks', doc5.URL, doc5.compatMode);
+
+log('end');
+</script>
+</body>

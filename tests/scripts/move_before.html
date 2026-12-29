@@ -1,0 +1,199 @@
+<!doctype html>
+<body>
+<div id="a"><span id="s1">1</span><span id="s2">2</span><input id="inp" value="hi"></div>
+<div id="b"><span id="s3">3</span></div>
+<dialog id="dlg">d</dialog>
+<div id="pop" popover>p</div>
+<script>
+const log = (...v) => console.log(...v);
+function thr(fn) {
+  try { fn(); return 'ok'; } catch (e) { return e.name; }
+}
+
+(async () => {
+  const a = document.getElementById('a');
+  const b = document.getElementById('b');
+  const s1 = document.getElementById('s1');
+  const s2 = document.getElementById('s2');
+  const s3 = document.getElementById('s3');
+  const inp = document.getElementById('inp');
+
+  log('interface',
+    typeof Element.prototype.moveBefore, Element.prototype.moveBefore.length,
+    typeof Document.prototype.moveBefore, Document.prototype.moveBefore.length,
+    typeof DocumentFragment.prototype.moveBefore, DocumentFragment.prototype.moveBefore.length,
+    typeof Node.prototype.moveBefore);
+
+  log('bad args',
+    thr(() => a.moveBefore()),
+    thr(() => a.moveBefore(s1)),
+    thr(() => a.moveBefore(null, null)),
+    thr(() => a.moveBefore(s1, {})),
+    thr(() => Element.prototype.moveBefore.call({}, s1, null)),
+    thr(() => Element.prototype.moveBefore.call(null, s1, null)),
+    thr(() => Document.prototype.moveBefore.call({}, s1, null)),
+    thr(() => DocumentFragment.prototype.moveBefore.call({}, s1, null)));
+
+  // Basic move and order
+  b.moveBefore(s1, s3);
+  log('moved', Array.from(b.children).map(x => x.id).join(','), Array.from(a.children).map(x => x.id).join(','));
+  b.moveBefore(s1, undefined);
+  log('moved end', Array.from(b.children).map(x => x.id).join(','));
+  b.moveBefore(s1, s1);
+  log('moved self', Array.from(b.children).map(x => x.id).join(','));
+
+  // Standard errors
+  const detached = document.createElement('div');
+  const frag = document.createDocumentFragment();
+  const fc = document.createElement('p');
+  frag.appendChild(fc);
+  const doc2 = document.implementation.createHTMLDocument('d2');
+  const otherEl = doc2.createElement('div');
+  doc2.body.appendChild(otherEl);
+  const attr = document.createAttribute('x');
+  const srHost = document.createElement('div');
+  const sr = srHost.attachShadow({mode: 'open'});
+  b.appendChild(srHost);
+  const srChild = document.createElement('em');
+  sr.appendChild(srChild);
+
+  log('errors',
+    thr(() => b.moveBefore(detached, null)),
+    thr(() => detached.moveBefore(s1, null)),
+    thr(() => frag.moveBefore(s1, null)),
+    thr(() => b.moveBefore(fc, null)),
+    thr(() => b.moveBefore(otherEl, null)),
+    thr(() => b.moveBefore(frag, null)),
+    thr(() => b.moveBefore(document, null)),
+    thr(() => b.moveBefore(document.doctype, null)),
+    thr(() => b.moveBefore(sr, null)),
+    thr(() => b.moveBefore(attr, null)),
+    thr(() => s1.moveBefore(s1, null)),
+    thr(() => s1.moveBefore(b, null)),
+    thr(() => b.moveBefore(s1, s2)),
+    thr(() => b.moveBefore(s2, s2)),
+    thr(() => b.moveBefore(detached, s2)),
+    thr(() => b.moveBefore(detached, {})));
+
+  // CharacterData & shadow-including root & detached root
+  const txt = document.createTextNode('t');
+  const cmt = document.createComment('c');
+  a.append(txt, cmt);
+  b.moveBefore(txt, null);
+  b.moveBefore(cmt, null);
+  b.moveBefore(srChild, null);
+  const backInShadow = srChild.parentNode === b;
+  sr.moveBefore(srChild, null);
+  const f3 = document.createDocumentFragment();
+  const f3a = document.createElement('div');
+  const f3b = document.createElement('span');
+  f3.append(f3a, f3b);
+  f3.moveBefore(f3b, f3a);
+  log('kinds and roots',
+    txt.parentNode === b, cmt.parentNode === b,
+    backInShadow, srChild.parentNode === sr,
+    f3.firstChild === f3b);
+
+  // Document.moveBefore
+  const d = document.implementation.createHTMLDocument('t');
+  const c1 = d.createComment('c1');
+  const c2 = d.createComment('c2');
+  d.appendChild(c1);
+  d.insertBefore(c2, d.doctype);
+  log('document',
+    thr(() => d.moveBefore(d.documentElement, null)),
+    thr(() => d.moveBefore(d.doctype, null)),
+    thr(() => d.moveBefore(c1, c2)),
+    d.firstChild === c1);
+
+  // Focus stays without blur/focus events
+  const fEvents = [];
+  inp.addEventListener('blur', () => fEvents.push('blur'));
+  inp.addEventListener('focus', () => fEvents.push('focus'));
+  inp.focus();
+  b.moveBefore(inp, null);
+  log('focus', document.activeElement === inp, fEvents.join(',') || 'none');
+
+  // Dialog and popover stay open
+  const dlg = document.getElementById('dlg');
+  const pop = document.getElementById('pop');
+  dlg.showModal();
+  b.moveBefore(dlg, null);
+  const dlgOk = dlg.open && dlg.matches(':modal');
+  dlg.close();
+  pop.showPopover();
+  b.moveBefore(pop, null);
+  const popOk = pop.matches(':popover-open');
+  pop.hidePopover();
+  log('top layer', dlgOk, popOk);
+
+  // Script does not run again
+  window.scriptRuns = 0;
+  const sc = document.createElement('script');
+  sc.textContent = 'window.scriptRuns++;';
+  a.appendChild(sc);
+  b.moveBefore(sc, null);
+  log('script', window.scriptRuns);
+
+  // Custom elements
+  const ce = [];
+  class WithMove extends HTMLElement {
+    connectedCallback() { ce.push('wm:conn'); }
+    disconnectedCallback() { ce.push('wm:disc'); }
+    connectedMoveCallback() { ce.push('wm:move:' + this.isConnected); }
+  }
+  class NoMove extends HTMLElement {
+    connectedCallback() { ce.push('nm:conn'); }
+    disconnectedCallback() { ce.push('nm:disc'); }
+  }
+  customElements.define('with-move', WithMove);
+  customElements.define('no-move', NoMove);
+  const box = document.createElement('div');
+  const wm = document.createElement('with-move');
+  const nm = document.createElement('no-move');
+  box.append(wm, nm);
+  a.appendChild(box);
+  ce.length = 0;
+  b.moveBefore(box, null);
+  log('custom connected', ce.join(','));
+  ce.length = 0;
+  b.moveBefore(box, box);
+  log('custom self', ce.join(','));
+  const droot = document.createElement('div');
+  const dp1 = document.createElement('div');
+  const dp2 = document.createElement('div');
+  const dwm = document.createElement('with-move');
+  droot.append(dp1, dp2);
+  dp1.appendChild(dwm);
+  ce.length = 0;
+  dp2.moveBefore(dwm, null);
+  log('custom detached', ce.join(',') || 'none');
+
+  // Frame does not reload
+  const iframe = document.createElement('iframe');
+  let loads = 0;
+  await new Promise(resolve => {
+    iframe.onload = () => { loads++; resolve(); };
+    iframe.srcdoc = '<p>frame</p>';
+    a.appendChild(iframe);
+  });
+  iframe.contentWindow.kept = 'yes';
+  b.moveBefore(iframe, null);
+  await new Promise(r => setTimeout(r, 50));
+  log('iframe', loads, iframe.contentWindow.kept, iframe.parentNode === b);
+
+  // MutationObserver
+  const recs = [];
+  const mo = new MutationObserver(list => {
+    for (const r of list) recs.push(`${r.target.id}:+${r.addedNodes.length}:-${r.removedNodes.length}`);
+  });
+  mo.observe(document.body, {childList: true, subtree: true});
+  a.moveBefore(s1, null);
+  await Promise.resolve();
+  log('observer', recs.join(','));
+  mo.disconnect();
+
+  log('end');
+})();
+</script>
+</body>

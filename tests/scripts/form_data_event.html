@@ -1,0 +1,118 @@
+<!doctype html>
+<body>
+<form id="f" method="get">
+  <input name="a" value="1">
+  <input name="b" value="2">
+  <button id="sub" type="submit" name="btn" value="go">Go</button>
+  <button id="plain" type="button">Plain</button>
+</form>
+<form id="f2"></form>
+<button id="otherSub" form="f2" type="submit">Other</button>
+<dialog id="dlg"><form id="df" method="dialog"><input name="x" value="1"></form></dialog>
+<iframe name="fr" id="fr"></iframe>
+<script>
+if (window === window.top) {
+  const log = (...v) => console.log(...v);
+  function thr(fn) { try { fn(); return 'ok'; } catch (e) { return e.name; } }
+
+  log('ctor',
+    typeof FormDataEvent, FormDataEvent.length,
+    thr(() => FormDataEvent('formdata', {formData: new FormData()})),
+    thr(() => new FormDataEvent('formdata')),
+    thr(() => new FormDataEvent('formdata', null)),
+    thr(() => new FormDataEvent('formdata', {})),
+    thr(() => new FormDataEvent('formdata', {formData: null})),
+    thr(() => new FormDataEvent('formdata', {formData: {}})),
+    thr(() => Object.getOwnPropertyDescriptor(FormDataEvent.prototype, 'formData').get.call({})));
+
+  const fd0 = new FormData();
+  fd0.append('k', 'v');
+  const ev0 = new FormDataEvent('formdata', {formData: fd0, bubbles: true, cancelable: true});
+  log('event', ev0 instanceof Event, ev0.type, ev0.bubbles, ev0.cancelable, ev0.formData === fd0, ev0.formData.get('k'));
+
+  const f = document.getElementById('f');
+  const sub = document.getElementById('sub');
+  const plain = document.getElementById('plain');
+  const otherSub = document.getElementById('otherSub');
+
+  log('submitter errs',
+    thr(() => new FormData(f, plain)),
+    thr(() => new FormData(f, otherSub)),
+    thr(() => new FormData(f, {})));
+
+  let seenEv = null;
+  let reenterErr = '';
+  const onFd = e => {
+    seenEv = e;
+    reenterErr = thr(() => new FormData(f));
+    e.formData.append('extra', '3');
+    e.formData.delete('b');
+    e.formData.set('a', '10');
+  };
+  f.addEventListener('formdata', onFd);
+  const fd1 = new FormData(f, sub);
+  log('new FormData',
+    seenEv instanceof FormDataEvent,
+    seenEv.bubbles, seenEv.cancelable, seenEv.isTrusted,
+    seenEv.formData === fd1,
+    reenterErr,
+    Array.from(fd1.entries()).map(([k, v]) => k + '=' + v).join('&'));
+
+  seenEv.formData.append('after', '99');
+  log('separate after', fd1.get('after'), seenEv.formData.get('after'));
+
+  let bubbled = false;
+  document.addEventListener('formdata', () => { bubbled = true; }, {once: true});
+  let propCalled = false;
+  f.onformdata = () => { propCalled = true; };
+  new FormData(f);
+  f.onformdata = null;
+  log('bubble handler', bubbled, propCalled);
+
+  // Disconnected form.submit() does not fire formdata; new FormData(disconnected) does
+  const det = document.createElement('form');
+  let detCount = 0;
+  det.addEventListener('formdata', () => detCount++);
+  det.submit();
+  const afterDetSubmit = detCount;
+  new FormData(det);
+  log('disconnected', afterDetSubmit, detCount);
+
+  // Dialog form does not fire formdata
+  const dlg = document.getElementById('dlg');
+  const df = document.getElementById('df');
+  let dfFired = false;
+  df.addEventListener('formdata', () => { dfFired = true; });
+  dlg.showModal();
+  df.submit();
+  log('dialog submit', dfFired, dlg.open);
+
+  // form.submit() and form.requestSubmit() fire formdata and changes reach submitted URL
+  f.removeEventListener('formdata', onFd);
+  f.target = 'fr';
+  f.action = location.pathname;
+  const seq = [];
+  f.addEventListener('submit', () => seq.push('submit'));
+  f.addEventListener('formdata', e => {
+    seq.push('formdata');
+    e.formData.set('a', 'edited');
+    e.formData.delete('b');
+    e.formData.append('added', 'hi there');
+  });
+  const fr = document.getElementById('fr');
+  let step = 0;
+  fr.onload = () => {
+    step++;
+    if (step === 1) {
+      log('submit direct', seq.join(','), fr.contentWindow.location.search);
+      seq.length = 0;
+      f.requestSubmit(sub);
+    } else if (step === 2) {
+      log('requestSubmit', seq.join(','), fr.contentWindow.location.search);
+      log('end');
+    }
+  };
+  f.submit();
+}
+</script>
+</body>

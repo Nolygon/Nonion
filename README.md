@@ -168,7 +168,9 @@ Afterwards, `engine.pages[0]` has the page in `documents[0]`, what its scripts w
 
 jQuery, React, Vue and D3 work on our test pages. Of the browsers' own tests in [web-platform-tests](https://github.com/web-platform-tests/wpt) for the tree and for addresses, 55,310 of 65,290 are right so far. Many of the rest need windows of other websites. `tests_pages.na` can also run a website that was saved to a folder.
 
-Streams work too, with 1,095 of 1,303 public tests right. Most of the others need readers that bring their own memory.
+Streams work too, with 1,214 of 1,312 public tests right. That includes streams of bytes, whose readers can bring their own memory.
+
+Elements can move with `moveBefore`, which keeps focus and doesn't load frames again. Forms send the `formdata` event, and what a script changes there is what gets sent.
 
 `Worker` and `BroadcastChannel` work, with 1,006 of 1,301 public tests right. A worker doesn't run on a thread of its own. It takes turns with its page, one step after the other, so it can't use more than one core, but the page and the program need nothing new for it. `SharedWorker` is missing.
 

@@ -74,6 +74,8 @@ fn make_named(e: Engine, p: Page, d: nonion.Document, name: text, i: int, f: int
     return make_task_controller(e, p, f)
   if name == "CookieChangeEvent"
     return make_cookie_change_event(e, p, f)
+  if name == "FormDataEvent"
+    return make_form_data_event(e, p, f)
   if ends_with(name, "Event")
     if arg_count(e, f) == 0
       throw_type(e, "an event needs a name")
@@ -231,6 +233,8 @@ fn make_named(e: Engine, p: Page, d: nonion.Document, name: text, i: int, f: int
     return make_transform(e, p, f)
   if name == "ReadableStreamDefaultReader"
     return new_reader(e, p, arg(e, f, 0))
+  if name == "ReadableStreamBYOBReader"
+    return new_byob_reader(e, p, arg(e, f, 0))
   if name == "WritableStreamDefaultWriter"
     return new_writer(e, p, arg(e, f, 0))
   if name == "CountQueuingStrategy" or name == "ByteLengthQueuingStrategy"
@@ -329,21 +333,43 @@ fn make_observer(e: Engine, p: Page, name: text, f: int) -> int
   set_field(e, out, 5, new_list_object(e, all))
   return out
 
-# `new FormData(form, button)`: pairs of a name and a value.
-fn make_form_data(e: Engine, p: Page, d: nonion.Document, f: int) -> int
-  let out = new_thing(e, p, "FormData", 2)
-  keep(e, out)
-  let list = new_list_with(e, 4)
-  set_field(e, out, 0, list)
-  if is_nullish(arg(e, f, 0))
-    return out
-  let form = node_in(e, arg(e, f, 0))
-  if form <= 0 or not is_html(d, form, "form")
-    throw_type(e, "a FormData needs a form")
+# `new FormDataEvent(type, {formData, ...})`.
+fn make_form_data_event(e: Engine, p: Page, f: int) -> int
+  if arg_count(e, f) < 2
+    throw_type(e, "`FormDataEvent` needs a name and options")
     return undefined
-  let button = 0
-  if not is_nullish(arg(e, f, 1))
-    button = max(node_in(e, arg(e, f, 1)), 0)
+  let type = text_arg(e, f, 0)
+  if e.thrown
+    return undefined
+  let how = arg(e, f, 1)
+  if not is_object(how)
+    throw_type(e, "`FormDataEvent` needs an object with `formData`")
+    return undefined
+  let out = new_event(e, p, "FormDataEvent", type, 0)
+  keep(e, out)
+  if option_on(e, how, "bubbles")
+    add_event_bit(e, out, bit_bubbles)
+  if option_on(e, how, "cancelable")
+    add_event_bit(e, out, bit_cancelable)
+  if option_on(e, how, "composed")
+    add_event_bit(e, out, bit_composed)
+  let fd = option(e, how, "formData")
+  if e.thrown
+    return undefined
+  if not is_named(e, p, fd, "FormData")
+    throw_type(e, "`formData` has to be a FormData")
+    return undefined
+  set_event_more(e, out, EventDo.formData, fd)
+  return out
+
+# Builds a FormData for `form` and fires the `formdata` event on it. Returns undefined on re-entrancy or stop.
+fn build_form_data(e: Engine, p: Page, d: nonion.Document, form: int, button: int) -> int
+  if contains(p.building_form, form)
+    return undefined
+  let fd = new_thing(e, p, "FormData", 2)
+  keep(e, fd)
+  let list = new_list_with(e, 4)
+  set_field(e, fd, 0, list)
   let files: [int] = []
   let filled = lay_out_files(e, p, d, form, files, true)
   let all = nonion.fields_sent(d, form, button)
@@ -357,4 +383,46 @@ fn make_form_data(e: Engine, p: Page, d: nonion.Document, f: int) -> int
       push_to_list(e, list, text_value(e, all[i * 4 + 1]))
     else
       push_to_list(e, list, new_file(e, p, byte_letters(e, all[i * 4 + 1]), text_value(e, all[i * 4 + 3]), text_value(e, all[i * 4 + 2])))
+  push(p.building_form, form)
+  let event = new_event(e, p, "FormDataEvent", "formdata", bit_bubbles + bit_trusted)
+  set_event_more(e, event, EventDo.formData, fd)
+  send_event(e, p, d, event, object_of(e, p, form))
+  let at = find(p.building_form, form)
+  if at >= 0
+    remove(p.building_form, at)
+  if e.stopped
+    return undefined
+  return fd
+
+# `new FormData(form, button)`: pairs of a name and a value.
+fn make_form_data(e: Engine, p: Page, d: nonion.Document, f: int) -> int
+  if is_nullish(arg(e, f, 0))
+    let out = new_thing(e, p, "FormData", 2)
+    set_field(e, out, 0, new_list_with(e, 4))
+    return out
+  let form = node_in(e, arg(e, f, 0))
+  if form <= 0 or not is_html(d, form, "form")
+    throw_type(e, "a FormData needs a form")
+    return undefined
+  let button = 0
+  if not is_nullish(arg(e, f, 1))
+    button = node_in(e, arg(e, f, 1))
+    if button <= 0 or not is_element(d, button) or d.nodes[button].space != nonion.Space.html or not is_submit(d, button)
+      throw_type(e, "this isn't a button that sends")
+      return undefined
+    if nonion.form_around(d, button) != form
+      throw_dom(e, p, "NotFoundError", "this button doesn't belong to this form")
+      return undefined
+  let fd = build_form_data(e, p, d, form, button)
+  if e.stopped
+    return undefined
+  if fd == undefined
+    throw_dom(e, p, "InvalidStateError", "this form is already building its data")
+    return undefined
+  keep(e, fd)
+  let out = new_thing(e, p, "FormData", 2)
+  let list = new_list_with(e, 4)
+  set_field(e, out, 0, list)
+  for one in items_of(e, field(e, fd, 0))
+    push_to_list(e, list, one)
   return out

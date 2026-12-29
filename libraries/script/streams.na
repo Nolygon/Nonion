@@ -14,6 +14,7 @@ enum StreamDo
   itNext itReturn
   rdRead rdRelease rdCancel rdClosed
   rcSize rcClose rcEnqueue rcError rcByob
+  byobRead byobView byobRespond byobRespondView
   wsLocked wsAbort wsClose wsWriter
   wrClosed wrReady wrSize wrAbort wrClose wrWrite wrRelease
   wcError wcSignal
@@ -26,6 +27,7 @@ enum StreamDo
 enum StreamStep
   started startFailed pulled pullFailed gone
   teePiece teeEnd teeMistake teeLater teePull teeStop1 teeStop2 teeBroke
+  byteTeePull1 byteTeePull2 byteTeeDefaultPiece byteTeeDefaultLater byteTeeDefaultEnd byteTeeByobPiece byteTeeByobLater byteTeeByobEnd byteTeeMistake byteTeeStop1 byteTeeStop2 byteTeeBroke
   nextPiece nextEnd nextMistake askNext nextOver
   listNext listGot listStop
   gatherPiece gatherEnd gatherMistake
@@ -141,7 +143,7 @@ fn make_readable(e: Engine, p: Page, f: int) -> int
     return undefined
   if source != undefined and not need_object(e, source, "a stream")
     return undefined
-  option(e, source, "autoAllocateChunkSize")
+  let auto_v = option(e, source, "autoAllocateChunkSize")
   let cancel = function_option(e, source, "cancel")
   let pull = function_option(e, source, "pull")
   let start = function_option(e, source, "start")
@@ -153,6 +155,12 @@ fn make_readable(e: Engine, p: Page, f: int) -> int
       throw_type(e, "a stream can't be of the type `" + word + "`")
   if is_bytes and weight.size != undefined and not e.thrown
     throw_range(e, "a stream of bytes weighs its pieces itself")
+  let auto_size = undefined
+  if is_bytes and auto_v != undefined and not e.thrown
+    let n = enforce_range_u64(e, auto_v)
+    if not e.thrown and n == 0
+      throw_type(e, "`autoAllocateChunkSize` has to be more than 0")
+    auto_size = whole_0 + n
   if e.thrown
     return undefined
   if weight.most == undefined
@@ -163,16 +171,21 @@ fn make_readable(e: Engine, p: Page, f: int) -> int
   if e.thrown
     return undefined
   let out = new_thing(e, p, "ReadableStream", 5)
-  begin_readable(e, p, out, source, start, pull, cancel, weight, is_bytes)
+  begin_readable_auto(e, p, out, source, start, pull, cancel, weight, is_bytes, auto_size)
   if e.thrown
     return undefined
   return out
 
 fn begin_readable(e: Engine, p: Page, stream: int, source: int, start: int, pull: int, cancel: int, weight: Weight, is_bytes: bool)
+  begin_readable_auto(e, p, stream, source, start, pull, cancel, weight, is_bytes, undefined)
+
+fn begin_readable_auto(e: Engine, p: Page, stream: int, source: int, start: int, pull: int, cancel: int, weight: Weight, is_bytes: bool, auto_size: int)
   let name = "ReadableStreamDefaultController"
+  let fields = 14
   if is_bytes
     name = "ReadableByteStreamController"
-  let c = new_thing(e, p, name, 14)
+    fields = 17
+  let c = new_thing(e, p, name, fields)
   set_field(e, stream, 0, can_read)
   set_field(e, stream, 3, c)
   set_field(e, stream, 4, false_value)
@@ -186,6 +199,10 @@ fn begin_readable(e: Engine, p: Page, stream: int, source: int, start: int, pull
   set_field(e, c, 11, weight.size)
   set_field(e, c, 12, source)
   set_field(e, c, 13, truth(is_bytes))
+  if is_bytes
+    set_field(e, c, 14, auto_size)
+    set_field(e, c, 15, new_list_with(e, 2))
+    set_field(e, c, 16, undefined)
   let v = undefined
   if start != undefined
     v = call(e, start, source, [c])
@@ -263,6 +280,8 @@ fn break_controller(e: Engine, c: int, why: int)
   if field(e, stream, 0) != can_read
     return
   empty_queue(e, c)
+  if is_byte_controller(e, c)
+    reset_pending_pull_intos(e, c)
   forget_functions(e, c)
   break_readable(e, stream, why)
 
@@ -270,6 +289,9 @@ fn can_add(e: Engine, c: int) -> bool
   return field(e, c, 5) != true_value and field(e, field(e, c, 0), 0) == can_read
 
 fn add_piece(e: Engine, c: int, v: int)
+  if is_byte_controller(e, c)
+    add_byte_piece(e, e.pages[e.realm], c, v)
+    return
   if not can_add(e, c)
     throw_type(e, "this stream is closed")
     return
@@ -278,11 +300,7 @@ fn add_piece(e: Engine, c: int, v: int)
   if reader != undefined and waiting_in(e, field(e, reader, 2)) > 0
     answer_piece(e, take_first(e, field(e, reader, 2)), v)
   else
-    let size: number64 = 1.0
-    if field(e, c, 13) == true_value
-      size = number64(letter_count(e, bytes_seen(e, v)))
-    else
-      size = size_of_piece(e, c, 11, v)
+    let size = size_of_piece(e, c, 11, v)
     if e.thrown or not add_to_queue(e, c, v, size)
       if e.stopped
         return
@@ -294,6 +312,9 @@ fn add_piece(e: Engine, c: int, v: int)
   ask_for_more(e, c)
 
 fn close_controller(e: Engine, c: int)
+  if is_byte_controller(e, c)
+    close_byte_controller(e, c)
+    return
   if not can_add(e, c)
     throw_type(e, "this stream is closed")
     return
@@ -310,6 +331,8 @@ fn close_readable(e: Engine, stream: int)
   if reader == undefined
     return
   resolve_promise(e, field(e, reader, 1), undefined)
+  if is_byob_reader(e, e.pages[e.realm], reader)
+    return
   let waiting = items_of(e, field(e, reader, 2))
   set_field(e, reader, 2, new_list_with(e, 1))
   for one in waiting
@@ -359,8 +382,18 @@ fn cancel_readable(e: Engine, stream: int, why: int) -> int
     return settled_with(e, undefined)
   if field(e, stream, 0) == is_broken
     return refused_promise(e, field(e, stream, 1))
-  close_readable(e, stream)
+  let reader = field(e, stream, 2)
   let c = field(e, stream, 3)
+  if is_byte_controller(e, c)
+    reset_pending_pull_intos(e, c)
+  close_readable(e, stream)
+  if reader != undefined and is_byob_reader(e, e.pages[e.realm], reader)
+    let waiting = items_of(e, field(e, reader, 2))
+    set_field(e, reader, 2, new_list_with(e, 1))
+    for one in waiting
+      keep(e, one)
+    for one in waiting
+      answer_end(e, one)
   empty_queue(e, c)
   let cancel = field(e, c, 10)
   let out = ask_for(e, cancel, field(e, c, 12), [why])
@@ -389,6 +422,29 @@ fn new_reader(e: Engine, p: Page, stream: int) -> int
     reject_promise(e, promise, field(e, stream, 1))
   return out
 
+fn new_byob_reader(e: Engine, p: Page, stream: int) -> int
+  if not is_named(e, p, stream, "ReadableStream")
+    throw_type(e, "a BYOB reader needs a stream")
+    return undefined
+  if not is_byte_controller(e, field(e, stream, 3))
+    throw_type(e, "a BYOB reader only works for a byte stream")
+    return undefined
+  if field(e, stream, 2) != undefined
+    throw_type(e, "somebody else reads this stream already")
+    return undefined
+  let out = new_thing(e, p, "ReadableStreamBYOBReader", 3)
+  set_field(e, stream, 2, out)
+  set_field(e, out, 0, stream)
+  set_field(e, out, 2, new_list_with(e, 2))
+  let promise = new_promise(e)
+  set_field(e, out, 1, promise)
+  if field(e, stream, 0) == is_closed_now
+    resolve_promise(e, promise, undefined)
+  else if field(e, stream, 0) == is_broken
+    never_mind(e, promise)
+    reject_promise(e, promise, field(e, stream, 1))
+  return out
+
 fn read_piece(e: Engine, reader: int, one: int)
   let stream = field(e, reader, 0)
   set_field(e, stream, 4, true_value)
@@ -399,6 +455,25 @@ fn read_piece(e: Engine, reader: int, one: int)
     answer_failed(e, one, field(e, stream, 1))
     return
   let c = field(e, stream, 3)
+  if is_byte_controller(e, c)
+    if waiting_in(e, field(e, c, 1)) == 0
+      if field(e, c, 14) != undefined
+        let auto_len = whole_of(field(e, c, 14))
+        let buf = new_buffer(e, auto_len)
+        if e.thrown
+          let why = e.error
+          e.thrown = false
+          break_controller(e, c, why)
+          answer_failed(e, one, why)
+          return
+        push_to_list(e, field(e, c, 15), make_pull_into(e, buf, auto_len, 0, auto_len, 1, 1, int(Item.uint8), 0))
+      push_to_list(e, field(e, reader, 2), one)
+      ask_for_more(e, c)
+      return
+    let v = take_from_byte_queue(e, c)
+    handle_byte_queue_drain(e, c)
+    answer_piece(e, one, v)
+    return
   if waiting_in(e, field(e, c, 1)) == 0
     push_to_list(e, field(e, reader, 2), one)
     ask_for_more(e, c)
@@ -418,6 +493,15 @@ fn release_reader(e: Engine, reader: int)
   let stream = field(e, reader, 0)
   if stream == undefined
     return
+  let c = field(e, stream, 3)
+  if is_byte_controller(e, c) and waiting_in(e, field(e, c, 15)) > 0
+    # Only the first one stays, for bytes that the source is writing into it now.
+    let first = quick_item(e, field(e, c, 15) - object_0, 0)
+    keep(e, first)
+    e.cells[first - block_0 + 9] = whole_0 + 2
+    let left = new_list_with(e, 2)
+    set_field(e, c, 15, left)
+    push_to_list(e, left, first)
   let why = type_mistake(e, "the reader let go of its stream")
   if field(e, stream, 0) != can_read
     set_field(e, reader, 1, new_promise(e))
@@ -431,6 +515,8 @@ fn release_reader(e: Engine, reader: int)
 # was stopped, 6 and 7 why, 8 and 9 the halves, and 10 the promise for the end of both.
 
 fn split_stream(e: Engine, p: Page, stream: int) -> int
+  if is_byte_controller(e, field(e, stream, 3))
+    return split_byte_stream(e, p, stream)
   let reader = new_reader(e, p, stream)
   if e.thrown
     return undefined
@@ -710,6 +796,8 @@ fn stream_call(e: Engine, i: int, f: int) -> int
     return sink_step(e, p, what, f)
   if i >= int(StreamStep.teePiece) and i <= int(StreamStep.teeBroke)
     return tee_step(e, what, f)
+  if i >= int(StreamStep.byteTeePull1) and i <= int(StreamStep.byteTeeBroke)
+    return byte_tee_step(e, p, what, f)
   if i >= int(StreamStep.nextPiece) and i <= int(StreamStep.nextOver)
     return walk_step(e, what, f)
   if i >= int(StreamStep.listNext) and i <= int(StreamStep.listStop)
@@ -746,6 +834,12 @@ fn stream_call(e: Engine, i: int, f: int) -> int
         add_piece(e, v, byte_list(e, slice_letters(e, e.cells[block + 1], from, to)))
       if to >= all and not e.thrown
         close_controller(e, v)
+        if e.thrown
+          e.thrown = false
+        else if field(e, field(e, v, 0), 0) == is_closed_now and waiting_in(e, field(e, v, 15)) > 0
+          byob_respond(e, p, v, 0)
+          if e.thrown
+            e.thrown = false
     StreamStep.loadCancel
       # Nobody reads the rest of this answer.
       drop_transfer(p, whole_of(a))
@@ -764,7 +858,7 @@ fn stream_call(e: Engine, i: int, f: int) -> int
 
 # What pages call. These give back promises, also when something is wrong at once.
 fn gives_promise(what: StreamDo) -> bool
-  return contains([StreamDo.rsCancel, StreamDo.rsPipeTo, StreamDo.itNext, StreamDo.itReturn, StreamDo.rdRead, StreamDo.rdCancel, StreamDo.rdClosed, StreamDo.wsAbort, StreamDo.wsClose, StreamDo.wrClosed, StreamDo.wrReady, StreamDo.wrAbort, StreamDo.wrClose, StreamDo.wrWrite], what)
+  return contains([StreamDo.rsCancel, StreamDo.rsPipeTo, StreamDo.itNext, StreamDo.itReturn, StreamDo.rdRead, StreamDo.rdCancel, StreamDo.rdClosed, StreamDo.byobRead, StreamDo.wsAbort, StreamDo.wsClose, StreamDo.wrClosed, StreamDo.wrReady, StreamDo.wrAbort, StreamDo.wrClose, StreamDo.wrWrite], what)
 
 fn stream_do(e: Engine, p: Page, d: nonion.Document, what: StreamDo, o: int, f: int) -> int
   let v = arg(e, f, 0)
@@ -785,6 +879,8 @@ fn stream_do(e: Engine, p: Page, d: nonion.Document, what: StreamDo, o: int, f: 
       if mode != undefined and not e.thrown
         let word = text_from(e, to_text(e, mode))
         if not e.thrown
+          if word == "byob"
+            return new_byob_reader(e, p, o)
           throw_type(e, "this stream has no reader of the kind `" + word + "`")
       if e.thrown
         return undefined
@@ -846,18 +942,818 @@ fn stream_do(e: Engine, p: Page, d: nonion.Document, what: StreamDo, o: int, f: 
         return whole_0
       return number_value(number_in(e, o, 8) - number_in(e, o, 3))
     StreamDo.rcByob
-      return null_value
+      return get_byob_request(e, p, o)
     StreamDo.rcClose
       close_controller(e, o)
       return undefined
     StreamDo.rcEnqueue
-      if field(e, o, 13) == true_value
-        let bytes = bytes_seen(e, v)
-        if bytes == -1 or class_of(e, v) == buffer_class or letter_count(e, bytes) == 0
-          throw_type(e, "a stream of bytes only takes lists of bytes that have some")
-          return undefined
       add_piece(e, o, v)
+      return undefined
+    StreamDo.byobRead
+      return byob_read_call(e, p, o, f)
+    StreamDo.byobView
+      let view = field(e, o, 1)
+      if view == undefined
+        return null_value
+      return view
+    StreamDo.byobRespond
+      let n = enforce_range_u64(e, v)
+      if e.thrown
+        return undefined
+      let c = field(e, o, 0)
+      if c == undefined
+        throw_type(e, "this BYOB request is over")
+        return undefined
+      let view = field(e, o, 1)
+      if is_gone(e, own_cell(e, view, 0))
+        throw_type(e, "the memory of this view is gone")
+        return undefined
+      byob_respond(e, p, c, n)
+      return undefined
+    StreamDo.byobRespondView
+      if not is_array_view(e, v)
+        throw_type(e, "`respondWithNewView` needs a view of bytes")
+        return undefined
+      let c = field(e, o, 0)
+      if c == undefined
+        throw_type(e, "this BYOB request is over")
+        return undefined
+      if count_now(e, v) < 0
+        throw_type(e, "the memory of this view is gone")
+        return undefined
+      if is_class(e, own_cell(e, v, 0), shared_class)
+        throw_type(e, "a shared buffer can't be transferred")
+        return undefined
+      byob_respond_view(e, p, c, v)
       return undefined
     else
       break_controller(e, o, v)
       return undefined
+
+# Byte streams and BYOB readers: https://streams.spec.whatwg.org/#rbs-controller-class
+
+fn is_byte_controller(e: Engine, c: int) -> bool
+  return field(e, c, 13) == true_value
+
+fn is_byob_reader(e: Engine, p: Page, reader: int) -> bool
+  return is_named(e, p, reader, "ReadableStreamBYOBReader")
+
+fn is_array_view(e: Engine, v: int) -> bool
+  return is_object(v) and (class_of(e, v) == typed_class or class_of(e, v) == view_class)
+
+fn enforce_range_u64(e: Engine, v: int) -> int
+  let n = to_number(e, v)
+  if e.thrown
+    return 0
+  if n != n or is_infinite(n) or n <= -1.0 or n > 9007199254740991.0
+    throw_type(e, "this number is out of range")
+    return 0
+  if n < 0.0
+    return 0
+  return int(floor(n))
+
+fn transfer_buffer(e: Engine, buf: int) -> int
+  if is_class(e, buf, shared_class)
+    throw_type(e, "a shared buffer can't be transferred")
+    return undefined
+  if is_gone(e, buf)
+    throw_type(e, "the memory of this buffer is gone")
+    return undefined
+  if own_cell(e, buf, 3) == true_value
+    throw_type(e, "the memory of WebAssembly can't move")
+    return undefined
+  keep(e, buf)
+  let out = new_object(e, built(e, Built.buffer_proto), buffer_class)
+  set_own_cell(e, out, 0, own_cell(e, buf, 0))
+  set_own_cell(e, out, 1, own_cell(e, buf, 1))
+  set_own_cell(e, out, 2, own_cell(e, buf, 2))
+  detach(e, buf)
+  return out
+
+fn make_view_on(e: Engine, buf: int, offset: int, byte_len: int, view_kind: int) -> int
+  keep(e, buf)
+  if view_kind < 0
+    let o = new_object(e, built(e, Built.view_proto), view_class)
+    set_own_cell(e, o, 0, buf)
+    set_own_cell(e, o, 1, whole_0 + offset)
+    set_own_cell(e, o, 2, whole_0 + byte_len)
+    return o
+  let o = new_object(e, built(e, Built(int(Built.int8_proto) + view_kind)), typed_class)
+  add_flag(e, o, is_strange)
+  look_into(e, o, buf, offset, whole_0 + byte_len // item_size(view_kind), view_kind)
+  return o
+
+fn clone_bytes_view(e: Engine, view: int) -> int
+  keep(e, view)
+  let src_off = whole_of(own_cell(e, view, 1))
+  let kind = -1
+  let elem_size = 1
+  if class_of(e, view) == typed_class
+    kind = kind_of_items(e, view)
+    elem_size = item_size(kind)
+  let byte_len = count_now(e, view) * elem_size
+  let out_buf = new_buffer(e, byte_len)
+  if e.thrown
+    return undefined
+  let src_buf = own_cell(e, view, 0)
+  move_bytes(e, own_cell(e, src_buf, 0) - block_0, src_off, own_cell(e, out_buf, 0) - block_0, 0, byte_len)
+  return make_view_on(e, out_buf, 0, byte_len, kind)
+
+# Pull-into descriptor block: 1 buffer, 2 bufferByteLength, 3 byteOffset, 4 byteLength, 5 bytesFilled,
+# 6 minimumFill, 7 elementSize, 8 viewKind (-1 for DataView, else Item), 9 readerType (0 default, 1 byob, 2 none).
+fn make_pull_into(e: Engine, buf: int, buf_len: int, offset: int, byte_len: int, min_fill: int, elem_size: int, view_kind: int, reader_type: int) -> int
+  keep(e, buf)
+  let at = new_values(e, 10, whole_0)
+  e.cells[at + 1] = buf
+  e.cells[at + 2] = whole_0 + buf_len
+  e.cells[at + 3] = whole_0 + offset
+  e.cells[at + 4] = whole_0 + byte_len
+  e.cells[at + 5] = whole_0
+  e.cells[at + 6] = whole_0 + min_fill
+  e.cells[at + 7] = whole_0 + elem_size
+  e.cells[at + 8] = whole_0 + view_kind
+  e.cells[at + 9] = whole_0 + reader_type
+  return at + block_0
+
+fn invalidate_byob_request(e: Engine, c: int)
+  let req = field(e, c, 16)
+  if req == undefined
+    return
+  set_field(e, req, 0, undefined)
+  set_field(e, req, 1, undefined)
+  set_field(e, c, 16, undefined)
+
+fn reset_pending_pull_intos(e: Engine, c: int)
+  let pending = field(e, c, 15)
+  if waiting_in(e, pending) > 0
+    let first = quick_item(e, pending - object_0, 0)
+    e.cells[first - block_0 + 5] = whole_0
+  invalidate_byob_request(e, c)
+  set_field(e, c, 15, new_list_with(e, 2))
+
+fn get_byob_request(e: Engine, p: Page, c: int) -> int
+  let req = field(e, c, 16)
+  if req == undefined and waiting_in(e, field(e, c, 15)) > 0
+    let desc = quick_item(e, field(e, c, 15) - object_0, 0)
+    keep(e, desc)
+    let at = desc - block_0
+    let filled = whole_of(e.cells[at + 5])
+    let view = make_view_on(e, e.cells[at + 1], whole_of(e.cells[at + 3]) + filled, whole_of(e.cells[at + 4]) - filled, int(Item.uint8))
+    keep(e, view)
+    req = new_thing(e, p, "ReadableStreamBYOBRequest", 2)
+    set_field(e, req, 0, c)
+    set_field(e, req, 1, view)
+    set_field(e, c, 16, req)
+  if req == undefined
+    return null_value
+  return req
+
+fn shift_pull_into(e: Engine, c: int) -> int
+  invalidate_byob_request(e, c)
+  return take_first(e, field(e, c, 15))
+
+fn byte_enqueue_queue(e: Engine, c: int, buf: int, offset: int, byte_len: int)
+  keep(e, buf)
+  let at = new_values(e, 4, whole_0)
+  e.cells[at + 1] = buf
+  e.cells[at + 2] = whole_0 + offset
+  e.cells[at + 3] = whole_0 + byte_len
+  push_to_list(e, field(e, c, 1), at + block_0)
+  set_field(e, c, 3, number_value(number_in(e, c, 3) + number64(byte_len)))
+
+# A copy of what an entry holds whose reader let go.
+fn queue_left_bytes(e: Engine, c: int, desc: int)
+  let at = desc - block_0
+  let filled = whole_of(e.cells[at + 5])
+  if filled == 0
+    return
+  let to = new_buffer(e, filled)
+  if e.thrown
+    return
+  move_bytes(e, own_cell(e, e.cells[at + 1], 0) - block_0, whole_of(e.cells[at + 3]), own_cell(e, to, 0) - block_0, 0, filled)
+  byte_enqueue_queue(e, c, to, 0, filled)
+
+fn take_from_byte_queue(e: Engine, c: int) -> int
+  let entry = take_first(e, field(e, c, 1))
+  let at = entry - block_0
+  let buf = e.cells[at + 1]
+  let off = whole_of(e.cells[at + 2])
+  let len = whole_of(e.cells[at + 3])
+  let rest = number_in(e, c, 3) - number64(len)
+  if rest < 0.0
+    rest = 0.0
+  set_field(e, c, 3, number_value(rest))
+  return make_view_on(e, buf, off, len, int(Item.uint8))
+
+fn handle_byte_queue_drain(e: Engine, c: int)
+  if number_in(e, c, 3) == 0.0 and field(e, c, 5) == true_value
+    forget_functions(e, c)
+    close_readable(e, field(e, c, 0))
+  else
+    ask_for_more(e, c)
+
+fn fill_pull_into_from_queue(e: Engine, c: int, desc: int) -> bool
+  let at = desc - block_0
+  let elem_size = whole_of(e.cells[at + 7])
+  let filled = whole_of(e.cells[at + 5])
+  let byte_len = whole_of(e.cells[at + 4])
+  let min_fill = whole_of(e.cells[at + 6])
+  let queued = int(number_in(e, c, 3))
+  let max_copy = min(queued, byte_len - filled)
+  let max_filled = filled + max_copy
+  let to_copy = max_copy
+  let ready = false
+  let aligned = max_filled - max_filled % elem_size
+  if aligned >= min_fill
+    to_copy = aligned - filled
+    ready = true
+  let dst_buf = e.cells[at + 1]
+  let dst_bytes = own_cell(e, dst_buf, 0) - block_0
+  let dst_off = whole_of(e.cells[at + 3])
+  let queue = field(e, c, 1)
+  let total = queued
+  while to_copy > 0
+    let entry = quick_item(e, queue - object_0, 0) - block_0
+    let src_buf = e.cells[entry + 1]
+    let src_off = whole_of(e.cells[entry + 2])
+    let src_len = whole_of(e.cells[entry + 3])
+    let copy_now = min(to_copy, src_len)
+    move_bytes(e, own_cell(e, src_buf, 0) - block_0, src_off, dst_bytes, dst_off + filled, copy_now)
+    if src_len == copy_now
+      drop_first(e, queue - object_0, 1)
+    else
+      e.cells[entry + 2] = whole_0 + src_off + copy_now
+      e.cells[entry + 3] = whole_0 + src_len - copy_now
+    total -= copy_now
+    filled += copy_now
+    to_copy -= copy_now
+  e.cells[at + 5] = whole_0 + filled
+  set_field(e, c, 3, number_value(number64(total)))
+  return ready
+
+fn convert_pull_into(e: Engine, desc: int) -> int
+  keep(e, desc)
+  let at = desc - block_0
+  let transferred = transfer_buffer(e, e.cells[at + 1])
+  if e.thrown
+    return undefined
+  e.cells[at + 1] = transferred
+  return make_view_on(e, transferred, whole_of(e.cells[at + 3]), whole_of(e.cells[at + 5]), whole_of(e.cells[at + 8]))
+
+fn answer_byob_end(e: Engine, one: int, view: int)
+  if is_class(e, one, promise_class)
+    resolve_promise(e, one, iter_result(e, view, true))
+  else
+    call(e, quick_item(e, one - object_0, 1), undefined, [view])
+
+fn commit_pull_into(e: Engine, p: Page, stream: int, desc: int)
+  let view = convert_pull_into(e, desc)
+  if e.thrown
+    return
+  let reader = field(e, stream, 2)
+  if reader == undefined or waiting_in(e, field(e, reader, 2)) == 0
+    return
+  let req = take_first(e, field(e, reader, 2))
+  if field(e, stream, 0) == is_closed_now
+    answer_byob_end(e, req, view)
+  else
+    answer_piece(e, req, view)
+
+fn process_read_requests_from_queue(e: Engine, c: int)
+  let stream = field(e, c, 0)
+  let reader = field(e, stream, 2)
+  while reader != undefined and not is_byob_reader(e, e.pages[e.realm], reader) and waiting_in(e, field(e, reader, 2)) > 0
+    if number_in(e, c, 3) == 0.0
+      return
+    let chunk = take_from_byte_queue(e, c)
+    let req = take_first(e, field(e, reader, 2))
+    answer_piece(e, req, chunk)
+    reader = field(e, stream, 2)
+
+# All of them are filled before the first promise is answered, because a script can run then.
+fn process_pull_into_descriptors_using_queue(e: Engine, p: Page, c: int)
+  for desc in filled_from_queue(e, c)
+    commit_pull_into(e, p, field(e, c, 0), desc)
+
+fn filled_from_queue(e: Engine, c: int) -> [int]
+  let out: [int] = []
+  while waiting_in(e, field(e, c, 15)) > 0
+    if number_in(e, c, 3) == 0.0
+      break
+    let desc = quick_item(e, field(e, c, 15) - object_0, 0)
+    keep(e, desc)
+    if fill_pull_into_from_queue(e, c, desc)
+      shift_pull_into(e, c)
+      push(out, desc)
+  return out
+
+fn add_byte_piece(e: Engine, p: Page, c: int, v: int)
+  if not is_array_view(e, v)
+    throw_type(e, "a stream of bytes only takes views of bytes")
+    return
+  let elem_size = 1
+  if class_of(e, v) == typed_class
+    elem_size = item_size(kind_of_items(e, v))
+  let count = count_now(e, v)
+  if count <= 0
+    throw_type(e, "a stream of bytes only takes non-empty views of bytes")
+    return
+  if not can_add(e, c)
+    throw_type(e, "this stream is closed")
+    return
+  if waiting_in(e, field(e, c, 15)) > 0
+    let first = quick_item(e, field(e, c, 15) - object_0, 0)
+    if is_gone(e, e.cells[first - block_0 + 1])
+      throw_type(e, "the pending BYOB buffer was detached")
+      return
+  let offset = whole_of(own_cell(e, v, 1))
+  let byte_len = count * elem_size
+  let transferred = transfer_buffer(e, own_cell(e, v, 0))
+  if e.thrown
+    return
+  keep(e, transferred)
+  if waiting_in(e, field(e, c, 15)) > 0
+    invalidate_byob_request(e, c)
+    # A script that kept the view of the last request can't write into this memory any more.
+    let first = quick_item(e, field(e, c, 15) - object_0, 0)
+    keep(e, first)
+    let own = transfer_buffer(e, e.cells[first - block_0 + 1])
+    if e.thrown
+      return
+    e.cells[first - block_0 + 1] = own
+    if whole_of(e.cells[first - block_0 + 9]) == 2
+      # Its reader let go, so what it holds so far is for the next one.
+      shift_pull_into(e, c)
+      queue_left_bytes(e, c, first)
+      if e.thrown
+        return
+  let stream = field(e, c, 0)
+  let reader = field(e, stream, 2)
+  if reader != undefined and not is_byob_reader(e, p, reader)
+    process_read_requests_from_queue(e, c)
+    reader = field(e, stream, 2)
+    if reader == undefined or waiting_in(e, field(e, reader, 2)) == 0
+      byte_enqueue_queue(e, c, transferred, offset, byte_len)
+    else
+      if waiting_in(e, field(e, c, 15)) > 0
+        shift_pull_into(e, c)
+      let out = make_view_on(e, transferred, offset, byte_len, int(Item.uint8))
+      answer_piece(e, take_first(e, field(e, reader, 2)), out)
+  else if reader != undefined and is_byob_reader(e, p, reader)
+    byte_enqueue_queue(e, c, transferred, offset, byte_len)
+    process_pull_into_descriptors_using_queue(e, p, c)
+  else
+    byte_enqueue_queue(e, c, transferred, offset, byte_len)
+  ask_for_more(e, c)
+
+fn close_byte_controller(e: Engine, c: int)
+  if not can_add(e, c)
+    throw_type(e, "this stream is closed")
+    return
+  if number_in(e, c, 3) > 0.0
+    set_field(e, c, 5, true_value)
+    return
+  if waiting_in(e, field(e, c, 15)) > 0
+    let first = quick_item(e, field(e, c, 15) - object_0, 0) - block_0
+    let filled = whole_of(e.cells[first + 5])
+    let elem_size = whole_of(e.cells[first + 7])
+    if filled % elem_size != 0
+      let why = type_mistake(e, "insufficient bytes to fill elements in the given buffer")
+      break_controller(e, c, why)
+      throw_value(e, why)
+      return
+  forget_functions(e, c)
+  close_readable(e, field(e, c, 0))
+
+fn byob_read_call(e: Engine, p: Page, reader: int, f: int) -> int
+  let view = arg(e, f, 0)
+  if not is_array_view(e, view)
+    throw_type(e, "`read` needs a view of bytes")
+    return as_promise(e)
+  let min_val = 1
+  let opts = arg(e, f, 1)
+  if opts != undefined and opts != null_value
+    if not need_object(e, opts, "`read` options")
+      return as_promise(e)
+    let min_v = option(e, opts, "min")
+    if e.thrown
+      return as_promise(e)
+    if min_v != undefined
+      min_val = enforce_range_u64(e, min_v)
+      if e.thrown
+        return as_promise(e)
+      if min_val == 0
+        throw_type(e, "`min` has to be more than 0")
+        return as_promise(e)
+  if field(e, reader, 0) == undefined
+    throw_type(e, "this reader let go of its stream")
+    return as_promise(e)
+  let elem_count = count_now(e, view)
+  if elem_count < 0
+    throw_type(e, "the memory of this view is gone")
+    return as_promise(e)
+  if elem_count == 0
+    throw_type(e, "`read` needs a non-empty view")
+    return as_promise(e)
+  if is_class(e, own_cell(e, view, 0), shared_class)
+    throw_type(e, "a shared buffer can't be transferred")
+    return as_promise(e)
+  if min_val > elem_count
+    throw_range(e, "`min` is larger than the view")
+    return as_promise(e)
+  let out = new_promise(e)
+  read_into_piece(e, p, reader, view, min_val, out)
+  return out
+
+fn read_into_piece(e: Engine, p: Page, reader: int, view: int, min_val: int, one: int)
+  let stream = field(e, reader, 0)
+  set_field(e, stream, 4, true_value)
+  if field(e, stream, 0) == is_broken
+    answer_failed(e, one, field(e, stream, 1))
+    return
+  byob_pull_into(e, p, field(e, stream, 3), view, min_val, one)
+
+fn byob_pull_into(e: Engine, p: Page, c: int, view: int, min_val: int, one: int)
+  keep(e, one)
+  let stream = field(e, c, 0)
+  let reader = field(e, stream, 2)
+  let elem_size = 1
+  let view_kind = -1
+  if class_of(e, view) == typed_class
+    view_kind = kind_of_items(e, view)
+    elem_size = item_size(view_kind)
+  let min_fill = min_val * elem_size
+  let byte_offset = whole_of(own_cell(e, view, 1))
+  let byte_len = count_now(e, view) * elem_size
+  let buf = transfer_buffer(e, own_cell(e, view, 0))
+  if e.thrown
+    let why = e.error
+    e.thrown = false
+    answer_failed(e, one, why)
+    return
+  keep(e, buf)
+  let desc = make_pull_into(e, buf, bytes_in(e, buf), byte_offset, byte_len, min_fill, elem_size, view_kind, 1)
+  keep(e, desc)
+  if waiting_in(e, field(e, c, 15)) > 0
+    push_to_list(e, field(e, c, 15), desc)
+    push_to_list(e, field(e, reader, 2), one)
+    return
+  if field(e, stream, 0) == is_closed_now
+    let empty_view = make_view_on(e, buf, byte_offset, 0, view_kind)
+    answer_byob_end(e, one, empty_view)
+    return
+  if number_in(e, c, 3) > 0.0
+    if fill_pull_into_from_queue(e, c, desc)
+      let filled_view = convert_pull_into(e, desc)
+      handle_byte_queue_drain(e, c)
+      answer_piece(e, one, filled_view)
+      return
+    if field(e, c, 5) == true_value
+      let why = type_mistake(e, "close requested")
+      break_controller(e, c, why)
+      answer_failed(e, one, why)
+      return
+  push_to_list(e, field(e, c, 15), desc)
+  push_to_list(e, field(e, reader, 2), one)
+  ask_for_more(e, c)
+
+fn byob_respond(e: Engine, p: Page, c: int, bytes_written: int)
+  let first = quick_item(e, field(e, c, 15) - object_0, 0)
+  keep(e, first)
+  let at = first - block_0
+  let state = field(e, field(e, c, 0), 0)
+  if state == is_closed_now
+    if bytes_written != 0
+      throw_type(e, "`bytesWritten` has to be 0 when the stream is closed")
+      return
+  else
+    if bytes_written == 0
+      throw_type(e, "`bytesWritten` has to be more than 0")
+      return
+    if whole_of(e.cells[at + 5]) + bytes_written > whole_of(e.cells[at + 4])
+      throw_range(e, "`bytesWritten` is larger than the view")
+      return
+  let transferred = transfer_buffer(e, e.cells[at + 1])
+  if e.thrown
+    return
+  e.cells[at + 1] = transferred
+  respond_internal(e, p, c, bytes_written, first)
+
+fn byob_respond_view(e: Engine, p: Page, c: int, view: int)
+  let first = quick_item(e, field(e, c, 15) - object_0, 0)
+  keep(e, first)
+  let at = first - block_0
+  let state = field(e, field(e, c, 0), 0)
+  let view_buf = own_cell(e, view, 0)
+  let view_off = whole_of(own_cell(e, view, 1))
+  let elem_size = 1
+  if class_of(e, view) == typed_class
+    elem_size = item_size(kind_of_items(e, view))
+  let view_len = count_now(e, view) * elem_size
+  if state == is_closed_now
+    if view_len != 0
+      throw_type(e, "the new view has to be empty when the stream is closed")
+      return
+  else if view_len == 0
+    throw_type(e, "the new view can't be empty")
+    return
+  if view_off != whole_of(e.cells[at + 3]) + whole_of(e.cells[at + 5])
+    throw_range(e, "the new view has to begin where the old one stood")
+    return
+  if bytes_in(e, view_buf) != whole_of(e.cells[at + 2])
+    throw_range(e, "the new view's buffer doesn't match the old one")
+    return
+  if whole_of(e.cells[at + 5]) + view_len > whole_of(e.cells[at + 4])
+    throw_range(e, "the new view is too large")
+    return
+  let transferred = transfer_buffer(e, view_buf)
+  if e.thrown
+    return
+  e.cells[at + 1] = transferred
+  respond_internal(e, p, c, view_len, first)
+
+fn respond_internal(e: Engine, p: Page, c: int, bytes_written: int, first: int)
+  invalidate_byob_request(e, c)
+  let stream = field(e, c, 0)
+  let at = first - block_0
+  if field(e, stream, 0) == is_closed_now
+    if whole_of(e.cells[at + 9]) == 2
+      shift_pull_into(e, c)
+    let reader = field(e, stream, 2)
+    let ready: [int] = []
+    if reader != undefined and is_byob_reader(e, p, reader)
+      while length(ready) < waiting_in(e, field(e, reader, 2)) and waiting_in(e, field(e, c, 15)) > 0
+        let desc = shift_pull_into(e, c)
+        keep(e, desc)
+        push(ready, desc)
+    for desc in ready
+      commit_pull_into(e, p, stream, desc)
+  else
+    let filled = whole_of(e.cells[at + 5]) + bytes_written
+    e.cells[at + 5] = whole_0 + filled
+    let reader_type = whole_of(e.cells[at + 9])
+    if reader_type == 2
+      shift_pull_into(e, c)
+      queue_left_bytes(e, c, first)
+      if e.thrown
+        return
+      process_pull_into_descriptors_using_queue(e, p, c)
+    else if filled >= whole_of(e.cells[at + 6])
+      shift_pull_into(e, c)
+      let elem_size = whole_of(e.cells[at + 7])
+      let rem = filled % elem_size
+      if rem > 0
+        let rem_buf = new_buffer(e, rem)
+        if not e.thrown
+          let src_buf = e.cells[at + 1]
+          move_bytes(e, own_cell(e, src_buf, 0) - block_0, whole_of(e.cells[at + 3]) + filled - rem, own_cell(e, rem_buf, 0) - block_0, 0, rem)
+          byte_enqueue_queue(e, c, rem_buf, 0, rem)
+      e.cells[at + 5] = whole_0 + filled - rem
+      let more = filled_from_queue(e, c)
+      commit_pull_into(e, p, stream, first)
+      for desc in more
+        commit_pull_into(e, p, stream, desc)
+  ask_for_more(e, c)
+
+# Two byte streams out of one: https://streams.spec.whatwg.org/#readable-byte-stream-tee
+# Shared block: 1 source stream, 2 current reader, 3 reading, 4 readAgain1, 5 readAgain2,
+# 6 canceled1, 7 canceled2, 8 reason1, 9 reason2, 10 branch1, 11 branch2, 12 cancelPromise.
+
+fn split_byte_stream(e: Engine, p: Page, stream: int) -> int
+  let reader = new_reader(e, p, stream)
+  if e.thrown
+    return undefined
+  keep(e, reader)
+  let at = new_values(e, 13, false_value)
+  let shared = at + block_0
+  keep(e, shared)
+  e.cells[at + 1] = stream
+  e.cells[at + 2] = reader
+  e.cells[at + 8] = undefined
+  e.cells[at + 9] = undefined
+  e.cells[at + 12] = new_promise(e)
+  let b1 = new_thing(e, p, "ReadableStream", 5)
+  keep(e, b1)
+  let b2 = new_thing(e, p, "ReadableStream", 5)
+  keep(e, b2)
+  e.cells[at + 10] = b1
+  e.cells[at + 11] = b2
+  begin_readable(e, p, b1, undefined, undefined, step_with(e, StreamStep.byteTeePull1, shared, undefined, undefined), step_with(e, StreamStep.byteTeeStop1, shared, undefined, undefined), Weight(most=whole_0), true)
+  begin_readable(e, p, b2, undefined, undefined, step_with(e, StreamStep.byteTeePull2, shared, undefined, undefined), step_with(e, StreamStep.byteTeeStop2, shared, undefined, undefined), Weight(most=whole_0), true)
+  after(e, field(e, reader, 1), StreamStep.gone, StreamStep.byteTeeBroke, shared, reader)
+  return new_list_object(e, [b1, b2])
+
+fn byte_tee_pull(e: Engine, p: Page, shared: int, for_2: bool)
+  let at = shared - block_0
+  if e.cells[at + 3] == true_value
+    if for_2
+      e.cells[at + 5] = true_value
+    else
+      e.cells[at + 4] = true_value
+    return
+  if for_2
+    e.cells[at + 5] = false_value
+  else
+    e.cells[at + 4] = false_value
+  let branch = e.cells[at + 10]
+  if for_2
+    branch = e.cells[at + 11]
+  let req = get_byob_request(e, p, field(e, branch, 3))
+  if req == null_value
+    byte_tee_pull_default(e, p, shared)
+  else
+    byte_tee_pull_byob(e, p, shared, field(e, req, 1), for_2)
+
+fn byte_tee_pull_default(e: Engine, p: Page, shared: int)
+  let at = shared - block_0
+  let reader = e.cells[at + 2]
+  if is_byob_reader(e, p, reader)
+    release_reader(e, reader)
+    reader = new_reader(e, p, e.cells[at + 1])
+    if e.thrown
+      e.thrown = false
+      return
+    e.cells[at + 2] = reader
+    after(e, field(e, reader, 1), StreamStep.gone, StreamStep.byteTeeBroke, shared, reader)
+  e.cells[at + 3] = true_value
+  read_with(e, reader, StreamStep.byteTeeDefaultPiece, StreamStep.byteTeeDefaultEnd, StreamStep.byteTeeMistake, shared, undefined)
+
+fn byte_tee_pull_byob(e: Engine, p: Page, shared: int, view: int, for_2: bool)
+  keep(e, view)
+  let at = shared - block_0
+  let reader = e.cells[at + 2]
+  if not is_byob_reader(e, p, reader)
+    release_reader(e, reader)
+    reader = new_byob_reader(e, p, e.cells[at + 1])
+    if e.thrown
+      e.thrown = false
+      return
+    e.cells[at + 2] = reader
+    after(e, field(e, reader, 1), StreamStep.gone, StreamStep.byteTeeBroke, shared, reader)
+  e.cells[at + 3] = true_value
+  let flag = truth(for_2)
+  let cb = new_list_object(e, [step_with(e, StreamStep.byteTeeByobPiece, shared, flag, undefined), step_with(e, StreamStep.byteTeeByobEnd, shared, flag, undefined), step_with(e, StreamStep.byteTeeMistake, shared, undefined, undefined)])
+  read_into_piece(e, p, reader, view, 1, cb)
+
+fn byte_tee_close_branch(e: Engine, p: Page, branch: int)
+  let c = field(e, branch, 3)
+  if can_add(e, c)
+    close_byte_controller(e, c)
+    if e.thrown
+      e.thrown = false
+      return
+  if field(e, branch, 0) == is_closed_now and waiting_in(e, field(e, c, 15)) > 0
+    byob_respond(e, p, c, 0)
+    if e.thrown
+      e.thrown = false
+
+fn byte_tee_step(e: Engine, p: Page, what: StreamStep, f: int) -> int
+  let shared = kept_value(e, f, 1)
+  let at = shared - block_0
+  let v = arg(e, f, 0)
+  match what
+    StreamStep.byteTeePull1
+      byte_tee_pull(e, p, shared, false)
+    StreamStep.byteTeePull2
+      byte_tee_pull(e, p, shared, true)
+    StreamStep.byteTeeDefaultPiece
+      add_job(e, for_promise, undefined, step_with(e, StreamStep.byteTeeDefaultLater, shared, v, undefined), 1, undefined)
+    StreamStep.byteTeeDefaultLater
+      e.cells[at + 4] = false_value
+      e.cells[at + 5] = false_value
+      let chunk1 = kept_value(e, f, 2)
+      let chunk2 = chunk1
+      keep(e, chunk1)
+      let c1_off = e.cells[at + 6] == true_value
+      let c2_off = e.cells[at + 7] == true_value
+      if not c1_off and not c2_off
+        chunk2 = clone_bytes_view(e, chunk1)
+        if e.thrown
+          let why = e.error
+          e.thrown = false
+          break_controller(e, field(e, e.cells[at + 10], 3), why)
+          break_controller(e, field(e, e.cells[at + 11], 3), why)
+          resolve_promise(e, e.cells[at + 12], cancel_readable(e, e.cells[at + 1], why))
+          return undefined
+        keep(e, chunk2)
+      if not c1_off
+        let c1 = field(e, e.cells[at + 10], 3)
+        if can_add(e, c1)
+          add_byte_piece(e, p, c1, chunk1)
+          if e.thrown
+            e.thrown = false
+      if not c2_off
+        let c2 = field(e, e.cells[at + 11], 3)
+        if can_add(e, c2)
+          add_byte_piece(e, p, c2, chunk2)
+          if e.thrown
+            e.thrown = false
+      e.cells[at + 3] = false_value
+      if e.cells[at + 4] == true_value
+        byte_tee_pull(e, p, shared, false)
+      else if e.cells[at + 5] == true_value
+        byte_tee_pull(e, p, shared, true)
+    StreamStep.byteTeeDefaultEnd
+      e.cells[at + 3] = false_value
+      if e.cells[at + 6] != true_value
+        byte_tee_close_branch(e, p, e.cells[at + 10])
+      if e.cells[at + 7] != true_value
+        byte_tee_close_branch(e, p, e.cells[at + 11])
+      if e.cells[at + 6] != true_value or e.cells[at + 7] != true_value
+        resolve_promise(e, e.cells[at + 12], undefined)
+    StreamStep.byteTeeByobPiece
+      add_job(e, for_promise, undefined, step_with(e, StreamStep.byteTeeByobLater, shared, v, kept_value(e, f, 2)), 1, undefined)
+    StreamStep.byteTeeByobLater
+      e.cells[at + 4] = false_value
+      e.cells[at + 5] = false_value
+      let chunk = kept_value(e, f, 2)
+      keep(e, chunk)
+      let for_2 = kept_value(e, f, 3) == true_value
+      let byob_i = 0
+      let other_i = 1
+      if for_2
+        byob_i = 1
+        other_i = 0
+      let byob_off = e.cells[at + 6 + byob_i] == true_value
+      let other_off = e.cells[at + 6 + other_i] == true_value
+      let byob_branch = e.cells[at + 10 + byob_i]
+      let other_branch = e.cells[at + 10 + other_i]
+      let byob_c = field(e, byob_branch, 3)
+      let other_c = field(e, other_branch, 3)
+      if not other_off
+        if not byob_off
+          let cloned = clone_bytes_view(e, chunk)
+          if e.thrown
+            let why = e.error
+            e.thrown = false
+            break_controller(e, byob_c, why)
+            break_controller(e, other_c, why)
+            resolve_promise(e, e.cells[at + 12], cancel_readable(e, e.cells[at + 1], why))
+            return undefined
+          keep(e, cloned)
+          if field(e, byob_branch, 0) == can_read and waiting_in(e, field(e, byob_c, 15)) > 0
+            byob_respond_view(e, p, byob_c, chunk)
+            if e.thrown
+              e.thrown = false
+          if can_add(e, other_c)
+            add_byte_piece(e, p, other_c, cloned)
+            if e.thrown
+              e.thrown = false
+        else if can_add(e, other_c)
+          add_byte_piece(e, p, other_c, chunk)
+          if e.thrown
+            e.thrown = false
+      else if not byob_off and field(e, byob_branch, 0) == can_read and waiting_in(e, field(e, byob_c, 15)) > 0
+        byob_respond_view(e, p, byob_c, chunk)
+        if e.thrown
+          e.thrown = false
+      e.cells[at + 3] = false_value
+      if e.cells[at + 4] == true_value
+        byte_tee_pull(e, p, shared, false)
+      else if e.cells[at + 5] == true_value
+        byte_tee_pull(e, p, shared, true)
+    StreamStep.byteTeeByobEnd
+      e.cells[at + 3] = false_value
+      let for_2 = kept_value(e, f, 2) == true_value
+      let byob_i = 0
+      let other_i = 1
+      if for_2
+        byob_i = 1
+        other_i = 0
+      let byob_off = e.cells[at + 6 + byob_i] == true_value
+      let other_off = e.cells[at + 6 + other_i] == true_value
+      let byob_branch = e.cells[at + 10 + byob_i]
+      let other_branch = e.cells[at + 10 + other_i]
+      let byob_c = field(e, byob_branch, 3)
+      if not byob_off and can_add(e, byob_c)
+        close_byte_controller(e, byob_c)
+        if e.thrown
+          e.thrown = false
+      if not other_off
+        byte_tee_close_branch(e, p, other_branch)
+      if not byob_off and field(e, byob_branch, 0) == is_closed_now and waiting_in(e, field(e, byob_c, 15)) > 0
+        if is_array_view(e, v)
+          byob_respond_view(e, p, byob_c, v)
+        else
+          byob_respond(e, p, byob_c, 0)
+        if e.thrown
+          e.thrown = false
+      if e.cells[at + 6] != true_value or e.cells[at + 7] != true_value
+        resolve_promise(e, e.cells[at + 12], undefined)
+    StreamStep.byteTeeMistake
+      e.cells[at + 3] = false_value
+    StreamStep.byteTeeStop1, StreamStep.byteTeeStop2
+      let i = int(what) - int(StreamStep.byteTeeStop1)
+      e.cells[at + 6 + i] = true_value
+      e.cells[at + 8 + i] = v
+      if e.cells[at + 7 - i] == true_value
+        resolve_promise(e, e.cells[at + 12], cancel_readable(e, e.cells[at + 1], new_list_object(e, [e.cells[at + 8], e.cells[at + 9]])))
+      return e.cells[at + 12]
+    else
+      if kept_value(e, f, 2) != e.cells[at + 2]
+        return undefined
+      break_controller(e, field(e, e.cells[at + 10], 3), v)
+      break_controller(e, field(e, e.cells[at + 11], 3), v)
+      if e.cells[at + 6] != true_value or e.cells[at + 7] != true_value
+        resolve_promise(e, e.cells[at + 12], undefined)
+  return undefined

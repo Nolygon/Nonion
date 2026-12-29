@@ -5,13 +5,13 @@ enum NodeDo
   nodeValue textContent getRootNode hasChildNodes normalize cloneNode isEqualNode isSameNode compareDocumentPosition containsNode lookupPrefix
   lookupNamespaceURI isDefaultNamespace insertBefore appendChild replaceChild removeChild
   children firstElementChild lastElementChild childElementCount previousElementSibling nextElementSibling
-  prependNodes appendNodes replaceChildren beforeNodes afterNodes replaceWith removeSelf querySelector querySelectorAll getElementById
+  prependNodes appendNodes replaceChildren moveBefore beforeNodes afterNodes replaceWith removeSelf querySelector querySelectorAll getElementById
   data dataLength substringData appendData insertData deleteData replaceData splitText wholeText instructionTarget
   doctypeName publicId systemId
   attrSpace attrPrefix attrLocal attrName attrValue ownerElement specified
   importNode adoptNode createElement createElementNS createDocumentFragment createTextNode createComment createCDATASection
   createProcessingInstruction createAttribute createAttributeNS createDocumentType createDocument createHTMLDocument hasFeature
-  implementation doctype documentElement contentType compatMode parseFromString serializeToString
+  implementation doctype documentElement contentType compatMode parseFromString parseHTMLUnsafe serializeToString
   getElementsByTagName getElementsByTagNameNS getElementsByClassName getElementsByName
   shadowMode shadowHost delegatesFocus slotAssignment clonable serializable
   end_of_nodes
@@ -349,6 +349,9 @@ fn node_do(e: Engine, p: Page, d: nonion.Document, what: NodeDo, o: int, n: int,
       if not e.thrown and can_insert(e, p, d, m, n, 0, 0)
         replace_all(e, p, d, m, n)
       return undefined
+    NodeDo.moveBefore
+      move_before(e, p, d, n, f)
+      return undefined
     NodeDo.beforeNodes, NodeDo.afterNodes, NodeDo.replaceWith
       let parent = int(d.nodes[n].parent)
       if parent < 0 or n == 0
@@ -579,7 +582,7 @@ fn node_do(e: Engine, p: Page, d: nonion.Document, what: NodeDo, o: int, n: int,
     NodeDo.contentType
       return text_value(e, get(p.document_types, n, "text/html"))
     NodeDo.compatMode
-      if n == 0 and d.quirks == nonion.Quirks.full
+      if n == 0 and d.quirks == nonion.Quirks.full or contains(p.quirks_docs, n)
         return text_value(e, "BackCompat")
       return text_value(e, "CSS1Compat")
     NodeDo.getElementsByTagName
@@ -854,6 +857,137 @@ fn put_all(e: Engine, p: Page, d: nonion.Document, nodes: [int], parent: int, be
     if contains(p.owners, one)
       remove(p.owners, one)
     nonion.put_node(d, one, parent, before)
+
+fn is_any_node(e: Engine, v: int) -> bool
+  if interface_of(e, v) < 0
+    return false
+  let q = e.pages[page_of(e, v)]
+  return is_named(e, q, v, "Node")
+
+# Moves a node within the same shadow-including tree without disconnecting it: https://dom.spec.whatwg.org/#dom-parentnode-movebefore
+fn move_before(e: Engine, p: Page, d: nonion.Document, parent: int, f: int)
+  let node_v = arg(e, f, 0)
+  let child_v = arg(e, f, 1)
+  if not is_any_node(e, node_v)
+    throw_type(e, "this needs a node, not " + shown_simple(e, node_v))
+    return
+  if not is_nullish(child_v) and not is_any_node(e, child_v)
+    throw_type(e, "this needs a node, not " + shown_simple(e, child_v))
+    return
+  let there = d.nodes[parent].kind
+  if there != nonion.Kind.document and there != nonion.Kind.fragment and there != nonion.Kind.element
+    throw_dom(e, p, "HierarchyRequestError", "nothing can be in this node")
+    return
+  let node = node_in(e, node_v)
+  if node < 0
+    throw_dom(e, p, "HierarchyRequestError", "this node can't be moved here")
+    return
+  let at = parent
+  while true
+    if at == node
+      throw_dom(e, p, "HierarchyRequestError", "a node can't be in itself")
+      return
+    if at == 0
+      break
+    let up = int(d.nodes[at].parent)
+    if up < 0
+      up = get(p.hosts, at, -1)
+    if up < 0
+      break
+    at = up
+  if not is_element(d, node) and not has_data(d, node)
+    throw_dom(e, p, "HierarchyRequestError", "this node can't be moved")
+    return
+  if root_of(p, d, node, true) != root_of(p, d, parent, true)
+    throw_dom(e, p, "HierarchyRequestError", "this node isn't in the same tree")
+    return
+  let before = 0
+  if not is_nullish(child_v)
+    before = node_in(e, child_v)
+    if before <= 0 or d.nodes[before].parent != parent
+      throw_dom(e, p, "NotFoundError", "the second node isn't a child of this one")
+      return
+  if there == nonion.Kind.document
+    if d.nodes[node].kind == nonion.Kind.words
+      throw_dom(e, p, "HierarchyRequestError", "this node can't be there")
+      return
+    if is_element(d, node)
+      let bad = false
+      let child = first_child(d, parent)
+      let is_behind = false
+      while child > 0
+        if child == before
+          is_behind = true
+        if is_element(d, child) or is_behind and before > 0 and d.nodes[child].kind == nonion.Kind.doctype
+          bad = true
+        child = d.nodes[child].next
+      if bad
+        throw_dom(e, p, "HierarchyRequestError", "a document can't have this node there")
+        return
+  move_node(e, p, d, node, parent, before)
+
+fn move_node(e: Engine, p: Page, d: nonion.Document, node: int, parent: int, before_in: int)
+  let before = before_in
+  if before == node
+    before = d.nodes[node].next
+  let old_parent = int(d.nodes[node].parent)
+  let old_prev = int(d.nodes[node].previous)
+  let old_next = int(d.nodes[node].next)
+  let was_there = is_connected(p, d, node)
+  if length(p.ranges) > 0
+    ranges_before_remove(e, p, d, node, old_parent)
+  if length(p.iterators) > 0
+    iterators_before_remove(e, p, d, node)
+  if p.watchers > 0
+    follow_removed(e, p, d, node, old_parent)
+  let had_focus = d.focused
+  let had_cursor = d.cursor
+  let had_mark = d.mark
+  let had_before = d.before
+  let had_steps = take d.steps
+  let had_undone = take d.undone
+  let had_full = d.full
+  let had_raised = take d.raised
+  let had_modal = take d.modal
+  let had_aimed = d.aimed
+  let had_begin = d.begin
+  let had_opened = d.opened
+  let had_lit = d.lit
+  nonion.take_out(d, node)
+  let new_prev = last_child(d, parent)
+  if before > 0
+    new_prev = d.nodes[before].previous
+  if length(p.ranges) > 0 and before > 0
+    ranges_before_insert(e, p, d, parent, child_index(d, before), 1)
+  if contains(p.owners, node)
+    remove(p.owners, node)
+  nonion.put_node(d, node, parent, before)
+  d.steps = take had_steps
+  d.undone = take had_undone
+  d.raised = take had_raised
+  d.modal = take had_modal
+  d.full = had_full
+  d.aimed = had_aimed
+  d.begin = had_begin
+  d.opened = had_opened
+  d.lit = had_lit
+  if had_focus > 0 and d.focused == 0
+    d.focused = had_focus
+    d.cursor = had_cursor
+    d.mark = had_mark
+    d.before = had_before
+    d.near = {}
+    let at = had_focus
+    while at > 0
+      d.near[at] = true
+      let up = int(d.nodes[at].parent)
+      if up < 0
+        up = get(p.hosts, at, 0)
+      at = up
+  note_children(e, p, d, old_parent, [], [node], old_prev, old_next)
+  note_children(e, p, d, parent, [node], [], new_prev, before)
+  if was_there
+    moved_in_page(e, p, d, node)
 
 # Takes a node out of its parent.
 fn remove_from(e: Engine, p: Page, d: nonion.Document, node: int)
@@ -1324,6 +1458,9 @@ fn other_node_do(e: Engine, p: Page, d: nonion.Document, what: NodeDo, o: int, f
     NodeDo.appendChild, NodeDo.insertBefore, NodeDo.replaceChild, NodeDo.removeChild
       throw_dom(e, p, "HierarchyRequestError", "nothing can be in an attribute")
       return undefined
+    NodeDo.moveBefore
+      throw_type(e, "`moveBefore` needs a parent node")
+      return undefined
     NodeDo.parentNode, NodeDo.parentElement, NodeDo.firstChild, NodeDo.lastChild, NodeDo.previousSibling, NodeDo.nextSibling
       return null_value
     NodeDo.lookupNamespaceURI
@@ -1408,6 +1545,24 @@ fn other_node_do(e: Engine, p: Page, d: nonion.Document, what: NodeDo, o: int, f
       else
         read_xml(e, p, d, out, source)
       return object_of(e, p, out)
+    NodeDo.parseHTMLUnsafe
+      let source = trusted_string(e, p, arg(e, f, 0), "TrustedHTML", "Document parseHTMLUnsafe", false)
+      if e.thrown
+        return undefined
+      let out = new_document_node(p, d, "text/html")
+      nonion.read_document(d, out, source)
+      let has_dt = false
+      let child = first_child(d, out)
+      while child > 0
+        if d.nodes[child].kind == nonion.Kind.doctype
+          has_dt = true
+          break
+        child = d.nodes[child].next
+      if not has_dt
+        p.quirks_docs[out] = true
+      take_shadows_in(p, d, out)
+      quiet_scripts(p, d, out)
+      return object_of(e, p, out)
     NodeDo.serializeToString
       let n = node_arg(e, p, f, 0)
       if e.thrown
@@ -1436,4 +1591,17 @@ fn quiet_scripts(p: Page, d: nonion.Document, top: int)
         p.script_state[at] = script_done
       else if is_html(d, at, "template") and d.nodes[at].from > 0
         quiet_scripts(p, d, d.nodes[at].from)
+      if contains(p.shadows, at)
+        quiet_scripts(p, d, p.shadows[at])
     at = nonion.following(d, at, top)
+
+fn take_shadows_in(p: Page, d: nonion.Document, top: int)
+  let at = nonion.following(d, top, top)
+  while at > 0
+    let next = int(nonion.following(d, at, top))
+    if is_html(d, at, "template") and nonion.has_attribute(d, at, "shadowrootmode")
+      let shadow = int(d.nodes[at].from)
+      take_shadow(p, d, at)
+      if shadow > 0 and contains(p.shadow_hosts, shadow)
+        take_shadows_in(p, d, shadow)
+    at = next

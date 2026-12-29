@@ -12,6 +12,8 @@ enum AccessDo
   navMediaSession sessionMetadata sessionState sessionAction sessionPosition
   metaTitle metaArtist metaAlbum metaArtwork
   navMediaCapabilities capDecode capEncode
+  navCredentials credGet credCreate credStore credPrevent credId credType
+  navGamepads
   docHasStorageAccess docRequestStorageAccess
   end_of_access
 
@@ -48,7 +50,7 @@ const ms_fields = 4
 
 fn access_gives_promise(what: AccessDo) -> bool
   match what
-    AccessDo.notifyAsk, AccessDo.permQuery, AccessDo.storeEstimate, AccessDo.storePersisted, AccessDo.storePersist, AccessDo.storeDirectory, AccessDo.devicesList, AccessDo.devicesUser, AccessDo.devicesDisplay, AccessDo.capDecode, AccessDo.capEncode, AccessDo.docHasStorageAccess, AccessDo.docRequestStorageAccess
+    AccessDo.notifyAsk, AccessDo.permQuery, AccessDo.storeEstimate, AccessDo.storePersisted, AccessDo.storePersist, AccessDo.storeDirectory, AccessDo.devicesList, AccessDo.devicesUser, AccessDo.devicesDisplay, AccessDo.capDecode, AccessDo.capEncode, AccessDo.credGet, AccessDo.credCreate, AccessDo.credStore, AccessDo.credPrevent, AccessDo.docHasStorageAccess, AccessDo.docRequestStorageAccess
       return true
     else
       return false
@@ -77,6 +79,8 @@ fn access_one(e: Engine, p: Page, what: AccessDo) -> int
       set_field(e, out, ms_state, text_value(e, "none"))
     AccessDo.navMediaCapabilities
       out = new_thing(e, p, "MediaCapabilities", 0)
+    AccessDo.navCredentials
+      out = new_thing(e, p, "CredentialsContainer", 0)
     else
       return undefined
   p.names[key] = out
@@ -84,8 +88,10 @@ fn access_one(e: Engine, p: Page, what: AccessDo) -> int
 
 fn access_do(e: Engine, p: Page, d: nonion.Document, what: AccessDo, o: int, n: int, f: int, sets: bool) -> int
   match what
-    AccessDo.navPermissions, AccessDo.navStorage, AccessDo.navMediaDevices, AccessDo.navGeolocation, AccessDo.navMediaSession, AccessDo.navMediaCapabilities
+    AccessDo.navPermissions, AccessDo.navStorage, AccessDo.navMediaDevices, AccessDo.navGeolocation, AccessDo.navMediaSession, AccessDo.navMediaCapabilities, AccessDo.navCredentials
       return access_one(e, p, what)
+    AccessDo.navGamepads
+      return new_list_object(e, [])
 
     # Notification: https://notifications.spec.whatwg.org/
     AccessDo.notifyPermission
@@ -222,6 +228,24 @@ fn access_do(e: Engine, p: Page, d: nonion.Document, what: AccessDo, o: int, n: 
       return media_capabilities_info(e, f, false)
     AccessDo.capEncode
       return media_capabilities_info(e, f, true)
+
+    # CredentialsContainer: https://w3c.github.io/webappsec-credential-management/
+    AccessDo.credGet
+      return credentials_get(e, p, f)
+    AccessDo.credCreate
+      return credentials_create(e, p, f)
+    AccessDo.credStore
+      let cred = arg(e, f, 0)
+      if not is_named(e, p, cred, "Credential")
+        throw_type(e, "`store` needs a Credential")
+        return as_promise(e)
+      return fine_promise(e, cred)
+    AccessDo.credPrevent
+      return fine_promise(e, undefined)
+    AccessDo.credId
+      return field(e, o, 0)
+    AccessDo.credType
+      return field(e, o, 1)
 
     # Storage Access API: https://privacycg.github.io/storage-access/
     AccessDo.docHasStorageAccess
@@ -852,6 +876,14 @@ fn media_capabilities_info(e: Engine, f: int, encodes: bool) -> int
 fn has_storage_access(e: Engine, p: Page, d: nonion.Document, n: int) -> bool
   if n != 0 or not locks_are_exposed(e, p) or not p.in_use or p.is_closed or p.is_gone or has_no_website(p)
     return false
+  if origin_text(own_parts(p, d)) == "null"
+    return false
+  return is_own_way_up(e, p, d)
+
+# Whether all pages around this one are of the same website.
+fn is_own_way_up(e: Engine, p: Page, d: nonion.Document) -> bool
+  if p.parent < 0 and (length(e.around) == 0 or e.around[0].depth == 0)
+    return true
   let origin = origin_text(own_parts(p, d))
   if origin == "null"
     return false
@@ -871,3 +903,66 @@ fn has_storage_access(e: Engine, p: Page, d: nonion.Document, n: int) -> bool
       if not read_address(anc, [], parts) or origin_text(parts) != origin
         return false
   return true
+
+# CredentialsContainer: https://w3c.github.io/webappsec-credential-management/
+
+fn credentials_get(e: Engine, p: Page, f: int) -> int
+  let opts = arg(e, f, 0)
+  if opts == undefined or opts == null_value
+    return refused_promise(e, new_mistake(e, p, "NotSupportedError", "no credential option was given"))
+  if not is_object(opts)
+    throw_type(e, "`get` options must be an object")
+    return as_promise(e)
+  let med = option(e, opts, "mediation")
+  if e.thrown
+    return as_promise(e)
+  if med != undefined
+    let word = text_from(e, to_text(e, med))
+    if e.thrown
+      return as_promise(e)
+    if not contains(["silent", "optional", "required", "conditional"], word)
+      throw_type(e, "`" + word + "` isn't a mediation kind")
+      return as_promise(e)
+  let sig = option(e, opts, "signal")
+  if e.thrown
+    return as_promise(e)
+  if sig != undefined
+    if not is_named(e, p, sig, "AbortSignal")
+      throw_type(e, "`signal` must be an AbortSignal")
+      return as_promise(e)
+    if field(e, sig, 0) == true_value
+      return refused_promise(e, field(e, sig, 1))
+  let has_pwd = option_on(e, opts, "password")
+  let fed = option(e, opts, "federated")
+  let pk = option(e, opts, "publicKey")
+  let otp = option(e, opts, "otp")
+  if e.thrown
+    return as_promise(e)
+  if has_pwd or fed != undefined
+    return fine_promise(e, null_value)
+  if pk != undefined or otp != undefined
+    return refused_promise(e, new_mistake(e, p, "NotAllowedError", "no authenticator is available here"))
+  return refused_promise(e, new_mistake(e, p, "NotSupportedError", "no credential option was given"))
+
+fn credentials_create(e: Engine, p: Page, f: int) -> int
+  let opts = arg(e, f, 0)
+  if opts == undefined or opts == null_value
+    return refused_promise(e, new_mistake(e, p, "NotSupportedError", "no credential option was given"))
+  if not is_object(opts)
+    throw_type(e, "`create` options must be an object")
+    return as_promise(e)
+  let sig = option(e, opts, "signal")
+  if e.thrown
+    return as_promise(e)
+  if sig != undefined
+    if not is_named(e, p, sig, "AbortSignal")
+      throw_type(e, "`signal` must be an AbortSignal")
+      return as_promise(e)
+    if field(e, sig, 0) == true_value
+      return refused_promise(e, field(e, sig, 1))
+  let pk = option(e, opts, "publicKey")
+  if e.thrown
+    return as_promise(e)
+  if pk != undefined
+    return refused_promise(e, new_mistake(e, p, "NotAllowedError", "no authenticator is available here"))
+  return refused_promise(e, new_mistake(e, p, "NotSupportedError", "no credential option was given"))

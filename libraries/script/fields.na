@@ -67,6 +67,31 @@ fn field_do(e: Engine, p: Page, d: nonion.Document, what: FieldDo, o: int, n: in
     FieldDo.fieldForm, FieldDo.labelForm, FieldDo.optionForm, FieldDo.legendForm
       return object_or_null(e, p, form_for(d, n, what))
     FieldDo.showPicker
+      if is_html(d, n, "select")
+        if nonion.is_off(d, n)
+          throw_dom(e, p, "InvalidStateError", "this field is off")
+        else if not is_own_way_up(e, p, d)
+          throw_dom(e, p, "SecurityError", "a frame of another website can't open a picker")
+        else if not person_acted(e)
+          throw_dom(e, p, "NotAllowedError", "only a click or a key of the person can open this")
+        else if not is_connected(p, d, n) or not is_shown(p, d, n)
+          throw_dom(e, p, "NotSupportedError", "this field isn't shown")
+        else
+          e.acted_at = 0.0
+          let size = int(trim(nonion.attribute(d, n, "size"))) else 0
+          if not nonion.has_attribute(d, n, "multiple") and size <= 1 and is_connected(p, d, n) and is_shown(p, d, n)
+            d.opened = n
+            let idx = selected_index(d, n)
+            let all = nonion.options_in(d, n)
+            if idx >= 0 and idx < length(all)
+              d.lit = all[idx]
+            else
+              d.lit = 0
+            if contains(d.down, -n)
+              remove(d.down, -n)
+            d.stale = 3
+            d.uproots = true
+        return undefined
       if nonion.is_off(d, n) and is_html(d, n, "input")
         throw_dom(e, p, "InvalidStateError", "this field is off")
       else if nonion.has_attribute(d, n, "readonly") and not contains(["button", "checkbox", "color", "file", "hidden", "image", "radio", "range", "reset", "submit"], nonion.field_type(d, n))
@@ -1083,6 +1108,8 @@ fn submit_form(e: Engine, p: Page, d: nonion.Document, form: int, button: int)
 
 # Without asking anybody.
 fn submit_now(e: Engine, p: Page, d: nonion.Document, form: int, button: int)
+  if not is_connected(p, d, form)
+    return
   let method = lower_ascii(nonion.attribute(d, form, "method"))
   if button > 0 and nonion.has_attribute(d, button, "formmethod")
     method = lower_ascii(nonion.attribute(d, button, "formmethod"))
@@ -1094,6 +1121,10 @@ fn submit_now(e: Engine, p: Page, d: nonion.Document, form: int, button: int)
         return
       at = d.nodes[at].parent
     return
+  let fd = build_form_data(e, p, d, form, button)
+  if fd == undefined or e.stopped
+    return
+  keep(e, fd)
   let to = nonion.attribute(d, form, "action")
   if button > 0 and nonion.has_attribute(d, button, "formaction")
     to = nonion.attribute(d, button, "formaction")
@@ -1101,13 +1132,62 @@ fn submit_now(e: Engine, p: Page, d: nonion.Document, form: int, button: int)
     if may_get(e, p, d, Asked(kind="form-action", address=trim(to), node=form))
       go_to_address(e, p, d, trim(to), "", false)
     return
-  let count = length(d.wishes)
-  let filled = lay_out_files(e, p, d, form, [], false)
-  nonion.send_fields(d, form, button)
-  put_away_files(d, filled)
-  if length(d.wishes) > count
-    if not may_do(p, "allow-forms") or not may_get(e, p, d, Asked(kind="form-action", address=d.wishes[count].address, node=form))
-      remove(d.wishes, count)
+  let address = d.address
+  if trim(to) != ""
+    address = full_address(p, d, trim(to))
+  if address == ""
+    return
+  let window = nonion.attribute(d, form, "target")
+  if button > 0 and nonion.has_attribute(d, button, "formtarget")
+    window = nonion.attribute(d, button, "formtarget")
+  let wish = nonion.Wish(errand=nonion.Errand.open, window=window)
+  if method != "post"
+    let plain = before_hash(address)
+    let q = find(plain, "?")
+    if q >= 0
+      plain = slice(plain, 0, q)
+    # What comes after `#` in the address of the form stays.
+    wish.address = plain + "?" + form_urlencoded(e, fd) + slice(address, length(before_hash(address)), length(address))
+  else
+    wish.errand = nonion.Errand.send
+    wish.address = address
+    let enctype = lower_ascii(nonion.attribute(d, form, "enctype"))
+    if button > 0 and nonion.has_attribute(d, button, "formenctype")
+      enctype = lower_ascii(nonion.attribute(d, button, "formenctype"))
+    if enctype == "multipart/form-data"
+      let line = "----NonionFormBoundary" + replace(random_id(e), "-", "")
+      wish.type = "multipart/form-data; boundary=" + line
+      wish.body = bytes_out(e, form_bytes(e, p, fd, line))
+    else if enctype == "text/plain"
+      wish.type = "text/plain"
+      wish.body = form_plain(e, fd)
+    else
+      wish.type = "application/x-www-form-urlencoded"
+      wish.body = form_urlencoded(e, fd)
+  if may_do(p, "allow-forms") and may_get(e, p, d, Asked(kind="form-action", address=wish.address, node=form))
+    push(d.wishes, wish)
+
+fn crlf_lines(what: text) -> text
+  return replace(replace(replace(what, "\r\n", "\n"), "\r", "\n"), "\n", "\r\n")
+
+fn form_entry_text(e: Engine, v: int) -> text
+  if is_object(v)
+    return text_from(e, field(e, v, 2))
+  return text_from(e, v)
+
+fn form_urlencoded(e: Engine, fd: int) -> text
+  let out: [text] = []
+  let all = items_of(e, field(e, fd, 0))
+  for i in 0..length(all) // 2
+    push(out, sent_word(crlf_lines(text_from(e, all[i * 2]))) + "=" + sent_word(crlf_lines(form_entry_text(e, all[i * 2 + 1]))))
+  return join(out, "&")
+
+fn form_plain(e: Engine, fd: int) -> text
+  let out: [text] = []
+  let all = items_of(e, field(e, fd, 0))
+  for i in 0..length(all) // 2
+    push(out, crlf_lines(text_from(e, all[i * 2])) + "=" + crlf_lines(form_entry_text(e, all[i * 2 + 1])) + "\r\n")
+  return join(out, "")
 
 fn reset_fields(e: Engine, p: Page, d: nonion.Document, form: int)
   if fire(e, p, d, object_of(e, p, form), "reset", bit_bubbles + bit_cancelable) and not e.stopped
