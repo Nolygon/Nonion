@@ -11,8 +11,7 @@ permissions:
   contents: read
 
 env:
-  # Nonion needs a newer Noira than the last release, so that release builds this version first.
-  NOIRA_RELEASE: https://github.com/kynthesis/Noira/releases/download/compiler-v0.3.59
+  # Nonion needs a newer Noira than the last release, so release 0.3.59 builds this version first.
   NOIRA_COMMIT: 9f499ad38988d637317c755e565753b373124d120ebaa771cf1d895722a0db74
   NOICE_COMMIT: a00fd9ba743385d7b7011876c0673e809753b76f00e6118d21ebaf690605059c
   TREES_COMMIT: 4ad746aa56904f76f7ae069c404c66de1e30564d
@@ -39,16 +38,29 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
-      - name: Get Noira
+      # Noira and Noice are private, so this needs the secret NOIRA_TOKEN. Only this step gets it, and nothing keeps it.
+      - name: Get Noira and Noice
+        env:
+          GH_TOKEN: ${{ secrets.NOIRA_TOKEN }}
         run: |
-          mkdir build
-          curl -fsSL -o build/old.exe "$NOIRA_RELEASE/${{ matrix.file }}"
+          gh release download compiler-v0.3.59 --repo Nolygon/Noira --pattern "${{ matrix.file }}" --output build/old.exe
+          get() {
+            git init -q --object-format=sha256 "build/$1"
+            cd "build/$1"
+            git config core.autocrlf false
+            git remote add origin "$2"
+            git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch -q --depth 1 origin "$3"
+            git checkout -q FETCH_HEAD
+            cd ../..
+          }
+          get Noira https://github.com/Nolygon/Noira "$NOIRA_COMMIT"
+          get noice https://github.com/Nolygon/Noice "$NOICE_COMMIT"
+      - name: Build Noira and get the tests of others
+        run: |
           echo "${{ matrix.hash }}  build/old.exe" | sha256sum -c -
           chmod +x build/old.exe
           get() {
-            kind=sha1
-            if [ ${#3} = 64 ]; then kind=sha256; fi
-            git init -q --object-format=$kind "build/$1"
+            git init -q "build/$1"
             cd "build/$1"
             git config core.autocrlf false
             git remote add origin "$2"
@@ -57,8 +69,6 @@ jobs:
             git checkout -q FETCH_HEAD
             cd ../..
           }
-          get Noira https://github.com/kynthesis/Noira "$NOIRA_COMMIT" ""
-          get noice https://github.com/kynthesis/Noice "$NOICE_COMMIT" libraries/noice
           cp -r build/noice/libraries/noice libraries/noice
           get trees https://github.com/web-platform-tests/wpt "$TREES_COMMIT" html/syntax/parsing/resources
           get tokens https://github.com/html5lib/html5lib-tests "$TOKENS_COMMIT" ""
